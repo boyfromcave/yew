@@ -446,6 +446,7 @@ pub(crate) fn split_block(raw: &[u8]) -> Result<(BlockHead, Vec<BlockTx>), Strin
     c.set_position(c.position() + sol);
     let n = read_compact(&mut c)?;
     let mut txs = Vec::with_capacity(n.min(10_000) as usize);
+    let mut yugen = false;
     for _ in 0..n {
         let start = c.position() as usize;
         // A Yugen transaction (group 0x59474e47) is read by the YEW core parser, which skips its
@@ -461,6 +462,7 @@ pub(crate) fn split_block(raw: &[u8]) -> Result<(BlockHead, Vec<BlockTx>), Strin
                 read_ztx(&bytes).map_err(|e| format!("Yugen transaction at byte {start}: {e}"))?;
             c.set_position((start + used) as u64);
             txs.push((bytes, tx));
+            yugen = true;
             continue;
         }
         let tx = zcash_primitives::transaction::Transaction::read(
@@ -472,7 +474,13 @@ pub(crate) fn split_block(raw: &[u8]) -> Result<(BlockHead, Vec<BlockTx>), Strin
         txs.push((raw[start..end].to_vec(), tx));
     }
     if c.position() as usize != raw.len() {
-        return Err("trailing bytes after the last transaction".into());
+        if !yugen {
+            return Err("trailing bytes after the last transaction".into());
+        }
+        skip_yugen_sidecar(&mut c)?;
+        if c.position() as usize != raw.len() {
+            return Err("trailing bytes after the Yugen proof sidecar".into());
+        }
     }
     Ok((
         BlockHead {
@@ -501,6 +509,33 @@ pub(crate) fn tx_id(bytes: &[u8], ztx: &zcash_primitives::transaction::Transacti
         Some((_, id)) => txid_hex(&id),
         None => ztx.txid().to_string(),
     }
+}
+
+/// Step over a block's Yugen proof sidecar: the proofs a bundle transaction commits to by
+/// `proof_hash_A` and `proof_hash_B` are block data beside the transaction, not in it (yugen-spec
+/// 0.5.4 §15.1 "The proofs are block data beside the transaction"; §16.2). ycashd's network and
+/// RPC form (`getblock <hash> 0` included) writes them after `vtx`, only when there are any
+/// (ycash6 `src/primitives/block.h` `CBlock::SerializationOp`, `YugenProofEntry`; doc/yugen-node.md
+/// decision N-D4): `compactsize(n) || n x [txid(32) || compactsize(k) || k x (compactsize(len) ||
+/// proof)]`. The wallet keeps none of it: it tracks bundles by their transactions (§15.9).
+fn skip_yugen_sidecar(c: &mut Cursor<&[u8]>) -> Result<(), String> {
+    let err = |what: &str| format!("Yugen proof sidecar: {what}");
+    let len = c.get_ref().len() as u64;
+    let skip = |c: &mut Cursor<&[u8]>, k: u64| -> Result<(), String> {
+        let to = c.position().checked_add(k).filter(|&e| e <= len);
+        c.set_position(to.ok_or_else(|| err("truncated"))?);
+        Ok(())
+    };
+    let n = read_compact(c).map_err(|e| err(&e))?;
+    for _ in 0..n {
+        skip(c, 32)?; // txid
+        let k = read_compact(c).map_err(|e| err(&e))?;
+        for _ in 0..k {
+            let l = read_compact(c).map_err(|e| err(&e))?;
+            skip(c, l)?;
+        }
+    }
+    Ok(())
 }
 
 struct BlockHead {
@@ -542,6 +577,19 @@ fn read_compact(c: &mut Cursor<&[u8]>) -> Result<u64, String> {
         ),
         n => (n as u64, 1),
     };
+    // ycashd's ReadCompactSize: the shortest form only, at most MAX_SIZE (serialize.h)
+    let min = match len {
+        3 => 0xfd,
+        5 => 0x1_0000,
+        9 => 0x1_0000_0000,
+        _ => 0,
+    };
+    if n < min {
+        return Err("non-canonical compact size".into());
+    }
+    if n > 0x0200_0000 {
+        return Err("compact size too large".into());
+    }
     c.set_position((p + len) as u64);
     Ok(n)
 }
@@ -1779,6 +1827,114 @@ mod tests {
             super::tx_id(&txs[1].0, &txs[1].1),
             txs[1].1.txid().to_string()
         );
+    }
+
+    /// Regtest block 141 of a yugen-devnet m2 walk on ycashd 6.23.0-beta4, as its block file
+    /// holds it (header and `vtx`, 6,551 bytes): a coinbase and the bundle transaction
+    /// 6ff13928...6317 (bundle_version 0x80, four transfers, both proof fields empty; yugen-spec
+    /// 0.5.4 §15.1). `getblock <hash> 0` appends the proof sidecar (743,209 and 780,604 bytes).
+    const YUGEN_BUNDLE_BLOCK: &[u8] = include_bytes!("../tests/fixtures/yugen-bundle-block.bin");
+    const YUGEN_BUNDLE_TXID: &str =
+        "6ff13928d8670a66e64633ab0bb22020729be87f9b3234012db547907d206317";
+
+    /// ycashd's sidecar wire form (ycash6 `src/primitives/block.h`, `YugenProofEntry`) for one
+    /// transaction (display txid) and its proofs' lengths, the proof bytes zero.
+    fn sidecar(txid: &str, proofs: &[usize]) -> Vec<u8> {
+        fn compact(v: &mut Vec<u8>, n: usize) {
+            match n {
+                0..=0xfc => v.push(n as u8),
+                0xfd..=0xffff => {
+                    v.push(0xfd);
+                    v.extend((n as u16).to_le_bytes());
+                }
+                _ => {
+                    v.push(0xfe);
+                    v.extend((n as u32).to_le_bytes());
+                }
+            }
+        }
+        let mut v = vec![1];
+        let mut id = hex::decode(txid).unwrap();
+        id.reverse();
+        v.extend(id);
+        compact(&mut v, proofs.len());
+        for &l in proofs {
+            compact(&mut v, l);
+            v.resize(v.len() + l, 0);
+        }
+        v
+    }
+
+    fn assert_bundle_block(raw: &[u8]) {
+        let (_, txs) = super::split_block(raw).unwrap();
+        assert_eq!(txs.len(), 2);
+        // header 140, solution 1 + 36 (regtest), tx count 1: the transactions are the rest
+        assert_eq!(
+            txs[0].0.len() + txs[1].0.len(),
+            YUGEN_BUNDLE_BLOCK.len() - 178
+        );
+        assert!(super::YTx::yugen_as_sapling(&txs[0].0).is_none());
+        assert!(super::YTx::yugen_as_sapling(&txs[1].0).is_some());
+        assert_eq!(super::tx_id(&txs[1].0, &txs[1].1), YUGEN_BUNDLE_TXID);
+    }
+
+    /// The bug the devnet showed: `getblock 0` of a block with a bundle carries the proof
+    /// sidecar after `vtx`, which the split refused as trailing bytes. The block file form (no
+    /// sidecar) and the RPC form both split, to the same transactions.
+    #[test]
+    fn a_bundle_block_splits_with_and_without_its_proof_sidecar() {
+        assert_bundle_block(YUGEN_BUNDLE_BLOCK);
+        let mut raw = YUGEN_BUNDLE_BLOCK.to_vec();
+        raw.extend(sidecar(YUGEN_BUNDLE_TXID, &[743_209, 780_604]));
+        assert_bundle_block(&raw);
+    }
+
+    /// Exactly the node's form: a truncated sidecar, a byte after it, or a non-canonical compact
+    /// size is refused; so are trailing bytes after a block with no Yugen transaction.
+    #[test]
+    fn a_malformed_proof_sidecar_is_refused() {
+        let mut raw = YUGEN_BUNDLE_BLOCK.to_vec();
+        raw.extend(sidecar(YUGEN_BUNDLE_TXID, &[300, 5]));
+        assert!(super::split_block(&raw[..raw.len() - 1])
+            .err()
+            .unwrap()
+            .contains("Yugen proof sidecar: truncated"));
+        let mut extra = raw.clone();
+        extra.push(0);
+        assert_eq!(
+            super::split_block(&extra).err().unwrap(),
+            "trailing bytes after the Yugen proof sidecar"
+        );
+        let mut wide = YUGEN_BUNDLE_BLOCK.to_vec();
+        wide.extend([0xfd, 1, 0]); // n = 1 in three bytes
+        assert!(super::split_block(&wide)
+            .err()
+            .unwrap()
+            .contains("non-canonical"));
+        // the same block without its bundle: [count 1][coinbase], then sidecar bytes
+        let (_, txs) = super::split_block(YUGEN_BUNDLE_BLOCK).unwrap();
+        let mut plain = YUGEN_BUNDLE_BLOCK[..177].to_vec();
+        plain.push(1);
+        plain.extend(&txs[0].0);
+        assert!(super::split_block(&plain).is_ok());
+        plain.extend(sidecar(YUGEN_BUNDLE_TXID, &[5]));
+        assert_eq!(
+            super::split_block(&plain).err().unwrap(),
+            "trailing bytes after the last transaction"
+        );
+    }
+
+    /// The whole `getblock <hash> 0` bytes of a real bundle block (1.5 MB, so not in the tree),
+    /// when `YEW_YUGEN_BLOCK` names a file holding them (raw bytes).
+    #[test]
+    fn a_real_rpc_bundle_block_splits() {
+        let Ok(path) = std::env::var("YEW_YUGEN_BLOCK") else {
+            return;
+        };
+        let raw = std::fs::read(path).unwrap();
+        assert_eq!(&raw[..YUGEN_BUNDLE_BLOCK.len()], YUGEN_BUNDLE_BLOCK);
+        assert!(raw.len() > YUGEN_BUNDLE_BLOCK.len());
+        assert_bundle_block(&raw);
     }
 
     #[test]
