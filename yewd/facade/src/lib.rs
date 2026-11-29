@@ -16,6 +16,7 @@ pub mod server;
 pub mod wallet;
 pub mod ycashd;
 pub mod yugen;
+pub mod yugen_account;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -67,6 +68,7 @@ pub async fn start_with(cfg: &Config, signer: wallet::SignerSource) -> std::io::
     yewd_wallet::set_falcon_height(cfg.falcon_height);
     let wallet = Arc::new(service);
     yugen::set_wallet(wallet.clone());
+    yugen_account::set_node(backend.clone());
     *wallet.opts.lock().unwrap_or_else(|e| e.into_inner()) = cfg.wallet_args.clone();
     if !cfg.disable_wallet && (cfg.wallet_poll_ms > 0 || cfg.backend_indexer.is_some()) {
         wallet.spawn_poll(std::time::Duration::from_millis(cfg.wallet_poll_ms));

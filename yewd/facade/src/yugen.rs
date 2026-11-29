@@ -88,6 +88,30 @@ pub fn init(cfg: &Config) {
     });
 }
 
+/// The engine's data directory (`<netdir>/yugen`), once configured.
+pub fn engine_dir() -> Option<PathBuf> {
+    CFG.get().map(|c| c.dir.clone())
+}
+
+/// The wallet service the engine's seed comes from, once recorded.
+pub fn wallet_service() -> Option<std::sync::Arc<crate::wallet::WalletService>> {
+    WALLET.get().cloned()
+}
+
+/// True when the wallet can give the Yugen seed now (unlocked, or not encrypted).
+pub async fn unlocked() -> bool {
+    match WALLET.get() {
+        Some(w) => w.yugen_seed().await.is_ok(),
+        None => false,
+    }
+}
+
+/// True while an engine call is running (a read then uses the state file as it stands, as
+/// ycashd's `State` does with its try-lock).
+pub fn engine_busy() -> bool {
+    ENGINE_LOCK.try_lock().is_err()
+}
+
 pub fn is_yugen(method: &str) -> bool {
     method.starts_with("yugen_")
 }
@@ -628,14 +652,50 @@ where
     }
 }
 
-fn zats_of(v: &Value) -> Option<u64> {
-    let c = v
-        .as_f64()
-        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))?;
-    (c > 0.0).then(|| (c * 1e8).round() as u64)
+/// 21,000,000 YEC in zatoshis (the engine's `MAX_MONEY`).
+pub const MAX_MONEY: u64 = 21_000_000 * 100_000_000;
+
+/// An amount in YEC (a JSON number or a decimal string) as zatoshis, exactly: at most 8
+/// decimals, positive, at most [`MAX_MONEY`]; `None` otherwise (never rounded). The rule of the
+/// engine's `parse_amount` (`yewd/yugen/wallet/src/lib.rs`).
+pub fn zats_of(v: &Value) -> Option<u64> {
+    let z = match v {
+        Value::String(s) => parse_decimal(s.trim()),
+        // the shortest text that reads back as this number: exact for every amount of at most
+        // 8 decimals up to MAX_MONEY (at most 16 significant digits); an exponent form
+        // ("1e-8") is checked against the binary value instead
+        Value::Number(n) => parse_decimal(&n.to_string()).or_else(|| {
+            n.as_f64()
+                .filter(|c| c.is_finite() && *c >= 0.0)
+                .and_then(|c| {
+                    let z = (c * 1e8).round();
+                    (z / 1e8 == c && z <= MAX_MONEY as f64).then_some(z as u64)
+                })
+        }),
+        _ => None,
+    }?;
+    (z > 0 && z <= MAX_MONEY).then_some(z)
 }
 
-fn coins_str(z: u64) -> String {
+/// `"12.345"` to zatoshis; `None` for a sign, an exponent, more than 8 decimals or overflow.
+fn parse_decimal(s: &str) -> Option<u64> {
+    let (i, f) = s.split_once('.').unwrap_or((s, ""));
+    if (i.is_empty() && f.is_empty())
+        || f.len() > 8
+        || !i.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole: u64 = if i.is_empty() { 0 } else { i.parse().ok()? };
+    let frac: u64 = if f.is_empty() {
+        0
+    } else {
+        format!("{f:0<8}").parse().ok()?
+    };
+    whole.checked_mul(100_000_000)?.checked_add(frac)
+}
+
+pub fn coins_str(z: u64) -> String {
     format!("{}.{:08}", z / 100_000_000, z % 100_000_000)
 }
 
@@ -644,7 +704,7 @@ fn coins_str(z: u64) -> String {
 /// a fresh transparent address of its own (never shown), then sends `amount` from exactly that
 /// address to the Sapling address with the memo (z_sendmany, minconf 0, the hop spent whole, no
 /// change). Reported as one operation with both txids.
-async fn to_sapling<W, Fut>(
+pub(crate) async fn to_sapling<W, Fut>(
     wallet: &W,
     to: &str,
     amount: &Value,
@@ -717,7 +777,7 @@ where
                 return Ok(
                     json!({"operation": "yugen-to-sapling", "txid": ftxid, "withdraw_txid": wtxid,
                                  "sapling_txid": ftxid, "amount": coins_str(z),
-                                 "fee": coins_str(w["fee"].as_f64().map(|f| (f * 1e8).round() as u64).unwrap_or(0) + SAPLING_HOP_FEE)}),
+                                 "fee": coins_str(zats_of(&w["fee"]).unwrap_or(0) + SAPLING_HOP_FEE)}),
                 );
             }
             Some("failed") | Some("cancelled") => {
@@ -730,6 +790,41 @@ where
         -4,
         format!("Yugen -> Sapling: operation {opid} still running"),
     ))
+}
+
+#[cfg(test)]
+mod amount_tests {
+    use super::*;
+
+    #[test]
+    fn amounts_are_exact() {
+        assert_eq!(zats_of(&json!("0.1")), Some(10_000_000));
+        assert_eq!(zats_of(&json!(0.1)), Some(10_000_000));
+        assert_eq!(zats_of(&json!(1.00000001)), Some(100_000_001));
+        assert_eq!(zats_of(&json!(0.00000001)), Some(1));
+        assert_eq!(zats_of(&json!("20999999.99999999")), Some(MAX_MONEY - 1));
+        assert_eq!(zats_of(&json!(20999999.99999999)), Some(MAX_MONEY - 1));
+        assert_eq!(zats_of(&json!(21000000)), Some(MAX_MONEY));
+        // refused, never rounded
+        for bad in [
+            json!("0.000000001"),
+            json!(0.000000001),
+            json!(1.000000005),
+            json!("1e-8"),
+            json!("-1"),
+            json!(-1),
+            json!(0),
+            json!("0"),
+            json!("21000000.00000001"),
+            json!(21000001),
+            json!(""),
+            json!("."),
+            json!(null),
+            json!(true),
+        ] {
+            assert_eq!(zats_of(&bad), None, "{bad}");
+        }
+    }
 }
 
 #[cfg(test)]
