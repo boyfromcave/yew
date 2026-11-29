@@ -31,7 +31,7 @@ use yugen_ref::keys::{derive_account, AddrId};
 use yugen_ref::params::{ADDR_FLAG_ONCHAIN, ASSET_YEC, NET_REGTEST};
 use yugen_ref::transfer::{Transfer, FLAG_LEAFFEE};
 use yugen_ref::wallet::Wallet;
-use yugen_ref::{note, package};
+use yugen_ref::{note, package, transfer};
 
 const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
 /// The Yugen branch (yugen-ref `params::BRANCH_ID`), the only one a deposit is signed for.
@@ -103,12 +103,40 @@ enum Out {
 
 const NF1: [u8; 32] = [0x11; 32];
 
+/// The anchor height every case is built at: slot 3, epoch 0; the expiry is its expiry height.
+const HA: u32 = 48;
+const EXPIRY: u32 = HA + 96;
+
+/// What a hostile engine picks in place of the spec's derivations.
+#[derive(Clone, Copy, Default)]
+struct Tweak {
+    /// output j's `rseed` (the note committed with it, so the commitment still opens)
+    rseed: Option<(u8, [u8; 32])>,
+    /// output 1's KEM coins (the package sealed with them)
+    coins: Option<[u8; 32]>,
+    /// the otag counters of outputs 1 and 2
+    counter: Option<[u32; 2]>,
+}
+
 /// The transfer and its openings, as the Yugen engine builds a deposit (`yewd/yugen/wallet/src/
-/// build.rs`, the static and change arms; `engine.rs` `openings`), sealed by `w` (its `rsk`).
+/// build.rs`, the static and change arms, otag and orec; `engine.rs` `openings`), sealed by `w`
+/// (its `rsk`, `ovk_view`).
 fn built(w: &Wallet, outs: [Out; 2], vb_in: i64) -> (Vec<u8>, Vec<yewd_proto::YugenOpening>) {
+    built_x(w, outs, vb_in, Tweak::default())
+}
+
+fn built_x(
+    w: &Wallet,
+    outs: [Out; 2],
+    vb_in: i64,
+    tw: Tweak,
+) -> (Vec<u8>, Vec<yewd_proto::YugenOpening>) {
     let mut cm = [[0u8; 48]; 2];
+    let mut otag = [[0u8; 8]; 2];
+    let mut orec = [[0u8; 12]; 2];
     let mut pkg: [Option<Vec<u8>>; 2] = [None, None];
     let mut opens = Vec::new();
+    let counter = tw.counter.unwrap_or([0, 1]);
     for (idx, o) in outs.iter().enumerate() {
         let j = idx as u8 + 1;
         let rho = note::rho_out(&NF1, j);
@@ -120,7 +148,7 @@ fn built(w: &Wallet, outs: [Out; 2], vb_in: i64) -> (Vec<u8>, Vec<yewd_proto::Yu
             }
             Out::Bare(a, v, n) => (*v, a.auth, a.nkc, vec![], *n),
         };
-        let rseed = note::rseed(
+        let mut rseed = note::rseed(
             &w.keys.rsk,
             &NF1,
             j,
@@ -128,7 +156,18 @@ fn built(w: &Wallet, outs: [Out; 2], vb_in: i64) -> (Vec<u8>, Vec<yewd_proto::Yu
             &note::rid(&auth, &nkc),
             &note::memo_hash(&memo),
         );
+        if let Some((jj, r)) = tw.rseed {
+            if jj == j {
+                rseed = r;
+            }
+        }
         cm[idx] = note::commitment(ASSET_YEC, v, &auth, &nkc, &rho, &note::rcm_static(&rseed));
+        otag[idx] = transfer::otag(&w.keys.ovk_view, transfer::otag_epoch(HA), counter[idx]);
+        let info = match o {
+            Out::Change(n, _) => *n,
+            _ => transfer::OREC_NOT_OWN,
+        };
+        orec[idx] = transfer::orec_xor(&w.keys.ovk_view, &cm[idx], &transfer::orec_plain(v, info));
         let mut coins = None;
         if let Out::Static(a, ..) = o {
             let plain = package::Plain {
@@ -138,7 +177,9 @@ fn built(w: &Wallet, outs: [Out; 2], vb_in: i64) -> (Vec<u8>, Vec<yewd_proto::Yu
                 memo: memo.clone(),
             };
             let ad = package::associated_data(&cm[idx], j, BRANCH, NET_REGTEST);
-            let c = package::kem_coins(&w.keys.rsk, &ad, &plain.encode());
+            let c = tw
+                .coins
+                .unwrap_or_else(|| package::kem_coins(&w.keys.rsk, &ad, &plain.encode()));
             let sealed = package::seal_with_coins(&a.ek, &c, &ad, &plain.encode()).unwrap();
             pkg[idx] = Some([&[5u8, 0][..], &sealed].concat());
             coins = Some(hex::encode(c));
@@ -155,11 +196,11 @@ fn built(w: &Wallet, outs: [Out; 2], vb_in: i64) -> (Vec<u8>, Vec<yewd_proto::Yu
     }
     let t = Transfer {
         fee_class: 0,
-        anchor_slot: 3,
+        anchor_slot: transfer::anchor_slot(HA),
         nf: [NF1, [0x22; 32]],
         cm,
-        otag: [[0; 8]; 2],
-        orec: [[0; 12]; 2],
+        otag,
+        orec,
         itag: [[0; 6]; 2],
         iamt: [[0; 8]; 2],
         value_balance: -vb_in,
@@ -193,12 +234,18 @@ struct Case {
     recipient: Option<String>,
     recipient_full: Option<String>,
     outputs: Vec<yewd_proto::YugenOpening>,
+    account_not_phrase: bool,
 }
 
 impl Case {
     /// The transfer replaced by the engine's build of `outs` (a deposit of `vb_in`).
-    fn with(mut self, c: &SignerCore, outs: [Out; 2], vb_in: i64) -> Case {
-        let (t, o) = built(&own_account(c), outs, vb_in);
+    fn with(self, c: &SignerCore, outs: [Out; 2], vb_in: i64) -> Case {
+        self.with_x(&own_account(c), outs, vb_in, Tweak::default())
+    }
+
+    /// The transfer replaced by `w`'s build of `outs`, tweaked as a hostile engine would.
+    fn with_x(mut self, w: &Wallet, outs: [Out; 2], vb_in: i64, tw: Tweak) -> Case {
+        let (t, o) = built_x(w, outs, vb_in, tw);
         self.y.transfer = t;
         self.outputs = o;
         self
@@ -224,7 +271,7 @@ fn case(c: &SignerCore) -> Case {
             .collect(),
         vout: vec![(change, p2pkh_of(c, 1, 0))],
         lock_time: 0,
-        expiry: 140,
+        expiry: EXPIRY,
         transfer: vec![],
         proof_a: vec![0xaa; 40],
         proof_b: vec![0xbb; 40],
@@ -267,6 +314,7 @@ fn case(c: &SignerCore) -> Case {
         recipient: Some(typed_full(&to)),
         recipient_full: Some(hex::encode(to.to_bytes())),
         outputs: vec![],
+        account_not_phrase: false,
     }
     .with(
         c,
@@ -297,6 +345,7 @@ fn request(k: &Case, amount: i64) -> YugenDepositRequest {
         recipient: k.recipient.clone(),
         recipient_full: k.recipient_full.clone(),
         outputs: k.outputs.clone(),
+        account_not_phrase: k.account_not_phrase,
     }
 }
 
@@ -620,5 +669,271 @@ fn a_hostile_engine_cannot_redirect_split_or_rebranch() {
     let (code, why) = gate(&k, AMOUNT);
     assert_eq!(code, refuse::MALFORMED);
     assert!(why.contains("twice"), "{why}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review fix 1: a wallet whose Yugen account is not its phrase's (an earlier yewd's own seed, an
+/// imported `yugenseed=` line) deposits to another address: its zero output 2 is accepted whatever
+/// change index it names (it moves nothing); value kept in its own Yugen notes is refused with
+/// the reason; without the façade's word the seed's rseed check refuses it.
+#[test]
+fn a_wallet_on_another_yugen_seed_deposits_to_others_only() {
+    let d = dir("legacy");
+    let c = core(&d);
+    let legacy = account(&[0x7e; 32]);
+    let to = recipient();
+    let vb_in = AMOUNT + YUGEN_LEAF_FEE_ZAT;
+    let mut k = case(&c).with_x(
+        &legacy,
+        [
+            Out::Static(to.clone(), AMOUNT as u64, vec![]),
+            Out::Change(1, 0),
+        ],
+        vb_in,
+        Tweak::default(),
+    );
+    k.account_not_phrase = true;
+    assert!(matches!(ask(&c, request(&k, AMOUNT)), Response::Signed(_)));
+    // the façade did not say: the recipient note's rseed is not this signer's seed's
+    k.account_not_phrase = false;
+    let (code, why) = refused(ask(&c, request(&k, AMOUNT)));
+    assert_eq!(code, refuse::GATE);
+    assert!(why.contains("not the seed's"), "{why}");
+    // value to its own change (a deposit to self, or a split): refused, saying why
+    for outs in [
+        [Out::Change(0, AMOUNT as u64), Out::Change(1, 0)],
+        [
+            Out::Static(to.clone(), AMOUNT as u64 - 1_000, vec![]),
+            Out::Change(1, 1_000),
+        ],
+    ] {
+        let mut k = case(&c).with_x(&legacy, outs.clone(), vb_in, Tweak::default());
+        k.account_not_phrase = true;
+        if let Out::Change(..) = outs[0] {
+            k.recipient = None;
+            k.recipient_full = None;
+        }
+        let amount = k.outputs[0].v as i64;
+        let mut r = request(&k, amount);
+        r.outflow_cap_zat = vb_in;
+        let (code, why) = refused(ask(&c, r));
+        assert_eq!(code, refuse::GATE);
+        assert!(why.contains("not its recovery phrase's"), "{why}");
+    }
+    // the phrase's own wallet: a zero output 2 naming any change index is accepted too
+    let mut k = case(&c);
+    k.outputs[1].change = Some(4_000_000);
+    assert!(matches!(ask(&c, request(&k, AMOUNT)), Response::Signed(_)));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review fix 2: an own change note with value is one a restore finds from the seed: the seed's
+/// rseed, an empty memo, its outgoing record and an outgoing tag below OTAG_GAP of the anchor's
+/// epoch; the expiry names that anchor.
+#[test]
+fn own_change_is_recoverable_from_the_seed() {
+    let d = dir("recover");
+    let c = core(&d);
+    let w = own_account(&c);
+    let vb_in = AMOUNT + YUGEN_LEAF_FEE_ZAT;
+    let to_self = |tw: Tweak| {
+        let mut k = case(&c).with_x(
+            &w,
+            [Out::Change(0, AMOUNT as u64), Out::Change(1, 0)],
+            vb_in,
+            tw,
+        );
+        k.recipient = None;
+        k.recipient_full = None;
+        k
+    };
+    let gate = |k: &Case| refused(ask(&c, request(k, AMOUNT)));
+    assert!(matches!(
+        ask(&c, request(&to_self(Tweak::default()), AMOUNT)),
+        Response::Signed(_)
+    ));
+    // an rseed the engine chose (the commitment opens, the seed does not give it)
+    let k = to_self(Tweak {
+        rseed: Some((1, [0x42; 32])),
+        ..Tweak::default()
+    });
+    let (code, why) = gate(&k);
+    assert_eq!(code, refuse::GATE);
+    assert!(why.contains("rseed"), "{why}");
+    // a memo on the change note
+    let mut k = to_self(Tweak::default());
+    k.outputs[0].memo = hex::encode([1u8; 512]);
+    assert!(gate(&k).1.contains("memo"));
+    // the outgoing record names another value or index
+    let mut k = to_self(Tweak::default());
+    let mut t = Transfer::decode(&k.y.transfer).unwrap();
+    t.orec[0][0] ^= 1;
+    k.y.transfer = t.encode();
+    assert!(gate(&k).1.contains("outgoing record"));
+    // an outgoing tag past what a restore tries
+    let k = to_self(Tweak {
+        counter: Some([20, 21]),
+        ..Tweak::default()
+    });
+    assert!(gate(&k).1.contains("outgoing tag"));
+    let k = to_self(Tweak {
+        counter: Some([19, 0]),
+        ..Tweak::default()
+    });
+    assert!(matches!(ask(&c, request(&k, AMOUNT)), Response::Signed(_)));
+    // an expiry that is not the anchor's: another height, off the grid
+    for e in [EXPIRY + 16, EXPIRY + 1, 50] {
+        let mut k = to_self(Tweak::default());
+        k.y.expiry = e;
+        assert!(gate(&k).1.contains("expiry"), "{e}");
+    }
+    // the split case: output 2 with value, its tag past the gap
+    let k = case(&c).with_x(
+        &w,
+        [
+            Out::Static(recipient(), AMOUNT as u64 - 1_000, vec![]),
+            Out::Change(1, 1_000),
+        ],
+        vb_in,
+        Tweak {
+            counter: Some([0, 25]),
+            ..Tweak::default()
+        },
+    );
+    let mut r = request(&k, AMOUNT - 1_000);
+    r.outflow_cap_zat = vb_in;
+    assert!(refused(ask(&c, r)).1.contains("outgoing tag"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review fix 3: the transparent change is a key of the seed a restore discovers: chain 0 or 1
+/// and a post-quantum index below the bound, never an imported key.
+#[test]
+fn transparent_change_is_seed_derived_and_bounded() {
+    let d = dir("tchange");
+    let c = core(&d);
+    let bound = yewd_signer::yugen::OWN_INDEX_BOUND;
+    let gate = |k: &Case| refused(ask(&c, request(k, AMOUNT)));
+    // m/.../1/bound: the named key's script, but beyond the bound
+    let mut k = case(&c);
+    k.y.vout[0].1 = p2pkh_of(&c, 1, bound);
+    k.own[0].key = KeyRef::Bip32 {
+        chain: 1,
+        index: bound,
+    };
+    let (code, why) = gate(&k);
+    assert_eq!(code, refuse::GATE);
+    assert!(why.contains("never an imported key"), "{why}");
+    // just below it: signed
+    let mut k = case(&c);
+    k.y.vout[0].1 = p2pkh_of(&c, 0, bound - 1);
+    k.own[0].key = KeyRef::Bip32 {
+        chain: 0,
+        index: bound - 1,
+    };
+    assert!(matches!(ask(&c, request(&k, AMOUNT)), Response::Signed(_)));
+    // a post-quantum key beyond the bound
+    let root = PqSeedRoot::from_seed(&keys::seed_from_mnemonic(PHRASE, "").unwrap());
+    let far = PqKey::from_seed(1, &root.derive(1, bound)).unwrap();
+    let mut k = case(&c);
+    k.y.vout[0].1 = yew_core::pq::pqpkh_script(&far.id()).unwrap();
+    k.own[0].key = KeyRef::Pq {
+        scheme: 1,
+        index: bound,
+    };
+    assert_eq!(gate(&k).0, refuse::GATE);
+    // an imported key the signer holds
+    let sk = secp256k1::SecretKey::from_secret_bytes([0x33; 32]).unwrap();
+    let wif = keys::encode_wif(Network::Regtest, &sk);
+    let Response::ImportedKey(ik) = c.handle(&Envelope::new(Request::ImportKey(
+        yewd_proto::ImportKeyRequest { wif, members: None },
+    ))) else {
+        panic!("not imported")
+    };
+    let mut k = case(&c);
+    k.y.vout[0].1 =
+        yew_core::script::p2pkh_script(&keys::hash160(&hex::decode(&ik.pubkey).unwrap()));
+    k.own[0].key = KeyRef::Bip32 {
+        chain: yewd_proto::IMPORTED_CHAIN,
+        index: ik.index,
+    };
+    assert!(gate(&k).1.contains("never an imported key"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review fix 4: output 1 as own change while a recipient is named is signed only when that
+/// recipient is this wallet's own address (static address 0, full or short form).
+#[test]
+fn own_change_with_a_recipient_is_the_wallets_own_address_only() {
+    let d = dir("ownaddr");
+    let c = core(&d);
+    let vb_in = AMOUNT + YUGEN_LEAF_FEE_ZAT;
+    let mine = own_account(&c).full_address(0, ADDR_FLAG_ONCHAIN, vec![]);
+    let thief = account(&[9u8; 32]).full_address(0, ADDR_FLAG_ONCHAIN, vec![]);
+    let to_self = |typed: String, full: Option<&FullAddress>| {
+        let mut k = case(&c).with(
+            &c,
+            [Out::Change(0, AMOUNT as u64), Out::Change(1, 0)],
+            vb_in,
+        );
+        k.recipient = Some(typed);
+        k.recipient_full = full.map(|f| hex::encode(f.to_bytes()));
+        ask(&c, request(&k, AMOUNT))
+    };
+    assert!(matches!(
+        to_self(typed_full(&mine), Some(&mine)),
+        Response::Signed(_)
+    ));
+    assert!(matches!(
+        to_self(typed_full(&mine), None),
+        Response::Signed(_)
+    ));
+    assert!(matches!(
+        to_self(typed_short(&mine), Some(&mine)),
+        Response::Signed(_)
+    ));
+    // another wallet's address typed, the value kept as change
+    for r in [
+        to_self(typed_full(&thief), Some(&thief)),
+        to_self(typed_short(&thief), Some(&thief)),
+        to_self(typed_short(&mine), None),
+        to_self(typed_short(&mine), Some(&thief)),
+    ] {
+        let (code, why) = refused(r);
+        assert_eq!(code, refuse::GATE);
+        assert!(why.contains("own Yugen address"), "{why}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review fix 5: the recipient note's rseed and its package's KEM coins are the spec's PRFs of
+/// the seed's rsk: an engine that picks either (a covert channel) is refused.
+#[test]
+fn the_engine_cannot_choose_the_recipients_randomness() {
+    let d = dir("prf");
+    let c = core(&d);
+    let w = own_account(&c);
+    let vb_in = AMOUNT + YUGEN_LEAF_FEE_ZAT;
+    let outs = [
+        Out::Static(recipient(), AMOUNT as u64, vec![]),
+        Out::Change(1, 0),
+    ];
+    for tw in [
+        Tweak {
+            rseed: Some((1, [0x42; 32])),
+            ..Tweak::default()
+        },
+        Tweak {
+            coins: Some([0x43; 32]),
+            ..Tweak::default()
+        },
+    ] {
+        let k = case(&c).with_x(&w, outs.clone(), vb_in, tw);
+        let (code, why) = refused(ask(&c, request(&k, AMOUNT)));
+        assert_eq!(code, refuse::GATE);
+        assert!(why.contains("not the seed's"), "{why}");
+    }
+    let k = case(&c).with_x(&w, outs, vb_in, Tweak::default());
+    assert!(matches!(ask(&c, request(&k, AMOUNT)), Response::Signed(_)));
     let _ = std::fs::remove_dir_all(&d);
 }

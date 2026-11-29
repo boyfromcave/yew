@@ -342,7 +342,7 @@ impl Wallet {
             }
         }
         self.state_call(Request::Encrypt(EncryptRequest {
-            passphrase: pass.to_string(),
+            passphrase: Secret::new(pass.to_string()),
             pq: ranges,
         }))
         .map_err(|e| {
@@ -377,7 +377,7 @@ impl Wallet {
             RpcError::new(code::MISC_ERROR, "JSON value is not an integer as expected")
         })?;
         self.state_call(Request::Unlock(UnlockRequest {
-            passphrase: pass.to_string(),
+            passphrase: Secret::new(pass.to_string()),
             timeout,
         }))?;
         // the keypool top-up a locked wallet could not do

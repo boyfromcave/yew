@@ -489,8 +489,11 @@ impl Engine {
             Some((addr, memo)) => Output::Static { addr, v: amount, memo },
         };
         let outputs = [first, Output::Change { n: n0 + 1, v: 0 }];
+        // this wallet's own address typed: its full address too, which the signer checks a short
+        // form against (yewd's SignYugenDeposit: own change only for this wallet's own address)
         let recipient_full = match &outputs[0] {
             Output::Static { addr, .. } => Some(hex::encode(addr.to_bytes())),
+            _ if to.is_some() => Some(hex::encode(self.my_static().to_bytes())),
             _ => None,
         };
         let opened = outputs.clone();

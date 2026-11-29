@@ -40,7 +40,7 @@ fn encrypted(d: &std::path::Path) -> SignerCore {
     let r = ask(
         &c,
         Request::Encrypt(EncryptRequest {
-            passphrase: PASS.into(),
+            passphrase: PASS.to_string().into(),
             pq: vec![],
         }),
     );
@@ -50,7 +50,7 @@ fn encrypted(d: &std::path::Path) -> SignerCore {
     let r = ask(
         &c,
         Request::Unlock(UnlockRequest {
-            passphrase: PASS.into(),
+            passphrase: PASS.to_string().into(),
             timeout: 600,
         }),
     );
@@ -169,5 +169,46 @@ fn an_unencrypted_wallet_has_no_passphrase_to_ask_for() {
     assert!(matches!(r, Response::Dumped(_)));
     let r = ask(&c, Request::YugenSeed(YugenSeedExport { passphrase: None }));
     assert!(matches!(r, Response::Dumped(_)));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `walletpassphrase`'s timeout is bounded ([`yewd_signer::sign::MAX_UNLOCK_SECS`], Bitcoin
+/// Core's limit): a huge one is clamped, a negative one is 0. The passphrase of an unlock or an
+/// encrypt request is a [`Secret`]: zeroed when the request is dropped, never printed.
+#[test]
+fn the_unlock_timeout_is_bounded_and_the_passphrase_is_a_secret() {
+    let d = dir("timeout");
+    let c = encrypted(&d);
+    let unlock = |timeout: i64| match ask(
+        &c,
+        Request::Unlock(UnlockRequest {
+            passphrase: PASS.to_string().into(),
+            timeout,
+        }),
+    ) {
+        Response::WalletState(s) => s.unlocked_until,
+        other => panic!("not unlocked: {other:?}"),
+    };
+    let t0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let until = unlock(i64::MAX);
+    assert!(
+        until >= t0 + yewd_signer::sign::MAX_UNLOCK_SECS
+            && until <= t0 + yewd_signer::sign::MAX_UNLOCK_SECS + 60,
+        "{until}"
+    );
+    assert!(unlock(-5) <= t0 + 60);
+    let r = UnlockRequest {
+        passphrase: PASS.to_string().into(),
+        timeout: 1,
+    };
+    assert!(!format!("{r:?}").contains(PASS));
+    let e = EncryptRequest {
+        passphrase: PASS.to_string().into(),
+        pq: vec![],
+    };
+    assert!(!format!("{e:?}").contains(PASS));
     let _ = std::fs::remove_dir_all(&d);
 }

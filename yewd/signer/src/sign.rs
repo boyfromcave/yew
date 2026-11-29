@@ -51,6 +51,9 @@ use crate::Keystore;
 /// The largest amount (`MAX_MONEY`).
 pub const MAX_MONEY: i64 = 21_000_000 * 100_000_000;
 const ANYONECANPAY: u32 = 0x80;
+/// The longest `walletpassphrase` timeout, in seconds (Bitcoin Core's `walletpassphrase`
+/// `MAX_SLEEP_TIME`, about 3 years; ycashd sets no limit): a longer one is clamped to it.
+pub const MAX_UNLOCK_SECS: i64 = 100_000_000;
 
 // review YEW-PORT-5 R1: moved to yew-core, re-exported (no logic change)
 pub(crate) use yew_core::refuse::{no, Refused};
@@ -248,7 +251,8 @@ impl SignerCore {
         })
     }
 
-    /// `walletpassphrase`.
+    /// `walletpassphrase`: unlocked for `timeout` seconds, at most [`MAX_UNLOCK_SECS`] (a
+    /// negative timeout is 0).
     fn unlock(&self, r: &yewd_proto::UnlockRequest) -> Result<yewd_proto::WalletState, Refused> {
         if !self.keystore().encrypted() {
             return no(
@@ -290,7 +294,7 @@ impl SignerCore {
         }
         let (k, _) = derive_keys(&phrase).map_err(|e| (refuse::FAILED, e))?;
         *self.keys.write().unwrap_or_else(|e| e.into_inner()) = Some(k);
-        let until = now().saturating_add(r.timeout.max(0));
+        let until = now().saturating_add(r.timeout.clamp(0, MAX_UNLOCK_SECS));
         *self
             .unlocked_until
             .lock()

@@ -35,19 +35,38 @@
 //!    (its package re-sealed with `package::seal_with_coins` under the opened plaintext and
 //!    compared byte for byte, spec §10) or to this wallet's own internal address, which the
 //!    signer derives from its own seed (yugen-ref `keys`, account 0, Falcon key by yugen-falcon);
-//!    output 2 is a zero note without a package, or the wallet's own;
+//!    output 2 is a zero note without a package (it moves nothing, so its change field is not
+//!    read), or the wallet's own;
 //! 8. the branch is the Yugen branch `0x59474e30` (yugen-ref `params::BRANCH_ID`) and no prevout
-//!    is spent twice.
+//!    is spent twice;
+//! 9. the expiry is the anchor's (`expiry_height(ha) = ha + ANCHOR_WINDOW`, `ha` on the grid and
+//!    in the transfer's anchor slot), which gives the signer the anchor height;
+//! 10. an own note that holds value (output 1 as change, output 2 with value) is recoverable from
+//!     the seed exactly as yugen-ref `Wallet::recover_change` finds it: no package, an empty memo,
+//!     `rseed = PRF_rseed(rsk, nf_1, j, v, rid, memo_hash(empty))`, `orec` opening under
+//!     `ovk_view` to `(v, n)`, and `otag = PRF_otag(ovk_view, epoch(ha), c)` for some
+//!     `c < OTAG_GAP` (a restore starts every epoch's counter at 0 and tries `OTAG_GAP` of them);
+//!     output 1 is own change only with no recipient named, or with this wallet's own static
+//!     address 0 named (its full form, or a short form the given full address hashes to);
+//! 11. the recipient's note: its `rseed` and the package's KEM coins are the spec's PRFs of `rsk`
+//!     (§5.4 `rseed`, §10.2 `kem_coins`), so the engine chooses neither;
+//! 12. the transparent change is a key of the wallet's seed (`m/44'/347'/0'/0 or 1/index`, or a
+//!     post-quantum index), each index below [`OWN_INDEX_BOUND`], never an imported key.
 //!
-//! **What stays trusted.** The address the user typed reaches the signer through the façade
-//! ([`yewd_proto::YugenDepositRequest::recipient`]): a compromised façade that substitutes it
-//! before the request is made is not detected (the residual risk; the signer checks that the
-//! package and the note are the typed address's, a short address by its hash). Not checked: the
-//! package's bucket (discovery only, spec §17.4: a wrong bucket delays the recipient's mailbox
-//! scan, it does not move the value), the memo's contents, and that the proofs prove this
-//! transfer (the node verifies them). A wallet whose Yugen account is an earlier yewd's own random
-//! seed (`legacy-seed.sealed`) cannot have its change address derived here: its deposits to its
-//! own change are refused.
+//! **What stays trusted** (yewd README, "The signer's trust model"). The address the user typed
+//! reaches the signer through the façade ([`yewd_proto::YugenDepositRequest::recipient`]): a
+//! compromised façade that substitutes it before the request is made is not detected (the signer
+//! checks that the package and the note are the typed address's, a short address by its hash).
+//! Façade-chosen and not checked: the package's bucket (spec §17.4: a wrong bucket hides the
+//! payment from the recipient's normal mailbox sync until a full restore), the memo's contents,
+//! the expiry and lock time beyond rule 9, the zero note's fields, the anchor height up to a
+//! multiple of 4096 blocks (the anchor slot wraps: a façade that names such an anchor can still
+//! pick an otag of another epoch), that the change index is the wallet's next one, and that the
+//! proofs prove this transfer (the node verifies them). A wallet whose Yugen account is not its
+//! phrase's (`legacy-seed.sealed`: an earlier yewd's own seed or an imported `yugenseed=` line;
+//! the façade says so, [`yewd_proto::YugenDepositRequest::account_not_phrase`]) deposits to other
+//! addresses with rule 11 unchecked (the signer does not hold that seed: it is sealed in the
+//! façade's directory) and keeps no value in its own Yugen notes (refused, rule 10).
 
 use std::collections::BTreeSet;
 
@@ -59,9 +78,12 @@ use yewd_proto::{refuse, KeyRef, Prevout, Signed, YugenDepositRequest, YUGEN_LEA
 use yugen_ref::address::FullAddress;
 use yugen_ref::hash::{B32, B48};
 use yugen_ref::keys::AddrId;
-use yugen_ref::package::{associated_data, seal_with_coins, Plain};
-use yugen_ref::params::{ASSET_YEC, BRANCH_ID as YUGEN_BRANCH_ID, MEMO_LEN};
-use yugen_ref::transfer::Transfer;
+use yugen_ref::note;
+use yugen_ref::package::{associated_data, kem_coins, seal_with_coins, Plain};
+use yugen_ref::params::{
+    ANCHOR_GRID, ANCHOR_WINDOW, ASSET_YEC, BRANCH_ID as YUGEN_BRANCH_ID, MEMO_LEN, OTAG_GAP,
+};
+use yugen_ref::transfer::{anchor_slot, orec_parse, orec_xor, otag, otag_epoch, Transfer};
 
 use crate::sign::{bind_inputs, no, owns_input, Derived, Refused, SignerCore, MAX_MONEY};
 
@@ -633,10 +655,23 @@ fn open_output(o: &yewd_proto::YugenOpening, t: &Transfer, j: u8) -> Result<Open
     })
 }
 
+/// The largest transparent change index (`m/44'/347'/0'/{0,1}/index`) and post-quantum key index
+/// a deposit's change may use. The signer does not track the wallet's next index, so this is a
+/// fixed bound: it keeps change away from indices no gap-limit restore (yew-core `GAP_LIMIT`)
+/// would reach after any realistic history, and from every imported key (`IMPORTED_CHAIN`,
+/// `IMPORTED_PQ_BASE`); within it, that the index is the wallet's next one is the façade's.
+pub const OWN_INDEX_BOUND: u32 = 100_000;
+
+/// Why a wallet whose Yugen account is not its phrase's cannot keep value in its own Yugen notes.
+const NOT_PHRASE: &str = "the wallet's Yugen account is not its recovery phrase's (an earlier \
+     yewd's own seed or an imported yugenseed= line): the signer cannot derive that account's \
+     change address, so it signs no deposit that keeps value in this wallet's own Yugen notes; \
+     deposit to another Yugen address";
+
 impl SignerCore {
-    /// The `(auth_d, nkc_d)` of this wallet's internal (change) address `n`: Yugen account 0 of
-    /// the signer's own Yugen seed (decision N-A2), its Falcon key by yugen-falcon (spec §4, §5.1).
-    fn own_change(&self, n: u32) -> Result<(B32, B48), Refused> {
+    /// Yugen account 0 of the signer's own Yugen seed (decision N-A2), its Falcon key by
+    /// yugen-falcon (spec §4, §5.1).
+    fn own_yugen_wallet(&self) -> Result<yugen_ref::wallet::Wallet, Refused> {
         drop(self.keys()?);
         let seed = self.keystore().yugen_seed_hex().ok_or_else(|| {
             (
@@ -652,19 +687,18 @@ impl SignerCore {
         zeroize::Zeroize::zeroize(&mut *bytes);
         let signer = yugen_ref::falcon::Signer::from_seed(&k.falcon_seed);
         let pk = yugen_ref::falcon::FalconSigner::public_key(&signer);
-        let w = yugen_ref::wallet::Wallet::new(k, pk);
-        let d = AddrId::internal(n);
-        Ok((w.auth(d), w.address_keys(d).nkc_d))
+        Ok(yugen_ref::wallet::Wallet::new(k, pk))
     }
 
     /// Rule 7 (review H-1): the two output notes. Returns the amount output 1 pays (the note's
     /// value) and what output 2 returns to this wallet (`0` for the zero note); together with the
-    /// fee they are `vb_in`.
+    /// fee they are `vb_in`. `ha` is the anchor height (rule 9).
     fn check_recipient(
         &self,
         r: &YugenDepositRequest,
         t: &Transfer,
         d: &Deposit,
+        ha: u32,
     ) -> Result<(i64, i64), Refused> {
         let net = yugen_network(self.network);
         let [o1, o2] =
@@ -680,29 +714,105 @@ impl SignerCore {
         if (a.v as i128) + (b.v as i128) + d.fee as i128 != d.vb_in as i128 {
             return no(refuse::GATE, "the outputs and the fee are not the deposit");
         }
+        if a.v == 0 {
+            return no(refuse::GATE, "output 1 pays nothing");
+        }
+        // the phrase's Yugen account; none when the account is another seed (the signer does not
+        // hold it: it is sealed in the façade's directory, so it could not hold it soundly)
+        let w = if r.account_not_phrase {
+            None
+        } else {
+            Some(self.own_yugen_wallet()?)
+        };
+        let nf1 = t.nf[0];
+        // rule 10: an own note that holds value is recoverable from the seed (yugen-ref
+        // `Wallet::recover_change`, which a restore runs for c < OTAG_GAP of the anchor's epoch)
         let own = |o: &yewd_proto::YugenOpening, x: &Opened, j: u8| -> Result<(), Refused> {
+            let i = j as usize - 1;
             let n = o.change.ok_or_else(|| {
                 (
                     refuse::GATE,
                     format!("output {j} is neither the recipient's nor this wallet's"),
                 )
             })?;
-            if self.own_change(n)? != (x.auth, x.nkc) {
+            let w = w
+                .as_ref()
+                .ok_or_else(|| (refuse::GATE, format!("output {j}: {NOT_PHRASE}")))?;
+            let dd = AddrId::internal(n);
+            let (auth, nkc) = (w.auth(dd), w.address_keys(dd).nkc_d);
+            if (auth, nkc) != (x.auth, x.nkc) {
                 return no(
                     refuse::GATE,
                     format!("output {j} is not this wallet's change address {n}"),
                 );
             }
-            if t.pkg[j as usize - 1].is_some() {
+            if t.pkg[i].is_some() {
                 return no(
                     refuse::GATE,
                     format!("output {j}: a package on a change note"),
+                );
+            }
+            if !x.memo.is_empty() {
+                return no(refuse::GATE, format!("output {j}: a memo on a change note"));
+            }
+            let rid = note::rid(&auth, &nkc);
+            if x.rseed != note::rseed(&w.keys.rsk, &nf1, j, x.v, &rid, &note::memo_hash(&[])) {
+                return no(
+                    refuse::GATE,
+                    format!("output {j}: the change note's rseed is not the seed's (spec §5.4)"),
+                );
+            }
+            let ovk = &w.keys.ovk_view;
+            if orec_parse(&orec_xor(ovk, &t.cm[i], &t.orec[i])) != (x.v, n) {
+                return no(
+                    refuse::GATE,
+                    format!("output {j}: the outgoing record does not open to the change note"),
+                );
+            }
+            let epoch = otag_epoch(ha);
+            if !(0..OTAG_GAP).any(|c| otag(ovk, epoch, c) == t.otag[i]) {
+                return no(
+                    refuse::GATE,
+                    format!(
+                        "output {j}: the outgoing tag is not one a restore finds (epoch {epoch}, \
+                         counter below {OTAG_GAP})"
+                    ),
                 );
             }
             Ok(())
         };
         // output 1: the recipient's, or this wallet's own change
         if o1.change.is_some() {
+            // rule 7c: a recipient named with own change is this wallet's own address only
+            if let Some(typed) = r.recipient.as_deref() {
+                let w = w
+                    .as_ref()
+                    .ok_or_else(|| (refuse::GATE, format!("output 1: {NOT_PHRASE}")))?;
+                let d0 = AddrId::stat(0);
+                let mine = (w.auth(d0), w.address_keys(d0).nkc_d);
+                let full = r
+                    .recipient_full
+                    .as_deref()
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|b| FullAddress::from_bytes(&b));
+                let is_mine = match parse_typed(typed, net)
+                    .map_err(|e| (refuse::GATE, format!("recipient: {e}")))?
+                {
+                    Typed::Full(f) => (f.auth, f.nkc) == mine,
+                    Typed::Short(flags, sa) => full.is_some_and(|f| {
+                        f.network == net
+                            && f.flags == flags
+                            && f.short() == sa
+                            && (f.auth, f.nkc) == mine
+                    }),
+                };
+                if !is_mine {
+                    return no(
+                        refuse::GATE,
+                        "output 1 is this wallet's change, but the recipient is not this wallet's own Yugen address",
+                    );
+                }
+            }
             own(o1, &a, 1)?;
         } else {
             let typed = r.recipient.as_deref().ok_or_else(|| {
@@ -753,8 +863,22 @@ impl SignerCore {
                 rho: a.rho,
                 rseed: a.rseed,
                 memo: a.memo.clone(),
-            };
-            let sealed = seal_with_coins(&full.ek, &coins, &ad, &plain.encode());
+            }
+            .encode();
+            // rule 11: rseed and the KEM coins are the spec's PRFs of rsk (§5.4, §10.2), so the
+            // engine chooses neither (no covert channel in them). An account of another seed is
+            // not checked here: the signer does not hold its rsk.
+            if let Some(w) = &w {
+                let rid = note::rid(&full.auth, &full.nkc);
+                let want = note::rseed(&w.keys.rsk, &nf1, 1, a.v, &rid, &note::memo_hash(&a.memo));
+                if a.rseed != want || coins != kem_coins(&w.keys.rsk, &ad, &plain) {
+                    return no(
+                        refuse::GATE,
+                        "output 1: rseed or the KEM coins are not the seed's (spec §5.4, §10.2)",
+                    );
+                }
+            }
+            let sealed = seal_with_coins(&full.ek, &coins, &ad, &plain);
             if sealed.as_deref() != Some(&pkg[2..]) {
                 return no(
                     refuse::GATE,
@@ -762,14 +886,13 @@ impl SignerCore {
                 );
             }
         }
-        // output 2: a zero note without a package, or this wallet's own
-        if b.v != 0 || o2.change.is_some() {
+        // output 2: a zero note without a package moves nothing (whatever its change field
+        // says: the phrase's change address or not, an account of another seed included); a
+        // note with value is this wallet's own change
+        if b.v != 0 {
             own(o2, &b, 2)?;
         } else if t.pkg[1].is_some() {
             return no(refuse::GATE, "output 2: a package on the zero note");
-        }
-        if a.v == 0 {
-            return no(refuse::GATE, "output 1 pays nothing");
         }
         Ok((a.v as i64, b.v as i64))
     }
@@ -828,8 +951,23 @@ impl SignerCore {
                 ),
             );
         }
+        // rule 9: the anchor height is the one the expiry names (the engine's `expiry_height`:
+        // anchor + ANCHOR_WINDOW), on the grid and in the transfer's anchor slot
+        let ha = y
+            .expiry
+            .checked_sub(ANCHOR_WINDOW)
+            .filter(|h| h % ANCHOR_GRID == 0 && anchor_slot(*h) == t.anchor_slot);
+        let Some(ha) = ha else {
+            return no(
+                refuse::GATE,
+                format!(
+                    "expiry {}: not the anchor's expiry height (anchor slot {}, spec §8)",
+                    y.expiry, t.anchor_slot
+                ),
+            );
+        };
         // rule 7: the amount is the recipient's opened note, never the caller's number
-        let (amount, back) = self.check_recipient(r, &t, &d)?;
+        let (amount, back) = self.check_recipient(r, &t, &d, ha)?;
         if r.amount_zat != amount || amount + back + r.fee_zat != d.vb_in {
             return no(
                 refuse::GATE,
@@ -865,6 +1003,23 @@ impl SignerCore {
                     format!("own output {} does not exist", o.n),
                 )
             })?;
+            // rule 12: change to a seed-derived key a restore discovers, never an imported one
+            let derived_key = match o.key {
+                KeyRef::Bip32 { chain, index } => chain <= 1 && index < OWN_INDEX_BOUND,
+                KeyRef::Pq { index, .. } => index < OWN_INDEX_BOUND,
+                _ => false,
+            };
+            if !derived_key {
+                return no(
+                    refuse::GATE,
+                    format!(
+                        "output {}: a deposit's change goes to a key of the wallet's seed \
+                         (m/44'/347'/0'/0 or 1/index, or a post-quantum index, below {OWN_INDEX_BOUND}), \
+                         never an imported key",
+                        o.n
+                    ),
+                );
+            }
             let ok = o.bond_locktime.is_none()
                 && match self.derive(&o.key)? {
                     Some(Derived::T(_, pk)) if matches!(o.key, KeyRef::Bip32 { .. }) => {

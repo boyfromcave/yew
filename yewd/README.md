@@ -527,6 +527,35 @@ that path is longer than a Unix socket address takes (macOS: 104 bytes; F-S2-1);
 with `yewd_proto::client::socket_path`. Mode 0600, the directory 0700 and the caller's own, and the
 signer checks every connection's peer UID (`getpeereid`, `SO_PEERCRED`) against its own.
 
+**The signer's trust model.** Stated plainly, because the split into two processes can read as
+more than it is:
+- **Same user, same tree.** The signer, the façade and the Yugen engine (`yewd-yugen`, which the
+  façade spawns) run as the same OS user, and the signer's files live under the façade's data
+  directory (`<datadir>/<net>/signer/`). The peer-UID check admits any process of that user. So the
+  signer is **defence in depth against bugs and against RPC callers** (it signs only what it can
+  parse and check itself, and every key export needs the passphrase), **not a boundary against a
+  compromised façade or engine**: code running as that user can read the signer's files, wait for
+  an unlock, or talk to the socket like the façade does.
+- **Unlock gives the engine the Yugen seed.** `walletpassphrase` lets the façade fetch the Yugen
+  account seed for the engine's run (`yugen_engine_seed`, unlock-gated, not an export): the engine
+  then holds spend and view authority over the account's Yugen notes, outside the signer. The
+  passphrase asked again on a seed or key export (`yugen_seed`, `dump_key`, `dump`, `backup`)
+  protects against RPC clients only, not against the engine or the façade.
+- **What the façade and the engine still choose in a Yugen deposit** (`sign_yugen_deposit`,
+  `signer/src/yugen.rs`): the package bucket (a wrong one **hides** the payment from the
+  recipient's normal mailbox sync until a full restore; it is not merely delayed), the memo, the
+  expiry and lock time beyond the anchor rule, the zero note's fields, the otag where it is not
+  checked (the anchor height is known only up to a multiple of 4096 blocks), and that a change index
+  is the wallet's next one. The signer checks the recipient's note and package, that `rseed` and the
+  KEM coins are the seed's PRFs, that own change with value is recoverable from the seed (its
+  `rseed`, `orec`, an empty memo, an `otag` a restore tries), and that transparent change is a
+  seed key below a fixed index bound, never an imported one. A wallet whose Yugen account is not
+  its phrase's (`legacy-seed.sealed`) deposits to other addresses only, with the `rseed` and KEM
+  coins unchecked (the signer does not hold that seed); the façade says which it is.
+- **Planned before mainnet** (not built): the signer under its own UID with its directory outside
+  the façade's tree; the engine sandboxed; the engine given the account's keys without the Falcon
+  signing seed, and a `SignYugenTransfer` signer request that signs its transfers.
+
 **Protocol version 1** (`yewd-proto`). One JSON object per line each way, in order:
 `{"version": 1, "op": <op>, "body": <body>}` → `{"result": <kind>, "body": <body>}`. A request of
 another version is refused (`bad-version`) before it is read further.
@@ -600,7 +629,7 @@ The public bundle gains `imported` (the imported keys' public keys, in store ord
 | `op` | body | answer `result` |
 |---|---|---|
 | `encrypt` | `{passphrase, pq: [[scheme, from, count], …]}` | `wallet_state` `{encrypted, unlocked_until}` |
-| `unlock` | `{passphrase, timeout}` | `wallet_state` |
+| `unlock` | `{passphrase, timeout}` (the timeout clamped to 0 … 100,000,000 s, Bitcoin Core's limit; ycashd has none) | `wallet_state` |
 | `lock` | — | `wallet_state` |
 | `dump` | `{path, lines: [DumpLine]}` | `written` (the path) |
 | `import_dump` | `{path, zkeys}` | `imported_dump` `{keys, pq, builds, recipients, records, skipped_zkeys}` |

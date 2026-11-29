@@ -82,6 +82,9 @@ pub struct EngineDeposit {
     pub branch: u32,
     pub recipient_full: Option<String>,
     pub outputs: Vec<YugenOpening>,
+    /// The Yugen account is not the phrase's ([`YugenDepositRequest::account_not_phrase`]): set
+    /// by the façade from its own files, never read from the engine's answer.
+    pub account_not_phrase: bool,
 }
 
 impl EngineDeposit {
@@ -107,6 +110,7 @@ impl EngineDeposit {
             branch,
             recipient_full,
             outputs,
+            account_not_phrase: false,
         })
     }
 }
@@ -427,6 +431,7 @@ impl Wallet {
             recipient: plan.recipient.clone(),
             recipient_full: built.recipient_full.clone(),
             outputs: built.outputs.clone(),
+            account_not_phrase: built.account_not_phrase,
         };
         match self.signer.request(Request::SignYugenDeposit(req)) {
             Ok(Response::Signed(s)) => Ok(s.tx),

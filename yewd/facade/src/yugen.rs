@@ -94,6 +94,14 @@ pub fn engine_dir() -> Option<PathBuf> {
     CFG.get().map(|c| c.dir.clone())
 }
 
+/// The Yugen account is not the phrase's: another seed is sealed in `legacy-seed.sealed` (an
+/// earlier yewd's own, or an imported `yugenseed=` line's; [`account_seed`] moves a plain one
+/// there at the first engine call). The signer's deposit check needs to know
+/// (`YugenDepositRequest::account_not_phrase`).
+pub fn account_not_phrase() -> bool {
+    engine_dir().is_some_and(|d| d.join("legacy-seed.sealed").exists())
+}
+
 /// The wallet service the engine's seed comes from, once recorded.
 pub fn wallet_service() -> Option<std::sync::Arc<crate::wallet::WalletService>> {
     WALLET.get().cloned()

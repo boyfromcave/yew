@@ -246,6 +246,13 @@ pub struct YugenDepositRequest {
     /// The openings of the transfer's two output notes, in output order (exactly two).
     #[serde(default)]
     pub outputs: Vec<YugenOpening>,
+    /// The wallet's Yugen account is not its recovery phrase's (the façade holds another seed in
+    /// `legacy-seed.sealed`: an earlier yewd's own, or an imported `yugenseed=` line's). The
+    /// signer then cannot check the recipient note's `rseed` and KEM coins (it does not hold
+    /// that seed) and refuses any value kept in the wallet's own Yugen notes. The façade's word:
+    /// a compromised façade can set it (the signer is not a boundary against the façade).
+    #[serde(default)]
+    pub account_not_phrase: bool,
 }
 
 /// One output note of a Yugen deposit's transfer, opened (spec 0.5.2 §5, §10): enough for the
@@ -629,7 +636,7 @@ pub struct Hello {
 /// keys the façade holds, which the signer caches so a locked signer can still answer `public`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptRequest {
-    pub passphrase: String,
+    pub passphrase: Secret,
     #[serde(default)]
     pub pq: Vec<(u8, u32, u32)>,
 }
@@ -637,7 +644,7 @@ pub struct EncryptRequest {
 /// `walletpassphrase` (S4): unlock for `timeout` seconds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnlockRequest {
-    pub passphrase: String,
+    pub passphrase: Secret,
     pub timeout: i64,
 }
 

@@ -12,7 +12,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use yewd_proto::{refuse, Envelope, Response};
+use yewd_proto::{refuse, Envelope, Request, Response};
 
 use crate::sign::SignerCore;
 
@@ -143,11 +143,15 @@ pub fn serve_connection(core: &Mutex<SignerCore>, s: UnixStream) {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
+        // a request that carried a passphrase or a key (or one that did not parse, whatever it
+        // held) has its line wiped once answered: the buffer is reused for the next request
+        let mut secret = true;
         let resp = if line.len() > MAX_LINE {
             Response::refused(refuse::MALFORMED, "request too long")
         } else {
             match serde_json::from_str::<Envelope>(line.trim_end()) {
                 Ok(env) => {
+                    secret = carries_secret(&env.request);
                     let c = core.lock().unwrap_or_else(|e| e.into_inner());
                     c.handle(&env)
                 }
@@ -169,11 +173,36 @@ pub fn serve_connection(core: &Mutex<SignerCore>, s: UnixStream) {
                 }
             }
         };
+        scrub(&mut line, secret);
         let mut out = serde_json::to_string(&resp).expect("serializable");
         out.push('\n');
-        if w.write_all(out.as_bytes()).is_err() {
+        let sent = w.write_all(out.as_bytes());
+        // an answer can hold a secret too (a dumped key, the engine's seed)
+        scrub(&mut out, matches!(resp, Response::Dumped(_)));
+        if sent.is_err() {
             return;
         }
+    }
+}
+
+/// A request that carries a passphrase or a private key.
+pub fn carries_secret(r: &Request) -> bool {
+    match r {
+        Request::Encrypt(_) | Request::Unlock(_) | Request::ImportKey(_) => true,
+        Request::DumpKey(x) => x.passphrase.is_some(),
+        Request::Dump(x) => x.passphrase.is_some(),
+        Request::Backup(x) => x.passphrase.is_some(),
+        Request::YugenSeed(x) => x.passphrase.is_some(),
+        _ => false,
+    }
+}
+
+/// Wipes `s` (its whole allocation, spare capacity included) when `secret`, else only clears it.
+pub fn scrub(s: &mut String, secret: bool) {
+    if secret {
+        zeroize::Zeroize::zeroize(s);
+    } else {
+        s.clear();
     }
 }
 
@@ -229,6 +258,31 @@ mod tests {
         assert!(std::fs::symlink_metadata(&path).is_ok());
         drop(l);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The reused request line is wiped after a request that carried a passphrase.
+    #[test]
+    fn a_passphrase_line_is_wiped_from_the_reused_buffer() {
+        let unlock =
+            r#"{"version":1,"op":"unlock","body":{"passphrase":"correct horse","timeout":5}}"#;
+        let env: Envelope = serde_json::from_str(&unlock.replace(
+            "\"version\":1",
+            &format!("\"version\":{}", yewd_proto::PROTO_VERSION),
+        ))
+        .unwrap();
+        assert!(carries_secret(&env.request));
+        assert!(!carries_secret(&Request::Hello));
+        let mut line = String::with_capacity(256);
+        line.push_str(unlock);
+        let (p, n) = (line.as_ptr(), line.len());
+        scrub(&mut line, true);
+        assert!(line.is_empty() && line.as_ptr() == p);
+        // SAFETY: the same allocation, its first `n` bytes written above and zeroed by scrub
+        let raw = unsafe { std::slice::from_raw_parts(p, n) };
+        assert!(
+            raw.iter().all(|b| *b == 0),
+            "the passphrase stayed in the buffer"
+        );
     }
 
     #[test]
