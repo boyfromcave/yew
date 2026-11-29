@@ -83,7 +83,7 @@ fn dechunk(b: &str) -> String {
             break;
         }
         out.push_str(&r[..n]);
-        rest = &r[n..].trim_start_matches("\r\n");
+        rest = r[n..].trim_start_matches("\r\n");
     }
     out
 }

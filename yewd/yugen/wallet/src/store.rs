@@ -291,7 +291,7 @@ pub fn read_seed_fd(fd: i32) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
             Err(e) => return Err(format!("-seedfd: {e}")),
         }
     }
-    if n < 64 || n % 2 != 0 {
+    if n < 64 || !n.is_multiple_of(2) {
         return Err("-seedfd: the seed must be 32 to 64 bytes".into());
     }
     let mut out = zeroize::Zeroizing::new(vec![0u8; n / 2]);

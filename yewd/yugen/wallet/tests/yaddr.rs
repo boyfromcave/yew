@@ -50,7 +50,7 @@ fn refusals() {
         assert!(r.is_err(), "{} accepted", f["what"]);
     }
     let s = d["vectors"][1]["string"].as_str().unwrap();
-    let mixed = format!("{}{}", &s[..10].to_uppercase(), &s[10..]);
+    let mixed = format!("{}{}", s[..10].to_uppercase(), &s[10..]);
     assert!(YugenAddress::decode(&mixed, 0).is_err(), "mixed case");
     assert!(!looks_like("yugreq1sqqqq"));
     assert!(yewd_yugen::yaddr::is_legacy("yugreq1sqqqq") && yewd_yugen::yaddr::is_legacy("YUG1qqq"));

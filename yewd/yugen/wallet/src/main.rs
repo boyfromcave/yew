@@ -24,7 +24,7 @@ use std::io::Read;
 use serde_json::{json, Value};
 use yewd_yugen::engine::Engine;
 use yewd_yugen::node::Rpc;
-use yewd_yugen::zats;
+use yewd_yugen::parse_amount;
 
 fn stdin_json() -> Value {
     let mut s = String::new();
@@ -119,7 +119,7 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
         e.set_hosts(yewd_yugen::hosts::Pair::new(hs)?);
     }
     let s = |i: usize| p.get(i).and_then(Value::as_str).map(String::from);
-    let amt = |i: usize| p.get(i).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+    let amt = |i: usize| p.get(i).ok_or_else(|| "amount".to_string()).and_then(parse_amount);
     match method {
         // UX-1: the one Yugen address; [{"reusable": true}] for the static part only
         // ruling 15: the short address by default; [{"onetime": true}] adds a fresh payment request
@@ -144,8 +144,8 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
             Ok(e.list_received())
         }
         "shield" => e.shield_to(&s(0).ok_or("shield [fund_txid, static_to?, memo?]")?, s(1).as_deref(), s(2).as_deref()),
-        "send" => e.send(&s(0).ok_or("send [to, amount, memo?]")?, zats(amt(1).ok_or("amount")?), s(2).as_deref()),
-        "withdraw" => e.withdraw(&s(0).ok_or("withdraw [taddr, amount, memo?]")?, zats(amt(1).ok_or("amount")?), s(2).as_deref()),
+        "send" => e.send(&s(0).ok_or("send [to, amount, memo?]")?, amt(1)?, s(2).as_deref()),
+        "withdraw" => e.withdraw(&s(0).ok_or("withdraw [taddr, amount, memo?]")?, amt(1)?, s(2).as_deref()),
         "staticaddress" => Ok(e.static_address()),
         "status" => e.node.call("gettransferstatus", json!([s(0).unwrap_or_default()])).map_err(|e| e.to_string()),
         _ => Err(format!("unknown method {method}")),

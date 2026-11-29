@@ -21,13 +21,13 @@ use yugen_ref::wallet::{BuildParams, Built, Output, Spend};
 use zeroize::Zeroizing;
 
 use crate::account::Account;
+use crate::coins;
 use crate::build::BuildExt;
 use crate::node::Rpc;
 use crate::scan::{apply_block, BlockData};
 use crate::store::{h, NoteRec, PendingSend, Store};
 use crate::tx::{self, TxIn, TxOut, YugenTx};
 use crate::yaddr::{self, Choice, Static, YugenAddress};
-use crate::{coins, zats};
 
 /// Pads a memo to 512 bytes (§10.1); empty for none.
 fn memo_pad(memo: Option<&str>) -> Result<Vec<u8>, String> {
@@ -350,14 +350,16 @@ impl Engine {
             None if probe => 0,
             None => random_dummy_start(),
         };
-        while probe {
-            let dx = yugen_ref::note::dummy_preimage(&self.acct.wallet.keys.rsk, &self.acct.wallet.keys.nk, ha, c);
-            let nf = yugen_ref::note::nullifier_dummy(&dx);
-            let st = self.node.call("gettransferstatus", json!([hex::encode(nf)])).map_err(err)?;
-            if st["state"].as_str() == Some("unknown") {
-                break;
+        if probe {
+            loop {
+                let dx = yugen_ref::note::dummy_preimage(&self.acct.wallet.keys.rsk, &self.acct.wallet.keys.nk, ha, c);
+                let nf = yugen_ref::note::nullifier_dummy(&dx);
+                let st = self.node.call("gettransferstatus", json!([hex::encode(nf)])).map_err(err)?;
+                if st["state"].as_str() == Some("unknown") {
+                    break;
+                }
+                c = c.checked_add(1).ok_or("dummy counter exhausted")?;
             }
-            c = c.checked_add(1).ok_or("dummy counter exhausted")?;
         }
         self.st.dummy_next.insert(ha, c.checked_add(1).ok_or("dummy counter exhausted")?);
         // anchors leave the window: keep the record of the recent ones only
@@ -367,6 +369,7 @@ impl Engine {
     }
 
     /// Builds, proves (both systems, in two child processes) and returns the transaction.
+    #[allow(clippy::too_many_arguments)]
     fn make(&mut self, i: &Info, spends: [Spend; 2], outputs: [Output; 2], ha: u32, abh: [u8; 32], vb: i64, vout: Vec<TxOut>, vin: Vec<TxIn>) -> Result<(Built, YugenTx), String> {
         let tree = self.st.tree_at(ha);
         let epoch = transfer::otag_epoch(ha);
@@ -383,6 +386,7 @@ impl Engine {
             auth_mode: 0,
             registry: Registry::default(),
         };
+        check_leaf_balance(vb, &vin, &vout)?;
         let built = self.acct.wallet.build_flags(&mut self.acct.signer, &spends, &outputs, &bp, FLAG_LEAFFEE);
         yugen_ref::statement::check_statement(&built.public, &built.witness).map_err(|v| format!("statement refused: {v:?}"))?;
         let stmt = json!({"public": public_json(&built.public), "witness": witness_json(&built.witness)});
@@ -415,14 +419,14 @@ impl Engine {
     pub fn shield_to(&mut self, fund_txid: &str, to: Option<&str>, memo: Option<&str>) -> Result<Value, String> {
         let dest = match to {
             None => {
-                if memo.map_or(false, |m| !m.is_empty()) {
+                if memo.is_some_and(|m| !m.is_empty()) {
                     return Err("memo refused: a deposit to this wallet's change carries no memo; give a static address".into());
                 }
                 None
             }
             // this wallet's own Yugen address (or a request): own change, as `None`
             Some(a) if self.is_own(a) => {
-                if memo.map_or(false, |m| !m.is_empty()) {
+                if memo.is_some_and(|m| !m.is_empty()) {
                     return Err("memo refused: a deposit to this wallet's change carries no memo; give a static address".into());
                 }
                 None
@@ -434,21 +438,9 @@ impl Engine {
         let key = tx::deposit_key(&self.seed);
         let script = tx::p2pkh_script(&key);
         let raw = self.node.call("getrawtransaction", json!([fund_txid, 1])).map_err(err)?;
-        let mut vin = Vec::new();
-        let mut total = 0u64;
         let mut prev: [u8; 32] = h(fund_txid);
         prev.reverse();
-        for o in raw["vout"].as_array().cloned().unwrap_or_default() {
-            let spk = hex::decode(o["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default();
-            if spk == script {
-                let value = o["valueZat"].as_u64().unwrap_or_else(|| zats(o["value"].as_f64().unwrap_or(0.0)));
-                total += value;
-                vin.push(TxIn { prev, vout: o["n"].as_u64().unwrap_or(0) as u32, value, script_pubkey: script.clone(), script_sig: vec![] });
-            }
-        }
-        if vin.is_empty() {
-            return Err(format!("{fund_txid} pays nothing to the deposit address"));
-        }
+        let (vin, total) = deposit_inputs(&raw, prev, &script).map_err(|e| format!("{fund_txid}: {e}"))?;
         let fee = (BASE_FEE) + LEAF_PROOF_FEE;
         if total <= fee {
             return Err("deposit below the transfer fee".into());
@@ -472,7 +464,7 @@ impl Engine {
     fn select(&self, ha: u32, need: u64) -> Result<(Vec<NoteRec>, u64), String> {
         let size = self.st.size_at(ha);
         let mut cand: Vec<_> = self.st.spendable().into_iter().filter(|n| n.pos < size).cloned().collect();
-        cand.sort_by(|a, b| b.v.cmp(&a.v));
+        cand.sort_by_key(|n| std::cmp::Reverse(n.v));
         let mut picked = Vec::new();
         let mut sum = 0;
         for n in cand {
@@ -676,7 +668,7 @@ impl Engine {
     /// Yugen transaction has no Sapling part (W-TX), so Yugen to Sapling is two steps through a
     /// transparent address.
     pub fn withdraw(&mut self, to: &str, amount: u64, memo: Option<&str>) -> Result<Value, String> {
-        if memo.map_or(false, |m| !m.is_empty()) {
+        if memo.is_some_and(|m| !m.is_empty()) {
             return Err("memo refused: a transparent output carries no memo (a memo needs a static Yugen address or a Sapling address)".into());
         }
         let va = self.node.call("validateaddress", json!([to])).map_err(err)?;
@@ -708,6 +700,55 @@ impl Engine {
         self.mark_pending(&picked, &txid);
         self.save()?;
         Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "script": hex::encode(&t.vout[0].script)}))
+    }
+}
+
+/// The deposit address's outputs of a funding transaction, from the node's verbose
+/// `getrawtransaction`, as the deposit's inputs, and their sum. Every value is the integer
+/// `valueZat` and every index the output's `n`, as the node reports them: an output without
+/// either (or without its script) refuses the deposit, never a float `value` or a default index,
+/// because SPEC-220 makes the deposit's balance an exact equation over these values.
+pub fn deposit_inputs(raw: &Value, prev: [u8; 32], script: &[u8]) -> Result<(Vec<TxIn>, u64), String> {
+    let outs = raw["vout"].as_array().ok_or("the node's transaction has no vout array")?;
+    let mut vin = Vec::new();
+    let mut total = 0u64;
+    for (k, o) in outs.iter().enumerate() {
+        let spk = o["scriptPubKey"]["hex"].as_str().ok_or_else(|| format!("output {k}: no scriptPubKey.hex from the node"))?;
+        let spk = hex::decode(spk).map_err(|e| format!("output {k}: scriptPubKey.hex: {e}"))?;
+        if spk != script {
+            continue;
+        }
+        let value = o["valueZat"].as_u64().ok_or_else(|| format!("output {k}: no integer valueZat from the node (a float value is never used)"))?;
+        let n = o["n"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("output {k}: no output index n from the node"))?;
+        if value == 0 || value > MAX_MONEY {
+            return Err(format!("output {n}: value {value} zatoshi out of range"));
+        }
+        total = total.checked_add(value).filter(|t| *t <= MAX_MONEY).ok_or("deposit inputs exceed MAX_MONEY")?;
+        vin.push(TxIn { prev, vout: n, value, script_pubkey: script.to_vec(), script_sig: vec![] });
+    }
+    if vin.is_empty() {
+        return Err("pays nothing to the deposit address".into());
+    }
+    Ok((vin, total))
+}
+
+/// The transparent side of a leaf transaction (spec §7.9 rules 1a-1c), checked before proving:
+/// a pool-internal transfer (`vb = 0`) has no transparent input or output; a withdrawal
+/// (`vb > 0`, SPEC-219) has no transparent input and outputs summing to exactly `vb`; a deposit
+/// (`vb < 0`, SPEC-220) has `Σ vin = Σ vout + vb_in` exactly (`vb_in = -vb`). The transaction fee
+/// is then exactly the transfer's declared fee, paid from the pool.
+pub fn check_leaf_balance(vb: i64, vin: &[TxIn], vout: &[TxOut]) -> Result<(), String> {
+    let sin: u128 = vin.iter().map(|i| i.value as u128).sum();
+    let sout: u128 = vout.iter().map(|o| o.value as u128).sum();
+    let ok = match vb {
+        0 => vin.is_empty() && vout.is_empty(),
+        v if v > 0 => vin.is_empty() && !vout.is_empty() && sout == v as u128,
+        v => sin == sout + v.unsigned_abs() as u128,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("leaf balance refused (spec §7.9 rule 1, SPEC-219/220): value_balance {vb}, {} input(s) of {sin}, {} output(s) of {sout} zatoshi", vin.len(), vout.len()))
     }
 }
 
@@ -751,4 +792,85 @@ fn random_dummy_start() -> u32 {
     let mut b = [0u8; 4];
     getrandom::getrandom(&mut b).expect("the system random source");
     (1u32 << 31) + u32::from_le_bytes(b) % ((1u32 << 31) - (1u32 << 20))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPK: [u8; 3] = [0x76, 0xa9, 0x14];
+
+    fn tin(value: u64) -> TxIn {
+        TxIn { prev: [0; 32], vout: 0, value, script_pubkey: SPK.to_vec(), script_sig: vec![] }
+    }
+    fn tout(value: u64) -> TxOut {
+        TxOut { value, script: SPK.to_vec() }
+    }
+
+    /// SPEC-220: Σ vin = Σ vout + vb_in, the shape `shield_to` builds (no vout, vb = -total).
+    #[test]
+    fn deposit_balance_is_exact() {
+        let vin = [tin(70_000), tin(30_000)];
+        assert!(check_leaf_balance(-100_000, &vin, &[]).is_ok());
+        assert!(check_leaf_balance(-60_000, &vin, &[tout(40_000)]).is_ok());
+        // a surplus to the miner or a fee taken back into change: refused
+        assert!(check_leaf_balance(-99_999, &vin, &[]).is_err());
+        assert!(check_leaf_balance(-100_001, &vin, &[]).is_err());
+        assert!(check_leaf_balance(-60_000, &vin, &[tout(39_999)]).is_err());
+        assert!(check_leaf_balance(-1, &[], &[]).is_err());
+    }
+
+    /// SPEC-219: no transparent input and Σ vout = vb exactly, the shape `withdraw` builds.
+    #[test]
+    fn withdrawal_balance_is_exact() {
+        assert!(check_leaf_balance(50_000, &[], &[tout(50_000)]).is_ok());
+        assert!(check_leaf_balance(50_000, &[], &[tout(20_000), tout(30_000)]).is_ok());
+        assert!(check_leaf_balance(50_000, &[], &[tout(49_999)]).is_err());
+        assert!(check_leaf_balance(50_000, &[], &[tout(50_001)]).is_err());
+        assert!(check_leaf_balance(50_000, &[tin(1)], &[tout(50_001)]).is_err());
+        assert!(check_leaf_balance(50_000, &[], &[]).is_err());
+        // rule 1a: a pool-internal transfer has no transparent side
+        assert!(check_leaf_balance(0, &[], &[]).is_ok());
+        assert!(check_leaf_balance(0, &[], &[tout(1)]).is_err());
+        assert!(check_leaf_balance(0, &[tin(1)], &[]).is_err());
+    }
+
+    fn raw(outs: Value) -> Value {
+        json!({ "vout": outs })
+    }
+
+    #[test]
+    fn deposit_inputs_read_valuezat_and_n_only() {
+        let spk = hex::encode(SPK);
+        let r = raw(json!([
+            {"value": 9.0, "valueZat": 900_000_000u64, "n": 0, "scriptPubKey": {"hex": "51"}},
+            {"value": 1.23456789, "valueZat": 123_456_789u64, "n": 1, "scriptPubKey": {"hex": spk}},
+            {"value": 0.5, "valueZat": 50_000_000u64, "n": 2, "scriptPubKey": {"hex": spk}},
+        ]));
+        let (vin, total) = deposit_inputs(&r, [7; 32], &SPK).unwrap();
+        assert_eq!(total, 173_456_789);
+        assert_eq!(vin.iter().map(|i| (i.vout, i.value)).collect::<Vec<_>>(), vec![(1, 123_456_789), (2, 50_000_000)]);
+        // the deposit built from these satisfies SPEC-220
+        assert!(check_leaf_balance(-(total as i64), &vin, &[]).is_ok());
+    }
+
+    #[test]
+    fn deposit_inputs_refuse_missing_or_float_fields() {
+        let spk = hex::encode(SPK);
+        let cases = [
+            json!([{"value": 1.0, "n": 0, "scriptPubKey": {"hex": spk}}]),
+            json!([{"value": 1.0, "valueZat": 1.0e8, "n": 0, "scriptPubKey": {"hex": spk}}]),
+            json!([{"value": 1.0, "valueZat": "100000000", "n": 0, "scriptPubKey": {"hex": spk}}]),
+            json!([{"value": 1.0, "valueZat": 100_000_000u64, "scriptPubKey": {"hex": spk}}]),
+            json!([{"value": 1.0, "valueZat": 100_000_000u64, "n": -1, "scriptPubKey": {"hex": spk}}]),
+            json!([{"value": 1.0, "valueZat": 100_000_000u64, "n": 4_294_967_296u64, "scriptPubKey": {"hex": spk}}]),
+            json!([{"value": 1.0, "valueZat": 100_000_000u64, "n": 0}]),
+            json!([{"value": 0.0, "valueZat": 0, "n": 0, "scriptPubKey": {"hex": spk}}]),
+            json!([{"valueZat": 100_000_000u64, "n": 0, "scriptPubKey": {"hex": "51"}}]),
+        ];
+        for c in cases {
+            assert!(deposit_inputs(&raw(c.clone()), [0; 32], &SPK).is_err(), "{c} accepted");
+        }
+        assert!(deposit_inputs(&json!({}), [0; 32], &SPK).is_err());
+    }
 }

@@ -87,7 +87,7 @@ fn dummy_nf(e: &Engine, ha: u32, c: u32) -> String {
 #[test]
 fn create_writes_no_seed_and_mode_0600() {
     let dir = tmp("create");
-    let mut e = Engine::open(&dir, Rpc::new("127.0.0.1:1", "", ""), 2, seed()).unwrap();
+    let e = Engine::open(&dir, Rpc::new("127.0.0.1:1", "", ""), 2, seed()).unwrap();
     e.save().unwrap();
     let _ = e.static_address();
     assert_no_seed(&dir, &SEED);
