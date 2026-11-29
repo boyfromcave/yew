@@ -78,9 +78,13 @@ the W-RPC calls, which both serve with one shape.
   one transaction (`yugen-sendbuild`); yewd funds the engine's deposit address from the source with
   `z_sendmany` (amount + fee) and the engine shields that deposit to the recipient: two
   transactions, one operation id, the result's `txid` is the shield and `deposit_txid` the funding.
-- Backup: the phrase restores the account (N-A2); an account made by an earlier yewd with its own
-  seed is in the dump as `yugensealed=` (Y-W12). **Not** ycashd's `yugenseed=` line: a ycashd dump's
-  `yugenseed=` line is not imported by yewd and the reverse (open, Y13).
+- Backup: the phrase restores the account (N-A2); `z_exportwallet`/`dumpwallet` write ycashd's
+  Yugen section (`# Yugen account`, then `yugenseed=<hex> # yugenaddr=<first address>`, ycash6
+  N-A4) when the account exists, and `z_importwallet` restores a `yugenseed=` line with ycashd's
+  `RestoreSeed` rules and refusals (the phrase's own seed: nothing to do; another seed: sealed in
+  `legacy-seed.sealed`; refused when the wallet has an account of another seed). So a ycashd dump
+  imports into yewd and a yewd dump into ycashd (test `yugenseed_line_is_ycashds_and_imports_both_ways`,
+  N-A2 vector). An earlier yewd's `yugensealed=` line still imports; it is no longer written.
 
 Not yet run end to end: ycash6's `yugen_wallet.py`, `yugen_wallet_encrypted.py`,
 `yugen_wallet_rescan.py` and `yugen_wallet_stock.py` with yewd + koganyd in place of the ycashd wallet

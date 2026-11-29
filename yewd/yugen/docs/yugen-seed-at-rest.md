@@ -61,10 +61,12 @@ a restore from the seed cannot recover, so a restored wallet could repeat a null
      closes every non-close-on-exec descriptor from 4 up. The engine lock is a std mutex held by the
      blocking task that owns the child, so a cancelled caller never releases it while the child runs.
      The backend password reaches the engine in a per-call 0600 cookie-format file, not argv.
-   - Backup of an earlier yewd's own seed (item 5): `z_exportwallet` writes `yugensealed=<hex>` (the
+   - Backup of an earlier yewd's own seed (item 5): `z_exportwallet` wrote `yugensealed=<hex>` (the
      `legacy-seed.sealed` blob, sealed under the phrase's derived seed) and `z_importwallet` restores it,
      so phrase + dump restore that account (test `earlier_yewd_seed_survives_dump_and_restore`). A
-     read error on the sealed file other than not-found is an error, never a fall-back.
+     read error on the sealed file other than not-found is an error, never a fall-back. Since kogany
+     M5 the dump writes ycashd's `yugenseed=<hex> # yugenaddr=` line instead (any account seed, so
+     the dump imports into ycashd too) and the import takes both lines.
    - Imported post-quantum key seeds (`pqimported.json`) are sealed under the wallet passphrase in an
      encrypted wallet as `imported.json` is; a plain file in an encrypted wallet is sealed at the next
      unlock (`signer/tests/pq_imported_sealed.rs`). Secrets in signer responses (`Response::Dumped`)

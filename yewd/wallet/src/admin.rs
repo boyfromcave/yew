@@ -148,16 +148,33 @@ fn sanitize(s: &str) -> String {
 }
 
 /// `EncodeDumpTime`: `%Y-%m-%dT%H:%M:%SZ`.
-/// The Yugen account seed of an earlier yewd (its own random seed, not the phrase's), sealed under
-/// the phrase's derived seed: the façade's `yugen` module answers these, so a dump carries it as a
-/// `yugensealed=<hex>` line and an import restores it (decision record Y-W12).
+/// The Yugen account's backup line, answered by the façade's `yugen` module (decision records
+/// Y-W12 and ycash6 N-A4): a dump carries ycashd's `yugenseed=<hex> # yugenaddr=<address>` line,
+/// which either wallet imports; an import also restores an earlier yewd's `yugensealed=<hex>`
+/// line (its own random seed, sealed under the phrase's derived seed).
+/// The account's seed (hex) and its first address, for the `yugenseed=` line.
+pub type YugenSeedLine = (yew_core::keys::SecretString, String);
+
 pub struct YugenSealed {
-    /// `derived seed hex` -> the sealed blob (hex), if this wallet has one.
-    pub export: fn(&str) -> Result<Option<String>, String>,
-    /// `(derived seed hex, sealed blob hex)`: restore it.
+    /// `(derived seed hex, sealed blob hex)`: restore an earlier yewd's `yugensealed=` line.
     pub import: fn(&str, &str) -> Result<(), String>,
+    /// `derived seed hex` -> the account's seed (hex) and first address, if the account exists.
+    pub export_seed: fn(&str) -> Result<Option<YugenSeedLine>, String>,
+    /// `(derived seed hex, yugenseed hex)`: restore the account from that seed.
+    pub import_seed: fn(&str, &str) -> Result<(), String>,
 }
 pub static YUGEN_SEALED: std::sync::OnceLock<YugenSealed> = std::sync::OnceLock::new();
+
+/// The seed of a dump's `yugenseed=<hex> # yugenaddr=<address>` line (ycashd `importwallet`:
+/// the first word of the line).
+pub fn yugenseed_line(dump: &str) -> Option<&str> {
+    dump.lines().find_map(|l| {
+        l.trim_end_matches('\r')
+            .split(' ')
+            .next()
+            .and_then(|w| w.strip_prefix("yugenseed="))
+    })
+}
 
 pub fn dump_time(t: i64) -> String {
     let days = t.div_euclid(86_400);
@@ -435,15 +452,16 @@ impl Wallet {
             text("# - language=English".into()),
             text(format!("# - fingerprint={}", self.st.public.seed_fp)),
         ];
-        if let Some(h) = YUGEN_SEALED.get() {
-            let derived = self.yugen_seed()?;
-            let sealed = (h.export)(&derived)
-                .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("Yugen account: {e}")))?;
-            if let Some(x) = sealed {
-                lines.push(text("# - Yugen account of an earlier yewd: its seed is NOT derived from the phrase; sealed under it:".into()));
-                lines.push(text(format!("yugensealed={x}")));
+        // before the file exists: a Yugen account whose seed is not available refuses the dump
+        // (ycashd `WriteWalletDumpToFile`, never a dump without it)
+        let yugen = match YUGEN_SEALED.get() {
+            Some(h) => {
+                let derived = self.yugen_seed()?;
+                (h.export_seed)(&derived)
+                    .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("Yugen account: {e}")))?
             }
-        }
+            None => None,
+        };
         if !self.st.public.imported.is_empty() {
             for t in [
                 "#",
@@ -575,6 +593,13 @@ impl Wallet {
             }
         }
         lines.push(text(String::new()));
+        // ycashd's Yugen section (doc/yugen-node.md N-A4): the account's seed, so that a restore
+        // into a wallet with another phrase still finds the notes, and its first address
+        if let Some((seed, addr)) = yugen {
+            lines.push(text("# Yugen account".into()));
+            lines.push(text(format!("yugenseed={} # yugenaddr={addr}", &*seed)));
+            lines.push(text(String::new()));
+        }
         lines.push(text("# End of dump".into()));
         match self.signer.request(Request::Dump(DumpRequest {
             path: path.display().to_string(),
@@ -598,8 +623,16 @@ impl Wallet {
     ) -> Result<J, RpcError> {
         self.ensure_unlocked()?;
         let path = str_arg(p, 0)?;
-        // a Yugen account of an earlier yewd (yugensealed=): restored before the signer's import
+        // the Yugen account (ycashd's and yewd's `yugenseed=`, an earlier yewd's `yugensealed=`):
+        // restored before the signer's import (ycashd `importwallet` reads the line in order)
         if let Ok(t) = std::fs::read_to_string(path) {
+            if let Some(x) = yugenseed_line(&t) {
+                let h = YUGEN_SEALED.get().ok_or_else(|| RpcError::new(code::WALLET_ERROR, "Yugen account: this yewd has no Yugen engine; the dump's yugenseed line cannot be restored"))?;
+                let derived = self.yugen_seed()?;
+                (h.import_seed)(&derived, x).map_err(|e| {
+                    RpcError::new(code::WALLET_ERROR, format!("Yugen account: {e}"))
+                })?;
+            }
             if let Some(x) = t
                 .lines()
                 .find_map(|l| l.trim_end_matches('\r').strip_prefix("yugensealed="))
