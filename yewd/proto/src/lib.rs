@@ -210,8 +210,11 @@ pub const YUGEN_LEAF_FEE_ZAT: i64 = 100_000 + 155_600;
 /// whole transaction and the transfer itself, checks spec §7.9 rule 1c (SPEC-220:
 /// `Σ vin = Σ vout + vb_in` exactly), the amount and the fee, recomputes the preview
 /// ([`preview::yugen_deposit`]) and signs every input ZIP-243 + `hashYugen` under `branch_id`.
-/// What it cannot check is who the deposit's note pays (sealed in the transfer and proved, not
-/// readable here): the request binds how much leaves the wallet, not to whom inside the pool.
+/// The recipient inside the pool is checked too (review H-1): the request opens both notes of
+/// the transfer ([`YugenOpening`]); the signer recomputes each note commitment and re-seals the
+/// recipient's package, so output 1 pays the amount to [`YugenDepositRequest::recipient`] (or to
+/// this wallet's own change address, derived from the signer's seed) and output 2 is a zero note
+/// or this wallet's own. The amount is the opened note's value, never a bound the caller sets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YugenDepositRequest {
     /// The Yugen transaction, hex, every scriptSig empty.
@@ -229,6 +232,44 @@ pub struct YugenDepositRequest {
     /// The largest net outflow the caller allows (at least `amount_zat + fee_zat`).
     pub outflow_cap_zat: i64,
     pub preview: Preview,
+    /// The recipient exactly as the user gave it to `z_sendmany` (a Yugen address in its text
+    /// form, or a full address as hex); `None` for a deposit to this wallet's own change. The
+    /// façade passes it: the signer has no other path to what the user typed (the residual risk
+    /// of a compromised façade that substitutes it before the request is made).
+    #[serde(default)]
+    pub recipient: Option<String>,
+    /// The recipient's full address (spec §12.1 bytes, hex) the deposit's package is sealed to:
+    /// the typed address itself, or the record a short address resolved to (the signer checks
+    /// that it hashes to that short address). `None` with [`Self::recipient`] `None`.
+    #[serde(default)]
+    pub recipient_full: Option<String>,
+    /// The openings of the transfer's two output notes, in output order (exactly two).
+    #[serde(default)]
+    pub outputs: Vec<YugenOpening>,
+}
+
+/// One output note of a Yugen deposit's transfer, opened (spec 0.5.2 §5, §10): enough for the
+/// signer to recompute `cm_j = H_cm(LE32(asset 0) || LE64(v) || auth_d || nkc_d || rho_j || rcm)`
+/// with `rho_j = H_rho(nf_1 || j)` and `rcm = H_rcm(rseed)`, and, for a packaged output, the
+/// package `seal_with_coins(ek, kem_coins, cm_j || j || LE32(branch) || network, plaintext)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenOpening {
+    /// The note's value, in zatoshi.
+    pub v: u64,
+    /// `rseed`, 32 bytes hex.
+    pub rseed: String,
+    /// `auth_d` (32 bytes) and `nkc_d` (48 bytes) of the note's address, hex.
+    pub auth: String,
+    pub nkc: String,
+    /// The engine's internal (change) address index the note is to, when it claims the note is
+    /// this wallet's own (the signer derives that address from its seed and compares).
+    #[serde(default)]
+    pub change: Option<u32>,
+    /// A packaged output: the memo (hex, empty or 512 bytes) and the KEM coins (32 bytes hex).
+    #[serde(default)]
+    pub memo: String,
+    #[serde(default)]
+    pub kem_coins: Option<String>,
 }
 
 /// The whole transaction signed. Never half-signed (H10): every input with a key is signed, or
@@ -438,6 +479,27 @@ pub enum DumpLine {
 pub struct DumpRequest {
     pub path: String,
     pub lines: Vec<DumpLine>,
+    /// The wallet passphrase, given again with this one export (lead architect's ruling,
+    /// 2026-11-29: every key export of an encrypted wallet): verified by the signer, never kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Secret>,
+}
+
+/// `dumpprivkey`: the WIF of one transparent key, with the passphrase of an encrypted wallet
+/// (as [`DumpRequest::passphrase`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DumpKeyRequest {
+    pub key: KeyRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Secret>,
+}
+
+/// The Yugen account seed as an export (a dump's `yugenseed=` line), with the passphrase of an
+/// encrypted wallet (as [`DumpRequest::passphrase`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenSeedExport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Secret>,
 }
 
 /// `importwallet` / `z_importwallet`: read the dump at `path`; the signer keeps its secrets.
@@ -496,6 +558,9 @@ pub struct BackupRequest {
     pub path: String,
     /// The façade's `wallet.json` text (public material).
     pub facade: String,
+    /// As [`DumpRequest::passphrase`]: a backup of an encrypted wallet is an export too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Secret>,
 }
 
 /// A transparent input of a Sapling-capable build: a wallet P2PKH coin.
@@ -600,7 +665,7 @@ pub enum Request {
     SignMessage(MessageRequest),
     ImportKey(ImportKeyRequest),
     /// `dumpprivkey`: the WIF of a transparent key (the dump is the signer's, §4.3 rule 2).
-    DumpKey(KeyRef),
+    DumpKey(DumpKeyRequest),
     /// `encryptwallet` (S4).
     Encrypt(EncryptRequest),
     /// `walletpassphrase` (S4).
@@ -622,9 +687,14 @@ pub enum Request {
     /// Answered with [`Response::Acknowledged`].
     JoinsSeen(Vec<String>),
     /// The Yugen account seed (decision N-A2: `BLAKE2b-256("Ycash_YugenSeed_", BIP 39 seed)`),
-    /// hex, answered with [`Response::Dumped`]; refused while an encrypted wallet is locked. The
-    /// façade hands it to the Yugen engine per call on a pipe and never stores it.
-    YugenSeed,
+    /// hex, as an **export** (a dump's `yugenseed=` line), answered with [`Response::Dumped`]:
+    /// refused while an encrypted wallet is locked, and without its passphrase.
+    YugenSeed(YugenSeedExport),
+    /// The same seed for one Yugen engine run (the façade hands it to the engine on a pipe and
+    /// never stores it), answered with [`Response::Dumped`]; refused while an encrypted wallet is
+    /// locked. Not an export: the engine holds the Yugen spending keys for the run, outside the
+    /// signer (the Yugen engine is not yet behind the signer's boundary).
+    YugenEngineSeed,
     /// A transparent → Yugen deposit as one transaction (YW-1), answered with
     /// [`Response::Signed`].
     SignYugenDeposit(YugenDepositRequest),

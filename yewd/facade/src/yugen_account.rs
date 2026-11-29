@@ -864,25 +864,27 @@ async fn to_yugen_sendmany(p: Vec<Value>) -> RpcResult<J> {
         };
         let nf1 = Arc::new(Mutex::new(Value::Null));
         let nf1_out = nf1.clone();
+        // the address as the user typed it goes to the signer too (its recipient check, H-1)
+        let typed = to.clone();
         let txid = w
-            .yugen_deposit(&source, amount as i64, min, move |vin, vout| async move {
-                let r = crate::yugen::engine(
-                    "depositbuild",
-                    json!([to, crate::yugen::coins_str(amount), memo, vin, vout]),
-                )
-                .await
-                .map_err(|(c, m)| yewd_wallet::RpcError::new(c, m))?;
-                *nf1_out.lock().unwrap_or_else(|e| e.into_inner()) = r["nf1"].clone();
-                let tx = r["tx"].as_str().map(String::from);
-                let branch = r["branch_id"].as_u64().and_then(|b| u32::try_from(b).ok());
-                match (tx, branch) {
-                    (Some(t), Some(b)) => Ok((t, b)),
-                    _ => Err(yewd_wallet::RpcError::new(
-                        -1,
-                        format!("Yugen: the engine's deposit: {r}"),
-                    )),
-                }
-            })
+            .yugen_deposit(
+                &source,
+                Some(&typed),
+                amount as i64,
+                min,
+                move |vin, vout| async move {
+                    let r = crate::yugen::engine(
+                        "depositbuild",
+                        json!([to, crate::yugen::coins_str(amount), memo, vin, vout]),
+                    )
+                    .await
+                    .map_err(|(c, m)| yewd_wallet::RpcError::new(c, m))?;
+                    *nf1_out.lock().unwrap_or_else(|e| e.into_inner()) = r["nf1"].clone();
+                    yewd_wallet::yugendeposit::EngineDeposit::from_engine(&r).map_err(|e| {
+                        yewd_wallet::RpcError::new(-1, format!("Yugen: the engine's deposit: {e}"))
+                    })
+                },
+            )
             .await
             .map_err(|e| (e.code, e.message))?;
         let nf1 = nf1.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -914,14 +916,35 @@ async fn sapling_hop(from: &str, amount: u64, minconf: i64) -> RpcResult<String>
     )
     .await?;
     let opid = opid.as_str().unwrap_or("").to_string();
+    wait_hop(&opid, SAPLING_HOP_TIMEOUT).await?;
+    Ok(hop)
+}
+
+/// How long the Sapling leg of a Sapling → Yugen send is waited for (review L-4): a stock
+/// `z_sendmany` proves in seconds to minutes; past this the send fails, naming the operation,
+/// whose coin (if it lands) stays the wallet's at the hop address.
+pub const SAPLING_HOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Polls operation `opid` until it succeeds, fails, or `limit` passes.
+async fn wait_hop(opid: &str, limit: std::time::Duration) -> RpcResult<()> {
+    let deadline = tokio::time::Instant::now() + limit;
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err((
+                -4,
+                format!(
+                    "Yugen: the Sapling leg (operation {opid}) did not finish within {} s; its coin, if it lands, stays at this wallet's hop address",
+                    limit.as_secs()
+                ),
+            ));
+        }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let st = wallet_value("z_getoperationstatus", &[json!([opid])]).await?;
         let s0 = &st[0];
         match s0["status"].as_str() {
             Some("success") => {
                 let _ = wallet_value("z_getoperationresult", &[json!([opid])]).await;
-                return Ok(hop);
+                return Ok(());
             }
             Some("failed") | Some("cancelled") => {
                 return Err((
@@ -1362,6 +1385,20 @@ mod tests {
                 {"id": 2, "amount": 9, "state": "sent"},
             ]
         })
+    }
+
+    /// Review L-4: the Sapling leg's wait ends (here before any poll: a zero limit).
+    #[tokio::test]
+    async fn the_sapling_hop_wait_is_bounded() {
+        let (code, msg) = wait_hop("opid-test", std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(code, -4);
+        assert!(
+            msg.contains("opid-test") && msg.contains("did not finish"),
+            "{msg}"
+        );
+        assert!(SAPLING_HOP_TIMEOUT >= std::time::Duration::from_secs(60));
     }
 
     #[test]

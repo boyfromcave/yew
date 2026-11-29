@@ -27,9 +27,27 @@
 //! `SignatureHash`, the digest the Yugen engine signs its own deposits with (`yewd/yugen/wallet
 //! /src/tx.rs`). Published: ZIP-243 (Zcash); Original (the Ycash developers, 2026): `hashYugen`.
 //!
-//! Not checked here: which note the deposit creates (the recipient's address, sealed in the
-//! transfer and bound by its proofs). The engine builds it; the node verifies the proofs. What
-//! the signer guarantees is how much leaves the wallet and that nothing but change comes back.
+//! 7. **the recipient** (review H-1): the request opens both output notes
+//!    ([`yewd_proto::YugenOpening`]) and the signer recomputes each note commitment with
+//!    yugen-ref (`note::commitment`, `rho_out(nf_1, j)`, `rcm_static(rseed)`, spec §5) against
+//!    the transfer's `cm_j`. Output 1 holds `vb_in - fee` (the amount, derived here: the request's
+//!    `amount_zat` must agree, it bounds nothing) and is either to the recipient's full address
+//!    (its package re-sealed with `package::seal_with_coins` under the opened plaintext and
+//!    compared byte for byte, spec §10) or to this wallet's own internal address, which the
+//!    signer derives from its own seed (yugen-ref `keys`, account 0, Falcon key by yugen-falcon);
+//!    output 2 is a zero note without a package, or the wallet's own;
+//! 8. the branch is the Yugen branch `0x59474e30` (yugen-ref `params::BRANCH_ID`) and no prevout
+//!    is spent twice.
+//!
+//! **What stays trusted.** The address the user typed reaches the signer through the façade
+//! ([`yewd_proto::YugenDepositRequest::recipient`]): a compromised façade that substitutes it
+//! before the request is made is not detected (the residual risk; the signer checks that the
+//! package and the note are the typed address's, a short address by its hash). Not checked: the
+//! package's bucket (discovery only, spec §17.4: a wrong bucket delays the recipient's mailbox
+//! scan, it does not move the value), the memo's contents, and that the proofs prove this
+//! transfer (the node verifies them). A wallet whose Yugen account is an earlier yewd's own random
+//! seed (`legacy-seed.sealed`) cannot have its change address derived here: its deposits to its
+//! own change are refused.
 
 use std::collections::BTreeSet;
 
@@ -37,6 +55,13 @@ use yew_core::build::hybrid as hybrid_sign;
 use yew_core::params::{SIGHASH_ALL, YUGEN_VERSION_GROUP_ID};
 use yew_core::tx::{blake2b_256, Transaction};
 use yewd_proto::{refuse, KeyRef, Prevout, Signed, YugenDepositRequest, YUGEN_LEAF_FEE_ZAT};
+
+use yugen_ref::address::FullAddress;
+use yugen_ref::hash::{B32, B48};
+use yugen_ref::keys::AddrId;
+use yugen_ref::package::{associated_data, seal_with_coins, Plain};
+use yugen_ref::params::{ASSET_YEC, BRANCH_ID as YUGEN_BRANCH_ID, MEMO_LEN};
+use yugen_ref::transfer::Transfer;
 
 use crate::sign::{bind_inputs, no, owns_input, Derived, Refused, SignerCore, MAX_MONEY};
 
@@ -403,8 +428,355 @@ pub fn deposit_of(b: &[u8]) -> Result<Deposit, String> {
     })
 }
 
+/// The Yugen network byte of `n` (spec §2: `NET_MAIN`, `NET_TEST`, `NET_REGTEST`).
+pub fn yugen_network(n: yew_core::params::Network) -> u8 {
+    match n {
+        yew_core::params::Network::Mainnet => yugen_ref::params::NET_MAIN,
+        yew_core::params::Network::Testnet => yugen_ref::params::NET_TEST,
+        yew_core::params::Network::Regtest => yugen_ref::params::NET_REGTEST,
+    }
+}
+
+/// What a typed recipient names: a full address, or a short address `(flags, short)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typed {
+    Full(FullAddress),
+    Short(u8, B32),
+}
+
+const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+fn polymod(v: &[u8]) -> u32 {
+    const G: [u32; 5] = [
+        0x3b6a_57b2,
+        0x2650_8e6d,
+        0x1ea1_19fa,
+        0x3d42_33dd,
+        0x2a14_62b3,
+    ];
+    let mut c = 1u32;
+    for &x in v {
+        let b = c >> 25;
+        c = ((c & 0x1ff_ffff) << 5) ^ x as u32;
+        for (i, g) in G.iter().enumerate() {
+            if (b >> i) & 1 == 1 {
+                c ^= g;
+            }
+        }
+    }
+    c
+}
+
+fn hrp_expand(h: &str) -> Vec<u8> {
+    let mut v: Vec<u8> = h.bytes().map(|x| x >> 5).collect();
+    v.push(0);
+    v.extend(h.bytes().map(|x| x & 31));
+    v
+}
+
+fn regroup(data: &[u8], from: u32, to: u32, pad: bool) -> Option<Vec<u8>> {
+    let (mut acc, mut n, mut out) = (0u32, 0u32, Vec::new());
+    for &x in data {
+        acc = (acc << from) | x as u32;
+        n += from;
+        while n >= to {
+            n -= to;
+            out.push(((acc >> n) & ((1 << to) - 1)) as u8);
+        }
+        acc &= (1 << n) - 1;
+    }
+    if pad {
+        if n > 0 {
+            out.push(((acc << (to - n)) & ((1 << to) - 1)) as u8);
+        }
+    } else if n >= from || acc != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Bech32m (BIP 350) without BIP 173's 90-character limit (a full Yugen address is longer), as
+/// the Yugen engine's `yaddr.rs` reads it: `(hrp, payload bytes)`.
+fn bech32m_decode(s: &str) -> Option<(String, Vec<u8>)> {
+    if s.to_lowercase() != s && s.to_uppercase() != s {
+        return None;
+    }
+    let s = s.to_lowercase();
+    let i = s.rfind('1')?;
+    if i < 1 || s.len() - i < 7 {
+        return None;
+    }
+    let d: Vec<u8> = s[i + 1..]
+        .bytes()
+        .map(|c| CHARSET.iter().position(|&x| x == c).map(|p| p as u8))
+        .collect::<Option<_>>()?;
+    let mut e = hrp_expand(&s[..i]);
+    e.extend(&d);
+    if polymod(&e) != 0x2bc8_30a3 {
+        return None;
+    }
+    Some((s[..i].to_string(), regroup(&d[..d.len() - 6], 5, 8, false)?))
+}
+
+/// Bech32m encoding (the inverse of [`bech32m_decode`]; tests and the canonical-form check).
+pub fn bech32m_encode(hrp: &str, data: &[u8]) -> String {
+    let d = regroup(data, 8, 5, true).expect("padded");
+    let mut e = hrp_expand(hrp);
+    e.extend(&d);
+    e.extend([0u8; 6]);
+    let p = polymod(&e) ^ 0x2bc8_30a3;
+    let mut s = String::from(hrp);
+    s.push('1');
+    s.extend(d.iter().map(|&x| CHARSET[x as usize] as char));
+    s.extend((0..6).map(|i| CHARSET[((p >> (5 * (5 - i))) & 31) as usize] as char));
+    s
+}
+
+/// The Yugen address text form's prefix (the engine's `yaddr::hrp`, decision P-1).
+pub fn yaddr_hrp(network: u8, scheme2: bool) -> String {
+    let n = match network {
+        yugen_ref::params::NET_MAIN => "",
+        yugen_ref::params::NET_TEST => "t",
+        _ => "r",
+    };
+    format!("yq{n}{}", if scheme2 { 'k' } else { 'f' })
+}
+
+/// Reads a typed recipient the way the Yugen engine's `static_output` does: the Yugen address
+/// text form (form byte `0x01` full or `0x00` short, an optional payment request after it, which
+/// a deposit does not use) or a full address as hex (spec §12.1), on `network`.
+pub fn parse_typed(typed: &str, network: u8) -> Result<Typed, String> {
+    let t = typed.trim();
+    if let Some((h, p)) = bech32m_decode(t) {
+        let scheme2 = h.ends_with('k');
+        if h != yaddr_hrp(network, scheme2) {
+            return Err("a Yugen address of another network or prefix".into());
+        }
+        let (&form, q) = p.split_first().ok_or("an empty Yugen address")?;
+        if form & !0x03 != 0 {
+            return Err("a Yugen address of an unknown form".into());
+        }
+        return if form & 0x01 != 0 {
+            let n = q
+                .get(..2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+                .ok_or("Yugen address: length")?;
+            let b = q.get(2..2 + n).ok_or("Yugen address: length")?;
+            let a = FullAddress::from_bytes(b).ok_or("Yugen address: full address refused")?;
+            if a.network != network {
+                return Err("a Yugen address of another network".into());
+            }
+            Ok(Typed::Full(a))
+        } else {
+            let b = q.get(..34).ok_or("Yugen address: length")?;
+            if b[0] != yugen_ref::params::ADDR_VERSION
+                || b[1] & !yugen_ref::address::addr_flags_accepted() != 0
+            {
+                return Err("Yugen address: short address refused".into());
+            }
+            Ok(Typed::Short(b[1], b[2..].try_into().expect("32")))
+        };
+    }
+    let b = hex::decode(t).map_err(|_| "not a Yugen address".to_string())?;
+    let a = FullAddress::from_bytes(&b).ok_or("full address refused (spec §12.1)")?;
+    if a.network != network {
+        return Err("a full address of another network".into());
+    }
+    Ok(Typed::Full(a))
+}
+
+fn hex_n<const N: usize>(what: &str, s: &str) -> Result<[u8; N], Refused> {
+    hex::decode(s)
+        .ok()
+        .and_then(|b| <[u8; N]>::try_from(b).ok())
+        .ok_or_else(|| (refuse::MALFORMED, format!("{what}: not {N} bytes of hex")))
+}
+
+/// One opened output, its commitment recomputed and compared with the transfer's.
+struct Opened {
+    v: u64,
+    rseed: B32,
+    auth: B32,
+    nkc: B48,
+    rho: B48,
+    memo: Vec<u8>,
+}
+
+fn open_output(o: &yewd_proto::YugenOpening, t: &Transfer, j: u8) -> Result<Opened, Refused> {
+    let rseed = hex_n::<32>("opening rseed", &o.rseed)?;
+    let auth = hex_n::<32>("opening auth", &o.auth)?;
+    let nkc = hex_n::<48>("opening nkc", &o.nkc)?;
+    let memo = hex::decode(&o.memo)
+        .map_err(|_| (refuse::MALFORMED, "opening memo: not hex".to_string()))?;
+    if !memo.is_empty() && memo.len() != MEMO_LEN {
+        return no(refuse::MALFORMED, "opening memo: empty or 512 bytes");
+    }
+    if o.v > MAX_MONEY as u64 {
+        return no(refuse::GATE, format!("output {j}: value out of range"));
+    }
+    let rho = yugen_ref::note::rho_out(&t.nf[0], j);
+    let rcm = yugen_ref::note::rcm_static(&rseed);
+    let cm = yugen_ref::note::commitment(ASSET_YEC, o.v, &auth, &nkc, &rho, &rcm);
+    if cm != t.cm[j as usize - 1] {
+        return no(
+            refuse::GATE,
+            format!("output {j}: the opening is not the transfer's note commitment"),
+        );
+    }
+    Ok(Opened {
+        v: o.v,
+        rseed,
+        auth,
+        nkc,
+        rho,
+        memo,
+    })
+}
+
 impl SignerCore {
-    /// The Yugen deposit request (the module's rules 1–6, then the signatures).
+    /// The `(auth_d, nkc_d)` of this wallet's internal (change) address `n`: Yugen account 0 of
+    /// the signer's own Yugen seed (decision N-A2), its Falcon key by yugen-falcon (spec §4, §5.1).
+    fn own_change(&self, n: u32) -> Result<(B32, B48), Refused> {
+        drop(self.keys()?);
+        let seed = self.keystore().yugen_seed_hex().ok_or_else(|| {
+            (
+                refuse::FAILED,
+                "the wallet has no mnemonic seed".to_string(),
+            )
+        })?;
+        let mut bytes = zeroize::Zeroizing::new(
+            hex::decode(&*seed).map_err(|_| (refuse::FAILED, "Yugen seed".to_string()))?,
+        );
+        let k = yugen_ref::keys::derive_account(&bytes, yugen_network(self.network), 0)
+            .ok_or_else(|| (refuse::FAILED, "Yugen seed refused (spec §4)".to_string()))?;
+        zeroize::Zeroize::zeroize(&mut *bytes);
+        let signer = yugen_ref::falcon::Signer::from_seed(&k.falcon_seed);
+        let pk = yugen_ref::falcon::FalconSigner::public_key(&signer);
+        let w = yugen_ref::wallet::Wallet::new(k, pk);
+        let d = AddrId::internal(n);
+        Ok((w.auth(d), w.address_keys(d).nkc_d))
+    }
+
+    /// Rule 7 (review H-1): the two output notes. Returns the amount output 1 pays (the note's
+    /// value) and what output 2 returns to this wallet (`0` for the zero note); together with the
+    /// fee they are `vb_in`.
+    fn check_recipient(
+        &self,
+        r: &YugenDepositRequest,
+        t: &Transfer,
+        d: &Deposit,
+    ) -> Result<(i64, i64), Refused> {
+        let net = yugen_network(self.network);
+        let [o1, o2] =
+            <&[yewd_proto::YugenOpening; 2]>::try_from(r.outputs.as_slice()).map_err(|_| {
+                (
+                    refuse::MALFORMED,
+                    "a deposit opens exactly its two outputs".to_string(),
+                )
+            })?;
+        let a = open_output(o1, t, 1)?;
+        let b = open_output(o2, t, 2)?;
+        // pool conservation of a deposit (two dummy spends): v_1 + v_2 + fee = vb_in
+        if (a.v as i128) + (b.v as i128) + d.fee as i128 != d.vb_in as i128 {
+            return no(refuse::GATE, "the outputs and the fee are not the deposit");
+        }
+        let own = |o: &yewd_proto::YugenOpening, x: &Opened, j: u8| -> Result<(), Refused> {
+            let n = o.change.ok_or_else(|| {
+                (
+                    refuse::GATE,
+                    format!("output {j} is neither the recipient's nor this wallet's"),
+                )
+            })?;
+            if self.own_change(n)? != (x.auth, x.nkc) {
+                return no(
+                    refuse::GATE,
+                    format!("output {j} is not this wallet's change address {n}"),
+                );
+            }
+            if t.pkg[j as usize - 1].is_some() {
+                return no(
+                    refuse::GATE,
+                    format!("output {j}: a package on a change note"),
+                );
+            }
+            Ok(())
+        };
+        // output 1: the recipient's, or this wallet's own change
+        if o1.change.is_some() {
+            own(o1, &a, 1)?;
+        } else {
+            let typed = r.recipient.as_deref().ok_or_else(|| {
+                (
+                    refuse::GATE,
+                    "output 1 pays an address and the request names no recipient".to_string(),
+                )
+            })?;
+            let full_hex = r.recipient_full.as_deref().ok_or_else(|| {
+                (
+                    refuse::MALFORMED,
+                    "the recipient's full address is missing".to_string(),
+                )
+            })?;
+            let full = hex::decode(full_hex)
+                .ok()
+                .and_then(|b| FullAddress::from_bytes(&b))
+                .filter(|f| f.network == net)
+                .ok_or_else(|| {
+                    (
+                        refuse::MALFORMED,
+                        "the recipient's full address is refused".to_string(),
+                    )
+                })?;
+            match parse_typed(typed, net).map_err(|e| (refuse::GATE, format!("recipient: {e}")))? {
+                Typed::Full(f) if f == full => {}
+                Typed::Short(flags, sa) if full.flags == flags && full.short() == sa => {}
+                _ => {
+                    return no(
+                        refuse::GATE,
+                        "the deposit's full address is not the recipient's",
+                    )
+                }
+            }
+            if (a.auth, a.nkc) != (full.auth, full.nkc) {
+                return no(refuse::GATE, "output 1 is not to the recipient's address");
+            }
+            let pkg = t.pkg[0].as_deref().ok_or_else(|| {
+                (
+                    refuse::GATE,
+                    "output 1 has no package for the recipient".to_string(),
+                )
+            })?;
+            let coins = hex_n::<32>("opening kem_coins", o1.kem_coins.as_deref().unwrap_or(""))?;
+            let ad = associated_data(&t.cm[0], 1, r.branch_id, net);
+            let plain = Plain {
+                v: a.v,
+                rho: a.rho,
+                rseed: a.rseed,
+                memo: a.memo.clone(),
+            };
+            let sealed = seal_with_coins(&full.ek, &coins, &ad, &plain.encode());
+            if sealed.as_deref() != Some(&pkg[2..]) {
+                return no(
+                    refuse::GATE,
+                    "output 1's package is not the opened note sealed to the recipient",
+                );
+            }
+        }
+        // output 2: a zero note without a package, or this wallet's own
+        if b.v != 0 || o2.change.is_some() {
+            own(o2, &b, 2)?;
+        } else if t.pkg[1].is_some() {
+            return no(refuse::GATE, "output 2: a package on the zero note");
+        }
+        if a.v == 0 {
+            return no(refuse::GATE, "output 1 pays nothing");
+        }
+        Ok((a.v as i64, b.v as i64))
+    }
+}
+
+impl SignerCore {
+    /// The Yugen deposit request (the module's rules 1–8, then the signatures).
     pub fn sign_yugen_deposit(&self, r: &YugenDepositRequest) -> Result<Signed, Refused> {
         let raw = hex::decode(&r.tx).map_err(|e| (refuse::MALFORMED, format!("tx: {e}")))?;
         let mut y = parse(&raw).map_err(|e| (refuse::MALFORMED, format!("tx: {e}")))?;
@@ -430,7 +802,23 @@ impl SignerCore {
         if y.vin.iter().any(|i| !i.script_sig.is_empty()) {
             return no(refuse::MALFORMED, "tx: an input is already signed");
         }
+        // rule 8: the Yugen branch only, every prevout once
+        if r.branch_id != YUGEN_BRANCH_ID {
+            return no(
+                refuse::GATE,
+                format!(
+                    "branch {:#010x}: a Yugen deposit is signed for the Yugen branch {YUGEN_BRANCH_ID:#010x} only",
+                    r.branch_id
+                ),
+            );
+        }
+        let mut seen = BTreeSet::new();
+        if !y.vin.iter().all(|i| seen.insert((i.prev, i.n))) {
+            return no(refuse::MALFORMED, "tx: a prevout is spent twice");
+        }
         let d = deposit_of(&y.transfer).map_err(|e| (refuse::GATE, format!("transfer: {e}")))?;
+        let t = Transfer::decode(&y.transfer)
+            .map_err(|e| (refuse::GATE, format!("transfer: {e:?}")))?;
         if r.fee_zat != YUGEN_LEAF_FEE_ZAT || d.fee != r.fee_zat {
             return no(
                 refuse::GATE,
@@ -440,11 +828,13 @@ impl SignerCore {
                 ),
             );
         }
-        if r.amount_zat <= 0 || r.amount_zat.checked_add(r.fee_zat) != Some(d.vb_in) {
+        // rule 7: the amount is the recipient's opened note, never the caller's number
+        let (amount, back) = self.check_recipient(r, &t, &d)?;
+        if r.amount_zat != amount || amount + back + r.fee_zat != d.vb_in {
             return no(
                 refuse::GATE,
                 format!(
-                    "the deposit is {} zat, the request says {} + the fee {}",
+                    "the deposit is {} zat and pays {amount} zat, the request says {} + the fee {}",
                     d.vb_in, r.amount_zat, r.fee_zat
                 ),
             );
@@ -513,7 +903,7 @@ impl SignerCore {
         let signed: BTreeSet<u32> = (0..tx.vin.len() as u32).collect();
         let want = yewd_proto::preview::yugen_deposit(
             yewd_proto::preview::compute(self.network, &tx, &full, &signed, &own),
-            r.amount_zat,
+            amount,
         );
         if let Some(diff) = yewd_proto::preview::difference(&want, &r.preview) {
             return no(
@@ -521,7 +911,9 @@ impl SignerCore {
                 format!("the preview disagrees with the bytes: {diff}"),
             );
         }
-        if want.outflow_zat > r.outflow_cap_zat {
+        // the outflow is exactly the amount and the fee (derived above); the caller's cap is a
+        // further bound, never a looser one
+        if want.outflow_zat != amount + back + r.fee_zat || want.outflow_zat > r.outflow_cap_zat {
             return no(
                 refuse::OUTFLOW,
                 format!(

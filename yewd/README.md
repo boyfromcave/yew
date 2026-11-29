@@ -84,7 +84,9 @@ node and one wallet.
    block extends, is at its header tip) and the scan has reached its tip
    (`getwalletinfo.restore_in_progress`).
 5. **Back up** with `backupwallet` (or `z_exportwallet`, with `-exportdir`), and keep the recovery
-   phrase (`z_exportwallet` writes it). Watched scripts are not derived from the phrase: after a
+   phrase (`z_exportwallet` writes it). On an encrypted wallet every key export (`dumpprivkey`,
+   `z_exportwallet`, `backupwallet`) takes the wallet passphrase again as its last argument, for
+   that one call: the signer verifies it and keeps nothing, and an unlock does not stand in for it. Watched scripts are not derived from the phrase: after a
    restore from it, import them again.
 6. **Mining to the wallet** (optional): `yewd -initwallet` creates the wallet and prints its
    coinbase address; give it to koganyd as `mining.miner_address`. Where Yellowback is live, quote

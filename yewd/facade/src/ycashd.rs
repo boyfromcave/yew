@@ -69,12 +69,18 @@ pub fn help(method: &str) -> Option<&'static str> {
     info(method).map(|i| i.help.as_str())
 }
 
+/// The key exports that take an encrypted wallet's passphrase as their last argument.
+pub const EXPORTS_WITH_PASSPHRASE: [&str; 3] = ["dumpprivkey", "z_exportwallet", "backupwallet"];
+
 /// The `-32602` message for `n` arguments, or `None` when `n` is accepted. `encrypted` decides
 /// the help tail of the two methods whose help branch depends on it.
 pub fn arity_error(method: &str, n: usize, encrypted: bool) -> Option<String> {
     let i = info(method).or_else(|| forwarded(method))?;
     let (lo, hi) = (i.min?, i.max?);
-    if (lo..=hi).contains(&n) {
+    // yewd's key exports take the wallet passphrase as one more, optional, argument (the lead
+    // architect's ruling of 2026-11-29; ycashd's table has no such argument, so its messages
+    // stay ycashd's)
+    if (lo..=hi).contains(&n) || (n == hi + 1 && EXPORTS_WITH_PASSPHRASE.contains(&method)) {
         return None;
     }
     let tail = match method {
@@ -200,6 +206,10 @@ mod tests {
             "Too many parameters for method `getbalance`. Needed at least 0 and at most 5, but received 9\n\ngetbalance ("
         ));
         assert_eq!(arity_error("getbalance", 5, false), None);
+        assert_eq!(arity_error("dumpprivkey", 2, false), None, "the passphrase");
+        assert!(arity_error("dumpprivkey", 3, false).is_some());
+        assert_eq!(arity_error("z_exportwallet", 2, false), None);
+        assert_eq!(arity_error("backupwallet", 2, false), None);
         let m = arity_error("dumpprivkey", 0, false).unwrap();
         assert!(m.starts_with(
             "Not enough parameters for method `dumpprivkey`. Needed exactly 1, but received 0\n\n"

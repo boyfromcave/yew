@@ -47,3 +47,7 @@ incrementalmerkletree = "=0.8.2"
 orchard = { version = "=0.14.0", default-features = false }
 rand_core = { version = "=0.6.4", features = ["getrandom"] }
 secp256k1_029 = { package = "secp256k1", version = "=0.29.1" }
+# The Yugen recipient check of SignYugenDeposit (note commitments, packages, the own change
+# address): yugen-ref at the commit yewd/yugen/PINS records for yugen-spec (its yugen-falcon by
+# the rev it pins itself, the same commit PINS records for yugen-falcon).
+yugen-ref = { git = "https://github.com/boyfromcave/yugen-spec.git", rev = "e93f9775c017bd359e90866c3fea3e0718e6119c" }

@@ -325,6 +325,22 @@ impl Keystore {
         }
     }
 
+    /// Whether `pass` opens the sealed phrase (a key export's passphrase, the lead architect's
+    /// ruling of 2026-11-29): the opened bytes are wiped at once and nothing is kept. Always
+    /// true on an unencrypted wallet (it has no passphrase).
+    pub fn verify_passphrase(&self, pass: &str) -> bool {
+        let Some(s) = &self.sealed else {
+            return true;
+        };
+        match seal::open(pass, s) {
+            Some(mut b) => {
+                keys::wipe(&mut b);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Forget the phrase (`walletlock`); a no-op on an unencrypted wallet.
     pub fn lock(&mut self) {
         if self.sealed.is_some() {

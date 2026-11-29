@@ -341,10 +341,16 @@ impl SignerCore {
             Request::Encrypt(e) => self.encrypt(e).map(Response::WalletState),
             Request::Unlock(u) => self.unlock(u).map(Response::WalletState),
             Request::Lock => self.wallet_lock().map(Response::WalletState),
-            Request::Dump(d) => self.dump(d).map(Response::Written),
+            Request::Dump(d) => self
+                .export_gate(d.passphrase.as_deref())
+                .and_then(|_| self.dump(d))
+                .map(Response::Written),
             Request::ImportDump(d) => self.import_dump(d).map(Response::ImportedDump),
             Request::ImportPq(q) => self.import_pq(q).map(Response::ImportedPq),
-            Request::Backup(b) => self.backup(b).map(Response::Written),
+            Request::Backup(b) => self
+                .export_gate(b.passphrase.as_deref())
+                .and_then(|_| self.backup(b))
+                .map(Response::Written),
             Request::SaplingBuild(b) => self.sapling_build(b).map(Response::Built),
             Request::Public(p) => {
                 let _ = self.enc_state();
@@ -397,9 +403,16 @@ impl SignerCore {
                     .map(|_| Response::Acknowledged(o.list()))
                     .map_err(|e| (refuse::FAILED, e))
             }
-            Request::DumpKey(k) => self.dump_key(k).map(|w| Response::Dumped(w.into())),
+            Request::DumpKey(k) => self
+                .export_gate(k.passphrase.as_deref())
+                .and_then(|_| self.dump_key(&k.key))
+                .map(|w| Response::Dumped(w.into())),
             Request::SignYugenDeposit(y) => self.sign_yugen_deposit(y).map(Response::Signed),
-            Request::YugenSeed => self
+            Request::YugenSeed(x) => self
+                .export_gate(x.passphrase.as_deref())
+                .and_then(|_| self.yugen_seed())
+                .map(|h| Response::Dumped(yewd_proto::Secret::new(h.to_string()))),
+            Request::YugenEngineSeed => self
                 .yugen_seed()
                 .map(|h| Response::Dumped(yewd_proto::Secret::new(h.to_string()))),
         };
@@ -1196,7 +1209,31 @@ impl SignerCore {
         })
     }
 
-    /// `dumpprivkey`: the WIF of a transparent key.
+    /// A key export's gate (the lead architect's ruling of 2026-11-29: `dumpprivkey`,
+    /// `z_exportwallet`, `backupwallet` and the Yugen seed's export): an encrypted wallet's
+    /// passphrase must come with this one request, and is verified against the sealed phrase here
+    /// and never kept (an unlock does not stand in for it); the wallet must be unlocked as well
+    /// for the exports that read keys. An unencrypted wallet has no passphrase to ask for.
+    pub(crate) fn export_gate(&self, passphrase: Option<&str>) -> Result<(), Refused> {
+        let ks = self.keystore();
+        if !ks.encrypted() {
+            return Ok(());
+        }
+        let Some(pass) = passphrase.filter(|p| !p.is_empty()) else {
+            return no(
+                refuse::BAD_PASSPHRASE,
+                "Error: a key export of an encrypted wallet needs the wallet passphrase with the request.",
+            );
+        };
+        if !ks.verify_passphrase(pass) {
+            return no(
+                refuse::BAD_PASSPHRASE,
+                "Error: The wallet passphrase entered was incorrect.",
+            );
+        }
+        Ok(())
+    }
+
     /// The Yugen account seed, hex (decision N-A2); refused while locked.
     pub fn yugen_seed(&self) -> Result<yew_core::keys::SecretString, Refused> {
         drop(self.keys()?);
@@ -1208,6 +1245,7 @@ impl SignerCore {
         })
     }
 
+    /// `dumpprivkey`: the WIF of a transparent key (the request's gate is [`Self::export_gate`]).
     pub fn dump_key(&self, k: &KeyRef) -> Result<String, Refused> {
         match *k {
             KeyRef::Bip32 { chain, index } => {

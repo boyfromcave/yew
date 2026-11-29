@@ -489,10 +489,55 @@ impl Engine {
             Some((addr, memo)) => Output::Static { addr, v: amount, memo },
         };
         let outputs = [first, Output::Change { n: n0 + 1, v: 0 }];
+        let recipient_full = match &outputs[0] {
+            Output::Static { addr, .. } => Some(hex::encode(addr.to_bytes())),
+            _ => None,
+        };
+        let opened = outputs.clone();
         let (built, t) = self.make(&i, spends, outputs, ha, abh, -(total as i64), vout, vin, false)?;
+        let openings = self.openings(&opened, &built, i.branch_id);
         self.save()?;
         Ok(json!({"tx": hex::encode(t.serialize()), "txid": t.txid(), "nf1": hex::encode(built.transfer.nf[0]),
-                  "amount": coins(amount), "fee": coins(fee), "branch_id": i.branch_id, "expiry": t.expiry}))
+                  "amount": coins(amount), "fee": coins(fee), "branch_id": i.branch_id, "expiry": t.expiry,
+                  "recipient_full": recipient_full, "outputs": openings}))
+    }
+
+    /// The openings of a deposit's two notes for yewd's signer (its recipient check, review
+    /// H-1; `yewd_proto::YugenOpening`): value, `rseed`, the address's `auth_d` and `nkc_d`, the
+    /// change index of an own note, and for a packaged note its memo and KEM coins, recomputed
+    /// as `yugen_ref::wallet::Wallet::build` derives them (spec §5.4, §10.2).
+    fn openings(&self, outputs: &[Output; 2], built: &Built, branch_id: u32) -> Value {
+        use yugen_ref::{note, package};
+        let w = &self.acct.wallet;
+        let nf1 = built.transfer.nf[0];
+        let net = self.st.network;
+        let rows: Vec<Value> = outputs
+            .iter()
+            .enumerate()
+            .map(|(idx, o)| {
+                let j = idx as u8 + 1;
+                let rho = note::rho_out(&nf1, j);
+                match o {
+                    Output::Static { addr, v, memo } => {
+                        let rid = note::rid(&addr.auth, &addr.nkc);
+                        let rseed = note::rseed(&w.keys.rsk, &nf1, j, *v, &rid, &note::memo_hash(memo));
+                        let plain = package::Plain { v: *v, rho, rseed, memo: memo.clone() };
+                        let ad = package::associated_data(&built.transfer.cm[idx], j, branch_id, net);
+                        let coins = package::kem_coins(&w.keys.rsk, &ad, &plain.encode());
+                        json!({"v": v, "rseed": hex::encode(rseed), "auth": hex::encode(addr.auth), "nkc": hex::encode(addr.nkc),
+                               "memo": hex::encode(memo), "kem_coins": hex::encode(coins)})
+                    }
+                    Output::Change { n, v } => {
+                        let d = AddrId::internal(*n);
+                        let (auth, nkc) = (w.auth(d), w.address_keys(d).nkc_d);
+                        let rseed = note::rseed(&w.keys.rsk, &nf1, j, *v, &note::rid(&auth, &nkc), &note::memo_hash(&[]));
+                        json!({"v": v, "rseed": hex::encode(rseed), "auth": hex::encode(auth), "nkc": hex::encode(nkc), "change": n})
+                    }
+                    Output::Request { .. } => json!(null),
+                }
+            })
+            .collect();
+        Value::Array(rows)
     }
 
     /// Picks up to two applied notes at anchor `ha` covering `need`. Returns (notes, sum).

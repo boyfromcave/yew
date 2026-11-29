@@ -22,7 +22,7 @@
 use serde_json::Value;
 use yew_core::tx::{OutPoint, Transaction};
 use yewd_proto::{
-    KeyRef, OwnOutput, Prevout, Request, Response, SignInput, YugenDepositRequest,
+    KeyRef, OwnOutput, Prevout, Request, Response, SignInput, YugenDepositRequest, YugenOpening,
     YUGEN_LEAF_FEE_ZAT,
 };
 
@@ -45,6 +45,9 @@ pub struct PlanCoin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DepositPlan {
     pub amount: i64,
+    /// The recipient as the user gave it (`None`: this wallet's own change), for the signer's
+    /// recipient check (review H-1).
+    pub recipient: Option<String>,
     pub inputs: Vec<PlanCoin>,
     /// `(value, script)`: the change output, when there is change.
     pub change: Option<(i64, Vec<u8>)>,
@@ -67,6 +70,44 @@ impl DepositPlan {
             .map(|(v, s)| serde_json::json!({"valueZat": v, "script": hex::encode(s)}))
             .collect();
         (Value::Array(vin), Value::Array(vout))
+    }
+}
+
+/// What the Yugen engine's `depositbuild` returns for step 3: the unsigned transaction, the
+/// branch it was built for, the recipient's full address its package is sealed to (hex; `None`
+/// for a deposit to the wallet's own change) and the openings of its two output notes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineDeposit {
+    pub tx: String,
+    pub branch: u32,
+    pub recipient_full: Option<String>,
+    pub outputs: Vec<YugenOpening>,
+}
+
+impl EngineDeposit {
+    /// Reads the engine's `depositbuild` answer (`tx`, `branch_id`, `recipient_full`, `outputs`).
+    pub fn from_engine(r: &Value) -> Result<EngineDeposit, String> {
+        let tx = r["tx"].as_str().ok_or("no tx")?.to_string();
+        let branch = r["branch_id"]
+            .as_u64()
+            .and_then(|b| u32::try_from(b).ok())
+            .ok_or("no branch_id")?;
+        let recipient_full = match &r["recipient_full"] {
+            Value::Null => None,
+            Value::String(h) => Some(h.clone()),
+            _ => return Err("recipient_full".into()),
+        };
+        let outputs: Vec<YugenOpening> =
+            serde_json::from_value(r["outputs"].clone()).map_err(|e| format!("outputs: {e}"))?;
+        if outputs.len() != 2 {
+            return Err("outputs: not two openings".into());
+        }
+        Ok(EngineDeposit {
+            tx,
+            branch,
+            recipient_full,
+            outputs,
+        })
     }
 }
 
@@ -118,6 +159,7 @@ impl Wallet {
         &mut self,
         node: &dyn Node,
         from: &str,
+        to: Option<&str>,
         amount: i64,
         minconf: i64,
     ) -> Result<DepositPlan, RpcError> {
@@ -229,12 +271,17 @@ impl Wallet {
                 },
             )),
         };
+        // review M-2: the locks are written with the deposit's scope, so a process stopped or a
+        // call dropped while the engine proves releases them at the next open
+        // ([`Wallet::end_stale_deposit_scope`])
         for c in &coins {
             self.lock_coin(&c.outpoint);
+            self.st.deposit_scope.insert(op_str(&c.outpoint));
         }
         self.persist_state()?;
         Ok(DepositPlan {
             amount,
+            recipient: to.map(str::to_string),
             inputs: coins,
             change,
         })
@@ -244,29 +291,57 @@ impl Wallet {
     pub fn yugen_deposit_release(&mut self, plan: &DepositPlan) {
         for c in &plan.inputs {
             self.unlock_coin(&c.outpoint);
+            self.st.deposit_scope.remove(&op_str(&c.outpoint));
         }
         if let Err(e) = self.persist_state() {
             eprintln!("yewd: releasing a Yugen deposit's coins: {}", e.message);
         }
     }
 
-    /// Step 3: `tx_hex` (the engine's deposit over `plan`, unsigned) checked against the plan,
-    /// signed by the signer under `branch` and submitted. The plan's coins are released whatever
+    /// The deposit scope a process stopped in (or a call dropped during proving) left: its coins
+    /// are released at the next open, as a vault call's fund scope (review M-2), unless a
+    /// submission of unknown status holds them.
+    pub(crate) fn end_stale_deposit_scope(&mut self) {
+        let scope = std::mem::take(&mut self.st.deposit_scope);
+        if scope.is_empty() {
+            return;
+        }
+        let keep: std::collections::BTreeSet<String> = self
+            .st
+            .unknown
+            .as_ref()
+            .map(|u| u.inputs.iter().cloned().collect())
+            .unwrap_or_default();
+        for op in scope {
+            if !keep.contains(&op) {
+                self.st.locks.remove(&op);
+            }
+        }
+        if let Err(e) = self.persist_state() {
+            eprintln!(
+                "yewd: releasing a stopped Yugen deposit's coins: {}",
+                e.message
+            );
+        }
+    }
+
+    /// Step 3: the engine's deposit over `plan` (unsigned) checked against the plan, signed by
+    /// the signer under its branch and submitted. The plan's coins are released whatever
     /// the outcome (a submission of unknown status keeps them locked itself). Returns the txid.
     pub async fn yugen_deposit_commit(
         &mut self,
         node: &dyn Node,
         plan: &DepositPlan,
-        tx_hex: &str,
-        branch: u32,
+        built: &EngineDeposit,
     ) -> Result<String, RpcError> {
+        let branch = built.branch;
         // ycashd: the next block's rules must be the ones the deposit was built and is signed for
         let r = match crate::build::next_block(node).await {
             Ok(next) if next.branch != branch => Err(RpcError::new(
                 code::WALLET_ERROR,
                 "The next block's rules changed while this transaction was built; send it again",
             )),
-            Ok(_) => self.sign_deposit(plan, tx_hex, branch),
+            Ok(_) => self.sign_deposit(plan, built),
             Err(e) => Err(e),
         };
         self.yugen_deposit_release(plan);
@@ -286,12 +361,8 @@ impl Wallet {
         .await
     }
 
-    fn sign_deposit(
-        &self,
-        plan: &DepositPlan,
-        tx_hex: &str,
-        branch: u32,
-    ) -> Result<String, RpcError> {
+    fn sign_deposit(&self, plan: &DepositPlan, built: &EngineDeposit) -> Result<String, RpcError> {
+        let (tx_hex, branch) = (built.tx.as_str(), built.branch);
         let bad = |m: &str| RpcError::new(code::WALLET_ERROR, format!("Yugen: {m}"));
         let raw = hex::decode(tx_hex).map_err(|_| bad("the engine's deposit is not hex"))?;
         let (tx, _) =
@@ -353,6 +424,9 @@ impl Wallet {
             fee_zat: YUGEN_LEAF_FEE_ZAT,
             outflow_cap_zat: plan.amount + YUGEN_LEAF_FEE_ZAT,
             preview,
+            recipient: plan.recipient.clone(),
+            recipient_full: built.recipient_full.clone(),
+            outputs: built.outputs.clone(),
         };
         match self.signer.request(Request::SignYugenDeposit(req)) {
             Ok(Response::Signed(s)) => Ok(s.tx),
@@ -399,6 +473,7 @@ mod tests {
         txid[0] = 0xab;
         let p = DepositPlan {
             amount: 1000,
+            recipient: None,
             inputs: vec![PlanCoin {
                 outpoint: OutPoint { txid, n: 2 },
                 value: 300_000,

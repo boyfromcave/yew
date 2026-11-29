@@ -697,24 +697,30 @@ impl WalletService {
     /// ycashd `YugenSendMany`). The wallet plans and locks the coins of `from`, `build` (the
     /// Yugen engine's `depositbuild` over the plan's `vin` and `vout`) builds and proves the
     /// deposit without the wallet held, then the signer signs it and the wallet submits it.
-    /// `build` returns the unsigned transaction's hex and the branch ID it was built for.
+    /// `build` returns the engine's deposit ([`yewd_wallet::yugendeposit::EngineDeposit`]: the
+    /// unsigned transaction, its branch and the openings of its notes). `to` is the recipient as
+    /// the user gave it (`None`: the wallet's own change), which the signer checks the deposit's
+    /// note against.
     pub async fn yugen_deposit<B, Fut>(
         &self,
         from: &str,
+        to: Option<&str>,
         amount: i64,
         minconf: i64,
         build: B,
     ) -> Result<String, RpcError>
     where
         B: FnOnce(Value, Value) -> Fut,
-        Fut: std::future::Future<Output = Result<(String, u32), RpcError>>,
+        Fut: std::future::Future<
+            Output = Result<yewd_wallet::yugendeposit::EngineDeposit, RpcError>,
+        >,
     {
         let plan = {
             let mut slot = self.wallet.lock().await;
             self.ensure_open(&mut slot).await?;
             let w = slot.as_mut().expect("opened");
             w.sync(&self.node).await?;
-            w.yugen_deposit_plan(&self.node, from, amount, minconf)
+            w.yugen_deposit_plan(&self.node, from, to, amount, minconf)
                 .await?
         };
         let (vin, vout) = plan.engine_args();
@@ -727,15 +733,14 @@ impl WalletService {
             return Err(e);
         }
         let w = slot.as_mut().expect("opened");
-        let (hexs, branch) = match built {
+        let built = match built {
             Ok(b) => b,
             Err(e) => {
                 w.yugen_deposit_release(&plan);
                 return Err(e);
             }
         };
-        w.yugen_deposit_commit(&self.node, &plan, &hexs, branch)
-            .await
+        w.yugen_deposit_commit(&self.node, &plan, &built).await
     }
 
     /// A read the wallet answers without forwarding (`z_validateaddress`).

@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 use yewd_proto::{
     refuse, BackupRequest, DumpLine, DumpRequest, EncryptRequest, ImportDumpRequest, KeyRef,
-    PqImportRequest, PqPublic, Request, Response, UnlockRequest, IMPORTED_PQ_BASE,
+    PqImportRequest, PqPublic, Request, Response, Secret, UnlockRequest, IMPORTED_PQ_BASE,
 };
 
 use crate::build::signer_error;
@@ -136,6 +136,20 @@ impl Default for Opts {
     }
 }
 
+/// The passphrase a key export takes as its optional last argument (yewd's extension of
+/// `dumpprivkey`, `z_exportwallet` and `backupwallet`; the lead architect's ruling of 2026-11-29):
+/// handed to the signer with that one request, which verifies it and keeps nothing.
+pub(crate) fn export_passphrase(p: &[Value], i: usize) -> Result<Option<Secret>, RpcError> {
+    match p.get(i) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(Secret::new(s.clone()))),
+        Some(_) => Err(RpcError::new(
+            code::MISC_ERROR,
+            "JSON value is not a string as expected",
+        )),
+    }
+}
+
 fn str_arg(p: &[Value], i: usize) -> Result<&str, RpcError> {
     p.get(i)
         .and_then(|v| v.as_str())
@@ -248,10 +262,28 @@ impl Wallet {
         }
     }
 
-    /// The Yugen account seed (hex, decision N-A2) from the signer; `-13` while locked.
+    /// The Yugen account seed (hex, decision N-A2) from the signer for one Yugen engine run;
+    /// `-13` while locked.
     pub fn yugen_seed(&self) -> Result<yew_core::keys::SecretString, RpcError> {
         self.ensure_unlocked()?;
-        match self.signer.request(Request::YugenSeed) {
+        match self.signer.request(Request::YugenEngineSeed) {
+            Ok(Response::Dumped(h)) => Ok(yew_core::keys::SecretString::new(h.to_string())),
+            other => Err(signer_error(other)),
+        }
+    }
+
+    /// The Yugen account seed as an export (a dump's `yugenseed=` line): an encrypted wallet's
+    /// passphrase comes with the request; `-13` while locked, `-14` for a wrong passphrase.
+    pub fn yugen_seed_export(
+        &self,
+        passphrase: Option<Secret>,
+    ) -> Result<yew_core::keys::SecretString, RpcError> {
+        self.ensure_unlocked()?;
+        match self
+            .signer
+            .request(Request::YugenSeed(yewd_proto::YugenSeedExport {
+                passphrase,
+            })) {
             Ok(Response::Dumped(h)) => Ok(yew_core::keys::SecretString::new(h.to_string())),
             other => Err(signer_error(other)),
         }
@@ -410,6 +442,7 @@ impl Wallet {
         match self.signer.request(Request::Backup(BackupRequest {
             path: path.display().to_string(),
             facade,
+            passphrase: export_passphrase(p, 1)?,
         })) {
             Ok(Response::Written(p)) => Ok(J::Str(p)),
             Ok(Response::Refused(r)) if r.code == refuse::FAILED => {
@@ -456,7 +489,7 @@ impl Wallet {
         // (ycashd `WriteWalletDumpToFile`, never a dump without it)
         let yugen = match YUGEN_SEALED.get() {
             Some(h) => {
-                let derived = self.yugen_seed()?;
+                let derived = self.yugen_seed_export(export_passphrase(p, 1)?)?;
                 (h.export_seed)(&derived)
                     .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("Yugen account: {e}")))?
             }
@@ -604,6 +637,7 @@ impl Wallet {
         match self.signer.request(Request::Dump(DumpRequest {
             path: path.display().to_string(),
             lines,
+            passphrase: export_passphrase(p, 1)?,
         })) {
             Ok(Response::Written(p)) => Ok(J::Str(p)),
             Ok(Response::Refused(r)) if r.code == refuse::FAILED => {
