@@ -193,3 +193,28 @@ pub fn taddr(key: &SecretKey, network: u8) -> String {
     p.extend(h);
     bs58::encode(p).with_check().into_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ZIP-243 + hashYugen digest pinned: yewd's signer (`yewd/signer/src/yugen.rs`
+    /// `engine_digest_vector`) pins the same value for the same transaction, so the two
+    /// implementations agree byte for byte.
+    #[test]
+    fn sighash_vector() {
+        let t = YugenTx {
+            vin: vec![
+                TxIn { prev: [1; 32], vout: 0, value: 400_000, script_pubkey: vec![0x51], script_sig: vec![] },
+                TxIn { prev: [2; 32], vout: 7, value: 100_000, script_pubkey: vec![0x52], script_sig: vec![] },
+            ],
+            vout: vec![TxOut { value: 244_400, script: vec![0x53, 0x54] }],
+            expiry: 1234,
+            transfer: (0u8..240).collect(),
+            proof_a: vec![0xaa; 3],
+            proof_b: vec![0xbb; 2],
+        };
+        let h = t.sighash(1, 0x6d5b_7a31);
+        assert_eq!(hex::encode(h), "d70781605bb810487cc808f60c8b764cf775395a088be9d2a367c417193c7520");
+    }
+}

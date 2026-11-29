@@ -16,9 +16,10 @@
 //! - `listtransactions` merges the account's `receive`/`send` rows by confirmations before the
 //!   paging; `gettransaction` adds a `yugen` object, and answers a Yugen-only txid.
 //! - `z_sendmany <yq address> [{one recipient}]`: one operation id, to a Yugen, transparent or
-//!   Sapling address (N-A3); `z_sendmany <taddr|zaddr|ANY_TADDR> [{yq recipient}]` (Y-9b) as a
-//!   deposit to the engine's deposit address and its shield (two transactions; ycashd builds one,
-//!   `yugen-sendbuild`); the operations are listed with the wallet's by
+//!   Sapling address (N-A3); `z_sendmany <taddr|zaddr|ANY_TADDR> [{yq recipient}]` (Y-9b, YW-1)
+//!   as ONE deposit transaction over the source's coins, signed by the signer (a Sapling source
+//!   first hops to a fresh transparent key of the wallet, as ycashd); the operations are listed
+//!   with the wallet's by
 //!   `z_getoperationstatus`, `z_getoperationresult` and `z_listoperationids`.
 //!
 //! The rows are computed from the engine's `wallet.json` after a `syncstatus` (chain scan) by
@@ -813,11 +814,19 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
     Ok(J::Str(start_op(ctx, run)))
 }
 
-/// ycashd `YugenSendMany` (decision Y-9b): a payment to a Yugen address from a transparent,
-/// post-quantum or Sapling source (or ANY_TADDR). ycashd builds one transaction; yewd funds the
-/// engine's deposit address from the source (`z_sendmany`, the amount plus the transfer fee) and
-/// the engine shields that deposit to the recipient, so the payment is two transactions with one
-/// operation id (the deposit address is the shield's transparent hop, never shown).
+/// ycashd `YugenSendMany` (decision Y-9b; YW-1): a payment to a Yugen address from a
+/// transparent, post-quantum or Sapling source (or ANY_TADDR), one operation id.
+///
+/// - From a transparent source: ONE transaction, as ycashd. The wallet picks the source's coins
+///   (change to the source; dust change takes another coin or refuses, SPEC-220), the engine
+///   builds and proves the deposit over them (`depositbuild`), the signer signs the inputs
+///   (`SignYugenDeposit`: ZIP-243 + hashYugen), the wallet submits it
+///   ([`crate::wallet::WalletService::yugen_deposit`]).
+/// - From a Sapling source: the stock `z_sendmany` pays `amount + fee` to a fresh transparent
+///   address of this wallet (a new key each send, ycashd N-S3), then that one coin is deposited
+///   whole, as above (no change). Two transactions: the spec has no Sapling-to-Yugen shape.
+///
+/// The result is ycashd's: `txid`, `nf1` and the transfer `fee` in zatoshi.
 async fn to_yugen_sendmany(p: Vec<Value>) -> RpcResult<J> {
     let (to, amount, memo_hex) = one_recipient(&p, "to a Yugen address")?;
     fee_refusal(&p, "to a Yugen address")?;
@@ -833,52 +842,99 @@ async fn to_yugen_sendmany(p: Vec<Value>) -> RpcResult<J> {
         ));
     }
     yugen_active_next().await?;
-    let minconf = p.get(2).cloned().unwrap_or(json!(1));
+    let minconf = minconf_of(&p, 2, 1)?;
     let ctx = json!({"fromaddress": p[0], "amounts": p[1], "minconf": minconf});
-    let from = p[0].clone();
+    let from = p[0].as_str().unwrap_or("").to_string();
+    let sapling = from != "ANY_TADDR" && {
+        let v = validate(&from).await;
+        v["isvalid"] == json!(true)
+            && v["address_type"].as_str().or(v["type"].as_str()) == Some("sapling")
+    };
     let run = move |_id: String| async move {
-        let dep = crate::yugen::engine("depositaddress", json!([])).await?;
-        let fund = crate::yugen::coins_str(amount + LEAF_FEE as u64);
-        let opid = wallet_value(
-            "z_sendmany",
-            &[
-                from,
-                json!([{"address": dep, "amount": fund}]),
-                minconf,
-                Value::Null,
-                json!("AllowRevealedRecipients"),
-            ],
-        )
-        .await?;
-        let opid = opid.as_str().unwrap_or("").to_string();
-        let fund_txid = loop {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let st = wallet_value("z_getoperationstatus", &[json!([opid])]).await?;
-            let s0 = &st[0];
-            match s0["status"].as_str() {
-                Some("success") => {
-                    let _ = wallet_value("z_getoperationresult", &[json!([opid])]).await;
-                    break s0["result"]["txid"].as_str().unwrap_or("").to_string();
-                }
-                Some("failed") | Some("cancelled") => {
-                    return Err((
-                        s0["error"]["code"].as_i64().unwrap_or(-4),
-                        s0["error"]["message"].as_str().unwrap_or("").to_string(),
-                    ))
-                }
-                _ => {}
-            }
+        let w = crate::yugen::wallet_service().ok_or((-1, "no wallet".to_string()))?;
+        let (source, min) = if sapling {
+            (sapling_hop(&from, amount, minconf).await?, 0)
+        } else {
+            (from, minconf)
         };
         let memo = if memo_text.is_empty() {
             Value::Null
         } else {
             json!(memo_text)
         };
-        let mut r = crate::yugen::engine("shield", json!([fund_txid, to, memo])).await?;
-        r["deposit_txid"] = json!(fund_txid);
-        Ok(r)
+        let nf1 = Arc::new(Mutex::new(Value::Null));
+        let nf1_out = nf1.clone();
+        let txid = w
+            .yugen_deposit(&source, amount as i64, min, move |vin, vout| async move {
+                let r = crate::yugen::engine(
+                    "depositbuild",
+                    json!([to, crate::yugen::coins_str(amount), memo, vin, vout]),
+                )
+                .await
+                .map_err(|(c, m)| yewd_wallet::RpcError::new(c, m))?;
+                *nf1_out.lock().unwrap_or_else(|e| e.into_inner()) = r["nf1"].clone();
+                let tx = r["tx"].as_str().map(String::from);
+                let branch = r["branch_id"].as_u64().and_then(|b| u32::try_from(b).ok());
+                match (tx, branch) {
+                    (Some(t), Some(b)) => Ok((t, b)),
+                    _ => Err(yewd_wallet::RpcError::new(
+                        -1,
+                        format!("Yugen: the engine's deposit: {r}"),
+                    )),
+                }
+            })
+            .await
+            .map_err(|e| (e.code, e.message))?;
+        let nf1 = nf1.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Ok(json!({"txid": txid, "nf1": nf1, "fee": LEAF_FEE}))
     };
     Ok(J::Str(start_op(ctx, run)))
+}
+
+/// The Sapling leg of a Sapling → Yugen send (ycashd `SaplingHop`, decision N-S3): `amount + fee`
+/// to a fresh transparent address of this wallet through the stock `z_sendmany` (its own fee,
+/// policy AllowRevealedRecipients), waited for; returns that address, whose one coin the deposit
+/// then spends whole.
+async fn sapling_hop(from: &str, amount: u64, minconf: i64) -> RpcResult<String> {
+    let hop = wallet_value("getnewaddress", &[]).await?;
+    let hop = hop
+        .as_str()
+        .ok_or((-1, "getnewaddress".to_string()))?
+        .to_string();
+    let fund = crate::yugen::coins_str(amount + LEAF_FEE as u64);
+    let opid = wallet_value(
+        "z_sendmany",
+        &[
+            json!(from),
+            json!([{"address": hop, "amount": fund}]),
+            json!(minconf),
+            Value::Null,
+            json!("AllowRevealedRecipients"),
+        ],
+    )
+    .await?;
+    let opid = opid.as_str().unwrap_or("").to_string();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let st = wallet_value("z_getoperationstatus", &[json!([opid])]).await?;
+        let s0 = &st[0];
+        match s0["status"].as_str() {
+            Some("success") => {
+                let _ = wallet_value("z_getoperationresult", &[json!([opid])]).await;
+                return Ok(hop);
+            }
+            Some("failed") | Some("cancelled") => {
+                return Err((
+                    s0["error"]["code"].as_i64().unwrap_or(-4),
+                    format!(
+                        "Yugen: the Sapling leg failed: {}",
+                        s0["error"]["message"].as_str().unwrap_or("")
+                    ),
+                ))
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn wallet_value(m: &str, p: &[Value]) -> RpcResult<Value> {

@@ -693,6 +693,51 @@ impl WalletService {
         w.yed_burn_guard(&self.node, params).await
     }
 
+    /// YW-1: a transparent → Yugen payment as ONE transaction (`yewd_wallet::yugendeposit`,
+    /// ycashd `YugenSendMany`). The wallet plans and locks the coins of `from`, `build` (the
+    /// Yugen engine's `depositbuild` over the plan's `vin` and `vout`) builds and proves the
+    /// deposit without the wallet held, then the signer signs it and the wallet submits it.
+    /// `build` returns the unsigned transaction's hex and the branch ID it was built for.
+    pub async fn yugen_deposit<B, Fut>(
+        &self,
+        from: &str,
+        amount: i64,
+        minconf: i64,
+        build: B,
+    ) -> Result<String, RpcError>
+    where
+        B: FnOnce(Value, Value) -> Fut,
+        Fut: std::future::Future<Output = Result<(String, u32), RpcError>>,
+    {
+        let plan = {
+            let mut slot = self.wallet.lock().await;
+            self.ensure_open(&mut slot).await?;
+            let w = slot.as_mut().expect("opened");
+            w.sync(&self.node).await?;
+            w.yugen_deposit_plan(&self.node, from, amount, minconf)
+                .await?
+        };
+        let (vin, vout) = plan.engine_args();
+        let built = build(vin, vout).await;
+        let mut slot = self.wallet.lock().await;
+        if let Err(e) = self.ensure_open(&mut slot).await {
+            if let Some(w) = slot.as_mut() {
+                w.yugen_deposit_release(&plan);
+            }
+            return Err(e);
+        }
+        let w = slot.as_mut().expect("opened");
+        let (hexs, branch) = match built {
+            Ok(b) => b,
+            Err(e) => {
+                w.yugen_deposit_release(&plan);
+                return Err(e);
+            }
+        };
+        w.yugen_deposit_commit(&self.node, &plan, &hexs, branch)
+            .await
+    }
+
     /// A read the wallet answers without forwarding (`z_validateaddress`).
     pub async fn local(&self, method: &str, params: &[Value]) -> Result<String, RpcError> {
         let mut slot = self.wallet.lock().await;

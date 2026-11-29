@@ -370,7 +370,9 @@ impl Engine {
 
     /// Builds, proves (both systems, in two child processes) and returns the transaction.
     #[allow(clippy::too_many_arguments)]
-    fn make(&mut self, i: &Info, spends: [Spend; 2], outputs: [Output; 2], ha: u32, abh: [u8; 32], vb: i64, vout: Vec<TxOut>, vin: Vec<TxIn>) -> Result<(Built, YugenTx), String> {
+    /// `sign_deposit`: the inputs are the deposit key's (a shield) and are signed here; else
+    /// they are left unsigned (a caller's coins, `deposit_build`).
+    fn make(&mut self, i: &Info, spends: [Spend; 2], outputs: [Output; 2], ha: u32, abh: [u8; 32], vb: i64, vout: Vec<TxOut>, vin: Vec<TxIn>, sign_deposit: bool) -> Result<(Built, YugenTx), String> {
         let tree = self.st.tree_at(ha);
         let epoch = transfer::otag_epoch(ha);
         let oc = [self.st.next_otag(epoch), self.st.next_otag(epoch)];
@@ -392,7 +394,7 @@ impl Engine {
         let stmt = json!({"public": public_json(&built.public), "witness": witness_json(&built.witness)});
         let (pa, pb) = prove_both(&self.prover, &stmt)?;
         let mut t = YugenTx { vin, vout, expiry: transfer::expiry_height(ha), transfer: built.transfer.encode(), proof_a: pa, proof_b: pb };
-        if !t.vin.is_empty() {
+        if sign_deposit && !t.vin.is_empty() {
             t.sign_all(&tx::deposit_key(&self.seed), i.branch_id);
         }
         Ok((built, t))
@@ -417,22 +419,7 @@ impl Engine {
     /// to this wallet's change. The note goes straight to the recipient's static address in the
     /// deposit transfer (shape: dummy + dummy, negative value balance).
     pub fn shield_to(&mut self, fund_txid: &str, to: Option<&str>, memo: Option<&str>) -> Result<Value, String> {
-        let dest = match to {
-            None => {
-                if memo.is_some_and(|m| !m.is_empty()) {
-                    return Err("memo refused: a deposit to this wallet's change carries no memo; give a static address".into());
-                }
-                None
-            }
-            // this wallet's own Yugen address (or a request): own change, as `None`
-            Some(a) if self.is_own(a) => {
-                if memo.is_some_and(|m| !m.is_empty()) {
-                    return Err("memo refused: a deposit to this wallet's change carries no memo; give a static address".into());
-                }
-                None
-            }
-            Some(a) => Some(self.static_output(a, memo)?),
-        };
+        let dest = self.deposit_dest(to, memo)?;
         self.chain_scan()?;
         let i = self.info()?;
         let key = tx::deposit_key(&self.seed);
@@ -454,10 +441,58 @@ impl Engine {
             Some((addr, memo)) => Output::Static { addr, v: total - fee, memo },
         };
         let outputs = [first, Output::Change { n: n0 + 1, v: 0 }];
-        let (built, t) = self.make(&i, spends, outputs, ha, abh, -(total as i64), vec![], vin)?;
+        let (built, t) = self.make(&i, spends, outputs, ha, abh, -(total as i64), vec![], vin, true)?;
         let txid = self.submit(&t)?;
         self.save()?;
         Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "amount": coins(total - fee), "fee": coins(fee)}))
+    }
+
+    /// A deposit's recipient: `None` for this wallet's change (no address, or its own address or
+    /// a request), else the static address with the padded memo.
+    fn deposit_dest(&self, to: Option<&str>, memo: Option<&str>) -> Result<Option<(FullAddress, Vec<u8>)>, String> {
+        match to {
+            Some(a) if !self.is_own(a) => Ok(Some(self.static_output(a, memo)?)),
+            _ => {
+                if memo.is_some_and(|m| !m.is_empty()) {
+                    return Err("memo refused: a deposit to this wallet's change carries no memo; give a static address".into());
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// YW-1 (ycashd `YugenSendMany`, ycash6 doc/yugen-sendmany.md): a deposit of `amount` to
+    /// `to` (or this wallet's change) as ONE transaction over the caller's coins: `vin` are the
+    /// caller's (unsigned), `vout` the caller's change. The deposit shape of spec 0.5.2 §7.1 (two
+    /// dummy spends, `value_balance = -(amount + fee)`, FLAG_LEAFFEE), output 1 pays `amount`,
+    /// output 2 is a zero note; `Σ vin = Σ vout + amount + fee` exactly (SPEC-220, checked in
+    /// `make` before proving). Built and proved here; the inputs stay unsigned for the caller's
+    /// signer (yewd's `SignYugenDeposit`: ZIP-243 + hashYugen). Not submitted.
+    pub fn deposit_build(&mut self, to: Option<&str>, amount: u64, memo: Option<&str>, vin: Vec<TxIn>, vout: Vec<TxOut>) -> Result<Value, String> {
+        let dest = self.deposit_dest(to, memo)?;
+        if amount == 0 {
+            return Err("amount must be positive".into());
+        }
+        if vin.is_empty() {
+            return Err("a deposit spends at least one coin".into());
+        }
+        let fee = BASE_FEE + LEAF_PROOF_FEE;
+        let total = amount.checked_add(fee).filter(|t| *t <= MAX_MONEY).ok_or("amount out of range")?;
+        self.chain_scan()?;
+        let i = self.info()?;
+        let (ha, abh) = self.anchor(&i)?;
+        let n0 = self.st.next_change;
+        self.st.next_change += 2;
+        let spends = [self.dummy(ha)?, self.dummy(ha)?];
+        let first = match dest {
+            None => Output::Change { n: n0, v: amount },
+            Some((addr, memo)) => Output::Static { addr, v: amount, memo },
+        };
+        let outputs = [first, Output::Change { n: n0 + 1, v: 0 }];
+        let (built, t) = self.make(&i, spends, outputs, ha, abh, -(total as i64), vout, vin, false)?;
+        self.save()?;
+        Ok(json!({"tx": hex::encode(t.serialize()), "txid": t.txid(), "nf1": hex::encode(built.transfer.nf[0]),
+                  "amount": coins(amount), "fee": coins(fee), "branch_id": i.branch_id, "expiry": t.expiry}))
     }
 
     /// Picks up to two applied notes at anchor `ha` covering `need`. Returns (notes, sum).
@@ -623,7 +658,7 @@ impl Engine {
             Choice::Static(addr) => Output::Static { addr, v: amount, memo: memo_bytes },
         };
         let outputs = [first, Output::Change { n: n0, v: sum - amount - fee }];
-        let (built, t) = self.make(&i, spends, outputs, ha, abh, 0, vec![], vec![])?;
+        let (built, t) = self.make(&i, spends, outputs, ha, abh, 0, vec![], vec![], false)?;
         let txid = self.submit(&t)?;
         self.mark_pending(&picked, &txid);
         if let Some(k) = paid_k {
@@ -695,7 +730,7 @@ impl Engine {
         self.st.next_change += 2;
         let outputs = [Output::Change { n: n0, v: sum - amount - fee }, Output::Change { n: n0 + 1, v: 0 }];
         let vout = vec![TxOut { value: amount, script }];
-        let (built, t) = self.make(&i, spends, outputs, ha, abh, amount as i64, vout, vec![])?;
+        let (built, t) = self.make(&i, spends, outputs, ha, abh, amount as i64, vout, vec![], false)?;
         let txid = self.submit(&t)?;
         self.mark_pending(&picked, &txid);
         self.save()?;
@@ -730,6 +765,35 @@ pub fn deposit_inputs(raw: &Value, prev: [u8; 32], script: &[u8]) -> Result<(Vec
         return Err("pays nothing to the deposit address".into());
     }
     Ok((vin, total))
+}
+
+/// The caller's coins and change of a `depositbuild` (YW-1): `vin` as `[{txid, n, valueZat,
+/// script}]` (display txid, the spent output's script hex), `vout` as `[{valueZat, script}]`.
+/// Integers only, as [`deposit_inputs`]: SPEC-220 is an exact equation over these values.
+pub fn deposit_coins(vin: &Value, vout: &Value) -> Result<(Vec<TxIn>, Vec<TxOut>), String> {
+    let zat = |o: &Value, what: &str| -> Result<u64, String> {
+        o["valueZat"].as_u64().filter(|v| *v > 0 && *v <= MAX_MONEY).ok_or_else(|| format!("{what}: valueZat, an integer in (0, MAX_MONEY]"))
+    };
+    let script = |o: &Value, what: &str| -> Result<Vec<u8>, String> {
+        hex::decode(o["script"].as_str().ok_or_else(|| format!("{what}: script"))?).map_err(|e| format!("{what}: script: {e}"))
+    };
+    let mut ins = Vec::new();
+    for (k, o) in vin.as_array().ok_or("vin: an array")?.iter().enumerate() {
+        let what = format!("vin {k}");
+        let t = o["txid"].as_str().ok_or_else(|| format!("{what}: txid"))?;
+        let b = hex::decode(t).ok().filter(|b| b.len() == 32).ok_or_else(|| format!("{what}: txid, 32 bytes hex"))?;
+        let mut prev = [0u8; 32];
+        prev.copy_from_slice(&b);
+        prev.reverse();
+        let n = o["n"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("{what}: n"))?;
+        ins.push(TxIn { prev, vout: n, value: zat(o, &what)?, script_pubkey: script(o, &what)?, script_sig: vec![] });
+    }
+    let mut outs = Vec::new();
+    for (k, o) in vout.as_array().ok_or("vout: an array")?.iter().enumerate() {
+        let what = format!("vout {k}");
+        outs.push(TxOut { value: zat(o, &what)?, script: script(o, &what)? });
+    }
+    Ok((ins, outs))
 }
 
 /// The transparent side of a leaf transaction (spec §7.9 rules 1a-1c), checked before proving:
@@ -808,6 +872,30 @@ mod tests {
     }
 
     /// SPEC-220: Σ vin = Σ vout + vb_in, the shape `shield_to` builds (no vout, vb = -total).
+    #[test]
+    fn deposit_coins_read_integers_only() {
+        let t = "11".repeat(32);
+        let (vin, vout) = deposit_coins(
+            &json!([{"txid": t, "n": 3, "valueZat": 500_000, "script": "76a9"}]),
+            &json!([{"valueZat": 244_400, "script": "51"}]),
+        )
+        .unwrap();
+        assert_eq!((vin[0].vout, vin[0].value, vin[0].prev[0]), (3, 500_000, 0x11));
+        assert_eq!((vout[0].value, vout[0].script.clone()), (244_400, vec![0x51]));
+        // a float, a zero, a missing script, a short txid: refused
+        for bad in [
+            json!([{"txid": t, "n": 0, "valueZat": 1.5, "script": "51"}]),
+            json!([{"txid": t, "n": 0, "valueZat": 0, "script": "51"}]),
+            json!([{"txid": t, "n": 0, "valueZat": 5}]),
+            json!([{"txid": "11", "n": 0, "valueZat": 5, "script": "51"}]),
+        ] {
+            assert!(deposit_coins(&bad, &json!([])).is_err(), "{bad}");
+        }
+        // the deposit over them must balance (SPEC-220): 500,000 = 244,400 + 255,600
+        assert!(check_leaf_balance(-255_600, &vin, &vout).is_ok());
+        assert!(check_leaf_balance(-255_599, &vin, &vout).is_err());
+    }
+
     #[test]
     fn deposit_balance_is_exact() {
         let vin = [tin(70_000), tin(30_000)];

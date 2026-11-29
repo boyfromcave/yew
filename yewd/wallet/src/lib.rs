@@ -44,6 +44,7 @@ pub mod state;
 pub mod vaultrpc;
 pub mod watch;
 pub mod yed;
+pub mod yugendeposit;
 pub mod zfund;
 pub mod zsend;
 

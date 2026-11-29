@@ -116,7 +116,7 @@ impl std::fmt::Debug for SignerCore {
 }
 
 /// A key derived for one request.
-enum Derived {
+pub(crate) enum Derived {
     T(SecretKey, [u8; 33]),
     Pq(PqKey),
 }
@@ -398,6 +398,7 @@ impl SignerCore {
                     .map_err(|e| (refuse::FAILED, e))
             }
             Request::DumpKey(k) => self.dump_key(k).map(|w| Response::Dumped(w.into())),
+            Request::SignYugenDeposit(y) => self.sign_yugen_deposit(y).map(Response::Signed),
             Request::YugenSeed => self
                 .yugen_seed()
                 .map(|h| Response::Dumped(yewd_proto::Secret::new(h.to_string()))),
@@ -454,7 +455,7 @@ impl SignerCore {
         Ok((x.key, pk))
     }
 
-    fn derive(&self, k: &KeyRef) -> Result<Option<Derived>, Refused> {
+    pub(crate) fn derive(&self, k: &KeyRef) -> Result<Option<Derived>, Refused> {
         match *k {
             KeyRef::None => Ok(None),
             KeyRef::Bip32 { chain, index }
@@ -1224,7 +1225,7 @@ impl SignerCore {
 }
 
 /// Every input bound to its prevout; returns the scripts.
-fn bind_inputs<'a>(
+pub(crate) fn bind_inputs<'a>(
     tx: &Transaction,
     prevouts: impl ExactSizeIterator<Item = &'a Prevout>,
 ) -> Result<Vec<Vec<u8>>, Refused> {
@@ -1277,7 +1278,12 @@ fn carrier_bundle(h: Option<&str>) -> Result<Vec<u8>, Refused> {
 }
 
 /// Whether the derived key owns the script it is to sign.
-fn owns_input(k: &KeyRef, d: &Derived, script: &[u8], bundle: Option<&str>) -> Result<(), String> {
+pub(crate) fn owns_input(
+    k: &KeyRef,
+    d: &Derived,
+    script: &[u8],
+    bundle: Option<&str>,
+) -> Result<(), String> {
     match (k, d) {
         (KeyRef::Carrier { .. }, Derived::T(_, pk)) => {
             let b = hex::decode(bundle.ok_or("a carrier input carries its bundle")?)

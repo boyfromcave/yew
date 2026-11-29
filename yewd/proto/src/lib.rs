@@ -199,6 +199,38 @@ pub struct SignRequest {
     pub sapling: Option<SaplingPart>,
 }
 
+/// The fee of a leaf transfer: `BASE_FEE + LEAF_PROOF_FEE` (yugen-spec 0.5.2 §2, §16.1; ycashd
+/// `YUGEN_LEAF_TRANSFER_FEE`), the only fee a [`YugenDepositRequest`] is signed with.
+pub const YUGEN_LEAF_FEE_ZAT: i64 = 100_000 + 155_600;
+
+/// A transparent → Yugen payment as ONE transaction (kogany Yugen M5 YW-1, ycashd `YugenSendMany`):
+/// a version-group `0x59474e47` transaction whose `vin` are the wallet's own coins (P2PKH or
+/// `TX_PQPKH`), whose `vout` are only the wallet's own change, and whose Yugen field is a leaf
+/// deposit (`value_balance = -(amount_zat + fee_zat)`, `FLAG_LEAFFEE`). The signer parses the
+/// whole transaction and the transfer itself, checks spec §7.9 rule 1c (SPEC-220:
+/// `Σ vin = Σ vout + vb_in` exactly), the amount and the fee, recomputes the preview
+/// ([`preview::yugen_deposit`]) and signs every input ZIP-243 + `hashYugen` under `branch_id`.
+/// What it cannot check is who the deposit's note pays (sealed in the transfer and proved, not
+/// readable here): the request binds how much leaves the wallet, not to whom inside the pool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenDepositRequest {
+    /// The Yugen transaction, hex, every scriptSig empty.
+    pub tx: String,
+    /// The consensus branch ID of the next block (the transfer and every digest bind it).
+    pub branch_id: u32,
+    /// Exactly one per input, in input order; every one a [`KeyRef::Bip32`] or [`KeyRef::Pq`].
+    pub inputs: Vec<SignInput>,
+    /// Every output (each is the wallet's change).
+    pub own_outputs: Vec<OwnOutput>,
+    /// What the recipient's note holds, in zatoshi.
+    pub amount_zat: i64,
+    /// The transfer fee: [`YUGEN_LEAF_FEE_ZAT`].
+    pub fee_zat: i64,
+    /// The largest net outflow the caller allows (at least `amount_zat + fee_zat`).
+    pub outflow_cap_zat: i64,
+    pub preview: Preview,
+}
+
 /// The whole transaction signed. Never half-signed (H10): every input with a key is signed, or
 /// the request is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,6 +625,9 @@ pub enum Request {
     /// hex, answered with [`Response::Dumped`]; refused while an encrypted wallet is locked. The
     /// façade hands it to the Yugen engine per call on a pipe and never stores it.
     YugenSeed,
+    /// A transparent → Yugen deposit as one transaction (YW-1), answered with
+    /// [`Response::Signed`].
+    SignYugenDeposit(YugenDepositRequest),
 }
 
 /// A request with its protocol version.

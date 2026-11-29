@@ -1,0 +1,417 @@
+// Copyright (c) 2026 The Ycash developers
+// Distributed under the MIT software license, see the accompanying
+// file LICENSE or https://www.opensource.org/licenses/mit-license.php .
+
+//! A transparent → Yugen payment as ONE transaction (kogany Yugen M5 YW-1; ycash6
+//! `src/wallet/rpcwallet.cpp` `AsyncRPCOperation_yugensend`, `doc/yugen-sendmany.md`).
+//!
+//! The façade runs it in three steps, the wallet held only for the first and the last (the
+//! proofs take seconds to minutes):
+//! 1. [`Wallet::yugen_deposit_plan`]: the source's coins, largest first, covering
+//!    `amount + YUGEN_LEAF_FEE_ZAT`, locked (ycashd `LockCoin`), and the change;
+//! 2. the Yugen engine's `depositbuild` builds and proves the deposit over exactly those `vin`
+//!    and `vout` (the façade);
+//! 3. [`Wallet::yugen_deposit_commit`]: the signer's [`Request::SignYugenDeposit`] (it parses the
+//!    transaction and the transfer itself and checks the balances, see `yewd/signer/src/
+//!    yugen.rs`), then the one submission path ([`Wallet::submit`]); the coins are released.
+//!
+//! Spec §7.9 rule 1c (SPEC-220; ycash6 0bc06ea86): a deposit's inputs are exactly its outputs plus
+//! the deposit, so the change is 0 or an output, never left to the fee. A selection whose change
+//! would be dust takes the next coin, else the send is refused ([`select`]; ycashd's text).
+
+use serde_json::Value;
+use yew_core::tx::{OutPoint, Transaction};
+use yewd_proto::{
+    KeyRef, OwnOutput, Prevout, Request, Response, SignInput, YugenDepositRequest,
+    YUGEN_LEAF_FEE_ZAT,
+};
+
+use crate::build::{op_str, signer_error};
+use crate::keys::Owner;
+use crate::node::Node;
+use crate::{code, RpcError, Wallet};
+
+/// One coin of a plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanCoin {
+    pub outpoint: OutPoint,
+    pub value: i64,
+    pub script: Vec<u8>,
+    pub key: KeyRef,
+}
+
+/// The inputs and change of a Yugen deposit, its coins locked until [`Wallet::yugen_deposit_commit`]
+/// or [`Wallet::yugen_deposit_release`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepositPlan {
+    pub amount: i64,
+    pub inputs: Vec<PlanCoin>,
+    /// `(value, script)`: the change output, when there is change.
+    pub change: Option<(i64, Vec<u8>)>,
+}
+
+impl DepositPlan {
+    /// The engine's `depositbuild` `vin` and `vout` arguments.
+    pub fn engine_args(&self) -> (Value, Value) {
+        let vin = self
+            .inputs
+            .iter()
+            .map(|c| {
+                serde_json::json!({"txid": yew_core::tx::txid_hex(&c.outpoint.txid), "n": c.outpoint.n,
+                                   "valueZat": c.value, "script": hex::encode(&c.script)})
+            })
+            .collect();
+        let vout = self
+            .change
+            .iter()
+            .map(|(v, s)| serde_json::json!({"valueZat": v, "script": hex::encode(s)}))
+            .collect();
+        (Value::Array(vin), Value::Array(vout))
+    }
+}
+
+/// Why [`select`] found no inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectError {
+    /// The coins sum to `have` < `need`.
+    Insufficient { have: i64 },
+    /// Every coin taken still leaves change `change`, which is dust.
+    DustChange { change: i64 },
+}
+
+/// The SPEC-220 selection (ycash6 `SelectTransparent` after 0bc06ea86): `values` largest first;
+/// take coins until they cover `need` with change 0 or at least `dust`; if covered only with
+/// dust change, keep taking coins. Returns how many coins and their sum.
+pub fn select(values: &[i64], need: i64, dust: i64) -> Result<(usize, i64), SelectError> {
+    let dust_change = |sum: i64| sum > need && sum - need < dust;
+    let mut sum = 0i64;
+    let mut n = 0usize;
+    for v in values {
+        if sum >= need && !dust_change(sum) {
+            break;
+        }
+        sum += v;
+        n += 1;
+    }
+    if sum < need {
+        return Err(SelectError::Insufficient { have: sum });
+    }
+    if dust_change(sum) {
+        return Err(SelectError::DustChange { change: sum - need });
+    }
+    Ok((n, sum))
+}
+
+/// The source of a deposit.
+enum From {
+    Any,
+    Script(Vec<u8>),
+}
+
+impl Wallet {
+    /// Step 1: the coins of `from` (a P2PKH or post-quantum address of this wallet, or
+    /// `ANY_TADDR` for any of its P2PKH coins) with at least `minconf` confirmations (0: the
+    /// mempool's too), non-coinbase, unlocked and not YED-reserved, covering `amount + fee`;
+    /// the change to `from` (a new change key for `ANY_TADDR`). The coins are locked and the
+    /// state saved before this returns.
+    pub async fn yugen_deposit_plan(
+        &mut self,
+        node: &dyn Node,
+        from: &str,
+        amount: i64,
+        minconf: i64,
+    ) -> Result<DepositPlan, RpcError> {
+        self.ensure_unlocked()?;
+        if amount <= 0 || amount > crate::build::MAX_MONEY - YUGEN_LEAF_FEE_ZAT {
+            return Err(RpcError::new(
+                code::INVALID_PARAMETER,
+                "Invalid parameter, amount must be positive",
+            ));
+        }
+        let wrong = || {
+            RpcError::new(
+                code::INVALID_ADDRESS_OR_KEY,
+                "A Yugen send spends from a P2PKH, post-quantum or Sapling address",
+            )
+        };
+        let src = if from == "ANY_TADDR" {
+            From::Any
+        } else {
+            let script = crate::rpc::parse_taddr_script(self.network, from).ok_or_else(wrong)?;
+            if let Some(id) = yew_core::pq::pqpkh_of(&script) {
+                self.ensure_pq_spendable(&id)?;
+            } else if yew_core::script::p2pkh_hash(&script).is_none() {
+                return Err(wrong());
+            }
+            if self.key_of_script(&script).is_none() {
+                return Err(RpcError::new(
+                    code::INVALID_ADDRESS_OR_KEY,
+                    "From address does not belong to this node, spending key not found.",
+                ));
+            }
+            From::Script(script)
+        };
+        let need = amount + YUGEN_LEAF_FEE_ZAT;
+        let spent = self.mempool_spent();
+        let reserved = self.yed_reserved(node).await?;
+        let mut coins: Vec<PlanCoin> = Vec::new();
+        for (c, d) in self.available_coins(None) {
+            let k = (c.txid.clone(), c.vout);
+            if c.coinbase || spent.contains(&k) || reserved.contains(&k) {
+                continue;
+            }
+            if d < minconf.max(1) && !(d == 0 && minconf == 0) {
+                continue;
+            }
+            let ok = match &src {
+                From::Any => matches!(c.owner, Owner::T(..)),
+                From::Script(s) => &c.script == s,
+            };
+            if !ok {
+                continue;
+            }
+            let Some(key) = self.key_of_script(&c.script) else {
+                continue;
+            };
+            coins.push(PlanCoin {
+                outpoint: OutPoint {
+                    txid: yew_core::tx::txid_from_hex(&c.txid)
+                        .map_err(|e| RpcError::new(code::MISC_ERROR, e))?,
+                    n: c.vout,
+                },
+                value: c.value,
+                script: c.script.clone(),
+                key,
+            });
+        }
+        coins.sort_by(|a, b| b.value.cmp(&a.value));
+        // the change script decides the dust threshold; for ANY_TADDR a P2PKH change key, made
+        // only when there is change
+        let template = match &src {
+            From::Script(s) => s.clone(),
+            From::Any => yew_core::script::p2pkh_script(&[0u8; 20]),
+        };
+        let dust = crate::send::dust_threshold(&template);
+        let values: Vec<i64> = coins.iter().map(|c| c.value).collect();
+        let money = crate::build::money;
+        let (n, sum) = match select(&values, need, dust) {
+            Ok(x) => x,
+            Err(SelectError::Insufficient { have }) => {
+                return Err(RpcError::new(
+                    code::WALLET_INSUFFICIENT_FUNDS,
+                    format!(
+                        "Insufficient funds: have {}, need {} (amount + the Yugen transfer fee {})",
+                        money(have),
+                        money(need),
+                        money(YUGEN_LEAF_FEE_ZAT)
+                    ),
+                ))
+            }
+            Err(SelectError::DustChange { change }) => {
+                return Err(RpcError::new(
+                    code::WALLET_INSUFFICIENT_FUNDS,
+                    format!(
+                        "The change {} would be dust: a Yugen deposit's inputs are exactly its change and the deposit (amount + the Yugen transfer fee {}); send an amount that leaves no change or more",
+                        money(change),
+                        money(YUGEN_LEAF_FEE_ZAT)
+                    ),
+                ))
+            }
+        };
+        coins.truncate(n);
+        let change = match sum - need {
+            0 => None,
+            c => Some((
+                c,
+                match &src {
+                    From::Script(s) => s.clone(),
+                    From::Any => self.new_change()?,
+                },
+            )),
+        };
+        for c in &coins {
+            self.lock_coin(&c.outpoint);
+        }
+        self.persist_state()?;
+        Ok(DepositPlan {
+            amount,
+            inputs: coins,
+            change,
+        })
+    }
+
+    /// Releases a plan's coins (a failed build).
+    pub fn yugen_deposit_release(&mut self, plan: &DepositPlan) {
+        for c in &plan.inputs {
+            self.unlock_coin(&c.outpoint);
+        }
+        if let Err(e) = self.persist_state() {
+            eprintln!("yewd: releasing a Yugen deposit's coins: {}", e.message);
+        }
+    }
+
+    /// Step 3: `tx_hex` (the engine's deposit over `plan`, unsigned) checked against the plan,
+    /// signed by the signer under `branch` and submitted. The plan's coins are released whatever
+    /// the outcome (a submission of unknown status keeps them locked itself). Returns the txid.
+    pub async fn yugen_deposit_commit(
+        &mut self,
+        node: &dyn Node,
+        plan: &DepositPlan,
+        tx_hex: &str,
+        branch: u32,
+    ) -> Result<String, RpcError> {
+        // ycashd: the next block's rules must be the ones the deposit was built and is signed for
+        let r = match crate::build::next_block(node).await {
+            Ok(next) if next.branch != branch => Err(RpcError::new(
+                code::WALLET_ERROR,
+                "The next block's rules changed while this transaction was built; send it again",
+            )),
+            Ok(_) => self.sign_deposit(plan, tx_hex, branch),
+            Err(e) => Err(e),
+        };
+        self.yugen_deposit_release(plan);
+        let signed = r?;
+        self.submit(
+            node,
+            &signed,
+            // allowhighfees: the transfer fee is fixed by the spec, not the relay's fee rate
+            serde_json::json!([signed.clone(), true]),
+            |code, message| {
+                RpcError::new(
+                    code::WALLET_ERROR,
+                    format!("SendTransaction: Transaction commit failed:: {message} ({code})"),
+                )
+            },
+        )
+        .await
+    }
+
+    fn sign_deposit(
+        &self,
+        plan: &DepositPlan,
+        tx_hex: &str,
+        branch: u32,
+    ) -> Result<String, RpcError> {
+        let bad = |m: &str| RpcError::new(code::WALLET_ERROR, format!("Yugen: {m}"));
+        let raw = hex::decode(tx_hex).map_err(|_| bad("the engine's deposit is not hex"))?;
+        let (tx, _) =
+            Transaction::parse(&raw).map_err(|e| bad(&format!("the engine's deposit: {e}")))?;
+        let same_in = tx.vin.len() == plan.inputs.len()
+            && tx
+                .vin
+                .iter()
+                .zip(&plan.inputs)
+                .all(|(i, c)| i.prevout == c.outpoint);
+        let want_out: Vec<(i64, Vec<u8>)> = plan.change.iter().cloned().collect();
+        let got_out: Vec<(i64, Vec<u8>)> = tx
+            .vout
+            .iter()
+            .map(|o| (o.value, o.script_pubkey.clone()))
+            .collect();
+        if !tx.shielded.yugen || !same_in || got_out != want_out {
+            return Err(bad(
+                "the engine's deposit does not spend and pay what was planned",
+            ));
+        }
+        let inputs: Vec<SignInput> = plan
+            .inputs
+            .iter()
+            .map(|c| SignInput {
+                prevout: Prevout {
+                    outpoint: op_str(&c.outpoint),
+                    script: hex::encode(&c.script),
+                    amount_zat: c.value,
+                },
+                key: c.key,
+                carrier_bundle: None,
+            })
+            .collect();
+        let mut own_outputs = Vec::new();
+        for (n, o) in tx.vout.iter().enumerate() {
+            let key = self
+                .key_of_script(&o.script_pubkey)
+                .ok_or_else(|| bad("the change is not the wallet's"))?;
+            own_outputs.push(OwnOutput {
+                n: n as u32,
+                key,
+                bond_locktime: None,
+            });
+        }
+        let prevouts: Vec<Prevout> = inputs.iter().map(|i| i.prevout.clone()).collect();
+        let signed = (0..tx.vin.len() as u32).collect();
+        let own = (0..tx.vout.len() as u32).collect();
+        let preview = yewd_proto::preview::yugen_deposit(
+            yewd_proto::preview::compute(self.network, &tx, &prevouts, &signed, &own),
+            plan.amount,
+        );
+        let req = YugenDepositRequest {
+            tx: tx_hex.to_string(),
+            branch_id: branch,
+            inputs,
+            own_outputs,
+            amount_zat: plan.amount,
+            fee_zat: YUGEN_LEAF_FEE_ZAT,
+            outflow_cap_zat: plan.amount + YUGEN_LEAF_FEE_ZAT,
+            preview,
+        };
+        match self.signer.request(Request::SignYugenDeposit(req)) {
+            Ok(Response::Signed(s)) => Ok(s.tx),
+            other => Err(signer_error(other)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_follows_spec_220() {
+        // exact: no change
+        assert_eq!(select(&[300, 100], 300, 54), Ok((1, 300)));
+        // change at or above the dust threshold: an output
+        assert_eq!(select(&[400, 100], 300, 54), Ok((1, 400)));
+        assert_eq!(select(&[354], 300, 54), Ok((1, 354)));
+        // dust change takes the next coin (ycashd never leaves it to the fee any more)
+        assert_eq!(select(&[310, 100], 300, 54), Ok((2, 410)));
+        // and is refused when no coin is left
+        assert_eq!(
+            select(&[310], 300, 54),
+            Err(SelectError::DustChange { change: 10 })
+        );
+        assert_eq!(
+            select(&[310, 30], 300, 54),
+            Err(SelectError::DustChange { change: 40 })
+        );
+        assert_eq!(
+            select(&[100, 50], 300, 54),
+            Err(SelectError::Insufficient { have: 150 })
+        );
+        assert_eq!(
+            select(&[], 1, 54),
+            Err(SelectError::Insufficient { have: 0 })
+        );
+    }
+
+    #[test]
+    fn engine_args_are_integers_and_display_txids() {
+        let mut txid = [0u8; 32];
+        txid[0] = 0xab;
+        let p = DepositPlan {
+            amount: 1000,
+            inputs: vec![PlanCoin {
+                outpoint: OutPoint { txid, n: 2 },
+                value: 300_000,
+                script: vec![0x51],
+                key: KeyRef::Bip32 { chain: 0, index: 1 },
+            }],
+            change: Some((43_400, vec![0x52])),
+        };
+        let (vin, vout) = p.engine_args();
+        assert_eq!(vin[0]["valueZat"], 300_000);
+        assert!(vin[0]["txid"].as_str().unwrap().ends_with("ab"));
+        assert_eq!(vin[0]["n"], 2);
+        assert_eq!(vout[0]["valueZat"], 43_400);
+        assert_eq!(vout[0]["script"], "52");
+    }
+}

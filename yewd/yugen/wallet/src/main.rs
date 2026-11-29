@@ -12,6 +12,7 @@
 //! Methods: getaddress [{onetime?}] (the Yugen address: short by default, ruling 15), newaddress (= getaddress onetime), debug: newrequest,
 //! staticaddress, depositaddress; shield [fund_txid, static_to?, memo?], send [to, amount, memo?]
 //! (to: a Yugen address; also a payment request string or a static full address in hex), withdraw [taddr, amount, memo?] (memo refused),
+//! depositbuild [to?, amount, memo?, vin, vout] (YW-1: a deposit over the caller's coins, built and proved, inputs unsigned),
 //! getbalance, getbalances, listreceived, listnotes, sync (scheduled, §17.8), syncstatus, status [nf1]. The result is one JSON value on stdout;
 //! an error is `{"error": message}` on stdout with exit status 1.
 //!
@@ -146,6 +147,11 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
         "shield" => e.shield_to(&s(0).ok_or("shield [fund_txid, static_to?, memo?]")?, s(1).as_deref(), s(2).as_deref()),
         "send" => e.send(&s(0).ok_or("send [to, amount, memo?]")?, amt(1)?, s(2).as_deref()),
         "withdraw" => e.withdraw(&s(0).ok_or("withdraw [taddr, amount, memo?]")?, amt(1)?, s(2).as_deref()),
+        // YW-1: [to | null, amount, memo | null, [{txid, n, valueZat, script}], [{valueZat, script}]]
+        "depositbuild" => {
+            let (vin, vout) = yewd_yugen::engine::deposit_coins(p.get(3).unwrap_or(&Value::Null), p.get(4).unwrap_or(&Value::Null))?;
+            e.deposit_build(s(0).as_deref(), amt(1)?, s(2).as_deref(), vin, vout)
+        }
         "staticaddress" => Ok(e.static_address()),
         "status" => e.node.call("gettransferstatus", json!([s(0).unwrap_or_default()])).map_err(|e| e.to_string()),
         _ => Err(format!("unknown method {method}")),
