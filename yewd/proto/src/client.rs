@@ -16,12 +16,20 @@ use crate::{Envelope, Request, Response};
 /// The longest socket path `sockaddr_un` takes everywhere (macOS: 104 bytes with the NUL).
 pub const MAX_SOCKET_PATH: usize = 100;
 
+/// The temporary name the signer binds `path` under before it renames the socket into place
+/// (`signer.sock` → `signer.tmp<pid>`): longer than `path` by up to 9 bytes (a 10-digit PID).
+pub fn bind_temp_path(path: &std::path::Path, pid: u32) -> PathBuf {
+    path.with_extension(format!("tmp{pid}"))
+}
+
 /// The signer socket for the signer directory `dir`: `<dir>/signer.sock`, or, when that path is
 /// too long for a Unix socket address, `/tmp/yewd-<uid>/<hash of dir>.sock` (the directory mode
 /// 0700; the signer's peer-UID check applies either way). Both ends compute it the same way.
+/// "Too long" counts the temporary name the signer binds first ([`bind_temp_path`] at the
+/// longest PID), so a path kept here is always bindable.
 pub fn socket_path(dir: &std::path::Path, uid: u32) -> PathBuf {
     let p = dir.join("signer.sock");
-    if p.as_os_str().len() <= MAX_SOCKET_PATH {
+    if bind_temp_path(&p, u32::MAX).as_os_str().len() <= MAX_SOCKET_PATH {
         return p;
     }
     let h = yew_core::keys::sha256(dir.as_os_str().as_encoded_bytes());
@@ -89,5 +97,35 @@ impl SocketClient {
             }
         }
         unreachable!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory whose `signer.sock` path is `n` bytes long.
+    fn dir_for(n: usize) -> PathBuf {
+        let tail = "/signer.sock".len();
+        let base = "/d/";
+        PathBuf::from(format!("{base}{}", "x".repeat(n - tail - base.len())))
+    }
+
+    #[test]
+    fn kept_path_leaves_room_for_the_temporary_name() {
+        // signer.sock -> signer.tmp4294967295: 9 bytes longer
+        let worst = MAX_SOCKET_PATH - 9;
+        let at = socket_path(&dir_for(worst), 501);
+        assert_eq!(at, dir_for(worst).join("signer.sock"));
+        assert_eq!(
+            bind_temp_path(&at, u32::MAX).as_os_str().len(),
+            MAX_SOCKET_PATH
+        );
+        // one byte more and the temporary name would not fit: the short /tmp form
+        let over = socket_path(&dir_for(worst + 1), 501);
+        assert!(over.starts_with("/tmp/yewd-501"), "{}", over.display());
+        assert!(bind_temp_path(&over, u32::MAX).as_os_str().len() <= MAX_SOCKET_PATH);
+        // the old boundary (signer.sock itself at 100 bytes) is no longer kept
+        assert!(socket_path(&dir_for(MAX_SOCKET_PATH), 501).starts_with("/tmp/yewd-501"));
     }
 }

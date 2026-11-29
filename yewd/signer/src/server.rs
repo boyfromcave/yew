@@ -76,6 +76,15 @@ pub fn my_uid() -> u32 {
 /// Bind the socket at `path` (a stale socket is replaced; any other file is an error), mode 0600.
 pub fn bind(path: &Path) -> Result<UnixListener, String> {
     use std::os::unix::fs::FileTypeExt;
+    // bound first under a temporary name (below), which must fit `sun_path` too
+    let tmp = yewd_proto::client::bind_temp_path(path, std::process::id());
+    if tmp.as_os_str().len() > yewd_proto::client::MAX_SOCKET_PATH {
+        return Err(format!(
+            "{}: the socket path leaves no room for its temporary name (at most {} bytes)",
+            tmp.display(),
+            yewd_proto::client::MAX_SOCKET_PATH
+        ));
+    }
     if let Ok(m) = std::fs::symlink_metadata(path) {
         if m.file_type().is_socket() {
             let _ = std::fs::remove_file(path);
@@ -100,7 +109,6 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
     // bound under a temporary name, made 0600, then renamed into place: the socket never appears
     // at `path` with the default mode (a client, or a test, could otherwise meet it before the
     // chmod)
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let l = UnixListener::bind(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     use std::os::unix::fs::PermissionsExt;
@@ -198,4 +206,36 @@ pub fn serve(core: SignerCore, path: PathBuf, watch_stdin: bool) -> Result<(), S
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The longest `<dir>/signer.sock` that `socket_path` keeps binds: its temporary name
+    /// (`signer.tmp<pid>`) fits the platform's `sun_path` too (macOS: 104 bytes with the NUL).
+    #[test]
+    fn longest_kept_socket_path_binds() {
+        let max = yewd_proto::client::MAX_SOCKET_PATH;
+        let base = std::env::temp_dir().join(format!("yewd-sun-{}", std::process::id()));
+        let fixed = base.join("signer.sock").as_os_str().len() + 1;
+        assert!(fixed < max - 9, "temp dir too long for this test");
+        let dir = base.join("p".repeat(max - 9 - fixed));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = yewd_proto::client::socket_path(&dir, my_uid());
+        assert_eq!(path, dir.join("signer.sock"));
+        assert_eq!(path.as_os_str().len(), max - 9);
+        let l = bind(&path).expect("the kept path binds under its temporary name");
+        assert!(std::fs::symlink_metadata(&path).is_ok());
+        drop(l);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_path_without_room_for_the_temporary_name_is_refused_clearly() {
+        let max = yewd_proto::client::MAX_SOCKET_PATH;
+        let p = PathBuf::from(format!("/{}/signer.sock", "q".repeat(max - 12)));
+        let e = bind(&p).err().unwrap();
+        assert!(e.contains("no room for its temporary name"), "{e}");
+    }
 }
