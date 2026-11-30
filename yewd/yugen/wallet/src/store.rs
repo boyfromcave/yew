@@ -72,6 +72,10 @@ pub struct NoteRec {
     pub txid: String,
     pub nf: String,
     pub spent_in: Option<String>,
+    /// The height of the block that spent it (absent in an earlier engine's file: such a
+    /// spend is kept through a rewind).
+    #[serde(default)]
+    pub spent_height: Option<u32>,
     /// Pending spend submitted (txid): cleared when the transfer is mined (the note is then
     /// `spent_in`) or when its expiry height is scanned without it ([`NoteRec::pending_expiry`]).
     pub pending: Option<String>,
@@ -147,6 +151,10 @@ pub struct Store {
     /// Note-tree leaves (cm) in position order, and the tree size after each scanned height.
     pub leaves: Vec<String>,
     pub sizes: BTreeMap<u32, u64>,
+    /// The hash of each of the last `REORG_WINDOW` scanned blocks (display hex): a scan first
+    /// checks the last one against the node, and rewinds to the fork point on a reorg.
+    #[serde(default)]
+    pub hashes: BTreeMap<u32, String>,
     /// Issued payment requests (day, c).
     pub requests: Vec<(u32, u16)>,
     pub next_change: u32,

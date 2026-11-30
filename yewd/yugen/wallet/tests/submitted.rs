@@ -77,6 +77,7 @@ fn note(nf: &str, pending: Option<&str>, expiry: Option<u32>) -> NoteRec {
         txid: String::new(),
         nf: nf.into(),
         spent_in: None,
+        spent_height: None,
         pending: pending.map(String::from),
         pending_expiry: expiry,
         applied: true,

@@ -72,6 +72,10 @@ pub struct Info {
     pub tip: u32,
 }
 
+/// The scanned blocks whose hashes are kept: above the node's deepest reorganisation
+/// (`MAX_REORG_LENGTH`, 99 blocks).
+pub const REORG_WINDOW: u32 = 100;
+
 /// Attempts at a queued payment before it fails for good (third review round, M4).
 pub const QUEUED_TRIES: u32 = 3;
 
@@ -169,12 +173,19 @@ impl Engine {
     /// half way is never written.
     pub fn chain_scan(&mut self) -> Result<Info, String> {
         let i = self.info()?;
+        self.check_reorg(&i)?;
         let from = self.st.scanned.map(|h| h + 1).unwrap_or(i.activation);
         let every = self.checkpoint_every.max(1);
         for hgt in from..=i.tip {
             let v = self.node.call("yugen_getblockdata", json!([hgt])).map_err(err)?;
             let b = BlockData::from_json(&v)?;
             apply_block(&mut self.st, &self.acct, &b, i.activation, i.branch_id)?;
+            // (a node that names no hash leaves the block unchecked)
+            if let Some(hash) = b.hash.or_else(|| self.block_hash(hgt).ok()) {
+                self.st.hashes.insert(hgt, hash);
+            }
+            let keep = hgt.saturating_sub(REORG_WINDOW);
+            self.st.hashes.retain(|h, _| *h > keep);
             if (hgt - from + 1).is_multiple_of(every) && hgt < i.tip {
                 self.save()?;
             }
@@ -182,6 +193,105 @@ impl Engine {
         self.follow_submitted(i.tip);
         self.save()?;
         Ok(i)
+    }
+
+    /// The node's hash of block `h` (display hex).
+    fn block_hash(&self, h: u32) -> Result<String, String> {
+        let v = self.node.call("getblockhash", json!([h])).map_err(err)?;
+        v.as_str().map(String::from).ok_or_else(|| "getblockhash".to_string())
+    }
+
+    /// Reorg handling (third review round): the last scanned block's hash is checked against
+    /// the node's; when it differs (or the node's chain is now shorter) the scan goes back to
+    /// the highest block of the kept window (`REORG_WINDOW`, above the node's deepest reorg)
+    /// whose hash still matches and rewinds the state to it; with no match in the window it
+    /// starts again from activation ([`Engine::rescan`]). A state of an earlier engine (no
+    /// hashes kept) is not checked until it has scanned a block with this one.
+    fn check_reorg(&mut self, i: &Info) -> Result<(), String> {
+        let Some(s) = self.st.scanned else { return Ok(()) };
+        if self.st.hashes.is_empty() {
+            return Ok(());
+        }
+        if s <= i.tip {
+            if let Some(kept) = self.st.hashes.get(&s) {
+                if self.block_hash(s)? == *kept {
+                    return Ok(());
+                }
+            }
+        }
+        let mut fork = None;
+        let kept: Vec<(u32, String)> = self.st.hashes.iter().rev().map(|(h, x)| (*h, x.clone())).collect();
+        for (h, x) in kept {
+            if h > i.tip {
+                continue;
+            }
+            if self.block_hash(h)? == x {
+                fork = Some(h);
+                break;
+            }
+        }
+        match fork {
+            Some(f) => {
+                eprintln!("yewd-yugen: the chain was reorganised above block {f}: the wallet goes back to it");
+                self.rewind(f, i.activation);
+            }
+            None => {
+                eprintln!("yewd-yugen: the chain was reorganised below the kept window: the wallet scans again from activation");
+                self.rescan();
+            }
+        }
+        self.save()
+    }
+
+    /// Takes the state back to the end of block `f`: the note tree, the blocks' sizes and
+    /// hashes, the notes found above it (found again if still on the chain), the spends
+    /// above it (spendable again, or pending on this wallet's own transfer), the scan's tag
+    /// hits above it, and a host session past it (the next one fetches from there).
+    pub fn rewind(&mut self, f: u32, activation: u32) {
+        let size = self.st.size_at(f) as usize;
+        self.st.leaves.truncate(size);
+        self.st.sizes.retain(|h, _| *h <= f);
+        self.st.hashes.retain(|h, _| *h <= f);
+        self.st.notes.retain(|n| n.height <= f && (n.pos as usize) < size);
+        for n in self.st.notes.iter_mut().filter(|n| n.spent_height.is_some_and(|h| h > f)) {
+            n.spent_in = None;
+            n.spent_height = None;
+        }
+        for v in self.st.otag_hits.values_mut() {
+            v.retain(|x| x.height <= f);
+        }
+        self.unmine(Some(f));
+        if self.st.host_synced.is_some_and(|h| h > f) {
+            let b = crate::schedule::boundary(f);
+            self.st.host_synced = (b >= activation).then_some(b);
+        }
+        self.st.scanned = Some(f);
+    }
+
+    /// Forgets everything the scan derived from the chain, so the next scan starts again from
+    /// activation (`yugen_rescan`, yewd's `-rescan`): the note tree, the notes, the blocks'
+    /// sizes and hashes, the tag hits and the host sessions. What the wallet issued or chose
+    /// (requests, counters, queued payments, resolved addresses) stays.
+    pub fn rescan(&mut self) {
+        self.st.leaves.clear();
+        self.st.sizes.clear();
+        self.st.hashes.clear();
+        self.st.notes.clear();
+        self.st.otag_hits.clear();
+        self.unmine(None);
+        self.st.host_synced = None;
+        self.st.scanned = None;
+    }
+
+    /// Transfers seen mined above `f` (all with `None`) are open again.
+    fn unmine(&mut self, f: Option<u32>) {
+        for s in self.st.submitted.iter_mut().filter(|s| s.state == "mined" && f.is_none_or(|f| s.height.is_some_and(|h| h > f))) {
+            s.state = "submitted".into();
+            s.height = None;
+            for p in self.st.pending_sends.iter_mut().filter(|p| p.txid.as_deref() == Some(s.txid.as_str())) {
+                p.state = "submitted".into();
+            }
+        }
     }
 
     /// Follows the transfers this wallet submitted (third review round, M4), after a scan:
@@ -194,6 +304,13 @@ impl Engine {
     /// (no expiry kept) is released once the node no longer knows its nullifier.
     pub fn follow_submitted(&mut self, tip: u32) {
         let Some(scanned) = self.st.scanned else { return };
+        // a note an open transfer spends is pending on it (again, after a rewind or a rescan)
+        for s in self.st.submitted.iter().filter(|s| s.state == "submitted") {
+            for n in self.st.notes.iter_mut().filter(|n| n.spent_in.is_none() && n.pending.is_none() && s.nfs.contains(&n.nf)) {
+                n.pending = Some(s.txid.clone());
+                n.pending_expiry = Some(s.expiry);
+            }
+        }
         let mut changed = Vec::new();
         for k in 0..self.st.submitted.len() {
             let s = self.st.submitted[k].clone();

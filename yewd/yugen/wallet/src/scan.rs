@@ -23,6 +23,8 @@ use crate::B48;
 #[derive(Clone, Debug)]
 pub struct BlockData {
     pub height: u32,
+    /// The block's hash (display hex), if the node reports it.
+    pub hash: Option<String>,
     pub transfers: Vec<(String, Transfer)>,
     /// The node's note-tree root after the block, if it reports one.
     pub root_after: Option<B48>,
@@ -41,7 +43,8 @@ impl BlockData {
         }
         let root_after = v["root_after"].as_str().map(h::<48>);
         let tree_size_before = v["tree_size_before"].as_u64();
-        Ok(BlockData { height, transfers, root_after, tree_size_before })
+        let hash = v["hash"].as_str().map(String::from);
+        Ok(BlockData { height, hash, transfers, root_after, tree_size_before })
     }
 }
 
@@ -125,6 +128,7 @@ pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u3
             let nfh = hx(nf);
             for n in st.notes.iter_mut().filter(|n| n.nf == nfh) {
                 n.spent_in = Some(txid.clone());
+                n.spent_height = Some(b.height);
                 n.pending = None;
             }
         }
@@ -177,6 +181,7 @@ pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u3
                     txid: txid.clone(),
                     nf: hx(&nf),
                     spent_in: None,
+                    spent_height: None,
                     pending: None,
                     pending_expiry: None,
                     applied: false,

@@ -251,6 +251,7 @@ impl Pair {
                             txid: it["txid"].as_str().unwrap_or("").to_string(),
                             nf: hx(&nf),
                             spent_in: None,
+                            spent_height: None,
                             pending: None,
                             pending_expiry: None,
                             applied: true,

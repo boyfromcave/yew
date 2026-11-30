@@ -145,6 +145,11 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
     if let Some(hs) = o.get("yugenhosts").filter(|s| !s.is_empty()) {
         e.set_hosts(yewd_yugen::hosts::Pair::new(hs)?);
     }
+    // yewd's -rescan: the scan starts again from activation before this call
+    if o.get("rescan").map(String::as_str) == Some("1") {
+        e.rescan();
+        e.save()?;
+    }
     let s = |i: usize| p.get(i).and_then(Value::as_str).map(String::from);
     let amt = |i: usize| p.get(i).ok_or_else(|| "amount".to_string()).and_then(parse_amount);
     match method {
@@ -160,6 +165,18 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
         "sync" => e.sync(),
         // what a user's "sync" gets: the chain scan and the schedule, never a host session
         "syncstatus" => e.sync_status(),
+        // the chain scan again from activation (after a reorganisation deeper than the kept
+        // window, or on the user's request)
+        "rescan" => {
+            e.rescan();
+            e.save()?;
+            e.sync_status()
+        }
+        // the transfers this wallet submitted, followed until mined or past their expiry
+        "listsubmitted" => {
+            e.chain_scan()?;
+            Ok(e.submitted_json())
+        }
         "getbalance" => {
             e.chain_scan()?;
             Ok(json!(e.balance()))

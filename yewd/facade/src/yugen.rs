@@ -49,7 +49,14 @@ pub fn set_wallet(w: std::sync::Arc<crate::wallet::WalletService>) {
 }
 
 /// Records how to run the engine (called once at start).
+/// Set by `-rescan` (the wallet's rescan covers Yugen): the next engine run scans the chain
+/// again from activation first, once.
+static RESCAN_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn init(cfg: &Config) {
+    if cfg.wallet_args.rescan {
+        RESCAN_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let _ = yewd_wallet::admin::YUGEN_SEALED.set(yewd_wallet::admin::YugenSealed {
         pending: migration_pending,
         import_check,
@@ -278,6 +285,10 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
     let engine_bin = bin.clone();
     args.push("-keysfd=3".into());
     args.push("-relayfd=4".into());
+    let rescan = RESCAN_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst);
+    if rescan {
+        args.push("-rescan=1".into());
+    }
     args.push(method.to_string());
     args.push(params.to_string());
     let handle = tokio::runtime::Handle::current();
@@ -343,7 +354,14 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         Ok(out)
     })
     .await
-    .map_err(|e| (-1, e.to_string()))??;
+    .map_err(|e| (-1, e.to_string()))
+    .and_then(|r| r)
+    .inspect_err(|_| {
+        // a run that did not get as far as the engine keeps the rescan for the next one
+        if rescan {
+            RESCAN_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    })?;
     let v: Value = serde_json::from_slice(&out.stdout)
         .map_err(|_| (-1, String::from_utf8_lossy(&out.stderr).into_owned()))?;
     match v.get("error") {
@@ -2260,6 +2278,11 @@ where
         "yugen_listreceived" | "yugen_listnotes" => engine("listreceived", json!([])).await,
         // never a host session on demand (ruling 16): the chain scan and the schedule's state
         "yugen_sync" => engine("syncstatus", json!([])).await,
+        // the chain scan again from activation (recovery after a reorganisation deeper than
+        // the engine keeps, without deleting files by hand; `-rescan` does it at the first call)
+        "yugen_rescan" => engine("rescan", json!([])).await,
+        // the transfers this wallet submitted: submitted, mined or unmined (past their expiry)
+        "yugen_listsubmitted" => engine("listsubmitted", json!([])).await,
         // the façade's own record of queued payments: waiting, signed, failed, expired
         "yugen_listqueued" => match CFG.get() {
             Some(c) => intents_list(&c.intents).map_err(|e| (-4, e)),
