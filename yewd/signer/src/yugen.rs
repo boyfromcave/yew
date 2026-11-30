@@ -1109,7 +1109,7 @@ impl SignerCore {
     /// of the static address `typed` names, so that the façade compares recipients, not
     /// texts: a full address, its short form, either with a payment request, upper or lower
     /// case (bech32m reads both) and the hex form all give one key. No key of the account is
-    /// used (it answers while locked too).
+    /// used.
     pub fn yugen_recipient_key(&self, typed: &str) -> Result<yewd_proto::YugenRecipient, Refused> {
         let net = yugen_network(self.network);
         let (stat, req) = parse_typed_parts(typed, net)

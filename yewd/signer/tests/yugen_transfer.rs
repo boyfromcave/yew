@@ -1178,6 +1178,45 @@ fn a_replacement_is_signed_only_when_it_spends_the_named_note() {
     refused(&c, &many, refuse::MALFORMED, "at most two");
 }
 
+/// Seventh review round, A2: the canonical recipient of an address text. The full form, the
+/// short form, either with a payment request, in capitals, and the full address as hex all
+/// name one recipient (the short hash of the static address); another wallet's address is
+/// another; text that is not a Yugen address is refused. `request` says whether the text
+/// carries a payment request (such an address is not listed as the account's static one).
+#[test]
+fn one_recipient_has_one_key_whatever_form_its_address_is_typed_in() {
+    let c = core("recipientkey");
+    let key = |t: &str| match c.handle(&Envelope::new(Request::YugenRecipientKey(t.into()))) {
+        Response::YugenRecipientKey(k) => Some(k),
+        _ => None,
+    };
+    let to = recipient();
+    let req = request();
+    let full = text(Some(&to), None, None);
+    let k = key(&full).unwrap();
+    assert_eq!(k.key, hex::encode(to.short()));
+    assert!(!k.request);
+    for t in [
+        text(None, Some(&to), None),
+        text(None, Some(&to), None).to_uppercase(),
+        format!("  {full} "),
+        hex::encode(to.to_bytes()),
+    ] {
+        assert_eq!(key(&t).unwrap(), k, "{t}");
+    }
+    for t in [
+        text(Some(&to), None, Some(&req)),
+        text(None, Some(&to), Some(&req)),
+    ] {
+        let r = key(&t).unwrap();
+        assert_eq!(r.key, k.key);
+        assert!(r.request);
+    }
+    let other = account(&[9u8; 32]).full_address(0, ADDR_FLAG_ONCHAIN, vec![]);
+    assert_ne!(key(&text(Some(&other), None, None)).unwrap().key, k.key);
+    assert!(key("not an address").is_none());
+}
+
 #[test]
 fn the_counter_constants_are_the_engines() {
     let p = concat!(
