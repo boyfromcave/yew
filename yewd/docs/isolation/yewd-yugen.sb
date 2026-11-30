@@ -75,6 +75,15 @@
 (deny process-info*)
 (allow process-info* (target self))
 
+;; System V and POSIX IPC denied by name (sixth review round; "deny default" already covers
+;; what the sandbox mediates). macOS's sandbox mediates attaching a System V shared memory
+;; segment (refused here, tested) but NOT creating one (shmget) nor semaphores (semget,
+;; semop): no rule can refuse those, and they remain a narrow channel to another process of
+;; the same user (the guide's residuals). The engine can also tell whether a path outside its
+;; rules exists from the error a denied call gives (the existence oracle; also a residual).
+(deny ipc-sysv*)
+(deny ipc-posix*)
+
 ;; no signal leaves the process: not to yewd, not to the signer
 (allow signal (target self))
 

@@ -304,6 +304,35 @@ fn probe(name: &str, arg: &str) -> String {
         // another process's facts: "parent" (yewd) or "self"
         "procargs" | "pidpath" | "pidinfo" => proc_fact(name, arg),
         "procall" => proc_all(),
+        // System V IPC (sixth review round, 9): a segment, a semaphore set, each private and
+        // removed at once
+        // SAFETY: plain System V calls on objects this probe makes and removes itself.
+        "shm" => unsafe {
+            let key = 0x5957_0000 + (libc::getpid() & 0xffff);
+            let id = libc::shmget(key, 4096, libc::IPC_CREAT | 0o600);
+            if id < 0 {
+                return io_word::<()>(Err(std::io::Error::last_os_error()));
+            }
+            let at = libc::shmat(id, std::ptr::null(), 0);
+            let r = if at as isize == -1 {
+                format!("created,attach:{}", io_word::<()>(Err(std::io::Error::last_os_error())))
+            } else {
+                libc::shmdt(at);
+                "ok".into()
+            };
+            libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut());
+            r
+        },
+        // SAFETY: as above.
+        "sem" => unsafe {
+            let id = libc::semget(libc::IPC_PRIVATE, 1, libc::IPC_CREAT | 0o600);
+            if id >= 0 {
+                libc::semctl(id, 0, libc::IPC_RMID);
+                "ok".into()
+            } else {
+                io_word::<()>(Err(std::io::Error::last_os_error()))
+            }
+        },
         _ => "unknown".into(),
     }
 }
@@ -746,6 +775,33 @@ mod macos {
         assert_eq!(got[&children[0]], format!("ok:P par=\t{}", control["par="]));
         assert_eq!(got[&children[1]], "ok:P threads=\tok:28");
         assert_eq!(got[&children[2]], "ok:P procargs=parent\tdenied");
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// Sixth review round, 9: System V IPC under the profile. The profile denies `ipc-sysv*`
+    /// by name; macOS's sandbox mediates attaching a shared memory segment (refused) but not
+    /// creating one nor semaphores: this test pins that down, so a change either way shows.
+    /// Without the profile all of it works (the control).
+    #[test]
+    fn the_built_in_sandbox_refuses_system_v_shared_memory_and_states_what_it_cannot_refuse() {
+        if !have_sandbox() {
+            return;
+        }
+        assert!(SANDBOX_PROFILE.contains("(deny ipc-sysv*)"));
+        let b = base("sysv");
+        let dir = b.join("regtest/yugen");
+        let exe = std::env::current_exe().unwrap();
+        let wrap = engine_wrap(&[], None, &dir, &exe, &[]).unwrap();
+        let ops: Vec<String> = ["shm=", "sem="].iter().map(|s| s.to_string()).collect();
+        let got = run_probe(&wrap, None, EngineLimits::default(), &ops).unwrap();
+        let control =
+            run_probe(&EngineWrap::default(), None, EngineLimits::default(), &ops).unwrap();
+        assert_eq!(control["shm="], "ok", "the probe itself");
+        assert_eq!(control["sem="], "ok", "the probe itself");
+        // a segment cannot be attached (no shared memory with another process)
+        assert_eq!(got["shm="], "created,attach:denied", "{got:?}");
+        // a residual the profile cannot close (decision record §5.11, the guide)
+        assert_eq!(got["sem="], "ok", "macOS now mediates semget: update the residual");
         let _ = std::fs::remove_dir_all(&b);
     }
 
