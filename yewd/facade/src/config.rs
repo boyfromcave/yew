@@ -90,6 +90,8 @@ pub const KNOWN: &[&str] = &[
     "yugenbin",
     "yugenhosts",
     "yugensyncdelay",
+    "yugentimeout",
+    "yugensandbox",
     "walletpoll",
     "initwallet",
     "exportdir",
@@ -151,6 +153,13 @@ pub struct Config {
     /// The upper bound of the scheduled Yugen sync's delay after a 16-block boundary, seconds
     /// (`-yugensyncdelay`; spec §17.8 item 1: 60).
     pub yugen_sync_delay: u64,
+    /// The longest one engine run may take, seconds (`-yugentimeout`; default
+    /// `yugen::ENGINE_TIMEOUT_S`): a run past it is stopped with its provers.
+    pub yugen_timeout: u64,
+    /// `-yugensandbox=0|1`: the engine under yewd's built-in sandbox (macOS `sandbox-exec`
+    /// with `docs/isolation/yewd-yugen.sb`; decision record Y-W13 §5.6, C6). `None`: the
+    /// platform's default (on for macOS, off elsewhere). A `-yugenwrap` launcher replaces it.
+    pub yugen_sandbox: Option<bool>,
     /// The wallet's poll interval in milliseconds (the fallback wake-up; 0 = barrier only).
     pub wallet_poll_ms: u64,
     pub debug: bool,
@@ -456,6 +465,22 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(60)
                 .min(60),
+            yugen_sandbox: match a.get("yugensandbox") {
+                None => None,
+                Some("0") => Some(false),
+                Some("1") | Some("") => Some(true),
+                Some(v) => {
+                    return Err(ConfigError(format!("yewd: -yugensandbox={v}: 0 or 1")));
+                }
+            },
+            yugen_timeout: match a.get("yugentimeout") {
+                Some(v) => v.parse().ok().filter(|&t| t > 0).ok_or_else(|| {
+                    ConfigError(format!(
+                        "yewd: -yugentimeout={v} is not a number of seconds above 0"
+                    ))
+                })?,
+                None => crate::yugen::ENGINE_TIMEOUT_S,
+            },
             wallet_poll_ms: match a.get("walletpoll") {
                 Some(v) => v.parse().map_err(|_| {
                     ConfigError(format!(

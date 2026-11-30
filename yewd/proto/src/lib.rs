@@ -219,6 +219,13 @@ pub const YUGEN_LEAF_FEE_ZAT: i64 = 100_000 + 155_600;
 /// constant), so such a note is found from the seed whatever counters went unused before it.
 pub const OTAG_SIGN_BOUND: u32 = 4096;
 
+/// yugen-spec's restore gap for outgoing tags (§7.5, `OTAG_GAP`): a restore that follows the
+/// spec stops after this many consecutive counters without a tag on chain. The signer signs a
+/// counter only below the highest counter it has signed or seen on chain in that epoch plus
+/// this gap (decision record Y-W13 §5.3, finding G), so a spec restore finds every one whose
+/// predecessors were mined.
+pub const OTAG_GAP: u32 = 20;
+
 /// A transparent → Yugen payment as ONE transaction (kogany Yugen M5 YW-1, ycashd `YugenSendMany`):
 /// a version-group `0x59474e47` transaction whose `vin` are the wallet's own coins (P2PKH or
 /// `TX_PQPKH`), whose `vout` are only the wallet's own change, and whose Yugen field is a leaf
@@ -673,6 +680,34 @@ pub struct YugenTransferSigned {
     pub sig: String,
 }
 
+/// One outgoing tag of this account found on chain, as the façade read it from the node
+/// (decision record Y-W13 §5.3): the block's height, the transfer's bytes as the block holds
+/// them, the output (`j`, 1 or 2) and the counter the engine says the tag is of. The signer
+/// recomputes the epoch from the transfer's anchor slot and the tag from its own keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenOtagEvidence {
+    pub height: u32,
+    /// The transfer (spec §7.1), hex.
+    pub transfer: String,
+    pub j: u8,
+    pub c: u32,
+}
+
+/// [`Request::YugenOtagReport`]: the account's outgoing tags on chain in `epoch`, to bring the
+/// signer's counter record up to the chain after a restore, and the Yugen activation height
+/// of the network (the node's `yugen_getinfo`), which the anchor slot is resolved with. With no
+/// `hits` it only asks for the record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenOtagReport {
+    pub epoch: u32,
+    pub activation: u32,
+    #[serde(default)]
+    pub hits: Vec<YugenOtagEvidence>,
+}
+
+/// The most hits one [`Request::YugenOtagReport`] carries.
+pub const YUGEN_OTAG_REPORT_MAX: usize = 4096;
+
 /// The most address identifiers one [`Request::YugenAddressKeys`] names.
 pub const YUGEN_ADDRESS_KEYS_MAX: usize = 4096;
 
@@ -884,6 +919,10 @@ pub enum Request {
     /// withdrawal), rebuilt, checked against the caller's intent and signed by the signer
     /// (Y-W13 §5.1), answered with [`Response::YugenTransferSigned`]; refused while locked.
     SignYugenTransfer(YugenTransferRequest),
+    /// The account's outgoing tags on chain (Y-W13 §5.3, finding G), answered with
+    /// [`Response::YugenOtagTop`]: one past the highest outgoing-tag counter of the epoch the
+    /// signer has signed or now accepts from the chain; refused while locked.
+    YugenOtagReport(YugenOtagReport),
     /// The façade's channel (decision record Y-W13 §5.6): the connection that asks first after
     /// the signer's start becomes the one on which the signer signs, and is given a resume
     /// secret; a later connection is the channel only with that secret. Answered by the server
@@ -963,6 +1002,7 @@ pub enum Response {
     YugenViewKeys(YugenViewKeys),
     YugenAddressKeys(Vec<String>),
     YugenTransferSigned(YugenTransferSigned),
+    YugenOtagTop(u32),
     /// [`Request::OpenChannel`] was granted.
     Channel(ChannelOpened),
     Refused(Refusal),

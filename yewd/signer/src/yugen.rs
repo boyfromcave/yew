@@ -75,7 +75,8 @@ use yew_core::build::hybrid as hybrid_sign;
 use yew_core::params::{SIGHASH_ALL, YUGEN_VERSION_GROUP_ID};
 use yew_core::tx::{blake2b_256, Transaction};
 use yewd_proto::{
-    refuse, KeyRef, Prevout, Signed, YugenDepositRequest, OTAG_SIGN_BOUND, YUGEN_LEAF_FEE_ZAT,
+    refuse, KeyRef, Prevout, Signed, YugenDepositRequest, OTAG_GAP, OTAG_SIGN_BOUND,
+    YUGEN_LEAF_FEE_ZAT,
 };
 
 use yugen_ref::address::FullAddress;
@@ -742,7 +743,73 @@ pub fn open_legacy_sealed(
     Ok(plain)
 }
 
+/// The anchor height a transfer's slot names in a block at `h`, on a network whose Yugen
+/// activation height is `activation` (spec §8.1; the engine's `scan::resolve_anchor`, which
+/// its restore scan resolves the epoch with).
+pub fn otag_anchor(slot: u8, h: u32, activation: u32) -> Option<u32> {
+    let mut ha = h.checked_sub(1)? / ANCHOR_GRID * ANCHOR_GRID;
+    while ha >= activation && h - ha <= ANCHOR_WINDOW {
+        if anchor_slot(ha) == slot {
+            return Some(ha);
+        }
+        ha = ha.checked_sub(ANCHOR_GRID)?;
+    }
+    None
+}
+
 impl SignerCore {
+    /// The account the counter record is kept for: the fingerprint of the account seed in
+    /// custody (refused while locked).
+    pub(crate) fn otag_account(&self) -> Result<String, Refused> {
+        let seed = self.yugen_seed()?;
+        let bytes = zeroize::Zeroizing::new(
+            hex::decode(&*seed).map_err(|_| (refuse::FAILED, "Yugen seed".to_string()))?,
+        );
+        Ok(yugen_seed_fp(&bytes))
+    }
+
+    /// [`yewd_proto::Request::YugenOtagReport`] (Y-W13 §5.3, finding G): the account's tags on
+    /// chain in `r.epoch`, from the transfers the façade read from its node. Each must be this
+    /// account's `otag` for its counter in the epoch of its transfer's anchor; the record then
+    /// follows them from its top as far as a chain with no step above the gap reaches
+    /// ([`crate::yugenotag::extend`]). Answers the epoch's top.
+    pub fn yugen_otag_report(&self, r: &yewd_proto::YugenOtagReport) -> Result<u32, Refused> {
+        if r.hits.len() > yewd_proto::YUGEN_OTAG_REPORT_MAX {
+            return no(
+                refuse::MALFORMED,
+                format!(
+                    "more than {} hits in one report",
+                    yewd_proto::YUGEN_OTAG_REPORT_MAX
+                ),
+            );
+        }
+        let account = self.otag_account()?;
+        let ovk = self.own_yugen_wallet()?.keys.ovk_view;
+        let mut seen = Vec::with_capacity(r.hits.len());
+        for (k, h) in r.hits.iter().enumerate() {
+            let bad = |m: &str| (refuse::GATE, format!("report hit {k}: {m}"));
+            if !(1..=2).contains(&h.j) {
+                return Err(bad("an output is 1 or 2"));
+            }
+            let b = hex::decode(&h.transfer).map_err(|_| bad("transfer: not hex"))?;
+            let t = Transfer::decode(&b).map_err(|_| bad("transfer: does not decode"))?;
+            let ha = otag_anchor(t.anchor_slot, h.height, r.activation)
+                .ok_or_else(|| bad("the transfer's anchor slot names no anchor at its height"))?;
+            if otag_epoch(ha) != r.epoch {
+                return Err(bad("the transfer's anchor is in another epoch"));
+            }
+            if otag(&ovk, r.epoch, h.c) != t.otag[h.j as usize - 1] {
+                return Err(bad("the tag is not this account's at the counter named"));
+            }
+            seen.push(h.c);
+        }
+        let mut book = self.otag.lock().unwrap_or_else(|e| e.into_inner());
+        let top = book.top(&account, r.epoch)?;
+        let new_top = crate::yugenotag::extend(top, &seen);
+        book.set(&account, r.epoch, new_top)?;
+        Ok(new_top)
+    }
+
     /// Yugen account 0 of the account seed in the signer's custody (the adopted one, Y-W13
     /// §5.2, else the phrase's, decision N-A2), its Falcon key by yugen-falcon (spec §4, §5.1).
     pub(crate) fn own_yugen_wallet(&self) -> Result<yugen_ref::wallet::Wallet, Refused> {
@@ -1216,6 +1283,29 @@ impl SignerCore {
                 ),
             );
         }
+        // the counter record (Y-W13 §5.3, finding G): each output's tag is this account's
+        // `otag` at a counter within the gap of the epoch's top; held until the new top is
+        // written, before the signatures leave
+        let epoch = otag_epoch(ha);
+        let account = self.otag_account()?;
+        let ovk = self.own_yugen_wallet()?.keys.ovk_view;
+        let mut book = self.otag.lock().unwrap_or_else(|e| e.into_inner());
+        let top = book.top(&account, epoch)?;
+        let mut new_top = top;
+        for (i, tag) in t.otag.iter().enumerate() {
+            let upto = new_top.saturating_add(OTAG_GAP).min(OTAG_SIGN_BOUND);
+            let c = (0..upto).find(|&c| otag(&ovk, epoch, c) == *tag).ok_or_else(|| {
+                (
+                    refuse::GATE,
+                    format!(
+                        "output {}: the outgoing tag is not this account's at a counter below {upto} \
+                         in epoch {epoch} (this signer has reached {new_top}; decision record Y-W13 §5.3)",
+                        i + 1
+                    ),
+                )
+            })?;
+            new_top = new_top.max(c + 1);
+        }
         // sign every input: ZIP-243 + hashYugen, the script code the prevout's script
         let mut sighashes = Vec::with_capacity(y.vin.len());
         for (i, dk) in derived.into_iter().enumerate() {
@@ -1234,6 +1324,8 @@ impl SignerCore {
             };
             sighashes.push(Some(hex::encode(digest)));
         }
+        book.set(&account, epoch, new_top)?;
+        drop(book);
         Ok(Signed {
             tx: hex::encode(y.serialize()),
             sighashes,

@@ -25,6 +25,7 @@ pub mod signonce;
 pub mod walletio;
 pub mod yugen;
 pub mod yugenacct;
+pub mod yugenotag;
 pub mod yugentransfer;
 
 use std::path::{Path, PathBuf};

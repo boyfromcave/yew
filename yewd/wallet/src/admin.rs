@@ -275,13 +275,16 @@ impl Wallet {
         }
     }
 
-    /// The two requests the façade's relay makes for a running Yugen engine (Y-W13 §5.1):
-    /// `rkh_d` of address identifiers, and the signature of a transfer with the intent the
-    /// façade states. Any other request is refused here: the relay is not a general line to
+    /// The three requests the façade's relay makes for a running Yugen engine (Y-W13 §5.1,
+    /// §5.3): `rkh_d` of address identifiers, the signature of a transfer with the intent the
+    /// façade states, and the account's tags on chain as the façade read them (the counter
+    /// record). Any other request is refused here: the relay is not a general line to
     /// the signer.
     pub fn yugen_relay(&self, r: Request) -> Result<Response, String> {
         match r {
-            Request::YugenAddressKeys(_) | Request::SignYugenTransfer(_) => self.signer.request(r),
+            Request::YugenAddressKeys(_)
+            | Request::SignYugenTransfer(_)
+            | Request::YugenOtagReport(_) => self.signer.request(r),
             _ => Err("not a request of the Yugen engine's relay".into()),
         }
     }

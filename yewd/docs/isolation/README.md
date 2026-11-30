@@ -1,9 +1,12 @@
 # Running yewd with an isolated signer
 
 Operator guide for the isolated install of decision record Y-W13
-(`../decisions/2026-11-29-signer-trust-boundary.md` §5.4, §5.5, §6). Nothing here is applied by
-default: a plain `yewd` runs the signer as its child, as the same user (the single-user
-install). What each install protects is in `yewd/README.md`, "The signer's trust model".
+(`../decisions/2026-11-29-signer-trust-boundary.md` §5.4, §5.5, §6). The isolated install is not
+applied by default: a plain `yewd` runs the signer as its child, as the same user (the
+single-user install). One part of this directory is applied by default **on macOS**: yewd runs
+the Yugen engine under `sandbox-exec` with `yewd-yugen.sb` itself (decision record §5.6, C6;
+`-yugensandbox=0` turns it off, a `-yugenwrap` launcher replaces it). On Linux nothing is
+applied by default. What each install protects is in `yewd/README.md`, "The signer's trust model".
 
 The steps create OS users and system units, so they are the operator's to run; the commands
 are examples for Linux with systemd. What ships in yewd is the mechanism (the options below)
@@ -15,7 +18,7 @@ the project's tests**; "What was exercised" at the end says what was.
 | | Single-user default | Isolated |
 |---|---|---|
 | A compromised engine gets a signature, a key or an export from the signer | no: the signer answers those on the façade's channel only | no |
-| A compromised engine reads the signer's files, forges the façade's record of queued payments | **yes** unless it runs in a sandbox (`-yugenwrap`): it is the same user | no: another user's directory; and the launcher of step 6, which is required, keeps it out of the façade's files |
+| A compromised engine reads the signer's files, forges the façade's record of queued payments | macOS: no, the built-in sandbox (unless `-yugensandbox=0`); Linux: **yes** unless it runs under a launcher (`-yugenwrap`): it is the same user | no: another user's directory; and the launcher of step 6, which is required, keeps it out of the façade's files |
 | A compromised façade reads `seed.json` | yes (sealed if the wallet is encrypted) | no: another user's 0700 directory |
 | ... replaces the signer's files, runs `yewd-signer init`/`restore` | yes | no |
 | ... unlocks, exports or imports keys, adopts a Yugen seed, clears the sign-once record | yes | no, with `-norpcpassphrase`: the operator's |
@@ -126,9 +129,10 @@ the project's tests**; "What was exercised" at the end says what was.
    addresses, or name them as `encryptwallet` over the RPC does: `encrypt -pq=<scheme>:0:<count>`
    (their public keys stay readable while the wallet is locked).
 
-6. **The engine's sandbox** (**required** here; recommended in the single-user install).
-   With `-signer=<socket>`, `yewd` does not run the Yugen engine without
-   `-yugenwrap=<launcher>` (every Yugen call answers "Yugen is off"). The engine runs as the
+6. **The engine's sandbox** (**required** here; recommended in the single-user install, and the
+   default there on macOS). With `-signer=<socket>`, `yewd` does not run the Yugen engine
+   without a launcher: on macOS the built-in sandbox is one, elsewhere give
+   `-yugenwrap=<launcher>` (every Yugen call answers "Yugen is off" otherwise). The engine runs as the
    façade's user; the launcher is what keeps it from that user's files (the façade's record
    of queued payments among them) and from the signer's socket. yewd cannot check what a
    launcher does: one that confines nothing passes the check and protects nothing.
@@ -141,11 +145,16 @@ the project's tests**; "What was exercised" at the end says what was.
      read-write, the system read-only, the network, and nothing else of the machine: not the
      façade's other files, not `/run/yewd-signer`. Set `DATADIR` in it (on mainnet
      `/var/lib/yewd/yugen`: the network part of the path is empty there).
-   - macOS: `yewd-yugen-sandbox.macos.sh` with `yewd-yugen.sb` (`sandbox-exec`): no file of
-     the user's outside the engine's directory, and no connection to any Unix socket.
+   - macOS: the built-in sandbox applies `yewd-yugen.sb` (`sandbox-exec`): no file of the
+     user's, and nothing in the network directory (the signer's directory, the façade's
+     records), outside the engine's directory, and no connection to any Unix socket.
+     `yewd-yugen-sandbox.macos.sh` applies the same profile as a launcher, for an operator who
+     changes it; it finds the engine's directory on the engine's command line.
 
    The engine needs: its binary and libraries (it runs itself again as `prove a|b`), read and
-   write in `<datadir>/<net>/yugen`, the node's RPC port and cookie file, outbound TCP to the
+   write in `<datadir>/<net>/yugen`, the node's RPC port and its credentials (under a launcher
+   or the built-in sandbox yewd copies the node's cookie into a file in the engine's directory
+   per run, so the node's directory need not be visible), outbound TCP to the
    mailbox hosts, the system random source, and memory for the provers. **A wrong profile
    breaks proving**: after any change, send one payment on a test network before relying on it.
 
@@ -206,5 +215,9 @@ yewd-cli getbalance                                        # works
   the macOS profile under `sandbox-exec` with harmless probes (no Unix-socket connect
   inside or outside the home directory, no read or write of the user's other files, the
   data directory and an inherited descriptor still usable).
-- Not exercised: two real OS users, the systemd units, the bubblewrap launcher, proving
-  inside either sandbox, and the two anti-attach calls (`PR_SET_DUMPABLE`, `PT_DENY_ATTACH`).
+- Proving inside the macOS profile (decision record §10, follow-up rows): a regtest run with
+  real proofs (deposit, payments, withdrawals, an encrypted wallet, façade restarts) with
+  both wallets' engines under `yewd-yugen-sandbox.macos.sh`; the built-in profile against harmless probes with a data directory outside HOME
+  (`facade/src/yugen.rs` `the_built_in_sandbox_keeps_a_run_in_its_own_directory`).
+- Not exercised: two real OS users, the systemd units, the bubblewrap launcher (proving under
+  it included), and the two anti-attach calls (`PR_SET_DUMPABLE`, `PT_DENY_ATTACH`).

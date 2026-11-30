@@ -88,7 +88,9 @@ signer signs under `SignYugenDeposit`).
 6. Use a signature it was given only for the transfer it was given for (P7 binds the bytes and
    the context), within that anchor's window; or never submit it.
 7. Ask the signer for signatures on transfers that are then never mined, leaving gaps in the
-   outgoing-tag counters (see §5: the yewd restore scan covers every counter the signer signs).
+   outgoing-tag counters (see §5.3: a restore by the spec's gap still finds every counter the
+   signer signs while fewer than `OTAG_GAP` consecutive signed counters of an epoch go
+   unmined; yewd's own restore finds every one).
 
 It cannot: sign a spend, run the hash-only exit, spend in mode 1, change a recipient, amount,
 memo, fee or withdrawal script the signer was given by the façade, keep value in a note this
@@ -243,16 +245,57 @@ account.
   wallet restored here sees at least what a spec-following wallet sees. A hit also advances the
   wallet's next counter for the epoch, so a restored wallet continues after the last tag on
   chain instead of reusing counters.
-- **Open after review (finding G).** The bound below lets a hostile engine put every change
-  note at a counter such as 4095. yewd's restore finds it; a wallet of another implementation
-  restoring the same seed with the spec's gap of 20 does **not**, so "recoverable by
-  construction" below holds for yewd's restore only, and the sentence about other
-  implementations in the last bullet is true only for an engine that counts honestly. The
-  fix (the signer tracks the highest counter it has signed per epoch, persisted and rebuilt by
-  a restore scan, and accepts only counters within the spec's gap of it, 4,096 staying the
-  ceiling) is **not built yet**; the "restarts at 0" objection below is answered by having the
-  engine report the restored top to the signer, which can check each reported tag itself.
-- **Signer bound** (**Original**): the signer signs own change that holds value only with
+- **Closed after review (finding G): the signer's counter record** (**Original**, the Ycash
+  developers 2026, on SPEC-53's stateful signer rule, relaxed by the spec's own gap). The
+  stateless bound below let a hostile engine put every change note at a counter such as 4095,
+  which yewd's restore finds and a restore by the spec's gap of 20 does not. Now the signer
+  keeps, per epoch, `top` = one past the highest counter it has signed
+  (`<signer dir>/yugen-otag.json`, 0600, the account seed's fingerprint and the tops of the
+  eight most recent epochs; `signer/src/yugenotag.rs`), and signs a transfer or a deposit only
+  when **each output's** counter `c` (the recipient's too: a spec restore matches every tag on
+  chain, so a counter far up on any output would let the record jump) satisfies
+  `c < top + OTAG_GAP` and `c < OTAG_SIGN_BOUND`, with `top` moved past output 1's before
+  output 2's is checked. The new top is written before the signature leaves. So the counters
+  the signer has signed form a chain from below `OTAG_GAP` with no step above the gap, which
+  a spec restore walks as long as the transfers were mined.
+- **The record after a restore.** A restored signer's record is empty while the chain is not,
+  and the engine (which continues after the last tag its scan found) would be refused. The
+  record as first written said the engine reports the restored top and "the signer can check
+  each reported tag itself"; that is **not sufficient**: the engine holds `ovk_view`, so it
+  can compute the tag of any counter. Built instead (relay op `otag_report`, signer request
+  `yugen_otag_report`): the engine names where its scan found the account's own change
+  (height, txid, output, counter; kept in `wallet.json` `otag_hits`, eight epochs); the
+  **façade reads each named transfer from its own node** (`yugen_getblockdata`) and hands the
+  signer the node's bytes and the activation height (`yugen_getinfo`), never the engine's; a
+  hit the node does not hold is left out. The signer accepts a counter only when the
+  transfer's tag at that output is its own `otag` for that counter in the epoch of the
+  transfer's anchor (resolved from the anchor slot and the block height as the engine's scan
+  does), and moves its top along those counters only as far as a chain from its current top
+  with no step above the gap reaches (`yugenotag::extend`). A single tag far above the rest
+  (one deposit an attacker paid for, built with the leaked `ovk_view`) is not reached; a
+  chain of such deposits is one a spec restore walks too, so it costs the wallet nothing. Before
+  every transfer the engine asks for the epoch's top (`otag_report` with no hits), reports its
+  hits at or above it, and starts at its own next counter when that is within the gap, else at
+  the signer's top (counters between were never signed, so no tag of the account is there).
+- Options considered for finding G: (G1) keep the stateless bound: rejected, the finding;
+  (G2) the stateless spec bound `c < OTAG_GAP`: rejected, review finding C (more than ten
+  transfers an epoch); (G3) SPEC-53's "exactly the next counter": rejected, one failed run
+  after the signature (the transfer never submitted) and the next transfer is refused until
+  the engine catches up exactly; the gap tolerates that and is what a restore needs; (G4)
+  the record plus engine-reported tops checked against the signer's keys only: rejected, the
+  engine can compute any tag; **(G5, chosen)** the record plus hits read from the façade's
+  node and followed as a chain. Trade-offs: one more relay round trip per transfer; after a
+  restore, one node read per reported block; the façade is trusted for the chain reads, as it
+  is for the intent (§3). What stays: (a) more than `OTAG_GAP` consecutive signed counters
+  that are never mined break a spec restore's walk (the signer cannot see mining); after a
+  signer restore the record then follows the chain only up to the break, and the engine
+  starts at the signer's top, which can reuse a counter already on chain (two own outputs
+  linked publicly; spec §7.5: "loses nothing"); (b) a top raised by a transfer that a reorg
+  removes stays (as an unmined one); (c) a damaged record file refuses every Yugen signature
+  until the operator removes it (the next report rebuilds it); (d) a deposit's counters are
+  found by searching the window, so a deposit built by another wallet of the same seed (SPEC-180
+  forbids it) is refused when its counters are past the window.
+- **Signer bound** (**Original**; since finding G the ceiling of the rule above): the signer signs own change that holds value only with
   counters below `OTAG_SIGN_BOUND = 4096` per epoch (8,064 blocks), stateless. Every counter the
   signer ever signs is inside the table a yewd restore always builds, whatever gaps unmined
   transfers left (item 7 of §3), so own change is recoverable by construction, not by the
@@ -261,7 +304,8 @@ account.
   A stateful "exactly the next counter" signer was considered and rejected: the signer cannot
   see the chain, so a restored signer would restart at 0 and force counter reuse (public
   linking of the wallet's own outputs), and any failed run would desynchronise it from the
-  engine.
+  engine. (Since finding G both objections are answered for the gap rule above: the chain
+  report rebuilds a restored record, and the gap absorbs failed runs.)
 - A wallet of another implementation restoring the same seed with the spec's rule finds every
   counter as long as fewer than `OTAG_GAP` consecutive signed transfers went unmined in an
   epoch; past that it needs a deeper window, which this record recommends upstream.
@@ -324,7 +368,7 @@ without relying on an optional sandbox.
 | C3 | The engine under a third OS user | cannot connect (allow-list) | the façade needs a privilege to change user (`CAP_SETUID`, a setuid helper): a compromised façade could then become the signer's user | rejected as the mechanism; an operator may still do it with a launcher of their own |
 | C4 | Peer process identity (`SO_PEERCRED` pid, `/proc/<pid>/exe`) | a race on pid reuse, Linux only, defeated by `exec` of the same binary | medium | rejected |
 | **C5** | **A channel bound at start**: the signer signs on one connection only. A signer the façade starts inherits one end of a socket pair; a signer someone else starts gives the channel to the first connection that asks after its start and returns a resume secret kept in the façade's memory | has no descriptor of the pair (both ends close-on-exec in the façade; the engine is given descriptors 3 and 4 only) and no secret (never in argv, the environment, a file or a descriptor the engine inherits) | small: one request, one flag | **chosen** |
-| C6 | C5 plus a sandbox applied by yewd itself by default | also loses the user's files | a profile per platform that must not break proving; no unprivileged built-in one on Linux without a helper | not chosen as a default now: the macOS profile ships as an example and is tested; reverses when a default profile is proven on both platforms |
+| C6 | C5 plus a sandbox applied by yewd itself by default | also loses the user's files | a profile per platform that must not break proving; no unprivileged built-in one on Linux without a helper | **chosen for macOS** (after the follow-up run of §10 proved real proving inside the profile): yewd runs the engine under `sandbox-exec` with `docs/isolation/yewd-yugen.sb` (compiled in) unless `-yugensandbox=0` or a `-yugenwrap` launcher is given. **Linux: off by default**, decided: bubblewrap may be absent and unprivileged user namespaces are disabled on some distributions, and yewd will not ship a setuid helper (C3's objection); a Linux operator gives `-yugenwrap=` (the bubblewrap launcher), and `-yugensandbox=1` there is refused with that advice rather than run unconfined |
 
 **Chosen (C5; Original, the Ycash developers 2026, on the descriptor-passing practice of
 privilege-separated daemons, Provos et al. 2003).**
@@ -347,8 +391,17 @@ privilege-separated daemons, Provos et al. 2003).**
   processes close themselves to inspection by their own user as far as a process can: Linux
   `PR_SET_DUMPABLE` 0 (no `ptrace` attach by an unprivileged process, `/proc/<pid>/mem` and
   `/proc/<pid>/environ` owned by root, no core file), macOS `PT_DENY_ATTACH`.
-- With `-signer=<socket>` the façade **refuses to run the engine without `-yugenwrap`**
-  (`Yugen is off: ...`): see the second residual below. yewd cannot check what a launcher
+- With `-signer=<socket>` the façade **refuses to run the engine without a launcher**
+  (`Yugen is off: ...`): see the second residual below. On macOS the built-in sandbox (C6)
+  is one; elsewhere `-yugenwrap` is required.
+- **C6 on macOS** (`facade/src/yugen.rs` `engine_wrap`): `sandbox-exec -D DATADIR=<engine
+  dir> -D NETDIR=<netdir> -D HOME=<home> -p <profile>`, real paths; the profile now also
+  denies the network directory itself (the signer's directory, the façade's records) apart
+  from the engine's directory, so the rule holds for a data directory outside HOME. Under a
+  sandbox the engine cannot read the node's cookie, so the façade copies it per run into a
+  credential file in the engine's directory (as it already did for `-backendrpcuser`). A
+  built-in sandbox that cannot be applied (no `sandbox-exec`, no HOME) refuses every run: yewd
+  never falls back to an unconfined engine. Opt-out: `-yugensandbox=0`. yewd cannot check what a launcher
   does; the guide's launchers are the reference.
 - `PROTO_VERSION` 3: a façade that does not open the channel would be refused request by
   request, so the versions are told apart at once.
@@ -357,14 +410,16 @@ privilege-separated daemons, Provos et al. 2003).**
 
 | Install | The engine cannot | The engine still can |
 |---|---|---|
-| Single-user default (yewd starts the signer; no sandbox) | get a signature, a key or an export from the signer: neither over the relay (the façade states the intent, §5.1) nor by connecting to the socket (not the channel) | everything the user's files allow, because it is the user: read `seed.json` (the seed itself when the wallet is **not encrypted**; sealed when it is), write the façade's own files (its record of queued payments, `yugen-intents.json`: a forged entry is signed at the next scheduled sync while the wallet is unlocked; the migration marker of §5.2), replace a binary the user can write. `lock`, and `encrypt` of a wallet that is not encrypted, by path: denial. **So the requirement is met for the signer's interfaces and not for the user's files**; only the next row closes those |
-| Single-user with the engine in a sandbox (`-yugenwrap`; macOS profile tested, Linux launcher an example) | the above, and: read or write any file outside its own directory, connect to any Unix socket | view the account (it holds the viewing keys), deny service, use its network path |
+| Single-user default without a sandbox (yewd starts the signer; Linux, or macOS with `-yugensandbox=0`) | get a signature, a key or an export from the signer: neither over the relay (the façade states the intent, §5.1) nor by connecting to the socket (not the channel) | everything the user's files allow, because it is the user: read `seed.json` (the seed itself when the wallet is **not encrypted**; sealed when it is), write the façade's own files (its record of queued payments, `yugen-intents.json`: a forged entry is signed at the next scheduled sync while the wallet is unlocked; the migration marker of §5.2), replace a binary the user can write. `lock`, and `encrypt` of a wallet that is not encrypted, by path: denial. **So the requirement is met for the signer's interfaces and not for the user's files**; only the next row closes those |
+| Single-user with the engine in a sandbox (macOS: the default, C6; Linux: `-yugenwrap`, the bubblewrap launcher an example, not run here) | the above, and: read or write any file outside its own directory, connect to any Unix socket | view the account (it holds the viewing keys), deny service, use its network path |
 | Isolated (`-signer=<socket>`, signer under its own user, launcher required) | the above; the signer's files are another user's whatever the launcher does | as the row above. If the operator's launcher confines nothing: the façade user's files (the records again), and the restart race below |
 
 **Residuals, stated plainly.**
 
-1. *Same-user files in the single-user default without a sandbox* (the table's first row). Not
-   closable by a protocol: the engine is the user. Closed by the sandbox, or by C6 when built.
+1. *Same-user files without a sandbox* (the table's first row: Linux by default, macOS with
+   `-yugensandbox=0`). Not closable by a protocol: the engine is the user. Closed by the
+   sandbox: on macOS by default (C6); on Linux by the operator's launcher. A `-signerdir`
+   outside both HOME and the network directory is not covered by the built-in profile.
 2. *The restart race of a signer someone else starts.* The channel goes to the first asker of a
    signer run. An engine process that outlives its façade (it must have escaped its launcher
    and its service's control group) could ask before a restarted façade does. Under systemd the
@@ -388,11 +443,11 @@ privilege-separated daemons, Provos et al. 2003).**
 After the review fixes. "Sandbox" is the engine under a `-yugenwrap` launcher that confines
 it to its own directory.
 
-| | Single-user default (desktop) | Single-user + sandbox | Isolated (operator-activated; launcher required) |
+| | Single-user, no sandbox (Linux default; macOS `-yugensandbox=0`) | Single-user + sandbox (macOS default, C6) | Isolated (operator-activated; launcher required) |
 |---|---|---|---|
 | Engine compromised: through the signer | no signature, key, export, import or adoption on any path (relay: the façade's intent; socket: not the channel, §5.6) | same | same |
 | Engine compromised: through files | **same user: it reads the signer's files (the phrase in the clear when the wallet is not encrypted), can forge the façade's record of queued payments (signed at the next sync while unlocked) and the migration record, and replace user-writable binaries** | none outside its directory | none: the signer's files are another user's; the façade's are outside the launcher |
-| Engine compromised: otherwise | views the account, denies service, locks the wallet, picks change counters below 4,096 (finding G, open) | same, without the lock (no Unix socket) | same |
+| Engine compromised: otherwise | views the account, denies service, locks the wallet; counters only within the spec gap of the signer's record (finding G, §5.3) | same, without the lock (no Unix socket) | same |
 | Façade compromised: spending | **spends transparent, Sapling, post-quantum, vault and Yugen funds whenever the wallet is unlocked or not encrypted, with no user request** (§3) | same | same |
 | Façade compromised: keys and files | reads `seed.json` (sealed if encrypted), replaces signer files, sees RPC passphrases, exports with a passphrase it saw | same | cannot read or replace signer files; with `-norpcpassphrase`: sees no passphrase, cannot unlock, export, import, adopt a seed or clear the sign-once record |
 | RPC client | signer policy, export passphrase | same | same |
@@ -412,6 +467,11 @@ commit 4): create the signer user, create its directory outside the façade's tr
   engine or façade is a full privacy loss for the account. Not fixable without scanning inside
   the signer (O2).
 - `OTAG_SIGN_BOUND` caps an account at 2,048 transfers with own change per epoch (about a week).
+- The counter record (§5.3): one relay round trip more per transfer; a signer restore needs the
+  chain read once through the façade before it signs past the gap.
+- The built-in macOS sandbox (C6): the engine cannot read anything under HOME or the network
+  directory but its own directory; a deployment that keeps engine inputs elsewhere under HOME
+  must pass them in or turn the sandbox off.
 - Y-W4's `shield` from the deposit key is gone in yewd; `yugen_shield` funds a fresh address of
   the wallet and deposits that coin as a YW-1 deposit (two transactions, as before; the second
   is now signed by the signer instead of the engine's deposit key).
@@ -427,8 +487,10 @@ commit 4): create the signer user, create its directory outside the façade's tr
 
 - A display the façade does not control (O6): the intent then comes from the user, and the
   façade's spending residual closes.
-- A sandbox profile proven with the provers on both platforms: it becomes the default (C6) and
-  the first row of §5.6's table goes.
+- A built-in unprivileged sandbox on Linux that works where bubblewrap is absent (Landlock
+  with seccomp, say): Linux gets C6's default too and the first row of §5.6's table goes.
+- `sandbox-exec` removed from macOS: C6 there moves to the App Sandbox or the operator's
+  launcher.
 - yugen-spec gives a viewing key that scans without `rsk`/`saltm`, or a statement that takes
   `auth_d` without `rkh_d`: the bundle shrinks accordingly.
 - yugen-spec changes the restore rule or `OTAG_GAP`: §5.3's bound follows it.
@@ -471,8 +533,10 @@ isolation and documents. Each line is updated by the commit that does the work.
 | Review C. Queued payments | done | `facade/src/yugen.rs` `intents_after_run`, `intents_put` (no overwrite, 256 entries), `Relay::unused`. Test `a_queued_payment_is_recorded_only_for_an_unused_intent_and_cleared_when_over`. The engine's word removes entries (denial only); entries are still the façade's file (§5.6 residual 1) |
 | Review H. Roles, exchange files | done | `server.rs` `administrative` adds `acknowledge_restore`, `import_signed`; `walletio.rs` `write_new`: in an exchange directory always a new file, `O_NOFOLLOW`, `O_NONBLOCK`, regular single-link check. Test `signer/tests/roles.rs` (a planted hard link and a FIFO refused at once) |
 | Review J. Documents | done for A to F and H | `README.md` "The signer's trust model" (the three installs as a table; the façade's spending residual in full), this record §2, §3, §5.1, §5.2, §5.3 (G marked open), §5.6, §6, `docs/isolation/README.md`, `yugen/docs/node-interface.md`, `yugen/wallet/src/store.rs` |
-| Review G. Change-counter bound | **not done** | §5.3 says what is open and the intended rule; the two `OTAG_SIGN_BOUND` constants are still tied by comment only |
-| Review I. Smaller items | partly | done: the client's request line and answer text wiped (`proto/src/client.rs`). **Not done**: `run_engine`'s `shutdown()` on a raw descriptor number, an engine timeout and bounded stdout, a cap on relay `address_keys` volume, terminal echo restored on Ctrl-C in the passphrase prompt, `yugen_shield` reporting the funding txid and fee |
+| Review G. Change-counter bound | done (follow-up) | §5.3 "Closed after review": `yewd-proto` `OTAG_GAP`, `YugenOtagReport`/`YugenOtagEvidence`, `Response::YugenOtagTop`; signer `yugenotag.rs` (`OtagBook`, `admit`, `extend`; the record `yugen-otag.json`), `sign_yugen_transfer` and `sign_yugen_deposit` check every output's counter against it and write the new top before answering, `yugen_otag_report` (tag recomputed from the signer's keys in the transfer's anchor epoch, `otag_anchor`); façade relay op `otag_report` (the named transfers from the façade's node, missing ones left out; `WalletService::yugen_relay` forwards it); engine `store.rs` `otag_hits`, `scan.rs` records each own-change hit, `engine.rs` `otag_pair` (asks the top, reports hits at or above it, starts within the gap). The two workspaces' constants are tied by `qa/fixtures/yugen-constants.json` (`OTAG_SIGN_BOUND`, `OTAG_GAP`): engine `tests/otag_counters.rs` `the_counter_constants_are_yewd_protos`, signer `tests/yugen_transfer.rs` `the_counter_constants_are_the_engines` (also against yugen-ref's `OTAG_GAP`). Tests (each fails on the stateless bound): signer `yugenotag` unit tests (window, chain, record per account, never lowered, read back, damaged refused); `tests/yugen_transfer.rs` `counters_follow_the_spec_gap_and_the_record_is_rebuilt_from_the_chain` (4095, 20 refused on a fresh record; 0,1 then 21,22 signed; the record survives a new process; a restored signer refuses 23, takes no chain that starts above the gap, refuses a tag named with another counter, another output or another epoch, follows the chain from 0 to 23 and signs 23); `tests/yugen_deposit.rs` (a deposit just below the bound refused, 19/38/57 signed in turn, 500 refused); the recipient's counter of a transfer is checked now (`a_hostile_engine_cannot_redirect_or_resize_a_payment`); façade `an_otag_report_carries_the_nodes_transfers`; engine `tests/otag_counters.rs` (counters from the record: fresh, within the gap, far above, below; a restored signer brought up by the hits at or above its top) |
+| Review I. Smaller items | done (follow-up) | the client's request line and answer text wiped (`proto/src/client.rs`). `run_engine`: the shutdown after the child exits is of a descriptor the run owns (a clone of its end, not a bare number the relay thread may have closed; test `the_relay_is_shut_down_by_a_descriptor_the_run_owns` fails 3 in 3 on the old form: 200 sockets opened while the child still runs, one of them shut down); `-yugentimeout` (default 1,800 s) and 64 MiB of standard output: past either the engine and every process under it (its provers; found by `proc_listchildpids` on macOS, `/proc/<p>/stat` elsewhere, stopped then killed) are stopped and the run is an error, standard error kept to 1 MiB (tests `a_hung_engine_is_stopped_with_its_children`, `a_flooding_engine_is_stopped_at_the_output_bound`; the engine keeps yewd's process group, so a service manager and a job's memory accounting see its provers); relay `address_keys`: at most 65,536 identifiers a run (`RELAY_ADDRESS_IDS_MAX`, test `the_relay_caps_the_address_identifiers_of_a_run`); `yewd-signer unlock|encrypt`: SIGINT, SIGTERM, SIGQUIT, SIGHUP at the prompt put the terminal's settings back, then end the process as the signal would (an ignored signal stays ignored; test `signer/tests/roles.rs` `a_signal_at_the_passphrase_prompt_restores_the_echo`, the real binary on a pseudo-terminal, fails on the old prompt); `yugen_shield [addr, amount, memo, {"verbose": true}]` answers `{txid, fee, funding_txid, funding_fee}` (the plain form still answers the txid; test `the_verbose_shield_answer_names_the_funding_send_and_its_fee`) |
 | Follow-up: `facade/tests/table.rs` flake | done | Cause: the Yugen account's methods reach the node through process-wide statics (`yugen_account` `NODE`, `yugen` `CFG`/`WALLET`), set once by the first façade a process starts (yewd itself runs one). In the shared test binary the wallet-method test's Yugen calls (`getblockcount`, `yugen_getinfo`) went to whichever test's fake node set them first, and that test's count of what its backend saw failed (about 2 runs in 8: 9 failures in 42 runs measured, always `stop_stops…` or `forwarded_methods…`). Fix: that test moves to its own binary, `facade/tests/table_wallet.rs`, where its façade is the process's first; no assertion changed. 0 failures in 60 runs of `table` and 20 of `table_wallet` after. Not changed: the statics themselves (one façade a process in production) |
 | Follow-up: `scripts/check-yewd.sh` | done | the naming and attribution grep skips `yugen/deps` (vendored, untracked; `--exclude-dir=deps`, the only directory of that name), so the script runs to its cargo legs |
+| Follow-up: end to end with real proofs, binaries of e90e9a9 | done | Release build of `yewd`, `yewd-signer` and the engine with the provers in a target directory of their own (from a copy of the tree at e90e9a9); then, each as one job of the machine's heavy-job slot (the build too), a regtest devnet (the developers' local launcher: two ycashd of the Yugen line, two yewd pairs, a pool; Vault 105, Yugen 112; leaf proofs checked by the node's verifier) driven by a script making the calls of `yugen/wallet/tests/e2e_regtest.rs` and more. **Unencrypted wallet**: `yugen_shield 10.0` (balance 9.997444), `yugen_send 1.0` to wallet 2 (credited 1.0), `yugen_withdraw 2.0` to a transparent address of wallet 2 (received 2.0; wallet 1 6.992332). **Façade restart**: the spawned signer ends with its façade; after the restart a new signer, the keys over the new channel (balance 6.992332), `yugen_send 0.5` signed (wallet 2 1.5). **Encrypted wallet** (`encryptwallet` on wallet 2; yewd stops as ycashd does and is restarted): `yugen_getbalance` and `yugen_send` refused `-13` while locked; after `walletpassphrase`, `yugen_send 0.25` to wallet 1 and `yugen_withdraw 0.2` (received 0.2); after `walletlock` refused `-13`; after a restart of the unlocked wallet, locked again (`-13`), then unlocked. Every leg passed; `wallet.json` of both engines holds the fingerprint and the `rkh` table, no seed. Each proof took 2 to 3 s; the slot's peak footprint 1.6 GB. **Under the macOS profile**: the same run with both wallets' engines under `-yugenwrap=docs/isolation/yewd-yugen-sandbox.macos.sh` (which now takes the engine's directory from its command line): every leg passed, so **real proving completes inside the profile**. Found: a withdrawal right after a payment is refused until the change is under an anchor (`insufficient applied funds at anchor`: the wallet rule, not a defect). Not exercised by this run: a queued payment (it needs the mailbox hosts; run with the next binaries, below), Yugen -> Sapling, kogany as the backend |
+| Follow-up: C6, the engine sandboxed by default on macOS | done | §5.6: `facade/src/yugen.rs` `engine_wrap`, `SANDBOX_PROFILE` (`include_str!` of `docs/isolation/yewd-yugen.sb`), `-yugensandbox` (`config.rs`), the refusal when it cannot be applied (`wrap_error`), the node's cookie copied per run under a sandbox (`YugenCfg::cookie`); the profile's new `NETDIR` rule (and parameter in the launcher and `facade/tests/isolation.rs`). Linux: off by default, decided (§5.6 C6 row). Tests: `the_engine_runs_under_the_built_in_sandbox_by_default_on_macos` (the launcher wins, `-yugensandbox=0`, the platform default, the refusal elsewhere), `the_built_in_sandbox_keeps_a_run_in_its_own_directory` (real `sandbox-exec`, a data directory outside HOME: writes its own directory and reads descriptor 3; the signer's `seed.json` beside it unread, `yugen-intents.json` unwritten, a file under HOME unwritten) |
 | Review: re-run | partly | yewd workspace: fmt, clippy `-D warnings`, tests (all pass; `facade/tests/table.rs` shares process-wide state between its tests and fails one of them in about one run in five, before and after these changes as far as was seen: not investigated). Engine workspace without provers: 50 tests pass (`tests/proofs.rs` needs the provers). **Not re-run**: the end-to-end regtest flow with real proofs of step 5, and an encrypted-wallet leg: the binaries of this change have not sent a payment with real proofs yet |

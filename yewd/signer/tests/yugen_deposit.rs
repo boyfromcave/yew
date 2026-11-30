@@ -836,18 +836,27 @@ fn own_change_is_recoverable_from_the_seed() {
     k.recipient = None;
     k.recipient_full = None;
     assert!(gate(&k).1.contains("change index"));
-    // past OTAG_GAP (20) and up to the bound: signed (review finding C: more than ten
-    // transfers an epoch)
-    for n in [19, 20, 21, 500, bound - 1] {
+    // review finding C: past OTAG_GAP (20) counters are signed, more than ten transfers an
+    // epoch; finding G: only within the gap of the highest counter this signer has signed
+    // in the epoch (a restore by the spec's gap walks them), and never far above it
+    let at = |n: u32| {
         let k = to_self(Tweak {
             counter: Some([n, 0]),
             ..Tweak::default()
         });
-        assert!(
-            matches!(ask(&c, request(&k, AMOUNT)), Response::Signed(_)),
-            "counter {n}"
-        );
+        ask(&c, request(&k, AMOUNT))
+    };
+    assert!(
+        matches!(at(bound - 1), Response::Refused(_)),
+        "a hostile engine's counter just below the bound"
+    );
+    for n in [19, 38, 57] {
+        assert!(matches!(at(n), Response::Signed(_)), "counter {n}");
     }
+    let Response::Refused(why) = at(500) else {
+        panic!("counter 500 signed")
+    };
+    assert!(why.reason.contains("outgoing tag"), "{}", why.reason);
     // an expiry that is not the anchor's: another height, off the grid
     for e in [EXPIRY + 16, EXPIRY + 1, 50] {
         let mut k = to_self(Tweak::default());

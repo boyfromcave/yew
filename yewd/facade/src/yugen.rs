@@ -20,8 +20,15 @@ pub struct YugenCfg {
     /// `-backendrpcuser/-backendrpcpassword`: written per call to a 0600 cookie-format file the
     /// engine reads (`-rpccookiefile`), never put on the command line (visible to every local user).
     pub userpass: Option<yew_core::keys::SecretString>,
-    /// `-yugenwrap`: the command the engine is run under (empty: run directly).
+    /// The command the engine is run under: the `-yugenwrap` launcher, else the built-in
+    /// sandbox ([`engine_wrap`]); empty: run directly.
     pub wrap: Vec<String>,
+    /// Why the engine cannot run as configured (the built-in sandbox was asked for and cannot
+    /// be applied): every run is refused with it, never run unconfined instead.
+    pub wrap_error: Option<String>,
+    /// The node's cookie file, copied per run into a credential file in the engine's directory
+    /// when the engine runs under a sandbox (which keeps it from the node's directory).
+    pub cookie: Option<PathBuf>,
     /// `-signer=<socket>`: the signer is someone else's. The engine is then run only under a
     /// `-yugenwrap` launcher (decision record Y-W13 §5.6).
     pub external_signer: bool,
@@ -33,6 +40,8 @@ pub struct YugenCfg {
     /// The façade's record of queued payments' intents (`<netdir>/yugen-intents.json`):
     /// beside the engine's directory, never inside it.
     pub intents: PathBuf,
+    /// What bounds one engine run (`-yugentimeout`).
+    pub limits: EngineLimits,
 }
 
 static CFG: OnceLock<YugenCfg> = OnceLock::new();
@@ -82,7 +91,19 @@ pub fn init(cfg: &Config) {
             }
         ),
     ];
+    let netdir = cfg.datadir.join(cfg.network.subdir());
+    let (wrap, wrap_error) = match engine_wrap(&cfg.yugen_wrap, cfg.yugen_sandbox, &ydir, &netdir) {
+        Ok(w) => (w, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let mut cookie = None;
     let userpass = match &cfg.backend_auth {
+        // under a sandbox the engine cannot read the node's directory: the façade copies the
+        // cookie into the engine's per run
+        BackendAuth::Cookie(p) if !wrap.is_empty() => {
+            cookie = Some(p.clone());
+            None
+        }
         BackendAuth::Cookie(p) => {
             args.push(format!("-rpccookiefile={}", p.display()));
             None
@@ -96,7 +117,9 @@ pub fn init(cfg: &Config) {
         bin,
         args,
         userpass,
-        wrap: cfg.yugen_wrap.clone(),
+        wrap,
+        wrap_error,
+        cookie,
         external_signer: cfg.signer.is_some(),
         intents: cfg
             .datadir
@@ -107,6 +130,10 @@ pub fn init(cfg: &Config) {
             .join(cfg.network.subdir())
             .join("yugen-migration.json"),
         dir: ydir,
+        limits: EngineLimits {
+            timeout: std::time::Duration::from_secs(cfg.yugen_timeout),
+            ..EngineLimits::default()
+        },
     });
     // what an earlier yewd left is recorded now, before this process has run an engine
     if let Some(c) = CFG.get() {
@@ -218,6 +245,9 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         .get()
         .ok_or((-1, "yugen engine: no wallet".to_string()))?
         .clone();
+    if let Some(e) = &c.wrap_error {
+        return Err((-1, format!("Yugen is off: {e}")));
+    }
     unconfined_refusal(c.external_signer, &c.wrap)?;
     if let Err(e) = w.yugen_ready().await {
         if e.code == -13 {
@@ -256,14 +286,25 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         );
         line.push(b'\n');
         drop(keys);
-        let cred = match CFG.get().and_then(|c| c.userpass.as_ref()) {
-            Some(up) => Some(CredFile::new(&dir, up).map_err(|e| {
-                (
-                    -1,
-                    format!("cannot write the engine's credential file: {e}"),
-                )
-            })?),
-            None => None,
+        let cred_err = |e: std::io::Error| {
+            (
+                -1,
+                format!("cannot write the engine's credential file: {e}"),
+            )
+        };
+        let cred = match (
+            CFG.get().and_then(|c| c.userpass.as_ref()),
+            CFG.get().and_then(|c| c.cookie.as_ref()),
+        ) {
+            (Some(up), _) => Some(CredFile::new(&dir, up).map_err(cred_err)?),
+            (None, Some(p)) => {
+                let text = zeroize::Zeroizing::new(
+                    std::fs::read_to_string(p)
+                        .map_err(|e| (-28, format!("the node's cookie {}: {e}", p.display())))?,
+                );
+                Some(CredFile::new(&dir, text.trim()).map_err(cred_err)?)
+            }
+            (None, None) => None,
         };
         if let Some(f) = &cred {
             args.insert(0, format!("-rpccookiefile={}", f.0.display()));
@@ -273,10 +314,15 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
             Ctx::Intent(i @ YugenIntent::Send { .. }) => Some(i.clone()),
             _ => None,
         };
-        let mut relay = Relay::new(ctx, intents.clone());
+        let h3 = h2.clone();
+        let mut relay = Relay::new(ctx, intents.clone()).with_node(Box::new(move |m, p| {
+            h3.block_on(crate::yugen_account::node(m, p))
+                .map_err(|(c, e)| format!("node {m}: {e} ({c})"))
+        }));
         let wrap = CFG.get().map(|c| c.wrap.as_slice()).unwrap_or(&[]);
         let (bin, args) = command_line(wrap, &bin, args);
-        let out = run_engine(&bin, &args, &line, |l| relay.answer(l, &signer))
+        let limits = CFG.get().map(|c| c.limits).unwrap_or_default();
+        let out = run_engine_limited(&bin, &args, &line, limits, |l| relay.answer(l, &signer))
             .map_err(|e| (-1, format!("cannot run the Yugen engine: {e}")))?;
         // still under the engine lock: the scheduled sync cannot run before the record exists
         intents_after_run(&intents, asked.filter(|_| relay.unused()), &out.stdout)
@@ -291,6 +337,80 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         Some(Value::String(e)) if !out.status.success() => Err((-4, e.clone())),
         _ => Ok(v),
     }
+}
+
+/// The sandbox profile yewd applies itself (decision record Y-W13 §5.6, C6): the file the
+/// isolation guide ships, compiled in, so the two cannot differ.
+pub const SANDBOX_PROFILE: &str = include_str!("../../docs/isolation/yewd-yugen.sb");
+
+/// The macOS sandbox launcher.
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// The command the engine runs under (decision record Y-W13 §5.6, C6): the operator's
+/// `-yugenwrap` launcher when one is given; else, when the built-in sandbox is on (`sandbox`,
+/// `None` = the platform's default: on for macOS, off elsewhere), `sandbox-exec` with
+/// [`SANDBOX_PROFILE`] over the engine's directory `dir`, the network directory `netdir` and
+/// the user's home; else nothing. `Err` when the built-in sandbox is asked for and cannot be
+/// applied: the engine is then not run at all (yewd never falls back to running it unconfined).
+pub fn engine_wrap(
+    launcher: &[String],
+    sandbox: Option<bool>,
+    dir: &std::path::Path,
+    netdir: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    if !launcher.is_empty() {
+        return Ok(launcher.to_vec());
+    }
+    if !sandbox.unwrap_or(cfg!(target_os = "macos")) {
+        return Ok(Vec::new());
+    }
+    if !cfg!(target_os = "macos") {
+        return Err(
+            "yewd has no built-in sandbox on this platform: give a launcher with -yugenwrap=<command> \
+             (yewd/docs/isolation/), or -yugensandbox=0"
+                .into(),
+        );
+    }
+    if !std::path::Path::new(SANDBOX_EXEC).is_file() {
+        return Err(format!(
+            "the built-in sandbox needs {SANDBOX_EXEC}, which is missing; -yugensandbox=0 runs the engine without it"
+        ));
+    }
+    let real = |p: &std::path::Path| {
+        p.canonicalize()
+            .map_err(|e| format!("the built-in sandbox: {}: {e}", p.display()))
+    };
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("the built-in sandbox: {}: {e}", dir.display()))?;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(
+        "the built-in sandbox: HOME is not set; -yugensandbox=0 runs the engine without it",
+    )?;
+    // the profile matches real paths only (no symbolic link in them)
+    let (d, n, h) = (real(dir)?, real(netdir)?, real(&home)?);
+    if d.parent() != Some(n.as_path()) {
+        return Err(format!(
+            "the built-in sandbox: {} is not directly inside {}",
+            d.display(),
+            n.display()
+        ));
+    }
+    Ok(vec![
+        SANDBOX_EXEC.to_string(),
+        "-D".into(),
+        format!("DATADIR={}", d.display()),
+        "-D".into(),
+        format!("NETDIR={}", n.display()),
+        "-D".into(),
+        format!("HOME={}", h.display()),
+        "-p".into(),
+        SANDBOX_PROFILE.to_string(),
+    ])
 }
 
 /// With `-signer=<socket>` (the isolated install) the engine runs under a `-yugenwrap`
@@ -460,7 +580,20 @@ pub struct Relay {
     intent: Option<YugenIntent>,
     queue: bool,
     intents: PathBuf,
+    /// Address identifiers asked for in this run so far.
+    address_ids: usize,
+    /// The node, for the chain reads an `otag_report` is checked against (none: refused).
+    node: Option<NodeRead>,
 }
+
+/// One node call of the façade's own (`method`, `params`) -> its result.
+pub type NodeRead = Box<dyn Fn(&str, Value) -> Result<Value, String> + Send>;
+
+/// The most address identifiers one engine run may ask `rkh_d` for (review item I): sixteen
+/// full requests of the signer's 4,096. A wallet's whole table is asked for once and then
+/// read from the engine's state file; past this the engine is told no, so a hostile one
+/// cannot keep the signer deriving keys for as long as its run lasts.
+pub const RELAY_ADDRESS_IDS_MAX: usize = 16 * 4096;
 
 /// The longest request line the relay reads (4,096 address identifiers are about 160 kB).
 const RELAY_LINE_MAX: u64 = 1 << 20;
@@ -476,6 +609,86 @@ impl Relay {
             intent,
             queue,
             intents,
+            address_ids: 0,
+            node: None,
+        }
+    }
+
+    /// The node the façade reads the chain from, for `otag_report`.
+    pub fn with_node(mut self, node: NodeRead) -> Relay {
+        self.node = Some(node);
+        self
+    }
+
+    /// `otag_report {epoch, hits: [{height, txid, j, c}]}` (decision record Y-W13 §5.3,
+    /// finding G): the engine names where on chain it found this account's tags; the façade
+    /// reads each named transfer from its own node and hands the signer the node's bytes, never
+    /// the engine's. The signer checks each tag against its own keys and the transfer's anchor
+    /// epoch and answers the epoch's top. With no hits: the top only.
+    fn otag_report(
+        &mut self,
+        v: &Value,
+        signer: &dyn Fn(Request) -> Result<Response, String>,
+    ) -> Result<u32, String> {
+        let epoch = v["epoch"]
+            .as_u64()
+            .and_then(|e| u32::try_from(e).ok())
+            .ok_or("relay: otag_report: epoch")?;
+        let empty = Vec::new();
+        let hits = v["hits"].as_array().unwrap_or(&empty);
+        if hits.len() > yewd_proto::YUGEN_OTAG_REPORT_MAX {
+            return Err("relay: otag_report: too many hits".into());
+        }
+        let node = self
+            .node
+            .as_ref()
+            .ok_or("relay: otag_report: this call reads no chain")?;
+        let activation = node("yugen_getinfo", json!([]))?["activation_height"]
+            .as_u64()
+            .and_then(|h| u32::try_from(h).ok())
+            .ok_or("relay: otag_report: the node reports no Yugen activation height")?;
+        let mut blocks: std::collections::BTreeMap<u32, Value> = Default::default();
+        let mut evidence = Vec::with_capacity(hits.len());
+        for h in hits {
+            let n32 = |k: &str| {
+                h[k].as_u64()
+                    .and_then(|x| u32::try_from(x).ok())
+                    .ok_or(format!("relay: otag_report: {k}"))
+            };
+            let (height, c) = (n32("height")?, n32("c")?);
+            let j = u8::try_from(n32("j")?).map_err(|_| "relay: otag_report: j".to_string())?;
+            let txid = h["txid"].as_str().ok_or("relay: otag_report: txid")?;
+            if let std::collections::btree_map::Entry::Vacant(e) = blocks.entry(height) {
+                e.insert(node("yugen_getblockdata", json!([height]))?);
+            }
+            // a hit the node's chain does not hold (a block reorganised away, or an engine
+            // naming what is not there) is left out: the signer takes the chain's word only
+            let Some(transfer) = blocks[&height]["transfers"]
+                .as_array()
+                .and_then(|ts| ts.iter().find(|t| t["txid"].as_str() == Some(txid)))
+                .and_then(|t| t["transfer"].as_str())
+            else {
+                continue;
+            };
+            evidence.push(yewd_proto::YugenOtagEvidence {
+                height,
+                transfer: transfer.to_string(),
+                j,
+                c,
+            });
+        }
+        let r = yewd_proto::YugenOtagReport {
+            epoch,
+            activation,
+            hits: evidence,
+        };
+        match signer(Request::YugenOtagReport(r)) {
+            Ok(Response::YugenOtagTop(t)) => Ok(t),
+            Ok(Response::Refused(r)) => {
+                Err(format!("yewd-signer refused ({}): {}", r.code, r.reason))
+            }
+            Ok(_) => Err("unexpected signer answer".into()),
+            Err(e) => Err(e),
         }
     }
 
@@ -511,6 +724,12 @@ impl Relay {
             Some("address_keys") => {
                 let ids: Vec<YugenAddrId> = serde_json::from_value(v["ids"].clone())
                     .map_err(|_| "relay: address_keys: ids".to_string())?;
+                self.address_ids = self.address_ids.saturating_add(ids.len());
+                if self.address_ids > RELAY_ADDRESS_IDS_MAX {
+                    return Err(format!(
+                        "relay: more than {RELAY_ADDRESS_IDS_MAX} address identifiers in one run"
+                    ));
+                }
                 match signer(Request::YugenAddressKeys(ids)) {
                     Ok(Response::YugenAddressKeys(r)) => Ok(json!(r)),
                     other => Err(refused(other)),
@@ -552,6 +771,7 @@ impl Relay {
                     other => Err(refused(other)),
                 }
             }
+            Some("otag_report") => self.otag_report(&v, signer).map(|t| json!(t)),
             _ => Err("relay: unknown request".into()),
         }
     }
@@ -642,17 +862,145 @@ pub fn socket_pair_cloexec() -> std::io::Result<(std::os::fd::OwnedFd, std::os::
     Ok((a?, b?))
 }
 
+/// What bounds one engine run: how long it may take and how much it may write on its standard
+/// output (its answer) and standard error (kept up to the bound, the rest drained and dropped).
+/// The engine runs under the engine lock, so a hung or flooding engine would otherwise hold
+/// every Yugen call of this process, or its memory, for as long as it liked.
+#[derive(Clone, Copy, Debug)]
+pub struct EngineLimits {
+    pub timeout: std::time::Duration,
+    pub stdout_max: usize,
+    pub stderr_max: usize,
+}
+
+/// The default run bound (`-yugentimeout`, seconds): far above a proving run on a desktop.
+pub const ENGINE_TIMEOUT_S: u64 = 1800;
+
+impl Default for EngineLimits {
+    fn default() -> Self {
+        EngineLimits {
+            timeout: std::time::Duration::from_secs(ENGINE_TIMEOUT_S),
+            // the largest answer is a sync's or a listing's: well under this
+            stdout_max: 64 << 20,
+            stderr_max: 1 << 20,
+        }
+    }
+}
+
+/// The processes whose parent is `pid`.
+#[cfg(target_os = "macos")]
+fn children_of(pid: i32) -> Vec<i32> {
+    let mut buf = vec![0i32; 1024];
+    // SAFETY: the buffer holds `buf.len()` pids; the call writes at most that many and
+    // answers how many it wrote.
+    let n = unsafe {
+        libc::proc_listchildpids(
+            pid,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * std::mem::size_of::<i32>()) as i32,
+        )
+    };
+    buf.truncate(n.max(0) as usize);
+    buf.retain(|&p| p > 0);
+    buf
+}
+
+/// The processes whose parent is `pid` (from `/proc/<p>/stat`, field 4).
+#[cfg(not(target_os = "macos"))]
+fn children_of(pid: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let Some(p) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(st) = std::fs::read_to_string(format!("/proc/{p}/stat")) else {
+            continue;
+        };
+        // "pid (comm) state ppid ...": comm may hold spaces and parentheses
+        let ppid = st
+            .rfind(')')
+            .and_then(|i| st[i + 1..].split_whitespace().nth(1))
+            .and_then(|x| x.parse::<i32>().ok());
+        if ppid == Some(pid) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Stops the engine `pid` and every process under it (its provers): each is stopped first, so
+/// none can start another, then killed, deepest first. The engine keeps the process group of
+/// yewd (a service manager and a job's memory accounting see its provers as yewd's).
+fn kill_tree(pid: i32) {
+    let mut all = vec![pid];
+    let mut i = 0;
+    while i < all.len() && all.len() < 4096 {
+        // SAFETY: SIGSTOP to a process of this tree: the engine is not reaped (the caller holds
+        // the lock), and a process it started is its child until the engine reaps it.
+        unsafe { libc::kill(all[i], libc::SIGSTOP) };
+        let kids = children_of(all[i]);
+        all.extend(kids);
+        i += 1;
+    }
+    for &p in all.iter().rev() {
+        // SAFETY: as above; a stopped process cannot reap its children.
+        unsafe { libc::kill(p, libc::SIGKILL) };
+    }
+}
+
+/// Reads `r` to its end, keeping at most `max` bytes; `over_now` is called once, as soon as
+/// more came than that (the rest is drained and dropped). `Ok(true)` when it was.
+fn read_bounded(
+    mut r: impl std::io::Read,
+    max: usize,
+    keep: &mut Vec<u8>,
+    mut over_now: impl FnMut(),
+) -> std::io::Result<bool> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut over = false;
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) => return Ok(over),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let room = max.saturating_sub(keep.len());
+        keep.extend_from_slice(&buf[..n.min(room)]);
+        if n > room && !over {
+            over = true;
+            over_now();
+        }
+    }
+}
+
 /// Runs the engine with the key bundle `keys` (one line, ended by a newline) on a pipe the
 /// child sees as fd 3, and one end of a socket pair as its fd 4; `serve` answers each request
 /// line the child writes there, on a thread of its own, until the child has exited. Every
 /// descriptor is made close-on-exec while `SPAWN_LOCK` is held for writing (no other spawn of
 /// this process can fork in between); the child's `dup2` onto 3 and 4 clears the flag on its
 /// copies only, and the child closes every descriptor from 5 up that is not close-on-exec
-/// before exec.
+/// before exec. The child and every process under it (its provers) are stopped when the run
+/// passes `limits.timeout` or writes more than `limits.stdout_max` on its standard output; the
+/// run is then an error. (The tests' form: default limits.)
+#[cfg(test)]
 fn run_engine(
     bin: &std::path::Path,
     args: &[String],
     keys: &[u8],
+    serve: impl FnMut(&str) -> Value + Send,
+) -> std::io::Result<std::process::Output> {
+    run_engine_limited(bin, args, keys, EngineLimits::default(), serve)
+}
+
+fn run_engine_limited(
+    bin: &std::path::Path,
+    args: &[String],
+    keys: &[u8],
+    limits: EngineLimits,
     mut serve: impl FnMut(&str) -> Value + Send,
 ) -> std::io::Result<std::process::Output> {
     use std::io::{BufRead, Read, Write};
@@ -685,8 +1033,8 @@ fn run_engine(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    // SAFETY: dup2, fcntl, close and sysconf are async-signal-safe; this runs in the child between
-    // fork and exec.
+    // SAFETY: dup2, fcntl, close and sysconf are async-signal-safe; this runs in the child
+    // between fork and exec.
     unsafe {
         cmd.pre_exec(move || {
             if libc::dup2(kfd, 3) < 0 || libc::dup2(sfd, 4) < 0 {
@@ -711,11 +1059,27 @@ fn run_engine(
     let child = spawn_guarded(&mut cmd);
     drop(kr);
     drop(theirs);
-    let child = child?;
-    let raw = ours.as_raw_fd();
+    let mut child = child?;
+    // The façade keeps a descriptor of its own end for the shutdown below, so the shutdown is
+    // always of this socket: the relay thread closes its copy when it returns, and a bare
+    // descriptor number could by then name another file of this process.
+    let stop = std::os::unix::net::UnixStream::from(ours);
+    let relay_end = stop.try_clone()?;
+    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+    let pid = child.id() as i32;
+    // the child once reaped: its number may name another process from then on
+    let reaped = std::sync::Mutex::new(false);
+    let kill_group = || {
+        let r = reaped.lock().unwrap_or_else(|e| e.into_inner());
+        if !*r {
+            // the child is not reaped (the lock is held), so its number is still the child's
+            kill_tree(pid);
+        }
+    };
+    let flooded = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(move || {
-            let sock = std::os::unix::net::UnixStream::from(ours);
+            let sock = relay_end;
             let Ok(mut w) = sock.try_clone() else { return };
             let mut r = std::io::BufReader::new(sock);
             loop {
@@ -731,13 +1095,73 @@ fn run_engine(
                 }
             }
         });
-        let out = child.wait_with_output();
+        let stdout = s.spawn(|| {
+            let mut keep = Vec::new();
+            if let Some(o) = out.take() {
+                let _ = read_bounded(o, limits.stdout_max, &mut keep, || {
+                    flooded.store(true, std::sync::atomic::Ordering::SeqCst);
+                    kill_group();
+                });
+            }
+            keep
+        });
+        let stderr = s.spawn(|| {
+            let mut keep = Vec::new();
+            if let Some(e) = err.take() {
+                let _ = read_bounded(e, limits.stderr_max, &mut keep, || {});
+            }
+            keep
+        });
+        let deadline = std::time::Instant::now() + limits.timeout;
+        let mut timed_out = false;
+        let status = loop {
+            if std::time::Instant::now() >= deadline {
+                timed_out = true;
+                kill_group();
+            }
+            let mut r = reaped.lock().unwrap_or_else(|e| e.into_inner());
+            let st = if timed_out {
+                child.wait().map(Some)
+            } else {
+                child.try_wait()
+            };
+            match st {
+                Ok(Some(st)) => {
+                    *r = true;
+                    break Ok(st);
+                }
+                Ok(None) => {
+                    drop(r);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => {
+                    *r = true;
+                    break Err(e);
+                }
+            }
+        };
         // the child is gone: whatever still holds its end, the relay stops here
-        // SAFETY: `raw` is open until the relay thread, which owns it, returns; shutdown on a
-        // descriptor that was closed meanwhile fails harmlessly (the scope has not ended, so
-        // the number cannot have been reused by this function's own descriptors).
-        unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
-        out
+        let _ = stop.shutdown(std::net::Shutdown::Both);
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        let status = status?;
+        if timed_out {
+            return Err(std::io::Error::other(format!(
+                "the Yugen engine ran past {} s and was stopped (-yugentimeout)",
+                limits.timeout.as_secs()
+            )));
+        }
+        if flooded.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other(format!(
+                "the Yugen engine wrote more than {} bytes of answer and was stopped",
+                limits.stdout_max
+            )));
+        }
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
     })
 }
 
@@ -1194,7 +1618,12 @@ where
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            crate::yugen_account::shield(to, z, memo).await
+            let verbose = params
+                .get(3)
+                .and_then(|o| o.get("verbose"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            crate::yugen_account::shield(to, z, memo, verbose).await
         }
         _ => Err((-32601, "Method not found".into())),
     }
@@ -1437,6 +1866,7 @@ mod seed_tests {
                 Request::YugenAddressKeys(ids) => {
                     Response::YugenAddressKeys(ids.iter().map(|d| format!("{:02x}", d.a)).collect())
                 }
+                Request::YugenOtagReport(o) => Response::YugenOtagTop(o.hits.len() as u32),
                 _ => Response::YugenTransferSigned(yewd_proto::YugenTransferSigned {
                     transfer: "aa".into(),
                     transfer_hash: "bb".into(),
@@ -1533,6 +1963,271 @@ mod seed_tests {
         )
         .unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "done");
+    }
+
+    /// Review item I: the relay's shutdown after the child exits is of the relay's own socket.
+    /// The child closes its end early, so the relay thread returns and closes its descriptors
+    /// while the child still runs; another thread then opens sockets, which take the lowest
+    /// free numbers, the freed ones among them. None of them may be shut down by the run.
+    #[test]
+    fn the_relay_is_shut_down_by_a_descriptor_the_run_owns() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let held: std::sync::Arc<std::sync::Mutex<Vec<(UnixStream, UnixStream)>>> =
+            Default::default();
+        let h = held.clone();
+        let mut opener = None;
+        let out = run_engine(
+            std::path::Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                "echo x >&4; read a <&4; exec 4>&-; sleep 1; echo done".into(),
+            ],
+            b"{}\n",
+            |_| {
+                let h = h.clone();
+                opener = Some(std::thread::spawn(move || {
+                    // by now the child has read the answer and closed its end: the relay
+                    // thread has seen the end of its input and closed its descriptors
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    let mut v = h.lock().unwrap();
+                    for _ in 0..200 {
+                        v.push(UnixStream::pair().unwrap());
+                    }
+                }));
+                json!({"ok": null})
+            },
+        )
+        .unwrap();
+        opener.unwrap().join().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "done");
+        for (a, b) in held.lock().unwrap().iter_mut() {
+            a.write_all(b"1")
+                .expect("a socket of this process was shut down by the run");
+            let mut one = [0u8; 1];
+            b.read_exact(&mut one)
+                .expect("a socket of this process was shut down by the run");
+        }
+    }
+
+    /// Review item I: a run that hangs is stopped at the limit with every process under it (a
+    /// prover it started included), and the run is an error, so the engine lock is released.
+    #[test]
+    fn a_hung_engine_is_stopped_with_its_children() {
+        let dir = tmp("hung");
+        let pidf = dir.join("child.pid");
+        let limits = EngineLimits {
+            timeout: std::time::Duration::from_secs(1),
+            ..EngineLimits::default()
+        };
+        let t = std::time::Instant::now();
+        let e = run_engine_limited(
+            std::path::Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                format!("sleep 60 & echo $! > {}; wait", pidf.display()),
+            ],
+            b"{}\n",
+            limits,
+            |_| json!({"ok": null}),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("ran past 1 s"), "{e}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+        let pid: i32 = std::fs::read_to_string(&pidf)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..100).any(|_| {
+            // SAFETY: signal 0 only checks that the process exists.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if alive {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            !alive
+        });
+        assert!(gone, "the engine's child {pid} still runs");
+    }
+
+    /// Review item I: an engine that floods its standard output is stopped once it passes the
+    /// bound; what was kept never exceeds it.
+    #[test]
+    fn a_flooding_engine_is_stopped_at_the_output_bound() {
+        let limits = EngineLimits {
+            stdout_max: 1 << 20,
+            ..EngineLimits::default()
+        };
+        let t = std::time::Instant::now();
+        let e = run_engine_limited(
+            std::path::Path::new("/bin/sh"),
+            &["-c".into(), "exec yes flood".into()],
+            b"{}\n",
+            limits,
+            |_| json!({"ok": null}),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("more than 1048576 bytes"), "{e}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+        // standard error past its bound is dropped, not an error, and not kept
+        let limits = EngineLimits {
+            stderr_max: 1000,
+            ..EngineLimits::default()
+        };
+        let out = run_engine_limited(
+            std::path::Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                "i=0; while [ $i -lt 2000 ]; do echo noise >&2; i=$((i+1)); done; echo ok".into(),
+            ],
+            b"{}\n",
+            limits,
+            |_| json!({"ok": null}),
+        )
+        .unwrap();
+        assert_eq!(out.stderr.len(), 1000);
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "ok");
+    }
+
+    /// Review item I: one run asks for at most `RELAY_ADDRESS_IDS_MAX` address identifiers;
+    /// past that the signer is not asked again.
+    #[test]
+    fn the_relay_caps_the_address_identifiers_of_a_run() {
+        let dir = tmp("idcap");
+        let (seen, signer) = recorder();
+        let mut r = Relay::new(Ctx::Read, dir.join("i.json"));
+        let ids: Vec<Value> = (0..4096).map(|a| json!({"kind":0,"a":a,"b":0})).collect();
+        let line = json!({"op": "address_keys", "ids": ids}).to_string();
+        for _ in 0..RELAY_ADDRESS_IDS_MAX / 4096 {
+            assert!(r.answer(&line, &signer).get("ok").is_some());
+        }
+        let n = seen.lock().unwrap().len();
+        let a = r.answer(&line, &signer);
+        assert!(a["error"].as_str().unwrap().contains("in one run"), "{a}");
+        assert_eq!(seen.lock().unwrap().len(), n, "the signer was not asked");
+        // a new run starts again
+        let mut r = Relay::new(Ctx::Read, dir.join("i.json"));
+        assert!(r.answer(&line, &signer).get("ok").is_some());
+    }
+
+    /// Finding G (Y-W13 §5.3): an `otag_report` reaches the signer with the transfers as the
+    /// façade's node holds them, never as the engine wrote them; a hit the node does not hold
+    /// is left out, and without a node the report is refused.
+    #[test]
+    fn an_otag_report_carries_the_nodes_transfers() {
+        let dir = tmp("otagrep");
+        let (seen, signer) = recorder();
+        let line = json!({"op": "otag_report", "epoch": 0, "hits": [
+            {"height": 50, "txid": "aa", "j": 1, "c": 0, "transfer": "engine-bytes"},
+            {"height": 50, "txid": "bb", "j": 2, "c": 1},
+            {"height": 51, "txid": "aa", "j": 1, "c": 2}]})
+        .to_string();
+        let mut r = Relay::new(Ctx::Read, dir.join("i.json"));
+        let a = r.answer(&line, &signer);
+        assert!(
+            a["error"].as_str().unwrap().contains("reads no chain"),
+            "{a}"
+        );
+        let mut r = Relay::new(Ctx::Read, dir.join("i.json")).with_node(Box::new(|m, p| {
+            Ok(match m {
+                "yugen_getinfo" => json!({"activation_height": 16}),
+                "yugen_getblockdata" if p == json!([50]) => {
+                    json!({"height": 50, "transfers": [{"txid": "aa", "transfer": "0a0b"}]})
+                }
+                "yugen_getblockdata" => json!({"height": 51, "transfers": []}),
+                _ => return Err("no".into()),
+            })
+        }));
+        assert_eq!(r.answer(&line, &signer), json!({"ok": 1}));
+        let s = seen.lock().unwrap();
+        let Request::YugenOtagReport(o) = s.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!((o.epoch, o.activation), (0, 16));
+        assert_eq!(
+            o.hits,
+            [yewd_proto::YugenOtagEvidence {
+                height: 50,
+                transfer: "0a0b".into(),
+                j: 1,
+                c: 0
+            }]
+        );
+    }
+
+    /// C6 (Y-W13 §5.6): the operator's launcher wins; `-yugensandbox=0` runs the engine
+    /// directly; the platform's default is the built-in sandbox on macOS and nothing
+    /// elsewhere; asking for it where there is none is an error, never an unconfined run.
+    #[test]
+    fn the_engine_runs_under_the_built_in_sandbox_by_default_on_macos() {
+        let base = tmp("wrapsel");
+        let (net, dir) = (base.join("regtest"), base.join("regtest/yugen"));
+        std::fs::create_dir_all(&net).unwrap();
+        let own = vec!["/opt/box".to_string(), "-x".to_string()];
+        assert_eq!(engine_wrap(&own, Some(true), &dir, &net).unwrap(), own);
+        assert!(engine_wrap(&[], Some(false), &dir, &net)
+            .unwrap()
+            .is_empty());
+        let w = engine_wrap(&[], None, &dir, &net);
+        if cfg!(target_os = "macos") {
+            let w = w.unwrap();
+            assert_eq!(w[0], "/usr/bin/sandbox-exec");
+            assert!(w.contains(&format!("NETDIR={}", net.canonicalize().unwrap().display())));
+            assert_eq!(w.last().unwrap(), SANDBOX_PROFILE);
+            assert!(
+                dir.is_dir(),
+                "the engine's directory is made for the profile"
+            );
+        } else {
+            assert!(w.unwrap().is_empty());
+            assert!(engine_wrap(&[], Some(true), &dir, &net)
+                .unwrap_err()
+                .contains("-yugenwrap"));
+        }
+    }
+
+    /// C6 on macOS, with the real `sandbox-exec`: under the built-in profile a run writes its
+    /// own directory and reads its descriptors, and cannot read the signer's files beside it,
+    /// write the façade's record of queued payments, or read the user's other files. The data
+    /// directory here is outside HOME, so the network directory's own rule is what holds.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_built_in_sandbox_keeps_a_run_in_its_own_directory() {
+        let base = std::path::PathBuf::from(format!("/private/tmp/yw13c6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (net, dir) = (base.join("regtest"), base.join("regtest/yugen"));
+        std::fs::create_dir_all(net.join("signer")).unwrap();
+        std::fs::write(net.join("signer/seed.json"), "secret").unwrap();
+        std::fs::write(net.join("yugen-intents.json"), "{}").unwrap();
+        let wrap = engine_wrap(&[], None, &dir, &net).unwrap();
+        let home_file = std::env::var("HOME").unwrap() + "/.yw13c6-probe-absent";
+        let script = format!(
+            "read k <&3; echo \"keys=$k\"; echo x > {d}/w && echo wrote; \
+             cat {n}/signer/seed.json 2>/dev/null && echo LEAK-seed; \
+             (echo '{{\"1\":1}}' > {n}/yugen-intents.json) 2>/dev/null && echo LEAK-intents; \
+             (echo y > {h}) 2>/dev/null && echo LEAK-home; true",
+            d = dir.canonicalize().unwrap().display(),
+            n = net.canonicalize().unwrap().display(),
+            h = home_file,
+        );
+        let (p, a) = command_line(
+            &wrap,
+            std::path::Path::new("/bin/sh"),
+            vec!["-c".into(), script],
+        );
+        let out = run_engine(&p, &a, b"kb\n", |_| json!({"ok": null})).unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            ["keys=kb", "wrote"],
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(net.join("yugen-intents.json")).unwrap(),
+            "{}"
+        );
+        assert!(!std::path::Path::new(&home_file).exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Y-W13 §5.1: the intent of a signing request is the façade's. A read call gets no

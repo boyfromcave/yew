@@ -76,6 +76,8 @@ pub fn relay(seed: &[u8]) -> yewd_yugen::account::Relay {
                         .collect();
                     serde_json::json!({ "ok": r })
                 }
+                // the signer's counter record: nothing signed, nothing on chain yet
+                Some("otag_report") => serde_json::json!({ "ok": 0 }),
                 _ => serde_json::json!({"error": "refused by the stand-in"}),
             };
             let _ = writeln!(w, "{ans}");

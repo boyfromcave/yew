@@ -385,7 +385,7 @@ impl Engine {
     fn make(&mut self, i: &Info, spends: [Spend; 2], outputs: [Output; 2], ha: u32, abh: [u8; 32], vb: i64, vout: Vec<TxOut>, vin: Vec<TxIn>) -> Result<(Built, YugenTx), String> {
         let tree = self.st.tree_at(ha);
         let epoch = transfer::otag_epoch(ha);
-        let oc = [self.st.next_otag(epoch), self.st.next_otag(epoch)];
+        let oc = self.otag_pair(epoch)?;
         let bp = BuildParams {
             branch_id: i.branch_id,
             fee_class: 0,
@@ -449,6 +449,33 @@ impl Engine {
         let (pa, pb) = prove_both(&self.prover, &stmt)?;
         let t = YugenTx { vin, vout, expiry: transfer::expiry_height(ha), transfer: built.transfer.encode(), proof_a: pa, proof_b: pb };
         Ok((built, t))
+    }
+
+    /// The two outgoing-tag counters of the next transfer in `epoch` (spec §7.5: one per output,
+    /// output 1 first). yewd's signer signs a counter only within `OTAG_GAP` of the highest it
+    /// has signed or been shown on chain in the epoch (decision record Y-W13 §5.3, finding G):
+    /// the engine asks it for that top first, reports the account's tags its scan found above
+    /// it (a restored signer's record is behind the chain), and starts at its own next counter
+    /// when that is within the gap, else at the signer's top (counters between were never
+    /// signed, so no tag of this account is on chain there). A full account (fixtures) counts
+    /// on its own.
+    pub fn otag_pair(&mut self, epoch: u32) -> Result<[u32; 2], String> {
+        if !self.acct.is_view() {
+            return Ok([self.st.next_otag(epoch), self.st.next_otag(epoch)]);
+        }
+        let ask = |hits: Vec<Value>| -> Result<u32, String> {
+            let v = self.acct.relay(&json!({"op": "otag_report", "epoch": epoch, "hits": hits}))?;
+            v.as_u64().and_then(|t| u32::try_from(t).ok()).ok_or_else(|| "relay: otag_report: not a counter".to_string())
+        };
+        let mut top = ask(Vec::new())?;
+        let above: Vec<Value> = self.st.otag_hits.get(&epoch).map(|v| v.iter().filter(|h| h.c >= top).map(|h| json!({"height": h.height, "txid": h.txid, "j": h.j, "c": h.c})).collect()).unwrap_or_default();
+        if !above.is_empty() {
+            top = ask(above)?;
+        }
+        let next = self.st.otag_counters.get(&epoch).copied().unwrap_or(0).max(top);
+        let start = if next < top.saturating_add(OTAG_GAP) { next } else { top };
+        self.st.otag_counters.insert(epoch, start + 2);
+        Ok([start, start + 1])
     }
 
     fn submit(&self, t: &YugenTx) -> Result<String, String> {

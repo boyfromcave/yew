@@ -1,10 +1,13 @@
-;; Example sandbox-exec profile for the Yugen engine (yewd/docs/isolation/README.md).
-;; Parameters: DATADIR (the engine's directory, <datadir>/<net>/yugen), HOME.
+;; sandbox-exec profile for the Yugen engine (yewd/docs/isolation/README.md). yewd applies it
+;; itself on macOS unless -yugensandbox=0 or -yugenwrap=<launcher> is given (decision record
+;; Y-W13 §5.6, C6; the text is compiled into yewd from this file).
+;; Parameters: DATADIR (the engine's directory, <datadir>/<net>/yugen), NETDIR (the wallet's
+;; network directory, <datadir>/<net>: the signer's directory and the façade's records), HOME.
 ;; Both must be real paths: with a symbolic link in one (such as /tmp on macOS, which is
 ;; /private/tmp) the file rules match nothing.
 ;; The engine may read the system and its own binary, write only inside DATADIR, and use the
 ;; network over TCP (the node's RPC, the mailbox hosts). It may not read or write anything
-;; else under HOME (the wallet's other files, the signer's directory, keys of other
+;; else under NETDIR, wherever the data directory is, nor anything else under HOME (the wallet's other files, the signer's directory, keys of other
 ;; programs), and it may not connect to any Unix socket, wherever it is: not the signer's,
 ;; not another program's agent. Its lines to yewd are the inherited descriptors 3 and 4, which
 ;; need no connect. The one Unix socket allowed is the system resolver's, for host names.
@@ -17,9 +20,11 @@
 (allow default)
 (deny file-write* (subpath (param "HOME")))
 (deny file-read* (subpath (param "HOME")))
-(allow file-read* file-write* (subpath (param "DATADIR")))
+(deny file-write* file-read* (subpath (param "NETDIR")))
 ;; the path components above DATADIR must be traversable
 (allow file-read-metadata (subpath (param "HOME")))
+(allow file-read-metadata (literal (param "NETDIR")))
+(allow file-read* file-write* (subpath (param "DATADIR")))
 ;; no connection to a Unix socket (the rule above would still let one inside DATADIR through)
 (deny network-outbound (remote unix-socket))
 (deny network-outbound (remote unix-socket (subpath (param "DATADIR"))))

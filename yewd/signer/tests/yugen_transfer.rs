@@ -404,8 +404,9 @@ fn a_hostile_engine_cannot_redirect_or_resize_a_payment() {
     let mut r = ok.clone();
     r.otag_counters = [7, OTAG_SIGN_BOUND];
     refused(&c, &r, refuse::GATE, "outgoing-tag counter");
-    r.otag_counters = [OTAG_SIGN_BOUND + 5, OTAG_SIGN_BOUND - 1];
-    signed(&c, &r); // the recipient's tag is not own value
+    // finding G: every counter is checked against the record, the recipient's too
+    r.otag_counters = [OTAG_SIGN_BOUND + 5, 9];
+    refused(&c, &r, refuse::GATE, "outgoing-tag counter");
     let mut r = ok.clone();
     r.outputs[1] = YugenOut::Change {
         n: u32::MAX,
@@ -683,4 +684,97 @@ fn the_engines_own_parts_are_rebuilt_to_the_engines_own_bytes() {
             "parts {parts} under intent {intent}"
         );
     }
+}
+
+/// Finding G (decision record Y-W13 §5.3): the signer signs a counter only within the spec's
+/// restore gap of the highest one it has signed in the epoch, keeps that record in its
+/// directory, and after a restore takes it from the chain only along a chain of tags that
+/// are its own, in the transfers' own epochs.
+#[test]
+fn counters_follow_the_spec_gap_and_the_record_is_rebuilt_from_the_chain() {
+    let c = core("otag");
+    let at = |c: &SignerCore, k: [u32; 2]| {
+        let mut r = payment();
+        r.otag_counters = k;
+        ask(c, &r)
+    };
+    // a fresh record: below OTAG_GAP only (a hostile engine's 4095 is refused)
+    for k in [[OTAG_SIGN_BOUND - 1, 0], [20, 21], [0, 21]] {
+        assert!(matches!(at(&c, k), Response::Refused(_)), "{k:?}");
+    }
+    let Response::YugenTransferSigned(t1) = at(&c, [0, 1]) else {
+        panic!()
+    };
+    // within the gap of the record's top (2): 21 is, then 22 (the first moved it)
+    let Response::YugenTransferSigned(t2) = at(&c, [21, 22]) else {
+        panic!()
+    };
+    // the record survives the process: a new signer on the same directory
+    let dir = std::env::temp_dir().join(format!("yewd-signer-ytr-otag-{}", std::process::id()));
+    let c = SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), &dir).unwrap();
+    assert!(matches!(at(&c, [43, 44]), Response::Refused(_)));
+    assert!(matches!(at(&c, [42, 43]), Response::YugenTransferSigned(_)));
+    // a restore: a new directory, the same phrase; the record is empty, the chain is not
+    let r = core("otag-restored");
+    assert!(matches!(at(&r, [23, 24]), Response::Refused(_)));
+    let hit = |t: &YugenTransferSigned, j: u8, c: u32| yewd_proto::YugenOtagEvidence {
+        height: HA + 2,
+        transfer: t.transfer.clone(),
+        j,
+        c,
+    };
+    let report = |c: &SignerCore, hits: Vec<yewd_proto::YugenOtagEvidence>| {
+        c.handle(&Envelope::new(Request::YugenOtagReport(
+            yewd_proto::YugenOtagReport {
+                epoch: transfer::otag_epoch(HA),
+                activation: 16,
+                hits,
+            },
+        )))
+    };
+    // the tops only
+    assert_eq!(report(&r, vec![]), Response::YugenOtagTop(0));
+    // a chain that does not start below the gap is not followed
+    assert_eq!(
+        report(&r, vec![hit(&t2, 1, 21), hit(&t2, 2, 22)]),
+        Response::YugenOtagTop(0)
+    );
+    // a tag named with a counter it is not of (the engine holds ovk_view: it could compute
+    // that counter's tag, but not put it in the node's transfer)
+    for bad in [hit(&t2, 1, 30), hit(&t1, 3, 0)] {
+        assert!(matches!(report(&r, vec![bad]), Response::Refused(_)));
+    }
+    // a transfer whose anchor is in another epoch than the one reported
+    let mut far = hit(&t1, 1, 0);
+    far.height = HA + 200;
+    assert!(matches!(report(&r, vec![far]), Response::Refused(_)));
+    // the chain from 0: the top follows it, and the restored signer goes on from there
+    assert_eq!(
+        report(
+            &r,
+            vec![
+                hit(&t2, 2, 22),
+                hit(&t1, 1, 0),
+                hit(&t1, 2, 1),
+                hit(&t2, 1, 21)
+            ]
+        ),
+        Response::YugenOtagTop(23)
+    );
+    assert!(matches!(at(&r, [23, 24]), Response::YugenTransferSigned(_)));
+}
+
+/// The two workspaces' constants are one (decision record Y-W13 §5.3): the engine's
+/// (`yewd/yugen/wallet/tests/otag_counters.rs`) are checked against the same file, and
+/// `OTAG_GAP` is also yugen-ref's own, which the signer builds with.
+#[test]
+fn the_counter_constants_are_the_engines() {
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../qa/fixtures/yugen-constants.json"
+    );
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    assert_eq!(v["OTAG_SIGN_BOUND"], OTAG_SIGN_BOUND);
+    assert_eq!(v["OTAG_GAP"], yewd_proto::OTAG_GAP);
+    assert_eq!(yewd_proto::OTAG_GAP, yugen_ref::params::OTAG_GAP);
 }

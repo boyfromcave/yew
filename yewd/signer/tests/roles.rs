@@ -639,3 +639,54 @@ fn adoption_is_the_operators_under_norpcpassphrase() {
     assert!(adopt_request(b"not a seed").is_err());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Review item I: Ctrl-C (or another ending signal) at the terminal prompt of `yewd-signer
+/// unlock` puts the terminal's echo back before the process ends. The prompt runs on a
+/// pseudo-terminal; the signal arrives while it waits for the passphrase.
+#[test]
+fn a_signal_at_the_passphrase_prompt_restores_the_echo() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: plain libc calls on descriptors this test owns.
+    let (master, slave) = unsafe {
+        let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(m >= 0, "posix_openpt");
+        assert_eq!(libc::grantpt(m), 0);
+        assert_eq!(libc::unlockpt(m), 0);
+        let name = std::ffi::CStr::from_ptr(libc::ptsname(m)).to_owned();
+        let s = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+        assert!(s >= 0, "open the slave");
+        (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s))
+    };
+    let echo = |fd: &OwnedFd| {
+        use std::os::fd::AsRawFd;
+        // SAFETY: termios is plain data filled by tcgetattr for an open terminal descriptor.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(fd.as_raw_fd(), &mut t) }, 0);
+        t.c_lflag & libc::ECHO != 0
+    };
+    assert!(echo(&slave), "a new terminal echoes");
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        let stdin = std::fs::File::from(slave.try_clone().unwrap());
+        let mut child = signer(&["-socket=/nonexistent/yewd-signer.sock", "unlock"])
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // wait until the prompt has turned the echo off
+        let t = std::time::Instant::now();
+        while echo(&slave) {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(10),
+                "no prompt"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: a signal to the child this test started.
+        unsafe { libc::kill(child.id() as i32, sig) };
+        let st = child.wait().unwrap();
+        assert!(!st.success(), "the signal ended the command");
+        assert!(echo(&slave), "signal {sig}: the echo is back");
+    }
+    drop(master);
+}

@@ -99,6 +99,8 @@ fn the_macos_profile_denies_unix_socket_connects_and_the_users_files() {
         c.arg("-D")
             .arg(format!("DATADIR={}", data.display()))
             .arg("-D")
+            .arg(format!("NETDIR={}", home.display()))
+            .arg("-D")
             .arg(format!("HOME={}", home.display()))
             .arg("-f")
             .arg(&profile)

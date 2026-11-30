@@ -84,6 +84,8 @@ pub struct SignerCore {
     pub(crate) pq_imported: Mutex<crate::pqimported::PqImported>,
     /// The Yugen account seed when it is not the phrase's (Y-W13 §5.2).
     pub(crate) yugen_acct: Mutex<crate::yugenacct::YugenAccount>,
+    /// The outgoing-tag counters signed or seen on chain, per epoch (Y-W13 §5.3, finding G).
+    pub(crate) otag: Mutex<crate::yugenotag::OtagBook>,
     pub(crate) ks: Mutex<Keystore>,
     /// Unix time an unlock lasts until (0: locked, or never encrypted).
     unlocked_until: Mutex<i64>,
@@ -212,6 +214,7 @@ impl SignerCore {
             unlocked_until: Mutex::new(0),
             pq_imported: Mutex::new(pq_imported),
             yugen_acct: Mutex::new(yugen_acct),
+            otag: Mutex::new(crate::yugenotag::OtagBook::new(dir)),
             dir: dir.to_path_buf(),
             exchange: Exchange::default(),
         })
@@ -504,6 +507,7 @@ impl SignerCore {
             Request::SignYugenTransfer(t) => self
                 .sign_yugen_transfer(t)
                 .map(Response::YugenTransferSigned),
+            Request::YugenOtagReport(r) => self.yugen_otag_report(r).map(Response::YugenOtagTop),
         };
         r.unwrap_or_else(|(c, m)| Response::refused(c, m))
     }

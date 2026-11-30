@@ -37,8 +37,34 @@ fn read_line() -> Result<Zeroizing<String>, String> {
     Ok(s)
 }
 
+/// The terminal's settings while a prompt has the echo off, for [`restore_and_reraise`].
+struct Saved(std::cell::UnsafeCell<std::mem::MaybeUninit<libc::termios>>);
+// SAFETY: written only while `PROMPTING` is false (no handler reads it then), read only by
+// the handler while it is true.
+unsafe impl Sync for Saved {}
+static SAVED: Saved = Saved(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
+static PROMPTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The signals that end the prompt with the terminal's settings put back first.
+const RESTORE_ON: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGHUP];
+
+/// A signal during the prompt (Ctrl-C among them): the echo comes back before the process ends
+/// as the signal would have ended it. tcsetattr, signal and raise are async-signal-safe.
+extern "C" fn restore_and_reraise(sig: libc::c_int) {
+    if PROMPTING.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        // SAFETY: SAVED was written before PROMPTING was set.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, (*SAVED.0.get()).as_ptr()) };
+    }
+    // SAFETY: the default disposition, then the signal again: the process ends as it would have.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
 /// Reads a passphrase: prompted for on the terminal with the echo off, or one line of
-/// standard input when that is not a terminal.
+/// standard input when that is not a terminal. A signal that ends the process at the prompt
+/// (Ctrl-C, `kill`, a closed terminal) puts the terminal's echo back first.
 pub fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>, String> {
     if !stdin_is_terminal() {
         return read_line();
@@ -52,13 +78,31 @@ pub fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>, String> {
     let mut quiet = old;
     quiet.c_lflag &= !libc::ECHO;
     quiet.c_lflag |= libc::ECHONL;
+    // SAFETY: PROMPTING is false, so no handler reads SAVED while it is written.
+    unsafe { (*SAVED.0.get()).write(old) };
+    PROMPTING.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut before = [libc::SIG_DFL; RESTORE_ON.len()];
+    for (i, &sig) in RESTORE_ON.iter().enumerate() {
+        // SAFETY: installs a handler that only uses async-signal-safe calls.
+        before[i] = unsafe { libc::signal(sig, restore_and_reraise as libc::sighandler_t) };
+        if before[i] == libc::SIG_IGN {
+            // a signal the caller ignores (nohup) stays ignored
+            // SAFETY: as found.
+            unsafe { libc::signal(sig, libc::SIG_IGN) };
+        }
+    }
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     // SAFETY: `quiet` is a valid termios for descriptor 0.
     unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &quiet) };
     let line = read_line();
-    // SAFETY: restores the settings read above.
+    PROMPTING.store(false, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: restores the settings read above, then the dispositions found.
     unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &old) };
+    for (i, &sig) in RESTORE_ON.iter().enumerate() {
+        // SAFETY: as found before the prompt.
+        unsafe { libc::signal(sig, before[i]) };
+    }
     line
 }
 

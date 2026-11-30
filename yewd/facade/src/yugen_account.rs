@@ -414,7 +414,7 @@ fn record_address(a: &str) -> RpcResult<()> {
         })
 }
 
-async fn node(method: &str, params: Value) -> RpcResult<Value> {
+pub(crate) async fn node(method: &str, params: Value) -> RpcResult<Value> {
     let b = NODE.get().ok_or((-1, "no backend".to_string()))?;
     let body = json!({"jsonrpc": "1.0", "id": "yugen-account", "method": method, "params": params});
     let (_, out) = b
@@ -907,7 +907,8 @@ async fn deposit(
 
 /// `yugen_shield [addr | null, amount, memo?]`: `amount` of this wallet's transparent coins
 /// goes into the Yugen pool; the note holds `amount` less the transfer fee. Answers the
-/// deposit's txid.
+/// deposit's txid; with `verbose` (a fourth parameter `{"verbose": true}`) an object that also
+/// names the funding transaction and both fees ([`shield_answer`]).
 ///
 /// Two transactions, as before the deposit key was retired (decision record Y-W13): the stock
 /// `sendtoaddress` pays `amount` to a fresh transparent address of this wallet (it may spend
@@ -915,7 +916,12 @@ async fn deposit(
 /// out, as ycashd's does), then that one coin is deposited whole, unconfirmed, with no change
 /// ([`deposit`]: the signer checks the recipient and signs the input). If the deposit fails,
 /// the coin stays at the wallet's own address.
-pub async fn shield(to: Option<String>, amount: u64, memo: String) -> RpcResult<Value> {
+pub async fn shield(
+    to: Option<String>,
+    amount: u64,
+    memo: String,
+    verbose: bool,
+) -> RpcResult<Value> {
     let fee = LEAF_FEE as u64;
     if amount <= fee {
         return Err((-8, "deposit below the transfer fee".into()));
@@ -945,7 +951,32 @@ pub async fn shield(to: Option<String>, amount: u64, memo: String) -> RpcResult<
                 format!("{m} (the coin of {funded} stays at this wallet's address {hop})"),
             )
         })?;
-    Ok(r["txid"].clone())
+    if !verbose {
+        return Ok(r["txid"].clone());
+    }
+    let ftx = match funded.as_str() {
+        Some(t) => wallet_value("gettransaction", &[json!(t)]).await.ok(),
+        None => None,
+    };
+    Ok(shield_answer(&r["txid"], &funded, ftx.as_ref()))
+}
+
+/// The verbose answer of `yugen_shield`: the deposit's txid and fee, the funding send's txid
+/// and its fee as the wallet's `gettransaction` reports it (`null` when it cannot be read),
+/// and the address that held the coin in between.
+fn shield_answer(txid: &Value, funded: &Value, ftx: Option<&Value>) -> Value {
+    // the wallet's fee is negative coins; the answer gives it positive, as `fee`
+    let funding_fee = ftx
+        .and_then(|t| t.get("fee"))
+        .and_then(Value::as_f64)
+        .map(|f| ((f.abs() * 1e8).round() / 1e8).into())
+        .unwrap_or(Value::Null);
+    json!({
+        "txid": txid,
+        "fee": LEAF_FEE as f64 / 1e8,
+        "funding_txid": funded,
+        "funding_fee": funding_fee,
+    })
 }
 
 /// The Sapling leg of a Sapling → Yugen send (ycashd `SaplingHop`, decision N-S3): `amount + fee`
@@ -1420,6 +1451,23 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review item I: the verbose `yugen_shield` answer names both transactions and both fees.
+    #[test]
+    fn the_verbose_shield_answer_names_the_funding_send_and_its_fee() {
+        let a = shield_answer(
+            &json!("dd"),
+            &json!("ff"),
+            Some(&json!({"txid": "ff", "fee": -0.0001})),
+        );
+        assert_eq!(
+            a,
+            json!({"txid": "dd", "fee": 0.002556, "funding_txid": "ff", "funding_fee": 0.0001})
+        );
+        let a = shield_answer(&json!("dd"), &json!("ff"), None);
+        assert_eq!(a["funding_fee"], Value::Null);
+        assert_eq!(a["funding_txid"], "ff");
+    }
 
     /// An engine state: a received note (mined at 40, under the anchor at tip 60), a pending one,
     /// a note spent by `s1` with its change, and a queued payment.

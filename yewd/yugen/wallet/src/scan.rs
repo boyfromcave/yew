@@ -145,6 +145,7 @@ pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u3
                     hit = Some((AddrId::internal(n), nt));
                     let next = st.otag_counters.entry(epoch).or_insert(0);
                     *next = (*next).max(c.saturating_add(1));
+                    st.otag_hit(epoch, crate::store::OtagHit { c, height: b.height, txid: txid.clone(), j });
                     break;
                 }
             }

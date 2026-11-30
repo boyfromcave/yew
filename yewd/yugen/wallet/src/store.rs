@@ -23,6 +23,33 @@ pub fn h<const N: usize>(s: &str) -> [u8; N] {
     hex::decode(s).ok().and_then(|v| v.try_into().ok()).unwrap_or_else(|| panic!("hex of {N} bytes: {s}"))
 }
 
+/// One own outgoing tag the scan matched: the block, the transaction, the output and the counter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtagHit {
+    pub c: u32,
+    pub height: u32,
+    pub txid: String,
+    pub j: u8,
+}
+
+/// Epochs whose hits a state file keeps (an anchor is at most a few hundred blocks old; an
+/// epoch is 8,064 blocks).
+pub const OTAG_HIT_EPOCHS: usize = 8;
+
+impl Store {
+    /// Records a hit of the scan (once; the oldest epochs drop out).
+    pub fn otag_hit(&mut self, epoch: u32, hit: OtagHit) {
+        let v = self.otag_hits.entry(epoch).or_default();
+        if !v.contains(&hit) {
+            v.push(hit);
+        }
+        while self.otag_hits.len() > OTAG_HIT_EPOCHS {
+            let oldest = *self.otag_hits.keys().next().expect("non-empty");
+            self.otag_hits.remove(&oldest);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NoteRec {
     /// AddrId as 7 bytes hex (kind, LE32 a, LE16 b).
@@ -111,6 +138,11 @@ pub struct Store {
     pub requests: Vec<(u32, u16)>,
     pub next_change: u32,
     pub otag_counters: BTreeMap<u32, u32>,
+    /// Where the scan found this account's own outgoing tags, per epoch: what the engine
+    /// reports to the signer when the signer's counter record is behind the chain (a restore;
+    /// decision record Y-W13 §5.3, finding G). The most recent epochs only.
+    #[serde(default)]
+    pub otag_hits: BTreeMap<u32, Vec<OtagHit>>,
     /// The scan's outgoing-tag tables (memory only, never written).
     #[serde(skip)]
     pub otag_tables: crate::scan::OtagTables,

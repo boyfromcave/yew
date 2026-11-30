@@ -33,7 +33,10 @@
 //! 4. conservation on the stated values (spec §7.9): `Σ spends = Σ outputs + fee + vb_out`;
 //! 5. own change that holds value uses an outgoing-tag counter below
 //!    [`yewd_proto::OTAG_SIGN_BOUND`] (Y-W13 §5.3: every such counter is in the table a restore
-//!    builds) and a change index a restore can read (not the record's "not own" marker). Its
+//!    builds) and a change index a restore can read (not the record's "not own" marker); and
+//!    **both** outputs' counters are within [`yewd_proto::OTAG_GAP`] of the highest counter of
+//!    the epoch this signer has signed or seen on chain ([`crate::yugenotag`], finding G), so
+//!    a restore by the spec's own gap finds them too. Its
 //!    `rseed`, outgoing record and tag are the builder's, so they are the seed's by
 //!    construction; so are a recipient's `rseed` and KEM coins.
 //!
@@ -52,7 +55,7 @@
 //! or the address record is still the recipient's current one.
 
 use yewd_proto::{
-    refuse, YugenIntent, YugenOut, YugenSpend, YugenTransferRequest, YugenTransferSigned,
+    refuse, YugenIntent, YugenOut, YugenSpend, YugenTransferRequest, YugenTransferSigned, OTAG_GAP,
     OTAG_SIGN_BOUND, YUGEN_LEAF_FEE_ZAT,
 };
 use yugen_ref::address::FullAddress;
@@ -409,6 +412,22 @@ impl SignerCore {
                 "the built transfer does not decode to itself",
             );
         }
+        // rule 5, the counter record: both counters within the gap of the epoch's top; the
+        // record is held until the new top is written, which is before the signature leaves
+        let epoch = transfer::otag_epoch(r.anchor_height);
+        let account = self.otag_account()?;
+        let mut book = self.otag.lock().unwrap_or_else(|e| e.into_inner());
+        let top = book.top(&account, epoch)?;
+        let new_top = crate::yugenotag::admit(top, &r.otag_counters).map_err(|c| {
+            (
+                refuse::GATE,
+                format!(
+                    "outgoing-tag counter {c} in epoch {epoch}: this signer has reached {top}; it signs \
+                     counters below {} only (the spec's restore gap {OTAG_GAP}, decision record Y-W13 §5.3)",
+                    top.saturating_add(OTAG_GAP).min(OTAG_SIGN_BOUND)
+                ),
+            )
+        })?;
         let th = transfer::transfer_hash(&t, &built.ctx);
         let digest = falcon::sig_digest(&th);
         let mut key = falcon::Signer::from_seed(&w.keys.falcon_seed);
@@ -416,6 +435,8 @@ impl SignerCore {
         if sig.len() != FALCON_SIG_LEN {
             return no(refuse::FAILED, "the signature is not 666 bytes");
         }
+        book.set(&account, epoch, new_top)?;
+        drop(book);
         Ok(YugenTransferSigned {
             transfer: hex::encode(bytes),
             transfer_hash: hex::encode(th),
