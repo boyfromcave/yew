@@ -54,8 +54,24 @@
 //! it is on record, a report is not followed (its hits are not even read) and the next pair is
 //! the record's top and the one after, whatever tags of the account the chain holds. An epoch
 //! at or below it, or any epoch while there is none, follows verified reports as above. A
-//! report never sets `born_epoch`; a record of another account resets it; a file without it
-//! (written before it) gets it at its next signature, as a new record does.
+//! record of another account resets it.
+//!
+//! **`born_epoch` is set at the record's first contact** (eighth review round, 4), not only
+//! at its first signature: a record that never signed (a wallet that only receives, a
+//! restored one, a lost file, a file written before the field) followed reports in every
+//! epoch, so about 103 planted deposits per epoch stalled it for as long as they were paid
+//! for. The first report the façade passes on (the engine asks for the epoch's top before
+//! every transfer and deposit, and reports what its scan found) now carries the façade's own
+//! node's tip, and a record without `born_epoch` takes the epoch of `tip +
+//! YUGEN_ANCHOR_WINDOW - 1` from it: every signature before the record began had an anchor
+//! at or below the chain's tip then, which is at or below the tip now. The epochs up to it
+//! still follow verified reports (the restore path: counters of earlier epochs are recovered
+//! from the chain); every later one is complete. Left open: the epoch equal to `born_epoch`
+//! can still be used up (once); a reorganisation that takes the tip back by more than
+//! `YUGEN_ANCHOR_WINDOW - 1` blocks across an epoch boundary just before a restore makes
+//! `born_epoch` one too low (counters of the later epoch signed before the loss can be
+//! signed again: linked outputs); and two signers on one seed keep two records, each
+//! complete for itself, so they sign the same counters (linked outputs; never run two).
 //!
 //! **A dropped epoch fails closed.** Only [`EPOCHS_KEPT`] epochs are kept; `pruned` is the
 //! highest epoch dropped with a non-zero top, and an epoch at or below it that is not on
@@ -93,7 +109,9 @@ struct OnDisk {
 }
 
 /// The epoch whose counters a signature at `anchor` makes the record complete above: the
-/// epoch of the last tip at which the façade still passes that anchor.
+/// epoch of the last tip at which the façade still passes that anchor. For a record's first
+/// contact by a report it is taken at the façade's tip instead (eighth review round, 4): the
+/// same margin above the tip, so an anchor the façade would still pass at that tip is covered.
 pub fn born_epoch(anchor: u32) -> u32 {
     anchor.saturating_add(YUGEN_ANCHOR_WINDOW - 1) / YUGEN_OTAG_EPOCH_BLOCKS
 }
@@ -248,6 +266,20 @@ impl OtagBook {
     /// (the anchor height is at most the tip).
     pub fn set(&mut self, account: &str, epoch: u32, top: u32) -> Result<(), Refused> {
         self.write(account, epoch, top, None)
+    }
+
+    /// [`Self::set`] for a report the façade passed on at its node's tip `tip` (eighth review
+    /// round, 4): the record's **first contact** sets `born_epoch` when it has none, to the
+    /// epoch of `tip + YUGEN_ANCHOR_WINDOW - 1` ([`born_epoch`]). The tip is the façade's own
+    /// node's, never the engine's; `None` (an earlier façade) sets nothing.
+    pub fn reported(
+        &mut self,
+        account: &str,
+        epoch: u32,
+        top: u32,
+        tip: Option<u32>,
+    ) -> Result<(), Refused> {
+        self.write(account, epoch, top, tip.map(born_epoch))
     }
 
     fn write(
@@ -442,9 +474,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// Seventh review round, B: `born_epoch` is set by the first signature only, to the epoch
-    /// of `anchor + 95`, never by a report, never changed after; it survives a reload, resets
-    /// with the account, and a file written before it gets it at its next signature.
+    /// Seventh review round, B: `born_epoch` is set by the first signature, to the epoch of
+    /// `anchor + 95`, never by a report without the façade's tip, never changed after; it
+    /// survives a reload, resets with the account, and a file written before it gets it at
+    /// its next signature.
     #[test]
     fn the_record_is_complete_above_its_first_signatures_epoch() {
         let d = std::env::temp_dir().join(format!("yewd-otag-born-{}", std::process::id()));
@@ -498,6 +531,53 @@ mod tests {
         b.signed("old", 7, 7 * e + 48, 7).unwrap();
         assert_eq!(b.born("old").unwrap(), Some(7));
         assert!(b.complete("old", 8).unwrap() && !b.complete("old", 7).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Eighth review round, 4: a record that never signed takes `born_epoch` at its first
+    /// contact, from the façade's tip: the epochs up to it still follow reports (a restore),
+    /// every later one is complete whatever the chain shows. Before, such a record followed
+    /// reports in every epoch for good.
+    #[test]
+    fn the_record_is_born_at_its_first_contact() {
+        let d = std::env::temp_dir().join(format!("yewd-otag-contact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let e = YUGEN_OTAG_EPOCH_BLOCKS;
+        let mut b = OtagBook::new(&d);
+        // a report of an earlier façade (no tip) sets nothing
+        b.reported("a", 2, 4, None).unwrap();
+        assert_eq!(b.born("a").unwrap(), None);
+        // the first contact with a tip, a top request that changes no top: born at the
+        // epoch of tip + 95, written
+        b.reported("a", 3, 0, Some(3 * e + 500)).unwrap();
+        assert_eq!(b.born("a").unwrap(), Some(3));
+        assert_eq!(OtagBook::new(&d).born("a").unwrap(), Some(3), "written");
+        for (ep, want) in [(2, false), (3, false), (4, true), (5, true)] {
+            assert_eq!(b.complete("a", ep).unwrap(), want, "epoch {ep}");
+        }
+        // the restore path stays: earlier epochs' tops still move by reports
+        b.reported("a", 2, 30, Some(3 * e + 600)).unwrap();
+        assert_eq!(b.top("a", 2).unwrap(), 30);
+        // never changed after: not by a later contact, not by a signature
+        b.reported("a", 5, 0, Some(5 * e + 1)).unwrap();
+        b.signed("a", 5, 5 * e + 48, 2).unwrap();
+        assert_eq!(b.born("a").unwrap(), Some(3));
+        // a tip in the last 95 blocks of an epoch: an anchor still passed there may be
+        // signed for in the next epoch, which therefore is not complete yet
+        b.reported("z", 3, 0, Some(4 * e - 50)).unwrap();
+        assert_eq!(b.born("z").unwrap(), Some(4));
+        // a file written before the field, with tops: born at its first contact as well
+        std::fs::write(
+            d.join(FILE),
+            br#"{"format": "yewd-signer-yugen-otag-1", "account": "old", "tops": {"7": 5}}"#,
+        )
+        .unwrap();
+        let mut b = OtagBook::new(&d);
+        b.reported("old", 9, 0, Some(9 * e + 10)).unwrap();
+        assert_eq!(b.born("old").unwrap(), Some(9));
+        assert!(b.complete("old", 10).unwrap() && !b.complete("old", 9).unwrap());
+        assert_eq!(b.top("old", 7).unwrap(), 5);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

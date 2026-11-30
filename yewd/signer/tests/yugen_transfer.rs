@@ -182,6 +182,7 @@ const NEXT_PAIR: [u32; 2] = [u32::MAX, u32::MAX];
 fn signer_top(c: &SignerCore) -> Option<u32> {
     match c.handle(&Envelope::new(Request::YugenOtagReport(
         yewd_proto::YugenOtagReport {
+            tip: None,
             epoch: transfer::otag_epoch(HA),
             activation: 16,
             hits: vec![],
@@ -831,6 +832,7 @@ fn counters_follow_the_spec_gap_and_the_record_is_rebuilt_from_the_chain() {
     let report = |c: &SignerCore, hits: Vec<yewd_proto::YugenOtagEvidence>| {
         c.handle(&Envelope::new(Request::YugenOtagReport(
             yewd_proto::YugenOtagReport {
+                tip: None,
                 epoch: transfer::otag_epoch(HA),
                 activation: 16,
                 hits,
@@ -920,6 +922,7 @@ fn a_chain_of_paid_deposits_moves_the_top_and_no_counter_below_it_is_signed_agai
         for chunk in ks.chunks(yewd_proto::YUGEN_OTAG_REPORT_MAX) {
             top = c.handle(&Envelope::new(Request::YugenOtagReport(
                 yewd_proto::YugenOtagReport {
+                    tip: None,
                     epoch,
                     activation: 16,
                     hits: chunk.iter().map(|&k| deposit(k)).collect(),
@@ -990,6 +993,7 @@ fn a_complete_epoch_ignores_reports_and_an_incomplete_one_follows_them() {
     let report = |c: &SignerCore, ha: u32, hits: Vec<yewd_proto::YugenOtagEvidence>| {
         c.handle(&Envelope::new(Request::YugenOtagReport(
             yewd_proto::YugenOtagReport {
+                tip: None,
                 epoch: transfer::otag_epoch(ha),
                 activation: 16,
                 hits,
@@ -1128,6 +1132,45 @@ fn a_complete_epoch_ignores_reports_and_an_incomplete_one_follows_them() {
         report(&c, h2, vec![planted(&c, &t2, h2, 5)]),
         state(2, true)
     );
+    // Eighth review round, 4: a record that never signs (a wallet that only receives, a
+    // restore, a lost file) is born at its FIRST CONTACT, from the façade's tip. Before, it
+    // followed reports in every epoch, so planted deposits stalled it epoch after epoch.
+    drop(c);
+    std::fs::remove_file(&file).unwrap();
+    let c = SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), &dir).unwrap();
+    let report_at =
+        |c: &SignerCore, ha: u32, tip: u32, hits: Vec<yewd_proto::YugenOtagEvidence>| {
+            c.handle(&Envelope::new(Request::YugenOtagReport(
+                yewd_proto::YugenOtagReport {
+                    tip: Some(tip),
+                    epoch: transfer::otag_epoch(ha),
+                    activation: 16,
+                    hits,
+                },
+            )))
+        };
+    // the first contact, in epoch 1: its tags on chain are followed (the restore path)
+    assert_eq!(
+        report_at(&c, h1, h1 + 10, vec![planted(&c, &t1, h1, 9)]),
+        state(10, false)
+    );
+    assert_eq!(
+        born(&file),
+        serde_json::json!(1),
+        "born at the first contact"
+    );
+    // an earlier epoch is still recovered from the chain
+    assert_eq!(
+        report_at(&c, h0, h1 + 11, vec![planted(&c, &t0, h0, 3)]),
+        state(4, false)
+    );
+    // the next epoch is complete without a single signature: planted tags are not followed
+    assert_eq!(
+        report_at(&c, h2, h2 + 10, vec![planted(&c, &t2, h2, 15)]),
+        state(0, true)
+    );
+    signed_at(&c, h2, [0, 1]);
+    assert_eq!(born(&file), serde_json::json!(1), "never changed after");
 }
 
 /// The two workspaces' constants are one (decision record Y-W13 §5.3): the engine's

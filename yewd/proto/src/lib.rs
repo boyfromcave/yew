@@ -767,6 +767,11 @@ pub struct YugenOtagReport {
     pub activation: u32,
     #[serde(default)]
     pub hits: Vec<YugenOtagEvidence>,
+    /// The tip of the façade's own node when it passed the report on (eighth review round,
+    /// 4), never the engine's word: a record without `born_epoch` takes it from this at its
+    /// first contact. None from an earlier façade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<u32>,
 }
 
 /// [`Response::YugenOtagState`]: the epoch's top (one past the highest counter the signer has

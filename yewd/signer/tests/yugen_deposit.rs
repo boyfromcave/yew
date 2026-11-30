@@ -62,6 +62,7 @@ thread_local! {
 fn signer_top(c: &SignerCore) -> Option<u32> {
     match c.handle(&Envelope::new(Request::YugenOtagReport(
         yewd_proto::YugenOtagReport {
+            tip: None,
             epoch: transfer::otag_epoch(HA),
             activation: 16,
             hits: vec![],
@@ -443,6 +444,7 @@ fn signs_a_deposit_over_p2pkh_and_post_quantum_coins() {
     );
     match c.handle(&Envelope::new(Request::YugenOtagReport(
         yewd_proto::YugenOtagReport {
+            tip: None,
             epoch: transfer::otag_epoch(HA) + 1,
             activation: 16,
             hits: vec![],

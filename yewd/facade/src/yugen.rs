@@ -2517,6 +2517,8 @@ impl Relay {
             epoch,
             activation,
             hits: evidence,
+            // eighth review round, 4: the façade's own tip, for the record's first contact
+            tip: Some(tip),
         };
         // seventh review round, B: the top and whether the signer's record of the epoch is
         // complete (it then did not follow the report); an earlier signer's top only

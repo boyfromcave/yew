@@ -840,7 +840,9 @@ impl SignerCore {
         }
         let top = book.top(&account, r.epoch)?;
         let new_top = crate::yugenotag::extend(top, &seen);
-        book.set(&account, r.epoch, new_top)?;
+        // eighth review round, 4: the record's first contact sets `born_epoch` from the
+        // façade's tip, so a record that never signs stops following reports after this epoch
+        book.reported(&account, r.epoch, new_top, r.tip)?;
         Ok(yewd_proto::YugenOtagState {
             top: new_top,
             complete: false,
