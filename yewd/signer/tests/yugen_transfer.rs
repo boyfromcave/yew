@@ -820,17 +820,19 @@ fn a_chain_of_paid_deposits_never_stalls_the_signer_and_a_lost_record_is_rebuilt
     let last = *stuffed.last().unwrap();
     assert_eq!(report(&c, &stuffed), Response::YugenOtagTop(last + 1));
     // the engine's pairs: below the top, between the deposits, and the last ones to the ceiling
-    for k in [[2, 3], [4, 5], [last + 1, last + 2], [OTAG_SIGN_BOUND - 1, 6]] {
+    for k in [
+        [2, 3],
+        [4, 5],
+        [last + 1, last + 2],
+        [OTAG_SIGN_BOUND - 1, 6],
+    ] {
         assert!(
             matches!(at(&c, k), Response::YugenTransferSigned(_)),
             "{k:?}"
         );
     }
     // the ceiling stays: a counter past it is refused whatever the top
-    assert!(matches!(
-        at(&c, [7, OTAG_SIGN_BOUND]),
-        Response::Refused(_)
-    ));
+    assert!(matches!(at(&c, [7, OTAG_SIGN_BOUND]), Response::Refused(_)));
     // a fresh account's record: the hostile engine's 4095 is refused
     let fresh = core("otag-stuffed-fresh");
     assert!(matches!(
@@ -844,7 +846,10 @@ fn a_chain_of_paid_deposits_never_stalls_the_signer_and_a_lost_record_is_rebuilt
     let c = SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), &dir).unwrap();
     assert!(matches!(at(&c, [100, 101]), Response::Refused(_)));
     assert!(matches!(report(&c, &stuffed), Response::YugenOtagTop(t) if t == last + 1));
-    assert!(matches!(at(&c, [100, 101]), Response::YugenTransferSigned(_)));
+    assert!(matches!(
+        at(&c, [100, 101]),
+        Response::YugenTransferSigned(_)
+    ));
 }
 
 /// The two workspaces' constants are one (decision record Y-W13 §5.3): the engine's
