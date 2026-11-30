@@ -525,6 +525,17 @@ records that refusal and moves the rewards with `z_sendmany` instead.
 **Do not use a YEW address as a mining payout.** Pay post-quantum rewards to an address held in a
 yewd or ycashd wallet, which knows coinbase and shields it.
 
+### A deposit a bundle skipped
+
+A Yugen deposit (`yugen_shield`, `z_sendmany` from a transparent or Sapling source) may be
+bundled by a miner, and a mined bundle may **skip** it (the pool at its cap, or its coin not
+yet spendable: rules S2/S3). It has not failed: anyone holding its signed record can bundle it
+again until its expiry height (anchor + 96). yewd's `gettransaction` and `listtransactions`
+show an unmined deposit, skipped or not (the node's `yugen_getblockdata` names only applied
+records), with `yugen_deposit: {"state": "pending", "pending_until": N, "note": …}` until
+block N. yewd never retries it by itself. To cancel it early, spend one of its input coins
+(any send from that coin); after block N it is `expired` and its coins are free.
+
 ## The signer (S2)
 
 K-24 (a): the façade builds, the signer signs. `yewd` starts `yewd-signer -datadir=<datadir>/<net>/signer
@@ -613,7 +624,13 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
     signed by an earlier yewd (which did not record which nullifier is a note's): the
     refusal then says so and names the block their holds end at. yewd signs no transfer
     whose anchor leaves fewer than 16 blocks to be mined in (the engine's own anchor
-    always leaves 78 or more);
+    always leaves 78 or more). The replacement set is computed again when the engine
+    asks for the signature: if a transfer became open in between (its replacement left the
+    mempool) and the new one does not replace it, nothing is signed;
+  - **the same payment again**, when an earlier copy was signed, never sent, and is now
+    replaced by another transfer, is made as a replacement of that copy: the new copy
+    spends its note (the copy conflicts only with its replacement, which may still leave
+    the mempool);
   - **the same payment again** (the same canonical recipient, amount and memo; for Yugen
     -> Sapling the same Sapling address, amount and memo) while the first copy is sent, or
     was mined less than 100 blocks ago, is refused: "already sent, txid …" (a client that

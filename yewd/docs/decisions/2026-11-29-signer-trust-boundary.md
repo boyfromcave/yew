@@ -1580,6 +1580,31 @@ unread recipient); signer `the_record_is_born_at_its_first_contact` and the firs
 part of `a_complete_epoch_ignores_reports_and_an_incomplete_one_follows_them`; engine
 `a_scan_stopped_by_the_address_key_cap_keeps_the_keys_it_fetched`.
 
+**Fix pass, 2026-11-30.**
+
+- **M1, a superseded copy of the same payment.** Rule 2 of `pay_check` looked only at sent
+  and mined copies. A copy A that was signed, held back by the engine and then superseded by
+  a live replacement R is neither, so repeating the payment signed A' without `must_spend`;
+  A conflicts only with R, so if R leaves the mempool A and A' can both be mined. Now every
+  undecided, superseded copy of the same key (`held_copies`) is a target of rule 2: A' spends
+  A's note. With `pay_again` it stays a second payment on purpose.
+- **L1, the replacement set at signing time.** `pay_check` fixes `must_spend` before the
+  engine runs; the relay signs later. The relay now refreshes the log and recomputes the
+  replacement set (`plan_still_covers`, with `PayPlan.again`); a target the plan did not
+  name refuses the signature ("not signed: … became undecided again").
+- **Skipped bundled deposits (lead architect's ruling, 2026-11-30).** A deposit a mined
+  bundle skipped (S2/S3) can be re-bundled by anyone holding its signed record until its
+  expiry (anchor + 96). The wallet shows every unmined deposit before its expiry as
+  `yugen_deposit.state = "pending"` with `pending_until` (wallet `yugen_deposit_pending`, in
+  `gettransaction`/`listtransactions`), never retries it, and tells the user that spending
+  one of its input coins cancels it. yewd does not tell a skipped deposit from one not yet
+  bundled: `yugen_getblockdata` names applied records only, and the answer is the same for
+  both.
+
+Tests: façade `a_superseded_copy_of_the_same_payment_must_be_replaced`,
+`the_replacement_set_is_checked_again_at_signing` (earlier tests now carry the plan the
+log needs); wallet `a_skipped_deposit_is_pending_until_its_expiry`.
+
 ## 6. What each install protects
 
 After the review fixes. "Sandbox" is the engine under a `-yugenwrap` launcher that confines

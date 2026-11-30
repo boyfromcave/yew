@@ -1714,6 +1714,47 @@ fn superseded(r: &SignedRec, all: &[SignedRec], tip: u32) -> bool {
         .any(|e| replaced_by(r, e) && (e.state == "mined" || live_sent(e, tip)))
 }
 
+/// M1 (2026-11-30): the copies of payment `key` that still hold, are not sent and are
+/// superseded ([`superseded`]): a new copy of the payment must replace them (rule 2).
+fn held_copies<'a>(all: &'a [SignedRec], key: &str, tip: u32) -> Vec<&'a SignedRec> {
+    all.iter()
+        .filter(|r| {
+            !r.key.is_empty() && r.key == key && undecided(r, tip) && superseded(r, all, tip)
+        })
+        .collect()
+}
+
+/// L1 (2026-11-30): the relay's check at signing time. [`pay_check`] fixed what the
+/// transfer must replace; the engine signs later, and the log may have changed in between
+/// (a replacement left the mempool, so what it superseded is open again). Recomputes the
+/// replacement set from the log as it is now; `Err` (the refusal) when it needs a target
+/// the plan did not name.
+fn plan_still_covers(all: &[SignedRec], tip: u32, plan: &PayPlan) -> Result<(), String> {
+    let mut extra: Vec<&SignedRec> = all
+        .iter()
+        .filter(|r| plan.targets.contains(&r.id) && holds(r, tip))
+        .collect();
+    if !plan.again {
+        for r in held_copies(all, &plan.key, tip) {
+            if !extra.iter().any(|t| t.id == r.id) {
+                extra.push(r);
+            }
+        }
+    }
+    let grew = match replacement(all, tip, &extra) {
+        Ok((targets, _)) => targets.iter().any(|t| !plan.targets.contains(&t.id)),
+        Err(_) => true,
+    };
+    if grew {
+        return Err("not signed: since this payment was checked, an earlier payment of this wallet became \
+                    undecided again (its replacement left the mempool), and this transfer does not \
+                    replace it: nothing is signed; make the payment again (yugen_listsigned shows the \
+                    signed payments)"
+            .to_string());
+    }
+    Ok(())
+}
+
 /// The entries that hold a new payment back: undecided ([`undecided`]) and not superseded.
 fn open_entries(all: &[SignedRec], tip: u32) -> Vec<&SignedRec> {
     all.iter()
@@ -2329,6 +2370,9 @@ pub struct PayPlan {
     pub targets: Vec<String>,
     pub key: String,
     pub warning: Option<String>,
+    /// `pay_again` was given (rule 2 skipped): the signing-time check ([`plan_still_covers`])
+    /// then leaves the payment's own earlier copies alone too.
+    pub again: bool,
 }
 
 /// At most two nullifiers such that every set of `sets` holds one of them (a transfer has
@@ -2427,6 +2471,10 @@ pub fn pay_check(
                 && r.height
                     .is_none_or(|h| tip < h.saturating_add(yewd_proto::YUGEN_REORG_MARGIN))
         });
+        // M1 (2026-11-30): a copy of this payment held back by the engine and superseded by
+        // a live or mined replacement R still holds: it conflicts with R only, so if R leaves
+        // the mempool it can be mined beside a new copy. The new copy must replace it.
+        let held = held_copies(&entries, &key, tip);
         if opts.replace && !live.is_empty() {
             // every copy that is sent and not mined is replaced; mined ones stay paid
             extra = live;
@@ -2453,6 +2501,11 @@ pub fn pay_check(
                 r.sent.as_deref().unwrap_or("not recorded"),
                 r.height.unwrap_or(0)
             ));
+        }
+        for r in held {
+            if !extra.iter().any(|t| t.id == r.id) {
+                extra.push(r);
+            }
         }
     }
     // rule 3
@@ -2509,6 +2562,7 @@ pub fn pay_check(
         targets: target_ids,
         key,
         warning,
+        again: opts.again,
     })
 }
 
@@ -2997,6 +3051,13 @@ impl Relay {
                     None => self.plan.take().unwrap_or_default(),
                     Some(_) => PayPlan::default(),
                 };
+                if queued_id.is_none() {
+                    // L1: the log is read again now; a target that appeared since pay_check
+                    // refuses the signature
+                    let log = signed_log_path(&self.intents);
+                    let all = signed_log_refresh(&log, tip, &|m, p| self.node_opt(m, p))?;
+                    plan_still_covers(&all, tip, &plan)?;
+                }
                 parts.insert("must_spend_nfs".into(), json!(plan.must_spend));
                 // the payment's key: the plan's, or (a queued payment) from the signer's
                 // reading of its recipient; without one nothing is signed (eighth round, 5)
@@ -6761,6 +6822,8 @@ mod seed_tests {
                 },
             ))
         };
+        // (L1: the plan is the one for the log as it is now, both entries replaced)
+        let plan = check(&file, &pay("yr1c", 2), &REPLACE, 60).unwrap();
         let mut r = canon_relay(Ctx::Intent(pay("yr1c", 2)), file.clone())
             .with_node(tip_node(60))
             .with_plan(plan);
@@ -7010,6 +7073,76 @@ mod seed_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// M1 (2026-11-30): a copy A of a payment, held back (never sent) and superseded by a
+    /// live replacement R, is not ignored when the payment is made again: the new copy must
+    /// spend A's note (A conflicts with R only). With `pay_again` it is a second payment.
+    #[test]
+    fn a_superseded_copy_of_the_same_payment_must_be_replaced() {
+        let dir = tmp("m1");
+        let file = dir.join("i.json");
+        let log = signed_log_path(&file);
+        let (a, b, d) = ("0a".repeat(32), "bb".repeat(32), "dd".repeat(32));
+        let key = payment_key(&pay("yr1q", 1), None, &text_canon).unwrap();
+        log_entry(&log, "01", 96, &[&b, &d], &[], &key);
+        let r = log_entry(&log, "02", 96, &[&b, &a], &[&b], "r");
+        let node = FakeNode::default();
+        node.mempool(&[(&"91".repeat(32), &r)]);
+        let n = |m: &str, p: Value| node.call(m, p);
+        let chk = |o: &PayOpts| pay_check(&log, &file, &pay("yr1q", 1), o, 100, &n, &text_canon);
+        let plan = chk(&PayOpts::default()).unwrap();
+        assert_eq!(plan.must_spend, std::slice::from_ref(&b));
+        assert_eq!(plan.targets.len(), 1);
+        assert!(chk(&AGAIN).unwrap().must_spend.is_empty());
+        // another payment is not held back by A (R supersedes it)
+        let other = pay_check(
+            &log,
+            &file,
+            &pay("yr1z", 2),
+            &PayOpts::default(),
+            100,
+            &n,
+            &text_canon,
+        );
+        assert!(other.unwrap().must_spend.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// L1 (2026-11-30): the relay recomputes the replacement set when it signs. A plan made
+    /// while R superseded O is refused once R leaves the mempool (O is open again).
+    #[test]
+    fn the_replacement_set_is_checked_again_at_signing() {
+        let dir = tmp("l1");
+        let file = dir.join("i.json");
+        let log = signed_log_path(&file);
+        let (a, b, d) = ("0a".repeat(32), "bb".repeat(32), "dd".repeat(32));
+        log_entry(&log, "01", 96, &[&b, &d], &[], "o");
+        let r = log_entry(&log, "02", 96, &[&b, &a], &[&b], "r");
+        let node = FakeNode::default();
+        node.mempool(&[(&"91".repeat(32), &r)]);
+        let n = |m: &str, p: Value| node.call(m, p);
+        let plan = pay_check(
+            &log,
+            &file,
+            &pay("yr1z", 2),
+            &PayOpts::default(),
+            100,
+            &n,
+            &text_canon,
+        )
+        .unwrap();
+        assert!(plan.targets.is_empty());
+        let all = signed_log_refresh(&log, 100, &n).unwrap();
+        assert!(plan_still_covers(&all, 100, &plan).is_ok());
+        node.mempool(&[]);
+        let all = signed_log_refresh(&log, 100, &n).unwrap();
+        let e = plan_still_covers(&all, 100, &plan).unwrap_err();
+        assert!(e.starts_with("not signed"), "{e}");
+        // a plan that names both is still good
+        let full = pay_check(&log, &file, &pay("yr1z", 2), &REPLACE, 100, &n, &text_canon).unwrap();
+        assert!(plan_still_covers(&all, 100, &full).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Eighth review round, 1: "sent" is what the node's mempool shows NOW. A payment the
     /// node took and later dropped (evicted, or a node restarted without its mempool) is
     /// undecided again: it holds payments back, the listing says "was sent … no longer in
@@ -7178,6 +7311,7 @@ mod seed_tests {
             chk(&AGAIN, 100).unwrap(),
             PayPlan {
                 key: key.clone(),
+                again: true,
                 ..Default::default()
             }
         );
@@ -7185,6 +7319,7 @@ mod seed_tests {
             chk(&both, 100).unwrap(),
             PayPlan {
                 key: key.clone(),
+                again: true,
                 ..Default::default()
             }
         );
@@ -7742,7 +7877,11 @@ mod seed_tests {
         let no = |_: Request| -> Result<Response, String> {
             Ok(Response::refused("refused", "the intent does not match"))
         };
-        let mut r = canon_relay(Ctx::Intent(pay("yr1b", 1)), file.clone()).with_node(tip_node(60));
+        // (L1: a plan that replaces the undecided first entry, else nothing is asked)
+        let plan = check(&file, &pay("yr1b", 1), &REPLACE, 60).unwrap();
+        let mut r = canon_relay(Ctx::Intent(pay("yr1b", 1)), file.clone())
+            .with_node(tip_node(60))
+            .with_plan(plan);
         assert!(r.answer(&sign_line(Value::Null, parts(json!({}))), &no)["error"].is_string());
         assert_eq!(signed_log_load(&log).unwrap()[1].state, "refused");
         // concurrent writers (the relay inside the engine lock, a call's outcome outside it):
@@ -7775,9 +7914,19 @@ mod seed_tests {
         }
         signed_log_save(&log, &l).unwrap();
         let n = seen.lock().unwrap().len();
-        let mut r = canon_relay(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
+        // (L1: the plan replaces what is undecided, else nothing is asked)
+        let both = PayOpts {
+            again: true,
+            ..REPLACE
+        };
+        let plan = || check(&file, &pay("yr1a", 1), &both, 60).unwrap();
+        let mut r = canon_relay(Ctx::Intent(pay("yr1a", 1)), file.clone())
+            .with_node(tip_node(60))
+            .with_plan(plan());
         assert_eq!(ask(&mut r)["ok"]["sig"], "cc", "one below the limit");
-        let mut r = canon_relay(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
+        let mut r = canon_relay(Ctx::Intent(pay("yr1a", 1)), file.clone())
+            .with_node(tip_node(60))
+            .with_plan(plan());
         assert!(ask(&mut r)["error"]
             .as_str()
             .unwrap()

@@ -791,6 +791,12 @@ impl Wallet {
         }
     }
 
+    /// The skipped-deposit ruling (lead architect, 2026-11-30) for one wallet transaction
+    /// ([`yugen_deposit_pending`] at this wallet's tip).
+    pub(crate) fn yugen_deposit_note(&self, yugen: bool, expiry: u32, depth: i64) -> Option<J> {
+        yugen_deposit_pending(yugen, expiry, depth, self.tip_height())
+    }
+
     /// One pass (ycashd's GetWalletBalanceSplit, beta2 item 15): balance = the available credit
     /// of every trusted transaction, unconfirmed = that of every untrusted one in the mempool,
     /// each with its post-quantum part by scheme.
@@ -2516,8 +2522,47 @@ pub(crate) fn memo_str(memo: &[u8; 512]) -> Option<String> {
     std::str::from_utf8(&memo[..end]).ok().map(str::to_string)
 }
 
+/// Skipped bundled deposits (lead architect's ruling, 2026-11-30): a Yugen deposit that a
+/// mined bundle skipped (the pool at its cap, or its coin not yet spendable: S2/S3) is not
+/// failed. Anyone holding its signed record can bundle it again until its expiry height
+/// (anchor + 96), so an unmined deposit is shown as pending until that block, whether yewd
+/// saw it skipped or not (`yugen_getblockdata` names only the applied records). yewd never
+/// retries it by itself; the user can end it early by spending one of its input coins.
+/// `None` for anything else (not a deposit, mined, or past its expiry).
+pub(crate) fn yugen_deposit_pending(yugen: bool, expiry: u32, depth: i64, tip: u32) -> Option<J> {
+    if !yugen || depth != 0 || expiry == 0 || expiry <= tip {
+        return None;
+    }
+    Some(
+        J::obj()
+            .with("state", "pending")
+            .with("pending_until", J::Int(expiry as i64))
+            .with(
+                "note",
+                format!(
+                    "Yugen deposit not mined yet: pending until block {expiry}. If a bundle skipped it \
+                     (the pool at its cap), anyone holding its signed record can still bundle it until \
+                     then; yewd does not retry it. To cancel it early, spend one of its input coins"
+                ),
+            ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_skipped_deposit_is_pending_until_its_expiry() {
+        let j = super::yugen_deposit_pending(true, 196, 0, 150).unwrap();
+        let t = format!("{j:?}");
+        assert!(
+            t.contains("pending until block 196") && t.contains("spend one of its input coins"),
+            "{t}"
+        );
+        assert!(super::yugen_deposit_pending(true, 196, 0, 196).is_none());
+        assert!(super::yugen_deposit_pending(true, 196, 1, 150).is_none());
+        assert!(super::yugen_deposit_pending(false, 196, 0, 150).is_none());
+    }
+
     use super::*;
 
     #[test]
