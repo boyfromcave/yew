@@ -12,7 +12,7 @@
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] serve [-socket=<path>] [-watchstdin] [-channelfd=<n>]
 //!             [-allowuid=<uid>]... [-adminuid=<uid>]... [-norpcpassphrase] [-exchangedir=<dir>]
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] restore -from=<backup> [-salvage]
-//! yewd-signer (-datadir=<dir> | -socket=<path>) unlock [-timeout=<seconds>]
+//! yewd-signer (-datadir=<dir> | -socket=<path>) [-signeruid=<uid>] unlock [-timeout=<seconds>]
 //! yewd-signer (-datadir=<dir> | -socket=<path>) lock
 //! yewd-signer (-datadir=<dir> | -socket=<path>) encrypt [-pq=<scheme>:<from>:<count>]...
 //! yewd-signer (-datadir=<dir> | -socket=<path>) adopt [-from=<legacy-seed.sealed | wallet.json | hex file>]
@@ -46,7 +46,7 @@ fn usage() -> ! {
          yewd-signer -datadir=<dir> [-regtest|-testnet] serve [-socket=<path>] [-watchstdin]\n                   \
          [-allowuid=<uid>]... [-adminuid=<uid>]... [-norpcpassphrase] [-exchangedir=<dir>]\n       \
          yewd-signer -datadir=<dir> [-regtest|-testnet] restore -from=<backup> [-salvage]\n       \
-         yewd-signer (-datadir=<dir> | -socket=<path>) unlock [-timeout=<seconds>] | lock | encrypt [-pq=...]\n       \
+         yewd-signer (-datadir=<dir> | -socket=<path>) [-signeruid=<uid>] unlock [-timeout=<seconds>] | lock | encrypt [-pq=...]\n       \
          yewd-signer (-datadir=<dir> | -socket=<path>) adopt [-from=<file>]\n       \
          yewd-signer -version"
     );
@@ -77,6 +77,7 @@ fn main() {
     let mut exchange: Option<PathBuf> = None;
     let mut timeout: Option<i64> = None;
     let mut channel_fd: Option<i32> = None;
+    let mut signer_uid: Option<u32> = None;
     for arg in std::env::args().skip(1) {
         let body = arg
             .strip_prefix("--")
@@ -115,6 +116,7 @@ fn main() {
             "norpcpassphrase" => access.no_rpc_passphrase = true,
             "exchangedir" => exchange = Some(PathBuf::from(value)),
             "timeout" => timeout = Some(value.parse().unwrap_or_else(|_| usage())),
+            "signeruid" => signer_uid = Some(value.parse().unwrap_or_else(|_| usage())),
             "birthday" => birthday = value.parse().unwrap_or_else(|_| usage()),
             "pq" => {
                 let parts: Vec<&str> = value.split(':').collect();
@@ -145,10 +147,12 @@ fn main() {
                 .map(|d| yewd_proto::client::socket_path(d, yewd_signer::server::my_uid()))
         });
         let Some(path) = path else { usage() };
+        let uid = yewd_signer::operator::expected_uid(signer_uid, datadir.as_deref())
+            .unwrap_or_else(|e| fail(e));
         let done = if c == "adopt" {
-            yewd_signer::operator::adopt(path, from)
+            yewd_signer::operator::adopt(path, uid, from)
         } else {
-            yewd_signer::operator::run(c, path, timeout, req.pq)
+            yewd_signer::operator::run(c, path, uid, timeout, req.pq)
         };
         match done {
             Ok(line) => println!("{line}"),

@@ -23,23 +23,91 @@ pub fn bind_temp_path(path: &std::path::Path, pid: u32) -> PathBuf {
 }
 
 /// The signer socket for the signer directory `dir`: `<dir>/signer.sock`, or, when that path is
-/// too long for a Unix socket address, `/tmp/yewd-<uid>/<hash of dir>.sock` (the directory mode
-/// 0700; the signer's peer-UID check applies either way). Both ends compute it the same way.
-/// "Too long" counts the temporary name the signer binds first ([`bind_temp_path`] at the
-/// longest PID), so a path kept here is always bindable.
+/// too long for a Unix socket address, `<fallback_dir(uid)>/<hash of dir>.sock` (a directory of
+/// this user's alone, mode 0700; the signer's peer-UID check applies either way). Both ends
+/// compute it the same way. "Too long" counts the temporary name the signer binds first
+/// ([`bind_temp_path`] at the longest PID), so a path kept here is always bindable.
 pub fn socket_path(dir: &std::path::Path, uid: u32) -> PathBuf {
     let p = dir.join("signer.sock");
-    if bind_temp_path(&p, u32::MAX).as_os_str().len() <= MAX_SOCKET_PATH {
+    if fits(&p) {
         return p;
     }
     let h = yew_core::keys::sha256(dir.as_os_str().as_encoded_bytes());
-    PathBuf::from(format!("/tmp/yewd-{uid}")).join(format!("{}.sock", hex::encode(&h[..8])))
+    let name = format!("{}.sock", hex::encode(&h[..8]));
+    let p = fallback_dir(uid).join(&name);
+    if fits(&p) {
+        return p;
+    }
+    PathBuf::from(format!("/tmp/yewd-{uid}")).join(name)
+}
+
+fn fits(p: &std::path::Path) -> bool {
+    bind_temp_path(p, u32::MAX).as_os_str().len() <= MAX_SOCKET_PATH
+}
+
+/// The directory of a socket whose path in the signer's directory is too long (third review
+/// round, item 3: out of the world-writable `/tmp` where the system gives the user a private
+/// one): on macOS `<the user's DARWIN_USER_TEMP_DIR>/yewd-signer`, on Linux
+/// `/run/user/<uid>/yewd-signer` when that runtime directory is the user's with mode 0700, else
+/// `/tmp/yewd-<uid>`. The signer creates it 0700 and refuses it when it is another user's.
+pub fn fallback_dir(uid: u32) -> PathBuf {
+    if let Some(d) = private_runtime_dir(uid) {
+        return d.join("yewd-signer");
+    }
+    PathBuf::from(format!("/tmp/yewd-{uid}"))
+}
+
+#[cfg(target_os = "macos")]
+fn private_runtime_dir(uid: u32) -> Option<PathBuf> {
+    // SAFETY: geteuid has no preconditions.
+    if uid != unsafe { libc::geteuid() } {
+        return None;
+    }
+    let mut b = vec![0u8; 1024];
+    // SAFETY: confstr writes at most `b.len()` bytes, NUL-terminated, into `b`.
+    let n = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            b.as_mut_ptr().cast(),
+            b.len(),
+        )
+    };
+    if n == 0 || n > b.len() {
+        return None;
+    }
+    b.truncate(n - 1);
+    let d = PathBuf::from(String::from_utf8(b).ok()?);
+    private_of(&d, uid).then_some(d)
+}
+
+#[cfg(target_os = "linux")]
+fn private_runtime_dir(uid: u32) -> Option<PathBuf> {
+    let d = PathBuf::from(format!("/run/user/{uid}"));
+    private_of(&d, uid).then_some(d)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn private_runtime_dir(_uid: u32) -> Option<PathBuf> {
+    None
+}
+
+/// `d` is an absolute directory of user `uid` that nobody else may enter.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn private_of(d: &std::path::Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    d.is_absolute()
+        && std::fs::metadata(d)
+            .map(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+            .unwrap_or(false)
 }
 
 /// How a [`SocketClient`] stands towards the signer (decision record Y-W13 §5.6).
 enum Mode {
-    /// A plain connection by path: the operator's commands. It never asks for the channel.
+    /// A plain connection by path. It never asks for the channel.
     Plain,
+    /// The operator's commands: one connection, checked before it is used, never reopened (a
+    /// reconnection would reach whatever serves the path then).
+    Once,
     /// The façade's connection by path to a signer someone else started: every (re)connection
     /// opens the channel first, with the resume secret of the earlier one.
     Channel,
@@ -67,6 +135,18 @@ impl SocketClient {
         }
     }
 
+    /// A plain client over a connection already made (and checked: the operator's commands
+    /// authenticate the process at `path` before they send anything, `yewd-signer`'s
+    /// `operator::connect_authenticated`). It is not reopened: a lost connection is an error.
+    pub fn connected(s: UnixStream, path: PathBuf) -> SocketClient {
+        SocketClient {
+            path,
+            conn: Mutex::new(Some(BufReader::new(s))),
+            mode: Mode::Once,
+            resume: Mutex::new(None),
+        }
+    }
+
     /// The façade's client of a signer someone else started: it opens the channel.
     pub fn channel(path: PathBuf) -> SocketClient {
         SocketClient {
@@ -89,6 +169,12 @@ impl SocketClient {
     fn connect(&self) -> Result<BufReader<UnixStream>, String> {
         if matches!(self.mode, Mode::Inherited) {
             return Err("the signer this yewd started closed its channel: restart yewd".into());
+        }
+        if matches!(self.mode, Mode::Once) {
+            return Err(format!(
+                "the connection to the signer at {} was lost",
+                self.path.display()
+            ));
         }
         let s = UnixStream::connect(&self.path).map_err(|e| {
             format!(
@@ -197,11 +283,36 @@ mod tests {
             bind_temp_path(&at, u32::MAX).as_os_str().len(),
             MAX_SOCKET_PATH
         );
-        // one byte more and the temporary name would not fit: the short /tmp form
+        // one byte more and the temporary name would not fit: the fallback directory
         let over = socket_path(&dir_for(worst + 1), 501);
-        assert!(over.starts_with("/tmp/yewd-501"), "{}", over.display());
+        assert!(
+            over.starts_with(fallback_dir(501)) || over.starts_with("/tmp/yewd-501"),
+            "{}",
+            over.display()
+        );
         assert!(bind_temp_path(&over, u32::MAX).as_os_str().len() <= MAX_SOCKET_PATH);
         // the old boundary (signer.sock itself at 100 bytes) is no longer kept
-        assert!(socket_path(&dir_for(MAX_SOCKET_PATH), 501).starts_with("/tmp/yewd-501"));
+        assert_ne!(
+            socket_path(&dir_for(MAX_SOCKET_PATH), 501),
+            dir_for(MAX_SOCKET_PATH).join("signer.sock")
+        );
+    }
+
+    /// Third review round, item 3: this user's fallback is a private directory of the system's
+    /// where there is one, not the world-writable `/tmp`.
+    #[test]
+    fn the_fallback_directory_is_private_where_the_system_has_one() {
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let d = fallback_dir(me);
+        if cfg!(target_os = "macos") {
+            assert!(!d.starts_with("/tmp"), "{}", d.display());
+            assert!(d.ends_with("yewd-signer"));
+        }
+        // another user's private directory is never ours
+        assert_eq!(
+            fallback_dir(me + 1),
+            PathBuf::from(format!("/tmp/yewd-{}", me + 1))
+        );
     }
 }

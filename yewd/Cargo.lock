@@ -3701,6 +3701,7 @@ name = "yewd-proto"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "libc",
  "secp256k1 0.33.1",
  "serde",
  "serde_json",

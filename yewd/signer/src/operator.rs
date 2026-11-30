@@ -10,6 +10,17 @@
 //! The passphrase is read from standard input: with the echo off when that is a terminal, as
 //! one line when it is a pipe or a file. It is never taken from the command line or the
 //! environment, where other users can read it.
+//!
+//! **Whom it talks to** (decision record Y-W13, third review round, item 3): before it reads a
+//! passphrase or sends anything, the command checks the socket's directory and every directory
+//! above it (the signer's user's or root's, writable by nobody else unless sticky), the socket
+//! file (a socket of the signer's user), the connected process's user (the kernel's, after the
+//! connection is made) and, where the system names it, its executable (the same program as this
+//! one, or a copy with the same bytes), and then uses that one connection only. This stops
+//! another user from serving the path. It does **not** stop a process of the signer's own user,
+//! which can replace the socket, the files and the binaries themselves: there, what closes it
+//! is the engine's sandbox (macOS default: it can make no socket) or the isolated install (the
+//! socket's directory is the signer user's).
 
 use std::io::{BufRead, Write};
 
@@ -43,6 +54,8 @@ struct Saved(std::cell::UnsafeCell<std::mem::MaybeUninit<libc::termios>>);
 // the handler while it is true.
 unsafe impl Sync for Saved {}
 static SAVED: Saved = Saved(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
+/// The prompt's own settings (the echo off), put back when a stopped prompt is continued.
+static QUIET: Saved = Saved(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
 static PROMPTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The signals that end the prompt with the terminal's settings put back first.
@@ -62,6 +75,33 @@ extern "C" fn restore_and_reraise(sig: libc::c_int) {
     }
 }
 
+/// Ctrl-Z (SIGTSTP) at the prompt: the echo comes back while the command is stopped, and goes
+/// off again when it is continued (third review round, item 5). The signal is unblocked for
+/// the stop to happen inside the handler; tcsetattr, signal, sigprocmask and raise are
+/// async-signal-safe.
+extern "C" fn restore_and_stop(sig: libc::c_int) {
+    let was = PROMPTING.swap(false, std::sync::atomic::Ordering::SeqCst);
+    if was {
+        // SAFETY: SAVED was written before PROMPTING was set.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, (*SAVED.0.get()).as_ptr()) };
+    }
+    // SAFETY: the default disposition, the signal unblocked and raised: the process stops
+    // here until it is continued; then the handler and the prompt's settings are put back.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, sig);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(sig);
+        libc::signal(sig, restore_and_stop as libc::sighandler_t);
+        if was {
+            libc::tcsetattr(0, libc::TCSANOW, (*QUIET.0.get()).as_ptr());
+            PROMPTING.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 /// Reads a passphrase: prompted for on the terminal with the echo off, or one line of
 /// standard input when that is not a terminal. A signal that ends the process at the prompt
 /// (Ctrl-C, `kill`, a closed terminal) puts the terminal's echo back first.
@@ -78,8 +118,11 @@ pub fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>, String> {
     let mut quiet = old;
     quiet.c_lflag &= !libc::ECHO;
     quiet.c_lflag |= libc::ECHONL;
-    // SAFETY: PROMPTING is false, so no handler reads SAVED while it is written.
-    unsafe { (*SAVED.0.get()).write(old) };
+    // SAFETY: PROMPTING is false, so no handler reads SAVED or QUIET while they are written.
+    unsafe {
+        (*SAVED.0.get()).write(old);
+        (*QUIET.0.get()).write(quiet);
+    }
     PROMPTING.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut before = [libc::SIG_DFL; RESTORE_ON.len()];
     for (i, &sig) in RESTORE_ON.iter().enumerate() {
@@ -90,6 +133,13 @@ pub fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>, String> {
             // SAFETY: as found.
             unsafe { libc::signal(sig, libc::SIG_IGN) };
         }
+    }
+    // SAFETY: as above, for the stop signal.
+    let before_tstp =
+        unsafe { libc::signal(libc::SIGTSTP, restore_and_stop as libc::sighandler_t) };
+    if before_tstp == libc::SIG_IGN {
+        // SAFETY: as found.
+        unsafe { libc::signal(libc::SIGTSTP, libc::SIG_IGN) };
     }
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
@@ -103,7 +153,134 @@ pub fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>, String> {
         // SAFETY: as found before the prompt.
         unsafe { libc::signal(sig, before[i]) };
     }
+    // SAFETY: as found before the prompt.
+    unsafe { libc::signal(libc::SIGTSTP, before_tstp) };
     line
+}
+
+/// The user the signer must run as: `-signeruid` when given, else the owner of the signer's
+/// directory when `-datadir` names it (the isolated install: the signer's own user), else this
+/// user.
+pub fn expected_uid(
+    signeruid: Option<u32>,
+    datadir: Option<&std::path::Path>,
+) -> Result<u32, String> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(u) = signeruid {
+        return Ok(u);
+    }
+    match datadir {
+        Some(d) => std::fs::metadata(d)
+            .map(|m| m.uid())
+            .map_err(|e| format!("{}: {e}", d.display())),
+        None => Ok(crate::server::my_uid()),
+    }
+}
+
+fn not_the_signer<T>(socket: &std::path::Path, why: String) -> Result<T, String> {
+    Err(format!(
+        "{}: not sent, this may not be the signer: {why}. Nothing was asked or sent; if you did not \
+         start the signer yourself, find out who serves this path",
+        socket.display()
+    ))
+}
+
+/// The directory `d` and every directory above it: owned by `uid` or root, and writable by no
+/// other user (a sticky directory such as /tmp excepted above the first).
+fn check_dirs(socket: &std::path::Path, d: &std::path::Path, uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    for (i, a) in d.ancestors().enumerate() {
+        let m = std::fs::metadata(a).map_err(|e| format!("{}: {e}", a.display()))?;
+        let owner_ok = m.uid() == uid || (i > 0 && m.uid() == 0);
+        if !owner_ok {
+            return not_the_signer(
+                socket,
+                format!("{} belongs to user {}, not {uid}", a.display(), m.uid()),
+            );
+        }
+        let others_write = m.mode() & 0o022 != 0;
+        let sticky = m.mode() & 0o1000 != 0;
+        if others_write && !(i > 0 && sticky) {
+            return not_the_signer(
+                socket,
+                format!(
+                    "{} can be written by other users (mode {:o})",
+                    a.display(),
+                    m.mode() & 0o7777
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The same program: the same path, or a file with the same bytes.
+fn same_program(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) else {
+        return false;
+    };
+    if ca == cb {
+        return true;
+    }
+    match (std::fs::read(&ca), std::fs::read(&cb)) {
+        (Ok(x), Ok(y)) => yew_core::keys::sha256(&x) == yew_core::keys::sha256(&y),
+        _ => false,
+    }
+}
+
+/// Connects to the signer at `socket` and checks it before anything is read from the operator
+/// or sent (see the module's text): the directories and the socket file, then the connected
+/// process's user and, where the system names it, its executable. The connection to use.
+pub fn connect_authenticated(
+    socket: &std::path::Path,
+    uid: u32,
+) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let (Some(dir), Some(name)) = (socket.parent(), socket.file_name()) else {
+        return Err(format!("{}: not a socket path", socket.display()));
+    };
+    let dir = std::fs::canonicalize(if dir.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        dir
+    })
+    .map_err(|e| format!("{}: {e}", dir.display()))?;
+    check_dirs(socket, &dir, uid)?;
+    let path = dir.join(name);
+    let m = std::fs::symlink_metadata(&path)
+        .map_err(|e| format!("the signer at {} is not reachable: {e}", socket.display()))?;
+    if !m.file_type().is_socket() {
+        return not_the_signer(socket, "it is not a socket".into());
+    }
+    if m.uid() != uid {
+        return not_the_signer(
+            socket,
+            format!("the socket belongs to user {}, not {uid}", m.uid()),
+        );
+    }
+    let s = std::os::unix::net::UnixStream::connect(&path)
+        .map_err(|e| format!("the signer at {} is not reachable: {e}", socket.display()))?;
+    let peer = crate::server::peer_uid(&s).map_err(|e| format!("{}: {e}", socket.display()))?;
+    if peer != uid {
+        return not_the_signer(
+            socket,
+            format!("the process serving it runs as user {peer}, not {uid}"),
+        );
+    }
+    if let Some(exe) = crate::server::peer_pid(&s).and_then(crate::server::pid_executable) {
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        if !same_program(&exe, &me) {
+            return not_the_signer(
+                socket,
+                format!(
+                    "the process serving it is {}, not this yewd-signer ({})",
+                    exe.display(),
+                    me.display()
+                ),
+            );
+        }
+    }
+    Ok(s)
 }
 
 /// The passphrase of a new encryption: asked twice on a terminal.
@@ -124,10 +301,15 @@ fn new_passphrase() -> Result<Zeroizing<String>, String> {
 pub fn run(
     command: &str,
     socket: std::path::PathBuf,
+    uid: u32,
     timeout: Option<i64>,
     pq: Vec<(u8, u32, u32)>,
 ) -> Result<String, String> {
-    let client = yewd_proto::client::SocketClient::new(socket);
+    if !matches!(command, "lock" | "unlock" | "encrypt") {
+        return Err(format!("yewd-signer: unknown command {command}"));
+    }
+    let s = connect_authenticated(&socket, uid)?;
+    let client = yewd_proto::client::SocketClient::connected(s, socket);
     let request = match command {
         "lock" => Request::Lock,
         "unlock" => {
@@ -200,8 +382,10 @@ pub fn adopt_request(b: &[u8]) -> Result<yewd_proto::YugenAdopt, String> {
 /// passphrase. The wallet must be unlocked; a wallet that holds another adopted seed refuses.
 pub fn adopt(
     socket: std::path::PathBuf,
+    uid: u32,
     from: Option<std::path::PathBuf>,
 ) -> Result<String, String> {
+    let s = connect_authenticated(&socket, uid)?;
     let request = match from {
         Some(p) => {
             let b = Zeroizing::new(std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?);
@@ -224,7 +408,7 @@ pub fn adopt(
         }
         sealed => sealed,
     };
-    let client = yewd_proto::client::SocketClient::new(socket);
+    let client = yewd_proto::client::SocketClient::connected(s, socket);
     match client.call(Request::YugenAdoptSeed(request))? {
         Response::YugenAdopted(a) => Ok(serde_json::json!({
             "stored": a.stored,

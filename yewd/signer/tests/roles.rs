@@ -643,11 +643,22 @@ fn adoption_is_the_operators_under_norpcpassphrase() {
 }
 
 /// Review item I: Ctrl-C (or another ending signal) at the terminal prompt of `yewd-signer
-/// unlock` puts the terminal's echo back before the process ends. The prompt runs on a
-/// pseudo-terminal; the signal arrives while it waits for the passphrase.
+/// unlock` puts the terminal's echo back before the process ends; third review round, item
+/// 5: Ctrl-Z (SIGTSTP) puts it back while the command is stopped and turns it off again when
+/// it is continued. The prompt runs on a pseudo-terminal, against a signer that serves (the
+/// command checks whom it talks to before it prompts); the signal arrives while it waits for
+/// the passphrase.
 #[test]
 fn a_signal_at_the_passphrase_prompt_restores_the_echo() {
     use std::os::fd::{FromRawFd, OwnedFd};
+    let d = dir("prompt");
+    let sock = d.join("s.sock");
+    let dd = format!("-datadir={}", d.display());
+    let init = signer(&[&dd, "-regtest", "init", &format!("-mnemonic={PHRASE}")])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let mut served = serve(&d, &sock, &[]);
     // SAFETY: plain libc calls on descriptors this test owns.
     let (master, slave) = unsafe {
         let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
@@ -666,29 +677,128 @@ fn a_signal_at_the_passphrase_prompt_restores_the_echo() {
         assert_eq!(unsafe { libc::tcgetattr(fd.as_raw_fd(), &mut t) }, 0);
         t.c_lflag & libc::ECHO != 0
     };
+    let until = |want: bool, what: &str| {
+        let t = std::time::Instant::now();
+        while echo(&slave) != want {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
     assert!(echo(&slave), "a new terminal echoes");
-    for sig in [libc::SIGINT, libc::SIGTERM] {
+    let prompt = || {
+        use std::os::unix::process::CommandExt;
         let stdin = std::fs::File::from(slave.try_clone().unwrap());
-        let mut child = signer(&["-socket=/nonexistent/yewd-signer.sock", "unlock"])
+        // a process group of its own, whose parent (this test) is in another group of the
+        // same session: not an orphaned group, so SIGTSTP stops it (an orphaned one ignores it)
+        signer(&[&format!("-socket={}", sock.display()), "unlock"])
+            .process_group(0)
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap();
-        // wait until the prompt has turned the echo off
-        let t = std::time::Instant::now();
-        while echo(&slave) {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(10),
-                "no prompt"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+            .unwrap()
+    };
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        let mut child = prompt();
+        until(false, "no prompt");
         // SAFETY: a signal to the child this test started.
         unsafe { libc::kill(child.id() as i32, sig) };
         let st = child.wait().unwrap();
         assert!(!st.success(), "the signal ended the command");
         assert!(echo(&slave), "signal {sig}: the echo is back");
     }
+    // Ctrl-Z: stopped with the echo back; continued with the echo off; then ended
+    let mut child = prompt();
+    until(false, "no prompt");
+    let pid = child.id() as i32;
+    // SAFETY: signals to, and a wait for, the child this test started.
+    unsafe {
+        libc::kill(pid, libc::SIGTSTP);
+        let mut status = 0;
+        assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+        assert!(libc::WIFSTOPPED(status), "SIGTSTP stopped the command");
+    }
+    assert!(echo(&slave), "stopped: the echo is back");
+    // SAFETY: as above.
+    unsafe { libc::kill(pid, libc::SIGCONT) };
+    until(false, "continued: the echo is off again");
+    // SAFETY: as above.
+    unsafe { libc::kill(pid, libc::SIGINT) };
+    assert!(!child.wait().unwrap().success());
+    assert!(echo(&slave), "the echo is back at the end");
     drop(master);
+    served.kill().ok();
+    served.wait().ok();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Third review round, item 3: `yewd-signer unlock` checks whom it talks to before it asks
+/// for the passphrase or sends it. A socket in a directory other users can write, a socket
+/// served by another user (stated with `-signeruid`: this test has no second user, so the
+/// signer's expected user is made another one) and a socket served by a program that is not
+/// `yewd-signer` (a listener of this test process) are refused and get nothing.
+#[test]
+fn the_operators_command_sends_no_passphrase_to_a_process_that_is_not_the_signer() {
+    let d = dir("spoof");
+    // a listener of this test process: what a same-user or other-user process that replaced
+    // the socket would serve
+    let fake = |at: &Path| {
+        let l = std::os::unix::net::UnixListener::bind(at).unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let seen = got.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(c) = c else { return };
+                let mut line = String::new();
+                // a connection that is closed without a line sent nothing
+                if BufReader::new(c).read_line(&mut line).unwrap_or(0) > 0 {
+                    seen.lock().unwrap().push(line);
+                }
+            }
+        });
+        got
+    };
+    let run = |sock: &Path, extra: &[&str]| {
+        let mut child = signer(&[&format!("-socket={}", sock.display())])
+            .args(extra)
+            .arg("unlock")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(b"correct horse\n");
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // 1. a directory other users may write
+    let open = d.join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let got = fake(&open.join("s.sock"));
+    let (ok, err) = run(&open.join("s.sock"), &[]);
+    assert!(
+        !ok && err.contains("can be written by other users"),
+        "{err}"
+    );
+    assert!(got.lock().unwrap().is_empty(), "nothing reached it");
+    // 2. a socket another user serves (the expected user is not the one that serves it)
+    let other = d.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let got = fake(&other.join("s.sock"));
+    let me = my_uid();
+    let (ok, err) = run(&other.join("s.sock"), &[&format!("-signeruid={}", me + 1)]);
+    assert!(!ok && err.contains("belongs to user"), "{err}");
+    assert!(got.lock().unwrap().is_empty());
+    // 3. this user's own directory and socket, served by a program that is not yewd-signer
+    // (where the system names the peer's executable: macOS and Linux)
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        let (ok, err) = run(&other.join("s.sock"), &[]);
+        assert!(!ok && err.contains("not this yewd-signer"), "{err}");
+        assert!(got.lock().unwrap().is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }

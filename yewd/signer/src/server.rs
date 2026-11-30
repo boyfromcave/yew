@@ -63,6 +63,81 @@ pub fn peer_uid(s: &UnixStream) -> std::io::Result<u32> {
     Ok(uid)
 }
 
+/// The PID of the process at the other end of `s` (macOS `LOCAL_PEERPID`): the process that
+/// bound the socket, for an accepted connection the one that connected.
+#[cfg(target_os = "macos")]
+pub fn peer_pid(s: &UnixStream) -> Option<i32> {
+    use std::os::unix::io::AsRawFd;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into the local `pid`.
+    let r = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    (r == 0 && pid > 0).then_some(pid)
+}
+
+/// The executable of process `pid`, when this user may read it.
+#[cfg(target_os = "macos")]
+pub fn pid_executable(pid: i32) -> Option<std::path::PathBuf> {
+    let mut b = vec![0u8; 4 * libc::PATH_MAX as usize];
+    // SAFETY: proc_pidpath writes at most `b.len()` bytes into `b`.
+    let n = unsafe { libc::proc_pidpath(pid, b.as_mut_ptr().cast(), b.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    b.truncate(n as usize);
+    use std::os::unix::ffi::OsStringExt;
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(b)))
+}
+
+/// The PID of the process at the other end of `s` (`SO_PEERCRED`).
+#[cfg(target_os = "linux")]
+pub fn peer_pid(s: &UnixStream) -> Option<i32> {
+    use std::os::unix::io::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into the local `cred`.
+    let r = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (r == 0 && cred.pid > 0).then_some(cred.pid)
+}
+
+/// The executable of process `pid` (`/proc/<pid>/exe`), when this user may read it.
+#[cfg(target_os = "linux")]
+pub fn pid_executable(pid: i32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+/// No peer PID is read on the other systems.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn peer_pid(_s: &UnixStream) -> Option<i32> {
+    None
+}
+
+/// No executable is read on the other systems.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn pid_executable(_pid: i32) -> Option<std::path::PathBuf> {
+    None
+}
+
 /// The UID of the process at the other end of `s`.
 #[cfg(target_os = "linux")]
 pub fn peer_uid(s: &UnixStream) -> std::io::Result<u32> {
@@ -317,9 +392,9 @@ pub fn bind(path: &Path, mode: u32) -> Result<UnixListener, String> {
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        // a short socket directory outside the signer's own (yewd_proto::client::socket_path) is
-        // this user's alone
-        if dir.starts_with("/tmp") {
+        // a short socket directory outside the signer's own (yewd_proto::client::socket_path,
+        // under /tmp or the system's private directory of this user) is this user's alone
+        if dir.starts_with("/tmp") || dir == yewd_proto::client::fallback_dir(my_uid()) {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let m = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             if m.uid() != my_uid() {
