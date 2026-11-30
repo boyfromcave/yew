@@ -150,17 +150,34 @@ impl OtagBook {
     }
 
     /// Records `top` for `epoch` (never lowers it) and writes the file before answering.
+    ///
+    /// Fifth review round, B: a top that changes nothing inserts nothing (an empty report for
+    /// an epoch far ahead once left a zero entry that pushed the real epochs out); when more
+    /// than [`EPOCHS_KEPT`] epochs are held, the one being set is never dropped, an epoch
+    /// whose top is zero goes first, then the lowest. The epochs a caller can name are bounded
+    /// before this: a report's by the chain the façade reads (only an epoch with an
+    /// own tag on the façade's chain moves), a signature's by the façade's node tip
+    /// (the anchor height is at most the tip).
     pub fn set(&mut self, account: &str, epoch: u32, top: u32) -> Result<(), Refused> {
         let r = self.rec(account)?;
-        let before = r.clone();
-        let t = r.tops.entry(epoch).or_insert(0);
-        if top <= *t {
+        if top <= r.tops.get(&epoch).copied().unwrap_or(0) {
             return Ok(());
         }
-        *t = top;
+        let before = r.clone();
+        r.tops.insert(epoch, top);
         while r.tops.len() > EPOCHS_KEPT {
-            let oldest = *r.tops.keys().next().expect("non-empty");
-            r.tops.remove(&oldest);
+            let victim = r
+                .tops
+                .iter()
+                .find(|(e, t)| **e != epoch && **t == 0)
+                .or_else(|| r.tops.iter().find(|(e, _)| **e != epoch))
+                .map(|(e, _)| *e);
+            match victim {
+                Some(v) => {
+                    r.tops.remove(&v);
+                }
+                None => break,
+            }
         }
         let text = serde_json::to_vec_pretty(&*r).map_err(|e| (refuse::FAILED, e.to_string()))?;
         if let Err(e) = write_file(&self.path, &text) {
@@ -169,6 +186,16 @@ impl OtagBook {
             return failed(format!("{}: {e}", self.path.display()));
         }
         Ok(())
+    }
+
+    /// The epochs on record (for tests and the report's bound).
+    pub fn epochs(&mut self, account: &str) -> Result<Vec<(u32, u32)>, Refused> {
+        Ok(self
+            .rec(account)?
+            .tops
+            .iter()
+            .map(|(e, t)| (*e, *t))
+            .collect())
     }
 }
 
@@ -249,6 +276,31 @@ mod tests {
         let mut b = OtagBook::new(&d);
         assert_eq!(b.top("b", 0).unwrap(), 0, "old epochs are dropped");
         assert_eq!(b.top("b", 19).unwrap(), 1);
+        // fifth round, B: reports that change nothing for epochs far ahead insert nothing, so
+        // the real epochs stay; and a zero entry left in a file goes before a real one
+        let mut b = OtagBook::new(&d);
+        b.set("c", 3, 7).unwrap();
+        for e in 1000..1100 {
+            b.set("c", e, 0).unwrap();
+        }
+        assert_eq!(b.epochs("c").unwrap(), vec![(3, 7)]);
+        // a real write after them (before: the zero entries held the newest places and the
+        // real epochs were dropped, top back to 0: a counter signed again)
+        b.set("c", 4, 1).unwrap();
+        assert_eq!(b.top("c", 3).unwrap(), 7);
+        let mut b = OtagBook::new(&d);
+        assert_eq!(
+            b.top("c", 3).unwrap(),
+            7,
+            "the real epoch is still on record"
+        );
+        // the epoch being set is never the one dropped, even when it is the lowest
+        for e in 10..10 + EPOCHS_KEPT as u32 {
+            b.set("c", e, 1).unwrap();
+        }
+        b.set("c", 2, 5).unwrap();
+        assert_eq!(b.top("c", 2).unwrap(), 5);
+        assert_eq!(b.epochs("c").unwrap().len(), EPOCHS_KEPT);
         std::fs::write(d.join(FILE), b"{").unwrap();
         assert!(
             OtagBook::new(&d).top("b", 19).is_err(),

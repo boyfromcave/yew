@@ -341,7 +341,7 @@ impl Wallet {
                 code::WALLET_ERROR,
                 "The next block's rules changed while this transaction was built; send it again",
             )),
-            Ok(_) => self.sign_deposit(plan, built),
+            Ok(next) => self.sign_deposit(plan, built, next.height.saturating_sub(1)),
             Err(e) => Err(e),
         };
         self.yugen_deposit_release(plan);
@@ -361,7 +361,13 @@ impl Wallet {
         .await
     }
 
-    fn sign_deposit(&self, plan: &DepositPlan, built: &EngineDeposit) -> Result<String, RpcError> {
+    /// `tip`: the node's tip, which bounds the deposit's anchor (fifth review round, B).
+    fn sign_deposit(
+        &self,
+        plan: &DepositPlan,
+        built: &EngineDeposit,
+        tip: u32,
+    ) -> Result<String, RpcError> {
         let (tx_hex, branch) = (built.tx.as_str(), built.branch);
         let bad = |m: &str| RpcError::new(code::WALLET_ERROR, format!("Yugen: {m}"));
         let raw = hex::decode(tx_hex).map_err(|_| bad("the engine's deposit is not hex"))?;
@@ -379,6 +385,18 @@ impl Wallet {
             .iter()
             .map(|o| (o.value, o.script_pubkey.clone()))
             .collect();
+        // fifth review round, B: the anchor (the expiry height less the window) is a current
+        // anchor of the node's chain, so the signer's counter record is never asked to keep an
+        // epoch ahead of the chain (or one far behind it)
+        let anchor = tx
+            .expiry_height
+            .checked_sub(yewd_proto::YUGEN_ANCHOR_WINDOW);
+        if !anchor.is_some_and(|a| yewd_proto::yugen_anchor_current(a, tip)) {
+            return Err(bad(&format!(
+                "the engine's deposit expires at {}: not an anchor of this node's chain (tip {tip})",
+                tx.expiry_height
+            )));
+        }
         if !tx.shielded.yugen || !same_in || got_out != want_out {
             return Err(bad(
                 "the engine's deposit does not spend and pay what was planned",

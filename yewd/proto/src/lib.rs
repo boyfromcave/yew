@@ -227,6 +227,24 @@ pub const OTAG_SIGN_BOUND: u32 = 4096;
 /// predecessors were mined.
 pub const OTAG_GAP: u32 = 20;
 
+/// Yugen's anchor window (spec §8, `ANCHOR_WINDOW`): a transfer anchored at `ha` may be mined
+/// up to block `ha + YUGEN_ANCHOR_WINDOW` (its expiry height).
+pub const YUGEN_ANCHOR_WINDOW: u32 = 96;
+/// Blocks per outgoing-tag epoch (spec §7.5, `OTAG_EPOCH_BLOCKS`).
+pub const YUGEN_OTAG_EPOCH_BLOCKS: u32 = 8064;
+/// Blocks past a transfer's expiry height before yewd takes "not on chain" as final: above
+/// the node's deepest reorganisation (`MAX_REORG_LENGTH`, 99 blocks), the engine's
+/// `REORG_WINDOW` (decision record Y-W13, fifth review round, C).
+pub const YUGEN_REORG_MARGIN: u32 = 100;
+
+/// True when a transfer anchored at `anchor` may be signed with the façade's node at `tip`
+/// (decision record Y-W13, fifth review round, B): the anchor is not above the tip (an epoch
+/// ahead of the chain cannot be named), and it is recent enough to still be mined (one far
+/// below cannot be named either). Both bound the epochs the signer's counter record holds.
+pub fn yugen_anchor_current(anchor: u32, tip: u32) -> bool {
+    anchor <= tip && anchor.saturating_add(YUGEN_ANCHOR_WINDOW) >= tip
+}
+
 /// A transparent → Yugen payment as ONE transaction (kogany Yugen M5 YW-1, ycashd `YugenSendMany`):
 /// a version-group `0x59474e47` transaction whose `vin` are the wallet's own coins (P2PKH or
 /// `TX_PQPKH`), whose `vout` are only the wallet's own change, and whose Yugen field is a leaf
@@ -1084,6 +1102,18 @@ pub struct PublicBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fifth review round, B: a signature's anchor is at or below the façade's tip and still
+    /// minable there.
+    #[test]
+    fn an_anchor_is_current_at_or_below_the_tip_within_the_window() {
+        assert!(yugen_anchor_current(48, 60));
+        assert!(yugen_anchor_current(48, 48));
+        assert!(yugen_anchor_current(48, 48 + YUGEN_ANCHOR_WINDOW));
+        assert!(!yugen_anchor_current(48, 49 + YUGEN_ANCHOR_WINDOW));
+        assert!(!yugen_anchor_current(64, 60));
+        assert!(!yugen_anchor_current(u32::MAX - 15, 60));
+    }
 
     #[test]
     fn response_round_trips() {

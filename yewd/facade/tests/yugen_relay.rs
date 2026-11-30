@@ -53,6 +53,14 @@ fn signer(dir: &std::path::Path, seed: &str) -> SignerCore {
     c
 }
 
+/// A node that answers its tip only: the relay bounds a signature's anchor by it.
+fn tip(t: u32) -> yewd_facade::yugen::NodeRead {
+    Box::new(move |m, _| match m {
+        "getblockcount" => Ok(json!(t)),
+        _ => Err((-32601, "not here".into())),
+    })
+}
+
 fn intent(case: &Value) -> YugenIntent {
     serde_json::from_value(case["intent"].clone()).unwrap()
 }
@@ -71,14 +79,15 @@ fn the_engines_lines_reach_the_signer_with_the_facades_intent() {
     let cases = f["cases"].as_array().unwrap();
     for case in cases {
         let name = case["name"].as_str().unwrap();
-        let mut relay = Relay::new(Ctx::Intent(intent(case)), dir.join("intents.json"));
+        let mut relay =
+            Relay::new(Ctx::Intent(intent(case)), dir.join("intents.json")).with_node(tip(60));
         let a = relay.answer(&line(Value::Null, case), &ask);
         assert_eq!(a["ok"]["transfer"], case["transfer"], "{name}: {a}");
         assert_eq!(a["ok"]["transfer_hash"], case["transfer_hash"], "{name}");
         assert_eq!(a["ok"]["sig"].as_str().unwrap().len(), 2 * 666, "{name}");
     }
     // a read call: the same line gets no signature
-    let mut relay = Relay::new(Ctx::Read, dir.join("intents.json"));
+    let mut relay = Relay::new(Ctx::Read, dir.join("intents.json")).with_node(tip(60));
     let a = relay.answer(&line(Value::Null, &cases[0]), &ask);
     assert!(
         a["error"].as_str().unwrap().contains("nothing is signed"),
@@ -88,7 +97,8 @@ fn the_engines_lines_reach_the_signer_with_the_facades_intent() {
     // payment of case 1 during a call that asked for case 0, and a withdrawal during a
     // payment): the signer refuses, with its reason
     for (asked, stated) in [(0, 1), (0, 3), (3, 0)] {
-        let mut relay = Relay::new(Ctx::Intent(intent(&cases[asked])), dir.join("intents.json"));
+        let mut relay = Relay::new(Ctx::Intent(intent(&cases[asked])), dir.join("intents.json"))
+            .with_node(tip(60));
         let a = relay.answer(&line(Value::Null, &cases[stated]), &ask);
         assert!(
             a["error"].as_str().unwrap().contains("yewd-signer refused"),
@@ -108,7 +118,9 @@ fn a_queued_payment_is_signed_at_the_sync_from_the_facades_record() {
     let record = dir.join("intents.json");
     // the user asked for the payment of case 1 (a short address); the engine queued it as 7
     intents_put(&record, 7, &intent(&cases[1]), 100).unwrap();
-    let mut relay = Relay::new(Ctx::Queue, record.clone()).confined(true);
+    let mut relay = Relay::new(Ctx::Queue, record.clone())
+        .with_node(tip(60))
+        .confined(true);
     // the engine, at the sync, states another payment under that id: refused, and the record
     // is spent (the payment fails; nothing else is signed in its name)
     let a = relay.answer(&line(json!(7), &cases[0]), &ask);
@@ -181,9 +193,20 @@ fn a_queued_payment_that_fails_or_expires_is_reported_and_listed() {
         "{a}"
     );
     assert_eq!(state(9).0, "expired");
-    // one block before it: signed
+    // one block before it: not expired (the fixture's anchor 48 is no longer current at
+    // that tip, fifth round B: refused for that, and back to waiting, a refusal that passes)
     intents_put(&record, 10, &intent(&cases[1]), 100).unwrap();
     let a = at(100 + INTENT_EXPIRY_BLOCKS - 1).answer(&line(json!(10), &cases[1]), &ask);
+    assert!(
+        a["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a current anchor"),
+        "{a}"
+    );
+    assert_eq!(state(10).0, "waiting");
+    // at a tip where the anchor is current: signed
+    let a = at(110).answer(&line(json!(10), &cases[1]), &ask);
     assert_eq!(a["ok"]["transfer"], cases[1]["transfer"], "{a}");
     assert_eq!(state(10).0, "signed");
     // the listing: newest first, with what was asked
@@ -211,6 +234,7 @@ fn otag_reports_are_capped_per_run() {
     };
     let mut relay =
         Relay::new(Ctx::Read, dir.join("intents.json")).with_node(Box::new(|m, _| match m {
+            "getblockcount" => Ok(json!(60)),
             "yugen_getinfo" => Ok(json!({"activation_height": 1})),
             _ => Err((-1, "no".into())),
         }));
@@ -235,7 +259,7 @@ fn address_keys_come_from_the_signer() {
     let dir = scratch("keys");
     let core = signer(&dir, f["seed"].as_str().unwrap());
     let ask = |r: Request| -> Result<Response, String> { Ok(core.handle(&Envelope::new(r))) };
-    let mut relay = Relay::new(Ctx::Read, dir.join("intents.json"));
+    let mut relay = Relay::new(Ctx::Read, dir.join("intents.json")).with_node(tip(60));
     let a = relay.answer(
         r#"{"op":"address_keys","ids":[{"kind":0,"a":0,"b":0},{"kind":2,"a":4,"b":0}]}"#,
         &ask,

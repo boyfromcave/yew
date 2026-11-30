@@ -1121,7 +1121,22 @@ impl Relay {
         self
     }
 
-    /// The node the façade reads the chain from, for `otag_report`.
+    /// The tip of the façade's own node (an error without one: nothing that needs it is
+    /// done on the engine's word).
+    fn tip(&self) -> Result<u32, String> {
+        let node = self
+            .node
+            .as_ref()
+            .ok_or("relay: no node to check the chain against")?;
+        node("getblockcount", json!([]))
+            .ok()
+            .and_then(|h| h.as_u64())
+            .and_then(|h| u32::try_from(h).ok())
+            .ok_or_else(|| "relay: the node's tip cannot be read".to_string())
+    }
+
+    /// The node the façade reads the chain from, for `otag_report`, the anchor bound of a
+    /// signature and the queued payments' expiry.
     pub fn with_node(mut self, node: NodeRead) -> Relay {
         self.node = Some(node);
         self
@@ -1147,6 +1162,13 @@ impl Relay {
             .as_u64()
             .and_then(|e| u32::try_from(e).ok())
             .ok_or("relay: otag_report: epoch")?;
+        // fifth review round, B: no epoch past the one of the façade's own tip
+        let tip = self.tip()?;
+        if epoch > tip / yewd_proto::YUGEN_OTAG_EPOCH_BLOCKS {
+            return Err(format!(
+                "relay: otag_report: epoch {epoch} is ahead of this node's chain (tip {tip})"
+            ));
+        }
         let empty = Vec::new();
         let hits = v["hits"].as_array().unwrap_or(&empty);
         if hits.len() > yewd_proto::YUGEN_OTAG_REPORT_MAX {
@@ -1257,10 +1279,31 @@ impl Relay {
                 let parts = body
                     .as_object_mut()
                     .ok_or("relay: sign_transfer: body".to_string())?;
+                // fifth review round, B: the anchor is one of the façade's own chain, at or
+                // below its tip and recent enough to be mined; an engine naming a height far
+                // ahead (or far behind) would make the signer keep a counter record for an
+                // epoch that pushes the real ones out. (A queued payment's expiry is checked
+                // first, against the same tip.)
+                let anchor = parts
+                    .get("anchor_height")
+                    .and_then(Value::as_u64)
+                    .and_then(|h| u32::try_from(h).ok())
+                    .ok_or("relay: sign_transfer: anchor_height")?;
+                let tip = self.tip()?;
+                let anchor_refused = (!yewd_proto::yugen_anchor_current(anchor, tip)).then(|| {
+                    format!(
+                        "anchor height {anchor} is not a current anchor of this node's chain (tip {tip}): nothing is signed"
+                    )
+                });
                 let intent = match v.get("queued") {
-                    None | Some(Value::Null) => self.intent.take().ok_or(
-                        "this call states no payment (or its one signature was given): nothing is signed",
-                    )?,
+                    None | Some(Value::Null) => {
+                        if let Some(e) = anchor_refused {
+                            return Err(e);
+                        }
+                        self.intent.take().ok_or(
+                            "this call states no payment (or its one signature was given): nothing is signed",
+                        )?
+                    }
                     Some(q) => {
                         let id = q
                             .as_u64()
@@ -1278,14 +1321,14 @@ impl Relay {
                                  one does not"
                             ));
                         }
-                        let tip = self
-                            .node
-                            .as_ref()
-                            .and_then(|n| n("getblockcount", json!([])).ok())
-                            .and_then(|h| h.as_u64())
-                            .and_then(|h| u32::try_from(h).ok());
                         queued_id = Some(id);
-                        intents_take(&self.intents, id, tip)?
+                        let i = intents_take(&self.intents, id, Some(tip))?;
+                        if let Some(e) = anchor_refused {
+                            // not signed: back to waiting (a tip that moved passes)
+                            intents_outcome(&self.intents, id, &Err((e.clone(), true)));
+                            return Err(e);
+                        }
+                        i
                     }
                 };
                 // whatever the engine put there, the intent is the façade's
@@ -2689,6 +2732,14 @@ mod seed_tests {
         b
     }
 
+    /// A node that answers its tip only (the anchor bound of a signature, fifth round B).
+    fn tip_node(tip: u32) -> NodeRead {
+        Box::new(move |m, _| match m {
+            "getblockcount" => Ok(json!(tip)),
+            _ => Err((-32601, "not here".into())),
+        })
+    }
+
     fn sign_line(queued: Value, body: Value) -> String {
         json!({"op": "sign_transfer", "queued": queued, "body": body}).to_string()
     }
@@ -3006,7 +3057,7 @@ mod seed_tests {
     fn the_relay_caps_the_address_identifiers_of_a_run() {
         let dir = tmp("idcap");
         let (seen, signer) = recorder();
-        let mut r = Relay::new(Ctx::Read, dir.join("i.json"));
+        let mut r = Relay::new(Ctx::Read, dir.join("i.json")).with_node(tip_node(60));
         let ids: Vec<Value> = (0..4096).map(|a| json!({"kind":0,"a":a,"b":0})).collect();
         let line = json!({"op": "address_keys", "ids": ids}).to_string();
         for _ in 0..RELAY_ADDRESS_IDS_MAX / 4096 {
@@ -3017,7 +3068,7 @@ mod seed_tests {
         assert!(a["error"].as_str().unwrap().contains("in one run"), "{a}");
         assert_eq!(seen.lock().unwrap().len(), n, "the signer was not asked");
         // a new run starts again
-        let mut r = Relay::new(Ctx::Read, dir.join("i.json"));
+        let mut r = Relay::new(Ctx::Read, dir.join("i.json")).with_node(tip_node(60));
         assert!(r.answer(&line, &signer).get("ok").is_some());
     }
 
@@ -3037,12 +3088,10 @@ mod seed_tests {
         .to_string();
         let mut r = Relay::new(Ctx::Read, dir.join("i.json"));
         let a = r.answer(&line, &signer);
-        assert!(
-            a["error"].as_str().unwrap().contains("reads no chain"),
-            "{a}"
-        );
+        assert!(a["error"].as_str().unwrap().contains("no node"), "{a}");
         let mut r = Relay::new(Ctx::Read, dir.join("i.json")).with_node(Box::new(|m, p| {
             Ok(match m {
+                "getblockcount" => json!(60),
                 "yugen_getinfo" => json!({"activation_height": 16}),
                 "yugen_getblockdata" if p == json!([50]) => {
                     json!({"height": 50, "transfers": [{"txid": "aa", "transfer": "0a0b"}]})
@@ -3166,7 +3215,7 @@ mod seed_tests {
         // what an engine with the user's files writes: a payment to itself
         intents_put(&file, 7, &pay("ys1attacker", 5_000), 100).unwrap();
         let (seen, signer) = recorder();
-        let mut r = Relay::new(Ctx::Queue, file.clone());
+        let mut r = Relay::new(Ctx::Queue, file.clone()).with_node(tip_node(60));
         let ans = r.answer(&sign_line(json!(7), parts(json!({}))), &signer);
         assert!(
             ans["error"].as_str().unwrap().contains("runs confined"),
@@ -3174,7 +3223,9 @@ mod seed_tests {
         );
         assert!(seen.lock().unwrap().is_empty(), "the signer was asked");
         // the same request of a confined engine's sync is the recorded payment's
-        let mut r = Relay::new(Ctx::Queue, file.clone()).confined(true);
+        let mut r = Relay::new(Ctx::Queue, file.clone())
+            .with_node(tip_node(60))
+            .confined(true);
         let _ = r.answer(&sign_line(json!(7), parts(json!({}))), &signer);
         assert_eq!(seen.lock().unwrap().len(), 1);
         // and a run that queues a payment without a sandbox is an error, with no record
@@ -3327,12 +3378,45 @@ mod seed_tests {
     /// Y-W13 §5.1: the intent of a signing request is the façade's. A read call gets no
     /// signature; a call with an intent gets one, for that intent, whatever the engine wrote
     /// in its own `intent` field; a queued payment is signed at the scheduled sync only.
+    /// Fifth review round, B: an engine cannot make the signer keep a counter record for an
+    /// epoch the façade's chain has not reached (or an anchor that can no longer be mined):
+    /// a signature's anchor is bounded by the node's tip, a report's epoch too.
+    #[test]
+    fn the_anchor_and_the_reported_epoch_are_bounded_by_the_nodes_tip() {
+        let dir = tmp("anchorbound");
+        let (seen, signer) = recorder();
+        let mine = pay("yr1a", 1);
+        for (anchor, tip, ok) in [
+            (48u64, 60, true),
+            (64, 60, false),
+            (4_032_000, 60, false),
+            (48, 200, false),
+        ] {
+            let mut r =
+                Relay::new(Ctx::Intent(mine.clone()), dir.join("i.json")).with_node(tip_node(tip));
+            let a = r.answer(
+                &sign_line(Value::Null, parts(json!({"anchor_height": anchor}))),
+                &signer,
+            );
+            assert_eq!(a.get("ok").is_some(), ok, "anchor {anchor}: {a}");
+        }
+        // one signature asked for: the anchor at 48 only
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let mut r = Relay::new(Ctx::Read, dir.join("i.json")).with_node(tip_node(60));
+        let a = r.answer(
+            &json!({"op": "otag_report", "epoch": 500, "hits": []}).to_string(),
+            &signer,
+        );
+        assert!(a["error"].as_str().unwrap().contains("ahead"), "{a}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "the signer was not asked");
+    }
+
     #[test]
     fn the_relay_states_the_intent_and_the_engine_cannot() {
         let dir = tmp("relay");
         let (seen, signer) = recorder();
         // a read: address keys pass, a signature does not
-        let mut r = Relay::new(Ctx::Read, dir.join("i.json"));
+        let mut r = Relay::new(Ctx::Read, dir.join("i.json")).with_node(tip_node(60));
         let a = r.answer(
             r#"{"op":"address_keys","ids":[{"kind":0,"a":7,"b":0}]}"#,
             &signer,
@@ -3350,7 +3434,8 @@ mod seed_tests {
         );
         // a payment: the façade's intent, not the engine's
         let mine = pay("yr1user-typed", 5);
-        let mut r = Relay::new(Ctx::Intent(mine.clone()), dir.join("i.json"));
+        let mut r =
+            Relay::new(Ctx::Intent(mine.clone()), dir.join("i.json")).with_node(tip_node(60));
         let forged = json!({"intent": {"kind": "send", "to": "yr1thief", "amount_zat": 500}});
         let a = r.answer(&sign_line(Value::Null, parts(forged)), &signer);
         assert_eq!(a["ok"]["sig"], "cc", "{a}");
@@ -3363,7 +3448,7 @@ mod seed_tests {
         );
         // a queued payment's record is not reachable from a user's call
         intents_put(&dir.join("i.json"), 3, &pay("yr1queued", 9), 100).unwrap();
-        let mut r = Relay::new(Ctx::Intent(mine), dir.join("i.json"));
+        let mut r = Relay::new(Ctx::Intent(mine), dir.join("i.json")).with_node(tip_node(60));
         let a = r.answer(&sign_line(json!(3), parts(json!({}))), &signer);
         assert!(
             a["error"].as_str().unwrap().contains("scheduled sync only"),
@@ -3404,7 +3489,9 @@ mod seed_tests {
             0o600
         );
         let (seen, signer) = recorder();
-        let mut r = Relay::new(Ctx::Queue, file.clone()).confined(true);
+        let mut r = Relay::new(Ctx::Queue, file.clone())
+            .with_node(tip_node(60))
+            .confined(true);
         // the sync has no intent of its own
         let a = r.answer(&sign_line(Value::Null, parts(json!({}))), &signer);
         assert!(a["error"].is_string(), "{a}");
@@ -3453,7 +3540,8 @@ mod seed_tests {
                 "output 1 is not the typed address",
             ))
         };
-        let mut r = Relay::new(Ctx::Intent(pay("yr1a", 1)), dir.join("i.json"));
+        let mut r =
+            Relay::new(Ctx::Intent(pay("yr1a", 1)), dir.join("i.json")).with_node(tip_node(60));
         let a = r.answer(&sign_line(Value::Null, parts(json!({}))), &signer);
         assert!(
             a["error"]
@@ -3773,7 +3861,9 @@ mod seed_tests {
                 "locked: the wallet is encrypted and locked; walletpassphrase first",
             ))
         };
-        let mut r = Relay::new(Ctx::Queue, file.clone()).confined(true);
+        let mut r = Relay::new(Ctx::Queue, file.clone())
+            .with_node(tip_node(60))
+            .confined(true);
         assert!(
             r.answer(&sign_line(json!(4), parts(json!({}))), &unreachable)["error"].is_string()
         );
