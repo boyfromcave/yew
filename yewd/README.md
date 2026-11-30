@@ -218,7 +218,7 @@ ycashd's wallet arguments (`-keypool`, `-exportdir`, …) and a ycashd-format `y
 | `-signerdir=<dir>` | `<datadir>/<net>/signer` | the directory of the signer yewd starts (it need not be inside yewd's tree; the `wallet.dat` stand-in is then off) |
 | `-yugenwrap=<command>` | — | run the Yugen engine under this command, split at spaces (a sandbox launcher; "The signer's trust model", `docs/isolation/`) |
 | `-yugensandbox=0\|1` | 1 on macOS, 0 elsewhere | run the Yugen engine under yewd's built-in sandbox (macOS `sandbox-exec` with `docs/isolation/yewd-yugen.sb`, an allow-list: the system's libraries, the engine's binary and directory, the mailbox hosts' TCP ports, nothing else); a `-yugenwrap` launcher replaces it; where it cannot be applied the engine is not run. Without a sandbox or a launcher, payments that wait for the mailbox hosts are refused |
-| `-yugentimeout=<s>` | 1800 | the longest one Yugen engine run may take; a run past it, or one that writes more than 64 MiB of answer, is stopped with every process under it (its provers) and answers an error |
+| `-yugentimeout=<s>` | 1800 | the longest one Yugen engine run may take; a run past it, or one that writes more than 64 MiB of answer, is stopped with every process under it (its provers) and answers an error; a chain scan keeps its progress every 500 blocks, so the next call goes on |
 | `-walletpoll=<ms>` | 1000 | how often the wallet follows the node between calls (the poll fallback); 0 = only at calls (every wallet RPC syncs first anyway: the barrier, H1) |
 | `-initwallet` | | create the wallet (the seed in `<datadir>/<net>/signer/`, birthday 0), print `{"mineaddress": "<s…>"}` and exit; needs no backend (H8, below) |
 | `-exportdir=<dir>` | — | where `z_exportwallet` and `backupwallet` write (ycashd's) |
@@ -641,9 +641,10 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
    `otag_choice`; closed in the third review round, decision record §5.3: no report can bring
    the wallet to a refusal). It costs the wallet privacy only: with more than about 2,000
    such deposits in an epoch two outputs share a tag (they are linked publicly);
-11. be stopped for good by a long catch-up: the chain scan saves its state only at the end
-   of its range, and a run past `-yugentimeout` (1,800 s) is killed, so a wallet far behind
-   on a slow node never catches up unless the limit is raised for that run. **Open** (item 5).
+11. slow a long catch-up: a run past `-yugentimeout` (1,800 s) is still stopped, but the
+   chain scan writes its state every 500 blocks (atomically), so the next call or scheduled
+   sync goes on from the last checkpoint (third review round, item 2; before, a wallet far
+   behind on a slow node never caught up).
 
 It cannot sign a spend, use the hash-only exit or mode 1, change a recipient, amount, memo,
 fee or withdrawal script, get a signature, a key or an export from the signer on any path, or

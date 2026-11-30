@@ -1083,6 +1083,10 @@ pub struct EngineLimits {
     pub stderr_max: usize,
 }
 
+/// The engine's chain-scan checkpoint (blocks; `yewd_yugen::engine::SCAN_CHECKPOINT_BLOCKS`,
+/// in the engine's own workspace): named in the timeout's error.
+const SCAN_CHECKPOINT_BLOCKS: u32 = 500;
+
 /// The default run bound (`-yugentimeout`, seconds): far above a proving run on a desktop.
 pub const ENGINE_TIMEOUT_S: u64 = 1800;
 
@@ -1407,8 +1411,10 @@ fn run_engine_limited(
         let status = status?;
         if timed_out {
             return Err(std::io::Error::other(format!(
-                "the Yugen engine ran past {} s and was stopped (-yugentimeout)",
-                limits.timeout.as_secs()
+                "the Yugen engine ran past {} s and was stopped (-yugentimeout); a chain scan \
+                 keeps its progress every {} blocks, so the next call goes on from there",
+                limits.timeout.as_secs(),
+                SCAN_CHECKPOINT_BLOCKS
             )));
         }
         if flooded.load(std::sync::atomic::Ordering::SeqCst) {

@@ -57,7 +57,14 @@ pub struct Engine {
     pub prover: PathBuf,
     /// The mailbox host pair (M3), from `-yugenhosts`.
     pub hosts: Option<crate::hosts::Pair>,
+    /// The chain scan writes its state every this many blocks ([`SCAN_CHECKPOINT_BLOCKS`]).
+    pub checkpoint_every: u32,
 }
+
+/// How often a chain scan writes its state (blocks): a catch-up that a run's time limit
+/// (yewd's `-yugentimeout`) stops keeps what it read, and the next run goes on from there
+/// (decision record Y-W13, third review round, item 2).
+pub const SCAN_CHECKPOINT_BLOCKS: u32 = 500;
 
 pub struct Info {
     pub activation: u32,
@@ -101,7 +108,7 @@ impl Engine {
         let fresh = !Store::path(dir).exists();
         let acct = Account::from_view(view, table, relay);
         acct.ensure(&[AddrId::stat(0)])?;
-        let e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None };
+        let e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS };
         if fresh {
             e.save()?;
         }
@@ -147,13 +154,21 @@ impl Engine {
 
     /// Scans the node's blocks from activation (or the last scanned) to the tip: the wallet's own
     /// node, not a host, so this runs on every call (on-chain request payments, change, spends).
+    /// The state is written (atomically: a new file renamed over the old) every
+    /// `checkpoint_every` blocks and at the end, so a scan that is stopped or fails keeps every
+    /// block up to its last checkpoint and the next one goes on from there; a block that failed
+    /// half way is never written.
     pub fn chain_scan(&mut self) -> Result<Info, String> {
         let i = self.info()?;
         let from = self.st.scanned.map(|h| h + 1).unwrap_or(i.activation);
+        let every = self.checkpoint_every.max(1);
         for hgt in from..=i.tip {
             let v = self.node.call("yugen_getblockdata", json!([hgt])).map_err(err)?;
             let b = BlockData::from_json(&v)?;
             apply_block(&mut self.st, &self.acct, &b, i.activation, i.branch_id)?;
+            if (hgt - from + 1) % every == 0 && hgt < i.tip {
+                self.save()?;
+            }
         }
         self.save()?;
         Ok(i)
