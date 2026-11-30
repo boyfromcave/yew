@@ -449,14 +449,24 @@ impl WalletService {
     }
 
     /// True when the signer answers Yugen requests now (the wallet is unlocked, or not
-    /// encrypted); a seed an earlier yewd left behind moves into the signer on the way.
+    /// encrypted).
     pub async fn yugen_unlocked(&self) -> bool {
+        self.yugen_ready().await.is_ok()
+    }
+
+    /// The wallet is open and its signer answers Yugen requests; `-13` while locked.
+    pub async fn yugen_ready(&self) -> Result<(), RpcError> {
         let mut slot = self.wallet.lock().await;
-        if self.ensure_open(&mut slot).await.is_err() {
-            return false;
-        }
-        let w = slot.as_ref().expect("opened");
-        w.ensure_unlocked().is_ok() && w.yugen_migrate().is_ok()
+        self.ensure_open(&mut slot).await?;
+        slot.as_ref().expect("opened").ensure_unlocked()
+    }
+
+    /// Asks the signer to take a Yugen account seed into its custody (the façade's one-time
+    /// move of a seed an earlier yewd left, `crate::yugen::migrate_in`).
+    pub async fn yugen_adopt(&self, a: yewd_proto::YugenAdopt) -> Result<(), RpcError> {
+        let mut slot = self.wallet.lock().await;
+        self.ensure_open(&mut slot).await?;
+        slot.as_ref().expect("opened").yugen_adopt(a)
     }
 
     /// One request of a running Yugen engine's relay to the signer
@@ -703,6 +713,15 @@ impl WalletService {
         };
         let waits = wait_at.is_some_and(|i| params.get(i).and_then(|v| v.as_bool()) != Some(false));
         let _slot = if waits { Some(self.wait_slot()?) } else { None };
+        // a dump or an import waits for a seed an earlier yewd left to be in the signer: moved
+        // here, before the wallet's mutex is taken (the engine lock is never waited for with
+        // it held); a failure shows as the dump's or the import's own refusal
+        if matches!(
+            method,
+            "z_exportwallet" | "dumpwallet" | "importwallet" | "z_importwallet" | "backupwallet"
+        ) {
+            let _ = crate::yugen::migrate_now().await;
+        }
         let mut slot = self.wallet.lock().await;
         self.ensure_open(&mut slot).await?;
         let w = slot.as_mut().expect("opened");

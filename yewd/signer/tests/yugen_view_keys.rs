@@ -104,6 +104,17 @@ fn check(c: &SignerCore, seed: &[u8]) {
         panic!("address keys")
     };
     let wallet = yugen_ref::wallet::Wallet::new(full.clone(), pk.clone());
+    // finding F: the dump's `# yugenaddr=` comment is the signer's own derivation, the
+    // account's static address 0 (on-chain package flag, no hosts), in the text form the
+    // engine and the signer read
+    let first = wallet.full_address(0, yugen_ref::params::ADDR_FLAG_ONCHAIN, Vec::new());
+    match yewd_signer::yugen::parse_typed(&v.first_address, NET_REGTEST) {
+        Ok(yewd_signer::yugen::Typed::Full(a)) => assert_eq!(a.to_bytes(), first.to_bytes()),
+        other => panic!(
+            "first_address does not parse as a full address: {:?}",
+            other.is_ok()
+        ),
+    }
     for (d, rkh) in ids.iter().zip(&rkh) {
         let rkh: [u8; 32] = hex::decode(rkh).unwrap().try_into().unwrap();
         let a = derive_address(&e, *d);

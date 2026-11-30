@@ -988,6 +988,16 @@ impl SignerCore {
             falcon_pk: hex::encode(&w.pk),
             seed_fp: yugen_seed_fp(&bytes),
             host_del_token: Secret::new(hex::encode(del.as_bytes())),
+            first_address: {
+                let flags = yugen_ref::params::ADDR_FLAG_ONCHAIN;
+                let b = w.full_address(0, flags, Vec::new()).to_bytes();
+                // the engine's text form (`yaddr.rs`): form byte 0x01 (full), length, bytes
+                let mut p = vec![0x01u8];
+                p.extend((b.len() as u16).to_le_bytes());
+                p.extend(b);
+                let scheme2 = flags & yugen_ref::params::ADDR_FLAG_SCHEME2 != 0;
+                bech32m_encode(&yaddr_hrp(k.network, scheme2), &p)
+            },
         })
     }
 

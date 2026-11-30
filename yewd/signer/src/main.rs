@@ -15,6 +15,7 @@
 //! yewd-signer (-datadir=<dir> | -socket=<path>) unlock [-timeout=<seconds>]
 //! yewd-signer (-datadir=<dir> | -socket=<path>) lock
 //! yewd-signer (-datadir=<dir> | -socket=<path>) encrypt [-pq=<scheme>:<from>:<count>]...
+//! yewd-signer (-datadir=<dir> | -socket=<path>) adopt [-from=<legacy-seed.sealed | wallet.json | hex file>]
 //! yewd-signer -version
 //! ```
 //!
@@ -46,6 +47,7 @@ fn usage() -> ! {
          [-allowuid=<uid>]... [-adminuid=<uid>]... [-norpcpassphrase] [-exchangedir=<dir>]\n       \
          yewd-signer -datadir=<dir> [-regtest|-testnet] restore -from=<backup> [-salvage]\n       \
          yewd-signer (-datadir=<dir> | -socket=<path>) unlock [-timeout=<seconds>] | lock | encrypt [-pq=...]\n       \
+         yewd-signer (-datadir=<dir> | -socket=<path>) adopt [-from=<file>]\n       \
          yewd-signer -version"
     );
     std::process::exit(2)
@@ -132,14 +134,19 @@ fn main() {
         }
     }
     // the operator's commands: clients of a running signer, by its socket or its directory
-    if let Some(c @ ("unlock" | "lock" | "encrypt")) = command.as_deref() {
+    if let Some(c @ ("unlock" | "lock" | "encrypt" | "adopt")) = command.as_deref() {
         let path = socket.or_else(|| {
             datadir
                 .as_ref()
                 .map(|d| yewd_proto::client::socket_path(d, yewd_signer::server::my_uid()))
         });
         let Some(path) = path else { usage() };
-        match yewd_signer::operator::run(c, path, timeout, req.pq) {
+        let done = if c == "adopt" {
+            yewd_signer::operator::adopt(path, from)
+        } else {
+            yewd_signer::operator::run(c, path, timeout, req.pq)
+        };
+        match done {
             Ok(line) => println!("{line}"),
             Err(e) => fail(e),
         }

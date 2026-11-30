@@ -118,3 +118,68 @@ pub fn run(
         other => Err(format!("unexpected signer answer {other:?}")),
     }
 }
+
+/// What `yewd-signer adopt` sends for the content `b` of the file named with `-from`: an
+/// earlier yewd's `legacy-seed.sealed` (any content that is not text: the signer opens it),
+/// an old `wallet.json` with a plain `seed`, or a file that holds the seed as one hex line.
+pub fn adopt_request(b: &[u8]) -> Result<yewd_proto::YugenAdopt, String> {
+    use yewd_proto::YugenAdopt;
+    let plain = |h: &str| YugenAdopt::Plain {
+        seed: Secret::new(h.trim().to_string()),
+    };
+    let Ok(text) = std::str::from_utf8(b) else {
+        return Ok(YugenAdopt::Sealed {
+            blob: hex::encode(b),
+        });
+    };
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(text) {
+        return match v.get_mut("seed") {
+            Some(serde_json::Value::String(h)) => {
+                let h = Zeroizing::new(std::mem::take(h));
+                Ok(plain(&h))
+            }
+            _ => Err("the file is a state file without a `seed`: nothing to adopt".into()),
+        };
+    }
+    let t = text.trim();
+    if !t.is_empty() && t.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(plain(t));
+    }
+    Err("the file is neither legacy-seed.sealed, a state file with a seed, nor a hex seed".into())
+}
+
+/// `yewd-signer adopt [-from=<file>]` (decision record Y-W13 §5.2, finding B): the operator
+/// hands the signer a Yugen account seed that is not the phrase's, the explicit form of what
+/// the façade's one-time move does where the façade may (a signer with `-norpcpassphrase`
+/// takes no seed from the façade). Without `-from` the seed is read as one hex line, like a
+/// passphrase. The wallet must be unlocked; a wallet that holds another adopted seed refuses.
+pub fn adopt(
+    socket: std::path::PathBuf,
+    from: Option<std::path::PathBuf>,
+) -> Result<String, String> {
+    let request = match from {
+        Some(p) => {
+            let b = Zeroizing::new(std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?);
+            adopt_request(&b)?
+        }
+        None => {
+            let h = read_passphrase("Yugen account seed (hex): ")?;
+            adopt_request(h.as_bytes())?
+        }
+    };
+    let client = yewd_proto::client::SocketClient::new(socket);
+    match client.call(Request::YugenAdoptSeed(request))? {
+        Response::YugenAdopted(a) => Ok(serde_json::json!({
+            "stored": a.stored,
+            "seed_fp": a.seed_fp,
+        })
+        .to_string()),
+        Response::Refused(r) if r.code == yewd_proto::REFUSE_ROLE => Err(format!(
+            "refused (role): {} `adopt` is the operator's command of a signer with -adminuid; \
+             a yewd that starts its own signer moves an earlier yewd's seed itself",
+            r.reason
+        )),
+        Response::Refused(r) => Err(format!("refused ({}): {}", r.code, r.reason)),
+        other => Err(format!("unexpected signer answer {other:?}")),
+    }
+}

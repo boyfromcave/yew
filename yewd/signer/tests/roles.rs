@@ -510,3 +510,94 @@ fn a_same_user_connection_by_path_gets_no_key_and_no_signature() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Finding B: under `-norpcpassphrase` the façade cannot hand the signer a seed (so nothing a
+/// Yugen engine wrote into the façade's directory can become the account), the operator can
+/// with `yewd-signer adopt`, and the façade may then only confirm that the seed it still has
+/// a copy of is the one the signer holds (which lets it remove its copy).
+#[test]
+fn adoption_is_the_operators_under_norpcpassphrase() {
+    use yewd_proto::client::SocketClient;
+    use yewd_proto::YugenAdopt;
+    let d = dir("adopt");
+    let sock = d.join("s.sock");
+    let dd = format!("-datadir={}", d.display());
+    let init = signer(&[&dd, "-regtest", "init", &format!("-mnemonic={PHRASE}")])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let (old, planted) = ("7e".repeat(32), "5c".repeat(32));
+    let plain = |h: &str| {
+        Request::YugenAdoptSeed(YugenAdopt::Plain {
+            seed: Secret::new(h.to_string()),
+        })
+    };
+    // this user is the façade here: its adoption is refused by role, the account is unchanged
+    let allow = format!("-allowuid={}", my_uid());
+    let mut s = serve(&d, &sock, &[&allow, "-adminuid=40002", "-norpcpassphrase"]);
+    let facade = SocketClient::channel(sock.clone());
+    let Response::YugenViewKeys(before) = facade.call(Request::YugenViewKeys).unwrap() else {
+        panic!()
+    };
+    for h in [&old, &planted] {
+        match facade.call(plain(h)).unwrap() {
+            Response::Refused(r) => assert_eq!(r.code, REFUSE_ROLE),
+            other => panic!("{other:?}"),
+        }
+    }
+    let Response::YugenViewKeys(after) = facade.call(Request::YugenViewKeys).unwrap() else {
+        panic!()
+    };
+    assert_eq!(before.seed_fp, after.seed_fp);
+    s.kill().unwrap();
+    s.wait().unwrap();
+
+    // this user is the operator: `adopt -from=<an old state file>` hands the seed over
+    let state = d.join("old-wallet.json");
+    std::fs::write(&state, format!(r#"{{"seed":"{old}","network":2}}"#)).unwrap();
+    let admin = format!("-adminuid={}", my_uid());
+    let mut s = serve(&d, &sock, &["-allowuid=40001", &admin, "-norpcpassphrase"]);
+    let (ok, out) = operator(&sock, &["adopt", &format!("-from={}", state.display())], "");
+    assert!(ok && out.contains("\"stored\":true"), "{out}");
+    assert!(!out.contains(&old), "the seed is echoed: {out}");
+    // again: held already, nothing stored; another seed: ycashd's refusal
+    let (ok, out) = operator(&sock, &["adopt"], &format!("{old}\n"));
+    assert!(ok && out.contains("\"stored\":false"), "{out}");
+    let (ok, out) = operator(&sock, &["adopt"], &format!("{planted}\n"));
+    assert!(!ok && out.contains("another seed"), "{out}");
+    s.kill().unwrap();
+    s.wait().unwrap();
+
+    // the façade again: it may confirm the seed the signer holds, and nothing else
+    let mut s = serve(&d, &sock, &[&allow, "-adminuid=40002", "-norpcpassphrase"]);
+    let facade = SocketClient::channel(sock.clone());
+    match facade.call(plain(&old)).unwrap() {
+        Response::YugenAdopted(a) => assert!(!a.stored),
+        other => panic!("{other:?}"),
+    }
+    match facade.call(plain(&planted)).unwrap() {
+        Response::Refused(r) => assert_eq!(r.code, REFUSE_ROLE),
+        other => panic!("{other:?}"),
+    }
+    s.kill().unwrap();
+    s.wait().unwrap();
+
+    // single-user: a connection by path adopts nothing (the façade's channel does the move)
+    let mut s = serve(&d, &sock, &[]);
+    let (ok, out) = operator(&sock, &["adopt"], &format!("{planted}\n"));
+    assert!(!ok && out.contains("refused (role)"), "{out}");
+    s.kill().unwrap();
+    s.wait().unwrap();
+    // what `-from` reads
+    use yewd_signer::operator::adopt_request;
+    assert!(
+        matches!(adopt_request(&[0xab, 0xff, 0x00, 0x80]), Ok(YugenAdopt::Sealed { blob }) if blob == "abff0080")
+    );
+    assert!(matches!(
+        adopt_request(format!("{old}\n").as_bytes()),
+        Ok(YugenAdopt::Plain { .. })
+    ));
+    assert!(adopt_request(br#"{"seed_fp":"00"}"#).is_err());
+    assert!(adopt_request(b"not a seed").is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}

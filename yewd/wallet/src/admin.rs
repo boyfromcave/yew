@@ -168,25 +168,12 @@ fn sanitize(s: &str) -> String {
 /// line (its own random seed, sealed under the phrase's derived seed). The seed itself is the
 /// signer's to hold (decision record Y-W13 §5.2); the façade's module answers only what its
 /// own files say.
-/// The account's seed (hex) and its first address, for the `yugenseed=` line.
-pub type YugenSeedLine = (yew_core::keys::SecretString, String);
-
-/// A Yugen seed an earlier yewd left in the façade's Yugen directory (decision record Y-W13
-/// §5.2): it moves into the signer's custody ([`Request::YugenAdoptSeed`]).
-pub enum YugenLegacy {
-    /// `legacy-seed.sealed`, hex: the signer opens it under the phrase's own Yugen seed.
-    Sealed(String),
-    /// A seed in the clear in an old `wallet.json`, hex.
-    Plain(yew_core::keys::SecretString),
-}
-
 pub struct YugenSealed {
-    /// What the Yugen directory still holds of an earlier yewd's seed, if anything.
-    pub legacy: fn() -> Result<Option<YugenLegacy>, String>,
-    /// The signer holds it now: the façade's copy is removed.
-    pub legacy_done: fn() -> Result<(), String>,
-    /// `account seed hex` -> the account's seed (hex) and first address, if the account exists.
-    pub export_seed: fn(&str) -> Result<Option<YugenSeedLine>, String>,
+    /// True while a Yugen seed an earlier yewd left in the façade's Yugen directory is still
+    /// to be moved into the signer (decision record Y-W13 §5.2; the façade moves it, once,
+    /// before an engine run). It must take no lock the engine's run holds: it is called with
+    /// the wallet's mutex held.
+    pub pending: fn() -> Result<bool, String>,
     /// `(the account seed's fingerprint now, yugenseed hex)`: whether the signer has to adopt the dump's seed
     /// (`false`: it is the account's already); an error when the wallet's Yugen state was made
     /// with another seed.
@@ -279,10 +266,9 @@ impl Wallet {
 
     /// The Yugen account's keys without spend authority, from the signer, for one Yugen engine
     /// run (decision record Y-W13 §5.1); `-13` while locked. A seed an earlier yewd left in the
-    /// façade's directory moves into the signer first.
+    /// façade's directory is moved into the signer by the façade before it asks (once).
     pub fn yugen_view_keys(&self) -> Result<yewd_proto::YugenViewKeys, RpcError> {
         self.ensure_unlocked()?;
-        self.yugen_migrate()?;
         match self.signer.request(Request::YugenViewKeys) {
             Ok(Response::YugenViewKeys(v)) => Ok(v),
             other => Err(signer_error(other)),
@@ -301,7 +287,7 @@ impl Wallet {
     }
 
     /// Asks the signer to take a Yugen account seed into its custody (Y-W13 §5.2).
-    fn yugen_adopt(&self, a: yewd_proto::YugenAdopt) -> Result<(), RpcError> {
+    pub fn yugen_adopt(&self, a: yewd_proto::YugenAdopt) -> Result<(), RpcError> {
         match self.signer.request(Request::YugenAdoptSeed(a)) {
             Ok(Response::YugenAdopted(_)) => Ok(()),
             Ok(Response::Refused(r)) if r.code == refuse::FAILED || r.code == refuse::MALFORMED => {
@@ -314,24 +300,21 @@ impl Wallet {
         }
     }
 
-    /// Moves a Yugen seed an earlier yewd left in the façade's directory into the signer
-    /// (`legacy-seed.sealed`, or a seed in the clear in an old state file), then removes the
-    /// façade's copy. Nothing to move: nothing done. The wallet must be unlocked.
+    /// A dump or an import while a seed an earlier yewd left is still outside the signer would
+    /// write, or compare with, the wrong account: refused until the façade has moved it.
     pub fn yugen_migrate(&self) -> Result<(), RpcError> {
         let Some(h) = YUGEN_SEALED.get() else {
             return Ok(());
         };
         let werr = |e: String| RpcError::new(code::WALLET_ERROR, format!("Yugen account: {e}"));
-        let Some(l) = (h.legacy)().map_err(werr)? else {
-            return Ok(());
-        };
-        self.yugen_adopt(match l {
-            YugenLegacy::Sealed(blob) => yewd_proto::YugenAdopt::Sealed { blob },
-            YugenLegacy::Plain(seed) => yewd_proto::YugenAdopt::Plain {
-                seed: Secret::new(seed.to_string()),
-            },
-        })?;
-        (h.legacy_done)().map_err(werr)
+        if (h.pending)().map_err(werr)? {
+            return Err(werr(
+                "a Yugen seed an earlier yewd left is still to be moved into the signer: unlock the wallet, \
+                 make a Yugen call (yugen_getbalance), then repeat this"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The Yugen account seed as an export (a dump's `yugenseed=` line): an encrypted wallet's
@@ -550,11 +533,13 @@ impl Wallet {
         // before the file exists: a Yugen account whose seed is not available refuses the dump
         // (ycashd `WriteWalletDumpToFile`, never a dump without it)
         let yugen = match YUGEN_SEALED.get() {
-            Some(h) => {
+            // the line is the signer's word alone (finding F): the account seed it holds (the
+            // phrase's, or the one it adopted) and that account's first address as the signer
+            // derives it. Nothing here is read from the Yugen engine's directory.
+            Some(_) => {
                 self.yugen_migrate()?;
                 let seed = self.yugen_seed_export(export_passphrase(p, 1)?)?;
-                (h.export_seed)(&seed)
-                    .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("Yugen account: {e}")))?
+                Some((seed, self.yugen_view_keys()?.first_address))
             }
             None => None,
         };

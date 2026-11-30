@@ -567,6 +567,11 @@ pub struct YugenViewKeys {
     /// The engine's mailbox-host deletion token (`BLAKE2b-256("YugenDelToken", seed)`, hex):
     /// it replaces or deletes this wallet's address records at the hosts, nothing else.
     pub host_del_token: Secret,
+    /// The account's first static address in its full text form, with the on-chain package
+    /// flag and no mailbox host (a dump's `# yugenaddr=` comment is this, the signer's own
+    /// derivation; the wallet's listed short address also commits to its hosts).
+    #[serde(default)]
+    pub first_address: String,
 }
 
 /// A Yugen address identifier `d` (spec §4.3): `kind` 0 static, 1 request, 2 internal.

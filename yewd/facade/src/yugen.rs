@@ -27,6 +27,9 @@ pub struct YugenCfg {
     pub external_signer: bool,
     /// The engine's data directory (`<netdir>/yugen`).
     pub dir: PathBuf,
+    /// The façade's record of the one-time move of an earlier yewd's Yugen seed into the
+    /// signer (`<netdir>/yugen-migration.json`): beside the engine's directory, never inside.
+    pub migration: PathBuf,
     /// The façade's record of queued payments' intents (`<netdir>/yugen-intents.json`):
     /// beside the engine's directory, never inside it.
     pub intents: PathBuf,
@@ -45,9 +48,7 @@ pub fn set_wallet(w: std::sync::Arc<crate::wallet::WalletService>) {
 /// Records how to run the engine (called once at start).
 pub fn init(cfg: &Config) {
     let _ = yewd_wallet::admin::YUGEN_SEALED.set(yewd_wallet::admin::YugenSealed {
-        legacy,
-        legacy_done,
-        export_seed,
+        pending: migration_pending,
         import_check,
     });
     let exe = std::env::current_exe().unwrap_or_default();
@@ -101,8 +102,18 @@ pub fn init(cfg: &Config) {
             .datadir
             .join(cfg.network.subdir())
             .join("yugen-intents.json"),
+        migration: cfg
+            .datadir
+            .join(cfg.network.subdir())
+            .join("yugen-migration.json"),
         dir: ydir,
     });
+    // what an earlier yewd left is recorded now, before this process has run an engine
+    if let Some(c) = CFG.get() {
+        if let Err(e) = migration_load(&c.dir, &c.migration) {
+            eprintln!("yewd: the Yugen migration record: {e}");
+        }
+    }
 }
 
 /// The engine's data directory (`<netdir>/yugen`), once configured.
@@ -208,70 +219,72 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         .ok_or((-1, "yugen engine: no wallet".to_string()))?
         .clone();
     unconfined_refusal(c.external_signer, &c.wrap)?;
-    let keys = match w.yugen_view_keys().await {
-        Ok(k) => k,
-        Err(e) => {
-            if e.code == -13 {
-                if let Some(m) = legacy_plain_warning(&c.dir) {
-                    if !LEGACY_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        eprintln!("{m}");
-                    }
+    if let Err(e) = w.yugen_ready().await {
+        if e.code == -13 {
+            if let Some(m) = legacy_plain_warning(&c.dir) {
+                if !LEGACY_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("{m}");
                 }
             }
-            return Err((e.code, e.message));
         }
-    };
-    let mut line = zeroize::Zeroizing::new(
-        serde_json::to_vec(&keys).map_err(|e| (-1, format!("the Yugen key bundle: {e}")))?,
-    );
-    line.push(b'\n');
-    drop(keys);
+        return Err((e.code, e.message));
+    }
     let (bin, mut args, dir) = (c.bin.clone(), c.args.clone(), c.dir.clone());
     args.push("-keysfd=3".into());
     args.push("-relayfd=4".into());
     args.push(method.to_string());
     args.push(params.to_string());
     let handle = tokio::runtime::Handle::current();
+    let (w1, w2, h1, h2) = (w.clone(), w.clone(), handle.clone(), handle.clone());
     let signer = move |r: Request| handle.block_on(w.yugen_relay(r));
-    let intents = c.intents.clone();
-    let out =
-        tokio::task::spawn_blocking(move || -> Result<std::process::Output, (i64, String)> {
-            let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let cred = match CFG.get().and_then(|c| c.userpass.as_ref()) {
-                Some(up) => Some(CredFile::new(&dir, up).map_err(|e| {
-                    (
-                        -1,
-                        format!("cannot write the engine's credential file: {e}"),
-                    )
-                })?),
-                None => None,
-            };
-            if let Some(f) = &cred {
-                args.insert(0, format!("-rpccookiefile={}", f.0.display()));
-            }
-            // a payment the engine queues is recorded with the intent of this call
-            let asked = match &ctx {
-                Ctx::Intent(i @ YugenIntent::Send { .. }) => Some(i.clone()),
-                _ => None,
-            };
-            let mut relay = Relay::new(ctx, intents.clone());
-            let wrap = CFG.get().map(|c| c.wrap.as_slice()).unwrap_or(&[]);
-            let (bin, args) = command_line(wrap, &bin, args);
-            let out = run_engine(&bin, &args, &line, |l| relay.answer(l, &signer))
-                .map_err(|e| (-1, format!("cannot run the Yugen engine: {e}")))?;
-            // still under the engine lock: the scheduled sync cannot run before the record exists
-            if let (Some(intent), Some(id)) = (asked, queued_id(&out.stdout)) {
-                intents_put(&intents, id, &intent).map_err(|e| {
-                    (
-                        -1,
-                        format!("Yugen: payment {id} was queued, but its record could not be written ({e}): it will not be sent"),
-                    )
-                })?;
-            }
-            Ok(out)
+    let (intents, marker) = (c.intents.clone(), c.migration.clone());
+    let out = tokio::task::spawn_blocking(move || -> Result<EngineOutput, (i64, String)> {
+        // Lock order (finding D): the engine lock first, the wallet's mutex inside it (the
+        // relay, the migration and the key request below take it per signer request). Nothing
+        // that holds the wallet's mutex waits for the engine lock.
+        let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // a seed an earlier yewd left moves into the signer first (once; §5.2)
+        migrate_in(&dir, &marker, &|a| {
+            h1.block_on(w1.yugen_adopt(a)).map_err(|e| e.message)
         })
-        .await
-        .map_err(|e| (-1, e.to_string()))??;
+        .map_err(|e| (-4, format!("Yugen account: {e}")))?;
+        let keys = h2
+            .block_on(w2.yugen_view_keys())
+            .map_err(|e| (e.code, e.message))?;
+        let mut line = zeroize::Zeroizing::new(
+            serde_json::to_vec(&keys).map_err(|e| (-1, format!("the Yugen key bundle: {e}")))?,
+        );
+        line.push(b'\n');
+        drop(keys);
+        let cred = match CFG.get().and_then(|c| c.userpass.as_ref()) {
+            Some(up) => Some(CredFile::new(&dir, up).map_err(|e| {
+                (
+                    -1,
+                    format!("cannot write the engine's credential file: {e}"),
+                )
+            })?),
+            None => None,
+        };
+        if let Some(f) = &cred {
+            args.insert(0, format!("-rpccookiefile={}", f.0.display()));
+        }
+        // a payment the engine queues is recorded with the intent of this call
+        let asked = match &ctx {
+            Ctx::Intent(i @ YugenIntent::Send { .. }) => Some(i.clone()),
+            _ => None,
+        };
+        let mut relay = Relay::new(ctx, intents.clone());
+        let wrap = CFG.get().map(|c| c.wrap.as_slice()).unwrap_or(&[]);
+        let (bin, args) = command_line(wrap, &bin, args);
+        let out = run_engine(&bin, &args, &line, |l| relay.answer(l, &signer))
+            .map_err(|e| (-1, format!("cannot run the Yugen engine: {e}")))?;
+        // still under the engine lock: the scheduled sync cannot run before the record exists
+        intents_after_run(&intents, asked.filter(|_| relay.unused()), &out.stdout)
+            .map_err(|e| (-1, e))?;
+        Ok(out)
+    })
+    .await
+    .map_err(|e| (-1, e.to_string()))??;
     let v: Value = serde_json::from_slice(&out.stdout)
         .map_err(|_| (-1, String::from_utf8_lossy(&out.stderr).into_owned()))?;
     match v.get("error") {
@@ -318,6 +331,51 @@ fn command_line(
     }
 }
 
+/// What one engine run left: its exit status, standard output and standard error.
+pub type EngineOutput = std::process::Output;
+
+/// The façade's record after an engine run (finding C), under the engine lock:
+///
+/// - the records of payments the engine's answer lists (`pending_sends`, the sync's answer) as
+///   anything but `waiting` (sent, invalid), or no longer lists, are removed: a payment that
+///   is over leaves no intent behind to be signed later;
+/// - a payment this run queued (`status: pending`) is recorded with `asked`, the intent of
+///   the call, **only when that intent is still unused**: a run that was given the call's
+///   signature and also reports a queued payment gets no second payment out of one request.
+///   An id that already has a record is refused, never overwritten.
+fn intents_after_run(
+    p: &std::path::Path,
+    asked: Option<YugenIntent>,
+    stdout: &[u8],
+) -> Result<(), String> {
+    let v: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
+    if let Some(list) = v.get("pending_sends").and_then(Value::as_array) {
+        let waiting: std::collections::BTreeSet<String> = list
+            .iter()
+            .filter(|x| x["state"].as_str() == Some("waiting"))
+            .filter_map(|x| x["id"].as_u64().map(|i| i.to_string()))
+            .collect();
+        let mut m = intents_load(p)?;
+        let before = m.len();
+        m.retain(|id, _| waiting.contains(id));
+        if m.len() != before {
+            intents_save(p, &m)?;
+        }
+    }
+    match (queued_id(stdout), asked) {
+        (Some(id), Some(intent)) => intents_put(p, id, &intent).map_err(|e| {
+            format!("Yugen: payment {id} was queued, but its record could not be written ({e}): it will not be sent")
+        }),
+        (Some(id), None) => Err(format!(
+            "Yugen: the engine reports a queued payment {id} for a call that asked for none, or whose one signature was already given: it is not recorded and will not be sent"
+        )),
+        (None, _) => Ok(()),
+    }
+}
+
+/// The most queued payments on record at once.
+const INTENTS_MAX: usize = 256;
+
 /// The id of the payment an engine's answer says it queued (`status: pending`), if any.
 fn queued_id(stdout: &[u8]) -> Option<u32> {
     let v: Value = serde_json::from_slice(stdout).ok()?;
@@ -361,9 +419,19 @@ fn intents_save(p: &std::path::Path, m: &Intents) -> Result<(), String> {
     done.map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// Records the intent of queued payment `id` (replacing a stale record of that id).
+/// Records the intent of queued payment `id`. An id that has a record keeps it (the record is
+/// what the user asked for and has not been signed yet); the file holds at most
+/// [`INTENTS_MAX`] records.
 pub fn intents_put(p: &std::path::Path, id: u32, intent: &YugenIntent) -> Result<(), String> {
     let mut m = intents_load(p)?;
+    if m.contains_key(&id.to_string()) {
+        return Err(format!("a queued payment {id} is on record already"));
+    }
+    if m.len() >= INTENTS_MAX {
+        return Err(format!(
+            "{INTENTS_MAX} queued payments are on record already"
+        ));
+    }
     m.insert(id.to_string(), intent.clone());
     intents_save(p, &m)
 }
@@ -409,6 +477,11 @@ impl Relay {
             queue,
             intents,
         }
+    }
+
+    /// True while the call's own intent has not been used for a signature.
+    pub fn unused(&self) -> bool {
+        self.intent.is_some()
     }
 
     /// One request line to its answer.
@@ -681,26 +754,21 @@ fn read_or_absent(p: &std::path::Path) -> Result<Option<zeroize::Zeroizing<Vec<u
     }
 }
 
-/// A Yugen seed an earlier yewd left in this directory, to be moved into the signer's custody
-/// (decision record Y-W13 §5.2; the wallet service asks before every engine call, dump and
-/// import): the content of `legacy-seed.sealed` (which the signer opens itself, under the
-/// phrase's own Yugen seed), else a seed still in `wallet.json` in the clear (older still). The
-/// façade keeps neither: once the signer holds the seed, [`legacy_done`] removes the sealed
-/// file, or rewrites `wallet.json` without its seed (the engine, which runs on viewing keys,
-/// refuses a state file that still holds one). Any read error other than "not found" is an
-/// error, never "nothing to move".
-pub fn legacy() -> Result<Option<yewd_wallet::admin::YugenLegacy>, String> {
-    match CFG.get() {
-        Some(c) => legacy_in(&c.dir),
-        None => Ok(None),
-    }
-}
-
-fn legacy_in(dir: &std::path::Path) -> Result<Option<yewd_wallet::admin::YugenLegacy>, String> {
-    use yewd_wallet::admin::YugenLegacy;
-    let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+/// A Yugen seed an earlier yewd left in the engine's directory (decision record Y-W13 §5.2):
+/// the content of `legacy-seed.sealed` (which the signer opens itself, under the phrase's own
+/// Yugen seed), else a seed still in `wallet.json` in the clear (older still), each with the
+/// digest the migration record keeps of it: SHA-256 of the sealed file, or the plain seed's
+/// fingerprint. Any read error other than "not found" is an error, never "nothing there".
+fn legacy_found(dir: &std::path::Path) -> Result<Option<(String, yewd_proto::YugenAdopt)>, String> {
+    use yewd_proto::{Secret, YugenAdopt};
     if let Some(b) = read_or_absent(&dir.join("legacy-seed.sealed"))? {
-        return Ok(Some(YugenLegacy::Sealed(hex::encode(&b[..]))));
+        let digest = format!("sealed:{}", hex::encode(yew_core::keys::sha256(&b)));
+        return Ok(Some((
+            digest,
+            YugenAdopt::Sealed {
+                blob: hex::encode(&b[..]),
+            },
+        )));
     }
     let Some(b) = read_or_absent(&dir.join("wallet.json"))? else {
         return Ok(None);
@@ -708,54 +776,170 @@ fn legacy_in(dir: &std::path::Path) -> Result<Option<yewd_wallet::admin::YugenLe
     let mut v = serde_json::from_slice::<Value>(&b)
         .map_err(|_| "wallet.json: damaged (not JSON)".to_string())?;
     Ok(match v.get_mut("seed") {
-        Some(Value::String(s)) => Some(YugenLegacy::Plain(yew_core::keys::SecretString::new(
-            std::mem::take(s),
-        ))),
+        Some(Value::String(h)) => {
+            let seed = yew_core::keys::SecretString::new(std::mem::take(h));
+            let digest = format!("plain:{}", seed_fp(&seed_from_hex(&seed)?));
+            Some((
+                digest,
+                YugenAdopt::Plain {
+                    seed: Secret::new(seed.to_string()),
+                },
+            ))
+        }
         _ => None,
     })
 }
 
-/// The signer holds the seed [`legacy`] returned: the façade's copy goes. `legacy-seed.sealed`
-/// (what [`legacy`] returns first) is overwritten with zeros and removed; without one, the
-/// seed was the plain `seed` field of an old `wallet.json`, which is rewritten without it.
-pub fn legacy_done() -> Result<(), String> {
+fn save_new(p: &std::path::Path, text: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(p)
+        .and_then(|mut f| f.write_all(text).and_then(|_| f.sync_all()))
+}
+
+/// The migration record (finding B): `none` (this wallet had no seed of an earlier yewd when
+/// this version first saw it: none is ever taken from the engine's directory), `pending:<digest>`
+/// (it had exactly that one, to be moved once), or `done`. The record is made the first time
+/// this version sees the wallet, at start, before it has run an engine; it lives beside the
+/// engine's directory, where a confined engine cannot write. The engine's own files are never
+/// again a reason to adopt a seed: a `seed` or a `legacy-seed.sealed` that appears there later
+/// (a compromised engine writes its own directory) is not moved anywhere.
+fn migration_load(dir: &std::path::Path, marker: &std::path::Path) -> Result<String, String> {
+    for _ in 0..2 {
+        if let Some(b) = read_or_absent(marker)? {
+            let v: Value =
+                serde_json::from_slice(&b).map_err(|_| format!("{}: damaged", marker.display()))?;
+            return v["state"]
+                .as_str()
+                .map(String::from)
+                .ok_or_else(|| format!("{}: damaged", marker.display()));
+        }
+        let state = match legacy_found(dir)? {
+            Some((digest, _)) => format!("pending:{digest}"),
+            None => "none".to_string(),
+        };
+        if let Some(d) = marker.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        match save_new(marker, json!({ "state": state }).to_string().as_bytes()) {
+            Ok(()) => return Ok(state),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {} // another call made it
+            Err(e) => return Err(format!("{}: {e}", marker.display())),
+        }
+    }
+    Err(format!("{}: cannot be read", marker.display()))
+}
+
+fn migration_done(marker: &std::path::Path) -> Result<(), String> {
+    let mut r = [0u8; 8];
+    getrandom::getrandom(&mut r).map_err(|e| e.to_string())?;
+    let tmp = marker.with_extension(format!("json.tmp-{}", hex::encode(r)));
+    let done = save_new(&tmp, json!({"state": "done"}).to_string().as_bytes())
+        .and_then(|_| std::fs::rename(&tmp, marker));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done.map_err(|e| format!("{}: {e}", marker.display()))
+}
+
+/// True while a seed an earlier yewd left is still to be moved into the signer (the wallet's
+/// dump and import wait for it: `yewd_wallet::admin::YugenSealed::pending`). Reads the record
+/// only; it takes no lock, so it may be called with the wallet's mutex held.
+pub fn migration_pending() -> Result<bool, String> {
     match CFG.get() {
-        Some(c) => legacy_done_in(&c.dir),
-        None => Ok(()),
+        Some(c) => Ok(migration_load(&c.dir, &c.migration)?.starts_with("pending:")),
+        None => Ok(false),
     }
 }
 
-/// Overwrites the file `p` with zeros (best effort against a plain undelete; copy-on-write
-/// file systems and SSD remapping can keep old blocks). `false`: there is no such file.
-fn zero_file(p: &std::path::Path) -> Result<bool, String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    match std::fs::OpenOptions::new()
+/// Moves the seed the migration record names into the signer (`adopt`), then removes the
+/// façade's copy and closes the record. Called with the engine lock held and the wallet
+/// unlocked. Each step can be repeated after a crash (finding E): the signer answers a seed
+/// it holds already as adopted; the copy is removed by a rename (or an unlink) first and its
+/// old blocks are overwritten afterwards; the record is closed last.
+fn migrate_in(
+    dir: &std::path::Path,
+    marker: &std::path::Path,
+    adopt: &dyn Fn(yewd_proto::YugenAdopt) -> Result<(), String>,
+) -> Result<(), String> {
+    let state = migration_load(dir, marker)?;
+    let Some(want) = state.strip_prefix("pending:") else {
+        return Ok(());
+    };
+    match legacy_found(dir)? {
+        // gone: removed by a run that stopped before it closed the record (the signer holds
+        // the seed), or by someone else (then there is nothing left to move)
+        None => {}
+        Some((digest, _)) if digest != want => {
+            return Err(format!(
+                "the Yugen seed an earlier yewd left in {} is not the one recorded when this version first started: \
+                 it is not moved into the signer. Restore the file, or remove it to go on with the account the signer holds",
+                dir.display()
+            ));
+        }
+        Some((_, a)) => {
+            adopt(a).map_err(|e| {
+                if e.contains("role") || e.contains("-norpcpassphrase") {
+                    format!(
+                        "a Yugen seed of an earlier yewd waits in {} and this signer takes seeds from its operator only: \
+                         run `yewd-signer -socket=<socket> adopt -from={}/<legacy-seed.sealed or wallet.json>` as the operator ({e})",
+                        dir.display(),
+                        dir.display()
+                    )
+                } else {
+                    e
+                }
+            })?;
+            legacy_remove(dir)?;
+        }
+    }
+    migration_done(marker)
+}
+
+/// The file `p` opened for writing if it is a regular file with one link (no symbolic link
+/// followed): the handle through which its blocks are overwritten once its name is gone.
+fn open_to_scrub(p: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let f = std::fs::OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(p)
-    {
-        Ok(mut f) => {
-            let n = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
-            let _ = f.write_all(&vec![0u8; n]).and_then(|_| f.sync_all());
-            Ok(true)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("{}: {e}", p.display())),
-    }
+        .ok()?;
+    f.metadata()
+        .ok()
+        .filter(|m| m.file_type().is_file() && m.nlink() == 1)
+        .map(|_| f)
 }
 
-fn legacy_done_in(dir: &std::path::Path) -> Result<(), String> {
+/// Overwrites an open file's blocks with zeros (best effort against a plain undelete;
+/// copy-on-write file systems and SSD remapping can keep old blocks).
+fn scrub(mut f: std::fs::File) {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let n = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+    let _ = f.write_all(&vec![0u8; n]).and_then(|_| f.sync_all());
+}
+
+/// Removes the façade's copy of a seed the signer now holds, in the order of the engine's own
+/// `write_private`: the name goes first (an unlink, or a rename of the new state over it),
+/// the directory is synced, and only then is the old inode, still open, overwritten. A crash
+/// leaves either the old file whole (the move is repeated) or no copy.
+fn legacy_remove(dir: &std::path::Path) -> Result<(), String> {
     let sync_dir = || {
         let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     };
     let p = dir.join("legacy-seed.sealed");
-    if zero_file(&p)? {
+    if p.exists() {
+        let old = open_to_scrub(&p);
         std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         sync_dir();
+        if let Some(f) = old {
+            scrub(f);
+        }
         return Ok(());
     }
     // the plain seed of an old state file: the same state without it, with the seed's
@@ -781,23 +965,41 @@ fn legacy_done_in(dir: &std::path::Path) -> Result<(), String> {
         let raw = seed_from_hex(&seed)?;
         o.insert("seed_fp".into(), json!(seed_fp(&raw)));
     }
-    let text = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+    let text = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?);
     let mut r = [0u8; 8];
     getrandom::getrandom(&mut r).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!("wallet.json.tmp-{}", hex::encode(r)));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(&text).and_then(|_| f.sync_all()))
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    // the old file's blocks are overwritten before the new file takes its name
-    zero_file(&p)?;
-    std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))?;
+    save_new(&tmp, &text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let old = open_to_scrub(&p);
+    if let Err(e) = std::fs::rename(&tmp, &p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", p.display()));
+    }
     sync_dir();
+    if let Some(f) = old {
+        scrub(f);
+    }
     Ok(())
+}
+
+/// The seed an earlier yewd left moves into the signer now, if one is on record and the wallet
+/// is unlocked (the façade calls this before a dump or an import, which wait for it).
+pub async fn migrate_now() -> Result<(), String> {
+    let (Some(c), Some(w)) = (CFG.get(), WALLET.get().cloned()) else {
+        return Ok(());
+    };
+    if !migration_load(&c.dir, &c.migration)?.starts_with("pending:") {
+        return Ok(());
+    }
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        migrate_in(&c.dir, &c.migration, &|a| {
+            handle.block_on(w.yugen_adopt(a)).map_err(|e| e.message)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// ycashd `SeedFromHex` (`src/wallet/yugenaccount.cpp`): 64 to 128 hex characters, even.
@@ -827,36 +1029,6 @@ fn seed_fp(seed: &[u8]) -> String {
     )
 }
 
-/// `z_exportwallet`/`dumpwallet`: ycashd's backup line (doc/yugen-node.md N-A4,
-/// `WriteWalletDumpToFile`): the Yugen account's seed (hex) and its first address, when the
-/// account exists (a state file). `seed` is the account seed as the signer exports it (the
-/// phrase's, N-A2, or the one it adopted), so the line restores the account in yewd and in
-/// ycashd alike.
-pub fn export_seed(seed: &str) -> Result<Option<(yew_core::keys::SecretString, String)>, String> {
-    let Some(c) = CFG.get() else { return Ok(None) };
-    export_seed_in(&c.dir, seed)
-}
-
-fn export_seed_in(
-    dir: &std::path::Path,
-    seed: &str,
-) -> Result<Option<(yew_core::keys::SecretString, String)>, String> {
-    let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !dir.join("wallet.json").exists() {
-        return Ok(None); // no Yugen account
-    }
-    let first = std::fs::read_to_string(dir.join("yewd-addresses.txt"))
-        .unwrap_or_default()
-        .lines()
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_string();
-    Ok(Some((
-        yew_core::keys::SecretString::new(seed.to_string()),
-        first,
-    )))
-}
-
 /// `z_importwallet` of a dump with a `yugenseed=` line (ycashd's or yewd's; ycashd
 /// `yugenwallet::RestoreSeed`): whether the signer has to adopt `seed_hex`. `held` is the
 /// fingerprint of the account's seed now (the signer's `yugen_view_keys` gives it; the seed
@@ -876,7 +1048,8 @@ fn import_check_in(dir: &std::path::Path, held: &str, seed_hex: &str) -> Result<
     if ct_eq_str(held, &seed_fp(&given)) {
         return Ok(false);
     }
-    let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // no engine lock: the caller holds the wallet's mutex (lock order, finding D), and the
+    // engine replaces its state file by a rename, so a read sees one whole version
     if let Some(b) = read_or_absent(&dir.join("wallet.json"))? {
         let fp = serde_json::from_slice::<Value>(&b)
             .ok()
@@ -1529,52 +1702,246 @@ mod seed_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Y-W13 §5.2: what an earlier yewd left here is handed to the signer (the sealed file as
-    /// it is, else a plain seed of an older state file), and the sealed file is removed once
-    /// the signer holds its seed. The façade opens nothing itself.
+    /// What the migration's `adopt` was asked, in order.
+    type Adopted = std::sync::Mutex<Vec<yewd_proto::YugenAdopt>>;
+
+    /// Finding B: the move of an earlier yewd's seed happens at most once, for the seed that
+    /// was there when this version first saw the wallet, and for no other. A wallet that had
+    /// none never takes one from the engine's directory, whatever the engine writes there.
     #[test]
-    fn a_seed_left_by_an_earlier_yewd_is_handed_over_and_removed() {
-        use yewd_wallet::admin::YugenLegacy;
-        let dir = std::env::temp_dir().join(format!("yewd-yugen-legacy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_seed_the_engine_plants_later_is_never_adopted() {
+        use yewd_proto::YugenAdopt;
+        let base = tmp("plant");
+        let (dir, marker) = (base.join("yugen"), base.join("yugen-migration.json"));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(legacy_in(&dir).unwrap().is_none(), "no state: nothing");
-        std::fs::write(dir.join("wallet.json"), br#"{"seed_fp":"00"}"#).unwrap();
-        assert!(legacy_in(&dir).unwrap().is_none(), "a state without a seed");
-        let old = "7e".repeat(32);
+        let asked = Adopted::default();
+        let adopt = |a: YugenAdopt| -> Result<(), String> {
+            asked.lock().unwrap().push(a);
+            Ok(())
+        };
+        // a wallet without a seed of an earlier yewd: recorded as such at the first look
+        std::fs::write(dir.join("wallet.json"), br#"{"seed_fp":"00","network":2}"#).unwrap();
+        migrate_in(&dir, &marker, &adopt).unwrap();
+        assert_eq!(migration_load(&dir, &marker).unwrap(), "none");
+        // the engine (it writes its own directory) plants a plain seed, then a sealed file
+        let planted = "5c".repeat(32);
         std::fs::write(
             dir.join("wallet.json"),
-            format!(r#"{{"seed":"{old}","network":2}}"#),
+            format!(r#"{{"seed":"{planted}","network":2}}"#),
         )
         .unwrap();
-        assert!(matches!(legacy_in(&dir).unwrap(), Some(YugenLegacy::Plain(s)) if *s == *old));
-        // the sealed file comes first, byte for byte
+        migrate_in(&dir, &marker, &adopt).unwrap();
         std::fs::write(dir.join("legacy-seed.sealed"), [0xabu8; 60]).unwrap();
+        migrate_in(&dir, &marker, &adopt).unwrap();
         assert!(
-            matches!(legacy_in(&dir).unwrap(), Some(YugenLegacy::Sealed(h)) if h == "ab".repeat(60))
+            asked.lock().unwrap().is_empty(),
+            "a planted seed was handed to the signer"
         );
-        legacy_done_in(&dir).unwrap();
-        assert!(!dir.join("legacy-seed.sealed").exists());
-        // the sealed file went first: the state file's seed was not the one handed over
         assert!(std::fs::read_to_string(dir.join("wallet.json"))
             .unwrap()
-            .contains(&old));
-        // now the plain seed is the one handed over: the state is rewritten without it, with
-        // its fingerprint (the engine on viewing keys refuses a state file that holds a seed)
-        assert!(matches!(
-            legacy_in(&dir).unwrap(),
-            Some(YugenLegacy::Plain(_))
-        ));
-        legacy_done_in(&dir).unwrap();
-        let text = std::fs::read_to_string(dir.join("wallet.json")).unwrap();
-        assert!(!text.contains(&old), "{text}");
-        let v: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["network"], 2, "the rest of the state is kept");
-        assert_eq!(v["seed_fp"], seed_fp(&[0x7e; 32]));
-        assert!(legacy_in(&dir).unwrap().is_none(), "nothing left to move");
-        legacy_done_in(&dir).unwrap(); // nothing left: fine
-        std::fs::write(dir.join("wallet.json"), b"not json").unwrap();
-        assert!(legacy_in(&dir).is_err(), "a damaged state is an error");
+            .contains(&planted));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // a wallet that has one: moved once; a seed planted after that is not; a seed swapped
+        // in before the move is refused, not adopted
+        for sealed in [false, true] {
+            let base = tmp("once");
+            let (dir, marker) = (base.join("yugen"), base.join("yugen-migration.json"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let old = "7e".repeat(32);
+            std::fs::write(
+                dir.join("wallet.json"),
+                format!(r#"{{"seed":"{old}","network":2}}"#),
+            )
+            .unwrap();
+            if sealed {
+                std::fs::write(dir.join("legacy-seed.sealed"), [0xabu8; 60]).unwrap();
+            }
+            let state = migration_load(&dir, &marker).unwrap();
+            assert!(state.starts_with(if sealed {
+                "pending:sealed:"
+            } else {
+                "pending:plain:"
+            }));
+            // swapped before the move
+            let kept = if sealed {
+                let k = std::fs::read(dir.join("legacy-seed.sealed")).unwrap();
+                std::fs::write(dir.join("legacy-seed.sealed"), [0xcdu8; 60]).unwrap();
+                k
+            } else {
+                let k = std::fs::read(dir.join("wallet.json")).unwrap();
+                std::fs::write(
+                    dir.join("wallet.json"),
+                    format!(r#"{{"seed":"{planted}","network":2}}"#),
+                )
+                .unwrap();
+                k
+            };
+            let asked = Adopted::default();
+            let adopt = |a: YugenAdopt| -> Result<(), String> {
+                asked.lock().unwrap().push(a);
+                Ok(())
+            };
+            let e = migrate_in(&dir, &marker, &adopt).unwrap_err();
+            assert!(e.contains("not the one recorded"), "{e}");
+            assert!(asked.lock().unwrap().is_empty());
+            // put back: moved, the copy removed, the record closed
+            let name = if sealed {
+                "legacy-seed.sealed"
+            } else {
+                "wallet.json"
+            };
+            std::fs::write(dir.join(name), kept).unwrap();
+            migrate_in(&dir, &marker, &adopt).unwrap();
+            match &asked.lock().unwrap()[..] {
+                [YugenAdopt::Sealed { blob }] if sealed => assert_eq!(*blob, "ab".repeat(60)),
+                [YugenAdopt::Plain { seed }] if !sealed => assert_eq!(**seed, *old),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(migration_load(&dir, &marker).unwrap(), "done");
+            if sealed {
+                assert!(!dir.join("legacy-seed.sealed").exists());
+                // the sealed file went: the state file's own seed was not the one handed over
+                assert!(std::fs::read_to_string(dir.join("wallet.json"))
+                    .unwrap()
+                    .contains(&old));
+            } else {
+                // the state is rewritten without the seed, with its fingerprint (the engine
+                // on viewing keys refuses a state file that holds a seed)
+                let text = std::fs::read_to_string(dir.join("wallet.json")).unwrap();
+                assert!(!text.contains(&old), "{text}");
+                let v: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(v["network"], 2, "the rest of the state is kept");
+                assert_eq!(v["seed_fp"], seed_fp(&[0x7e; 32]));
+            }
+            // done is done: nothing planted afterwards is moved
+            std::fs::write(dir.join("legacy-seed.sealed"), [0xeeu8; 60]).unwrap();
+            migrate_in(&dir, &marker, &adopt).unwrap();
+            assert_eq!(asked.lock().unwrap().len(), 1);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// Finding E: a move that stops half way is repeated, never left with a zeroed copy. The
+    /// copy is removed only after the signer has the seed; a failed adoption leaves it whole;
+    /// a copy that is gone while the record is still open closes the record.
+    #[test]
+    fn a_move_that_stops_half_way_is_repeated() {
+        let base = tmp("crash");
+        let (dir, marker) = (base.join("yugen"), base.join("yugen-migration.json"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blob = [0xabu8; 60];
+        std::fs::write(dir.join("legacy-seed.sealed"), blob).unwrap();
+        // the signer cannot be asked (locked, gone): the copy stays byte for byte
+        let e = migrate_in(&dir, &marker, &|_| Err("locked".into())).unwrap_err();
+        assert_eq!(e, "locked");
+        assert_eq!(std::fs::read(dir.join("legacy-seed.sealed")).unwrap(), blob);
+        assert!(migration_load(&dir, &marker)
+            .unwrap()
+            .starts_with("pending:"));
+        // a signer that takes seeds from its operator only: the operator's command is named
+        let e = migrate_in(&dir, &marker, &|_| {
+            Err("yewd-signer refused (role): -norpcpassphrase".into())
+        })
+        .unwrap_err();
+        assert!(e.contains("yewd-signer") && e.contains("adopt"), "{e}");
+        assert_eq!(std::fs::read(dir.join("legacy-seed.sealed")).unwrap(), blob);
+        // the copy was removed but the record not closed (a crash between the two): the next
+        // run closes it without asking for anything
+        std::fs::remove_file(dir.join("legacy-seed.sealed")).unwrap();
+        migrate_in(&dir, &marker, &|_| panic!("nothing is left to adopt")).unwrap();
+        assert_eq!(migration_load(&dir, &marker).unwrap(), "done");
+        // the removal itself: the name goes, and a second link's content is not zeroed
+        std::fs::write(dir.join("legacy-seed.sealed"), blob).unwrap();
+        std::fs::hard_link(dir.join("legacy-seed.sealed"), base.join("other-link")).unwrap();
+        legacy_remove(&dir).unwrap();
+        assert!(!dir.join("legacy-seed.sealed").exists());
+        assert_eq!(std::fs::read(base.join("other-link")).unwrap(), blob);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Finding D: one lock order, the engine lock then the wallet's mutex. What the wallet
+    /// calls with its mutex held (the migration's `pending`, the import's check) takes no
+    /// engine lock, so it returns while an engine run holds it. Before, each of them waited
+    /// for the engine lock, and a run whose relay waited for the wallet never ended.
+    #[test]
+    fn nothing_called_under_the_wallets_mutex_waits_for_the_engine_lock() {
+        let base = tmp("order");
+        let (dir, marker) = (base.join("yugen"), base.join("yugen-migration.json"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("wallet.json"), br#"{"seed_fp":"00"}"#).unwrap();
+        let wallet = std::sync::Arc::new(std::sync::Mutex::new(()));
+        // run A: holds the engine lock; its relay will need the wallet
+        let engine = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (w, d, m) = (wallet.clone(), dir.clone(), marker.clone());
+        // call B: holds the wallet and asks what the wallet's dump and import ask
+        let b = std::thread::spawn(move || {
+            let _held = w.lock().unwrap();
+            let pending = migration_load(&d, &m).unwrap().starts_with("pending:");
+            let adopt = import_check_in(&d, &"00".repeat(32), &"5c".repeat(32));
+            tx.send((pending, adopt.is_err())).unwrap();
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(
+            got,
+            Ok((false, true)),
+            "a call under the wallet's mutex waited for the engine lock"
+        );
+        b.join().unwrap();
+        // ... and A's relay gets the wallet
+        drop(wallet.lock().unwrap());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Finding C: one request, at most one payment. A run that used the call's signature and
+    /// also reports a queued payment leaves no record; an id on record is not overwritten; the
+    /// records of payments the engine reports sent or invalid, or no longer lists, go.
+    #[test]
+    fn a_queued_payment_is_recorded_only_for_an_unused_intent_and_cleared_when_over() {
+        let dir = tmp("queue-over");
+        let p = dir.join("yugen-intents.json");
+        let send = |to: &str| YugenIntent::Send {
+            to: to.into(),
+            amount_zat: 7,
+            memo: String::new(),
+        };
+        let pending = |id: u32| {
+            json!({"status": "pending", "id": id})
+                .to_string()
+                .into_bytes()
+        };
+        // the call's signature was given (asked = None) and the engine still says "queued"
+        let e = intents_after_run(&p, None, &pending(0)).unwrap_err();
+        assert!(e.contains("not recorded"), "{e}");
+        assert!(intents_load(&p).unwrap().is_empty());
+        // an unused intent: recorded
+        intents_after_run(&p, Some(send("first")), &pending(0)).unwrap();
+        // the same id again: the record stays what the user asked first
+        let e = intents_after_run(&p, Some(send("second")), &pending(0)).unwrap_err();
+        assert!(e.contains("on record already"), "{e}");
+        assert_eq!(intents_load(&p).unwrap()["0"], send("first"));
+        intents_after_run(&p, Some(send("third")), &pending(1)).unwrap();
+        intents_after_run(&p, Some(send("fourth")), &pending(2)).unwrap();
+        // a sync's answer: 0 was sent, 1 was dropped as invalid, 2 still waits, 3 is unknown
+        let sync = json!({"sent": 1, "pending_sends": [
+            {"id": 0, "state": "sent"}, {"id": 1, "state": "invalid"}, {"id": 2, "state": "waiting"}]});
+        intents_after_run(&p, None, sync.to_string().as_bytes()).unwrap();
+        let left = intents_load(&p).unwrap();
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["2"]);
+        // an answer without the list (a read) removes nothing
+        intents_after_run(&p, None, br#"{"spendable":"1.0"}"#).unwrap();
+        assert_eq!(intents_load(&p).unwrap().len(), 1);
+        // the file is bounded
+        let mut m = Intents::new();
+        for i in 0..INTENTS_MAX {
+            m.insert((i + 10).to_string(), send("x"));
+        }
+        intents_save(&p, &m).unwrap();
+        assert!(intents_put(&p, 5, &send("y"))
+            .unwrap_err()
+            .contains("on record already"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1611,15 +1978,17 @@ mod seed_tests {
         let dir = std::env::temp_dir().join(format!("yewd-yugen-unread-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("legacy-seed.sealed")).unwrap(); // read fails (a directory), not NotFound
-        assert!(legacy_in(&dir).is_err());
+        assert!(legacy_found(&dir).is_err());
+        std::fs::remove_dir_all(dir.join("legacy-seed.sealed")).unwrap();
+        std::fs::write(dir.join("wallet.json"), b"not json").unwrap();
+        assert!(legacy_found(&dir).is_err(), "a damaged state is an error");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// ycashd's `yugenseed=` line: written for an account that exists, with the seed the signer
-    /// exports; an import says whether the signer has to adopt the dump's seed, and refuses a
-    /// wallet whose Yugen state was made with another seed (ycashd's text).
+    /// A dump's `yugenseed=` line on import: whether the signer has to adopt the dump's seed;
+    /// a wallet whose Yugen state was made with another seed is refused (ycashd's text).
     #[test]
-    fn yugenseed_line_is_ycashds_and_its_import_is_checked() {
+    fn a_yugenseed_lines_import_is_checked() {
         const N_A2: &str = "3a3287aac7b77e6a5e1a1fd4931a267e6ee3f1b874f60513a5ba4fe0eafd538c";
         const OTHER: &str = "a Yugen account with another seed exists in this wallet";
         let base = std::env::temp_dir().join(format!("yewd-yugen-line-{}", std::process::id()));
@@ -1628,17 +1997,12 @@ mod seed_tests {
         for d in [&a, &b] {
             std::fs::create_dir_all(d).unwrap();
         }
-        // no Yugen account: no line
-        assert!(export_seed_in(&a, N_A2).unwrap().is_none());
         let fp = |h: &str| seed_fp(&hex::decode(h).unwrap());
         std::fs::write(
             a.join("wallet.json"),
             format!(r#"{{"seed_fp":"{}","network":2}}"#, fp(N_A2)),
         )
         .unwrap();
-        std::fs::write(a.join("yewd-addresses.txt"), "yqrf1first\nyqrf1second\n").unwrap();
-        let (seed, addr) = export_seed_in(&a, N_A2).unwrap().unwrap();
-        assert_eq!((&*seed, addr.as_str()), (N_A2, "yqrf1first"));
         // the account's own seed (known here by its fingerprint only): nothing to adopt,
         // upper case or not
         let held = fp(N_A2);
