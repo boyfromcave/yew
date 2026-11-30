@@ -7,7 +7,7 @@
 //! Commands:
 //!
 //! ```text
-//! yewd-signer -datadir=<dir> [-regtest|-testnet] init [-mnemonic="<words>" | -mnemonicfile=<file>] [-birthday=<h>]
+//! yewd-signer -datadir=<dir> [-regtest|-testnet] init [-mnemonic=- | -mnemonicfile=<file> | -mnemonic="<words>"] [-birthday=<h>]
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] public [-pq=<scheme>:<from>:<count>]...
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] serve [-socket=<path>] [-watchstdin] [-channelfd=<n>]
 //!             [-allowuid=<uid>]... [-adminuid=<uid>]... [-norpcpassphrase] [-exchangedir=<dir>]
@@ -27,6 +27,11 @@
 //! commands: clients of a running signer's socket that read the passphrase from the terminal
 //! (echo off) or from standard input, so it passes through no other process (`operator.rs`).
 //!
+//! `init` takes the recovery phrase from standard input (`-mnemonic=-`, one line), from a file
+//! (`-mnemonicfile`), or from the command line (`-mnemonic="<words>"`: any process of the user
+//! reads it there until the signer erases it from its arguments, a moment after its start,
+//! and the signer says so; kept for tests and scripts).
+//!
 //! `init` prints `{"created": bool, "birthday": n}`; `public` prints the
 //! [`yewd_proto::PublicBundle`] JSON; `serve` (S2) answers the protocol of `yewd-proto` on the Unix
 //! socket (`<dir>/signer.sock` by default), prints `{"listening": "<path>"}` once it accepts, and with
@@ -41,7 +46,7 @@ use yewd_signer::{init, Keystore};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: yewd-signer -datadir=<dir> [-regtest|-testnet] init [-mnemonic=\"<words>\" | -mnemonicfile=<file>] [-birthday=<h>]\n       \
+        "usage: yewd-signer -datadir=<dir> [-regtest|-testnet] init [-mnemonic=- | -mnemonicfile=<file> | -mnemonic=\"<words>\"] [-birthday=<h>]\n       \
          yewd-signer -datadir=<dir> [-regtest|-testnet] public [-pq=<scheme>:<from>:<count>]...\n       \
          yewd-signer -datadir=<dir> [-regtest|-testnet] serve [-socket=<path>] [-watchstdin]\n                   \
          [-allowuid=<uid>]... [-adminuid=<uid>]... [-norpcpassphrase] [-exchangedir=<dir>]\n       \
@@ -67,6 +72,10 @@ fn main() {
     let mut network = Network::Mainnet;
     let mut command: Option<String> = None;
     let mut mnemonic: Option<String> = None;
+    // `-mnemonic=-`: the phrase is one line of standard input
+    let mut mnemonic_stdin = false;
+    // `-mnemonic=<words>`: on the command line, erased from it below
+    let mut mnemonic_argv = false;
     let mut birthday = 0u64;
     let mut req = PublicRequest::default();
     let mut socket: Option<PathBuf> = None;
@@ -98,7 +107,11 @@ fn main() {
             "datadir" => datadir = Some(PathBuf::from(value)),
             "regtest" => network = Network::Regtest,
             "testnet" => network = Network::Testnet,
-            "mnemonic" => mnemonic = Some(value),
+            "mnemonic" if value == "-" => mnemonic_stdin = true,
+            "mnemonic" => {
+                mnemonic = Some(value);
+                mnemonic_argv = true;
+            }
             // ycashd's -mnemonicfile: the phrase read here, never on the façade's command line
             "mnemonicfile" => {
                 match yewd_signer::read_recovery_phrase_file(&PathBuf::from(&value)) {
@@ -138,6 +151,28 @@ fn main() {
             "help" | "?" => usage(),
             _ => fail(format!("yewd-signer: unknown option -{name}")),
         }
+    }
+    // a phrase on the command line (decision record Y-W13 §5.9, M2): erased from the argument
+    // area other processes read, now that it is parsed, and said loudly
+    if mnemonic_argv {
+        let scrubbed = yewd_proto::argv::scrub(&["mnemonic"]).is_some();
+        eprintln!(
+            "yewd-signer: WARNING: -mnemonic given on the command line: until yewd-signer {}, any \
+             process of this user (the Yugen engine among them) could read the phrase. Give it \
+             on standard input (-mnemonic=-) or in a file (-mnemonicfile=<file>)",
+            if scrubbed {
+                "erased it from its arguments a moment after it started"
+            } else {
+                "exits (this system does not let it erase its arguments)"
+            }
+        );
+    }
+    if mnemonic_stdin {
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() || line.trim().is_empty() {
+            fail("-mnemonic=-: no recovery phrase on standard input");
+        }
+        mnemonic = Some(line.split_whitespace().collect::<Vec<_>>().join(" "));
     }
     // the operator's commands: clients of a running signer, by its socket or its directory
     if let Some(c @ ("unlock" | "lock" | "encrypt" | "adopt")) = command.as_deref() {
