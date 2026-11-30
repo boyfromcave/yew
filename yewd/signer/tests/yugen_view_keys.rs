@@ -125,9 +125,7 @@ fn the_engines_keys_view_and_cannot_spend() {
     let d = dir("split");
     yewd_signer::init(&d, Network::Regtest, Some(PHRASE), 0).unwrap();
     let c = SignerCore::open(Keystore::load(&d, Network::Regtest).unwrap(), &d).unwrap();
-    let Response::Dumped(seed) = ask(&c, Request::YugenEngineSeed) else {
-        panic!()
-    };
+    let seed = c.yugen_seed().unwrap();
     check(&c, &hex::decode(&*seed).unwrap());
     // an adopted account seed (Y-W13 §5.2): the keys are that account's
     let other = [0x5c; 32];

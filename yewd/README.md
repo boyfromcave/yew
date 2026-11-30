@@ -107,7 +107,7 @@ yewd/
 ├── wallet/        crate yewd-wallet: wallet state, sync and builders on yew-core (S1, S2)
 ├── signer/        crate yewd-signer, binary `yewd-signer`: the seed and the public bundle (S1); the
 │                  Unix-socket server, the signing policy, the sign-once records (S2)
-├── proto/         crate yewd-proto: the protocol (version 1): requests, responses, key references, the
+├── proto/         crate yewd-proto: the protocol (version 2): requests, responses, key references, the
 │                  preview both ends compute, the YV act codec and the set messages, the socket client
 ├── qa/s1_wallet_reads.py   the S1 exit gate on ycash6's functional framework (below)
 ├── qa/s2_wallet_builders.py   the S2 exit gate: every build RPC on yewd beside the same request on ycashd
@@ -563,8 +563,8 @@ more than it is:
   Until the log says so, the two bullets above ("Same user, same tree", "Unlock gives the engine
   the Yugen seed") stand.
 
-**Protocol version 1** (`yewd-proto`). One JSON object per line each way, in order:
-`{"version": 1, "op": <op>, "body": <body>}` → `{"result": <kind>, "body": <body>}`. A request of
+**Protocol version 2** (`yewd-proto`; version 2 removed `yugen_engine_seed`, decision record Y-W13). One JSON object per line each way, in order:
+`{"version": 2, "op": <op>, "body": <body>}` → `{"result": <kind>, "body": <body>}`. A request of
 another version is refused (`bad-version`) before it is read further.
 
 | `op` | body | answer `result` |

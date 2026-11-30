@@ -6,10 +6,11 @@
 //! request (§9.2) and the withdrawal shape (§7.1, §7.9 rule 4), against yugen-spec vectors where
 //! they exist (`vectors/package.json`, `vectors/address.json`).
 
+mod common;
+
 use serde_json::Value;
 use yewd_yugen::account::Account;
 use yewd_yugen::build::BuildExt;
-use yewd_yugen::engine::Engine;
 use yewd_yugen::node::Rpc;
 use yugen_ref::address::FullAddress;
 use yugen_ref::keys::AddrId;
@@ -110,7 +111,7 @@ fn static_payment_with_and_without_memo() {
 fn memo_to_request_refused() {
     let dir = std::env::temp_dir().join(format!("yewd-yugen-memo-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut e = Engine::open(&dir, Rpc::new("127.0.0.1:1", "", ""), 2, Some(zeroize::Zeroizing::new(vec![9u8; 32]))).unwrap();
+    let mut e = common::engine_on(&dir, Rpc::new("127.0.0.1:1", "", ""), &[9u8; 32]).unwrap();
     let req = Account::from_seed(&[7u8; 32], 2).unwrap().request(0, 0).to_string();
     let r = e.send(&req, 1_000_000, Some("hello"));
     let msg = r.unwrap_err();

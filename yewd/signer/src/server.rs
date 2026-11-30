@@ -270,9 +270,9 @@ mod tests {
     #[test]
     fn a_passphrase_line_is_wiped_from_the_reused_buffer() {
         let unlock =
-            r#"{"version":1,"op":"unlock","body":{"passphrase":"correct horse","timeout":5}}"#;
+            r#"{"version":0,"op":"unlock","body":{"passphrase":"correct horse","timeout":5}}"#;
         let env: Envelope = serde_json::from_str(&unlock.replace(
-            "\"version\":1",
+            "\"version\":0",
             &format!("\"version\":{}", yewd_proto::PROTO_VERSION),
         ))
         .unwrap();

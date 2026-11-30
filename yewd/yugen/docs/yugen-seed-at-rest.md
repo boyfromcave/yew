@@ -10,6 +10,13 @@ is not the phrase's is held by the signer (`yugen-account.json`, sealed with the
 `legacy-seed.sealed` in the engine's directory; item 5's yewd half and the `yugensealed=` export
 of item 8 describe the earlier layout, which is migrated at the first Yugen call after an unlock.
 
+**Superseded in yewd (2026-11-29, Y-W13 §5.1, step 3b-ii):** yewd's engine no longer takes the
+seed at all. Item 2 (`-seedfd`) and item 4's "given to the engine" describe ycashd's host and
+the earlier yewd: yewd's façade now hands the engine the account's **viewing keys** on the
+inherited pipe (`-keysfd=3`) and relays its signing requests to the signer (`-relayfd=4`);
+`-seedfd` and `-seed` are refused by the engine binary, and a state file that still holds a
+seed is refused until the façade has moved the seed into the signer and rewritten the file.
+
 ## Problem
 
 `yewd-yugen` kept the Yugen account seed in `<datadir>/wallet.json` in hex, written with default

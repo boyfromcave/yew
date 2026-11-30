@@ -33,8 +33,11 @@ pub use yew_core::refuse;
 pub use yew_core::sapling_part::{SaplingOut, SaplingPart, SaplingSpend};
 
 /// The protocol version every request names; a signer refuses any other (S1 was version 0: the
-/// child-process `init`/`public` commands, which version 1 keeps).
-pub const PROTO_VERSION: u32 = 1;
+/// child-process `init`/`public` commands, which every version keeps). Version 2 (decision
+/// record Y-W13): `yugen_engine_seed` is gone, so no request hands the Yugen account seed or a
+/// Yugen signing key out without the export passphrase; the Yugen engine works with
+/// `yugen_view_keys`, `yugen_address_keys` and `sign_yugen_transfer`.
+pub const PROTO_VERSION: u32 = 2;
 
 /// One spent output, as the signer needs it to recompute the ZIP-243 digest and the outflow.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,11 +854,6 @@ pub enum Request {
     /// hex, as an **export** (a dump's `yugenseed=` line), answered with [`Response::Dumped`]:
     /// refused while an encrypted wallet is locked, and without its passphrase.
     YugenSeed(YugenSeedExport),
-    /// The same seed for one Yugen engine run (the façade hands it to the engine on a pipe and
-    /// never stores it), answered with [`Response::Dumped`]; refused while an encrypted wallet is
-    /// locked. Not an export: the engine holds the Yugen spending keys for the run, outside the
-    /// signer (the Yugen engine is not yet behind the signer's boundary).
-    YugenEngineSeed,
     /// A transparent → Yugen deposit as one transaction (YW-1), answered with
     /// [`Response::Signed`].
     SignYugenDeposit(YugenDepositRequest),
@@ -1021,13 +1019,13 @@ mod tests {
     fn envelope_carries_the_version() {
         let e = Envelope::new(Request::Hello);
         let s = serde_json::to_string(&e).unwrap();
-        assert_eq!(s, r#"{"version":1,"op":"hello"}"#);
+        assert_eq!(s, r#"{"version":2,"op":"hello"}"#);
         assert_eq!(serde_json::from_str::<Envelope>(&s).unwrap(), e);
         let e = Envelope::new(Request::Public(PublicRequest {
             pq: vec![(1, 0, 20)],
         }));
         let s = serde_json::to_string(&e).unwrap();
-        assert_eq!(s, r#"{"version":1,"op":"public","body":{"pq":[[1,0,20]]}}"#);
+        assert_eq!(s, r#"{"version":2,"op":"public","body":{"pq":[[1,0,20]]}}"#);
         assert_eq!(serde_json::from_str::<Envelope>(&s).unwrap(), e);
     }
 

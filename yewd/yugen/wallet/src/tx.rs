@@ -10,7 +10,7 @@
 //! derived from the Yugen seed (decision Y-W4).
 
 use blake2b_simd::Params;
-use secp256k1::{Message, PublicKey, SecretKey, SECP256K1};
+use secp256k1::{PublicKey, SecretKey, SECP256K1};
 use sha2::{Digest, Sha256};
 
 pub const YUGEN_VERSION_GROUP_ID: u32 = 0x5947_4e47;
@@ -141,23 +141,6 @@ impl YugenTx {
         b2(&personal, &m)
     }
 
-    /// Signs every input with `key` (all inputs are P2PKH of that key).
-    pub fn sign_all(&mut self, key: &SecretKey, branch_id: u32) {
-        let pk = PublicKey::from_secret_key(SECP256K1, key).serialize();
-        for n in 0..self.vin.len() {
-            let h = self.sighash(n, branch_id);
-            let sig = SECP256K1.sign_ecdsa(&Message::from_digest(h), key);
-            let mut der = sig.serialize_der().to_vec();
-            der.push(1);
-            let mut ss = Vec::new();
-            ss.push(der.len() as u8);
-            ss.extend(der);
-            ss.push(33);
-            ss.extend(pk);
-            self.vin[n].script_sig = ss;
-        }
-    }
-
     /// The txid (RPC byte order) of the serialisation with proofs (W-TX keeps proofs inline).
     /// The txid: SHA256d of the serialization with both proof fields empty (ycash6 decision
     /// N-D7: the txid does not cover the leaf proofs).
@@ -172,11 +155,6 @@ impl YugenTx {
     }
 }
 
-/// The deposit key: `SHA256("Yugen/yewd/deposit-key/v1" || seed)` (Y-W4).
-pub fn deposit_key(seed: &[u8]) -> SecretKey {
-    let d = Sha256::new().chain_update(b"Yugen/yewd/deposit-key/v1").chain_update(seed).finalize();
-    SecretKey::from_slice(&d).expect("valid scalar")
-}
 pub fn p2pkh_script(key: &SecretKey) -> Vec<u8> {
     let pk = PublicKey::from_secret_key(SECP256K1, key).serialize();
     let h = ripemd::Ripemd160::digest(Sha256::digest(pk));

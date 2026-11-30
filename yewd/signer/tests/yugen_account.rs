@@ -57,11 +57,18 @@ fn refused(r: Response) -> (String, String) {
     }
 }
 
-/// The seed the signer answers for the engine and as an export.
+/// The fingerprint of a seed, as the engine's keys name their account.
+fn fp(seed_hex: &str) -> String {
+    yewd_signer::yugen::yugen_seed_fp(&hex::decode(seed_hex).unwrap())
+}
+
+/// The account the signer answers for: the fingerprint of the seed the engine's viewing keys
+/// are of (the engine gets no seed), and the seed as an export.
 fn seeds(c: &SignerCore, pass: Option<&str>) -> (String, String) {
-    let Response::Dumped(e) = ask(c, Request::YugenEngineSeed) else {
-        panic!("engine seed")
+    let Response::YugenViewKeys(v) = ask(c, Request::YugenViewKeys) else {
+        panic!("view keys")
     };
+    let e = v.seed_fp.clone();
     let Response::Dumped(x) = ask(
         c,
         Request::YugenSeed(YugenSeedExport {
@@ -70,7 +77,7 @@ fn seeds(c: &SignerCore, pass: Option<&str>) -> (String, String) {
     ) else {
         panic!("export")
     };
-    (e.to_string(), x.to_string())
+    (e, x.to_string())
 }
 
 /// An earlier yewd's `legacy-seed.sealed` content for `seed`, sealed under `derived`.
@@ -92,7 +99,7 @@ fn legacy_blob(derived: &str, seed: &[u8]) -> String {
 fn a_plain_seed_is_adopted_once_and_kept() {
     let d = dir("plain");
     let c = open(&d);
-    assert_eq!(seeds(&c, None), (N_A2.to_string(), N_A2.to_string()));
+    assert_eq!(seeds(&c, None), (fp(N_A2), N_A2.to_string()));
     // the phrase's own seed: nothing stored
     assert!(!stored(ask(&c, plain(N_A2))));
     assert!(!stored(ask(&c, plain(&N_A2.to_uppercase()))));
@@ -119,7 +126,7 @@ fn a_plain_seed_is_adopted_once_and_kept() {
                 .as_bytes()
         )
     );
-    assert_eq!(seeds(&c, None), (other.clone(), other.clone()));
+    assert_eq!(seeds(&c, None), (fp(&other), other.clone()));
     assert!(!stored(ask(&c, plain(&other))), "the same seed again");
     // a third seed, and the phrase's own seed: ycashd's refusal
     for s in ["6d".repeat(32), N_A2.to_string()] {
@@ -136,7 +143,7 @@ fn a_plain_seed_is_adopted_once_and_kept() {
     assert_eq!(m.permissions().mode() & 0o777, 0o600);
     drop(c);
     let c = SignerCore::open(Keystore::load(&d, Network::Regtest).unwrap(), &d).unwrap();
-    assert_eq!(seeds(&c, None).0, other);
+    assert_eq!(seeds(&c, None).0, fp(&other));
     // a damaged file is an error at start, never the phrase's seed
     std::fs::write(d.join("yugen-account.json"), b"{").unwrap();
     assert!(SignerCore::open(Keystore::load(&d, Network::Regtest).unwrap(), &d).is_err());
@@ -161,7 +168,7 @@ fn an_earlier_yewds_sealed_seed_is_opened_by_the_signer() {
     }
     assert!(!d.join("yugen-account.json").exists());
     assert!(stored(ask(&c, sealed(legacy_blob(N_A2, &old)))));
-    assert_eq!(seeds(&c, None).0, hex::encode(old));
+    assert_eq!(seeds(&c, None).0, fp(&hex::encode(old)));
     // again (a dump's yugensealed= line after the migration): held already
     assert!(!stored(ask(&c, sealed(legacy_blob(N_A2, &old)))));
     // another earlier seed: refused
@@ -208,17 +215,17 @@ fn the_adopted_seed_is_sealed_with_the_wallet() {
         !on_disk(&d).contains(&other),
         "the seed stayed in the clear"
     );
-    // locked: no seed for the engine, no adoption
-    assert_eq!(refused(ask(&c, Request::YugenEngineSeed)).0, refuse::LOCKED);
+    // locked: no keys for the engine, no adoption
+    assert_eq!(refused(ask(&c, Request::YugenViewKeys)).0, refuse::LOCKED);
     assert_eq!(refused(ask(&c, plain(&other))).0, refuse::LOCKED);
     drop(c);
     let c = SignerCore::open(Keystore::load(&d, Network::Regtest).unwrap(), &d).unwrap();
-    assert_eq!(refused(ask(&c, Request::YugenEngineSeed)).0, refuse::LOCKED);
+    assert_eq!(refused(ask(&c, Request::YugenViewKeys)).0, refuse::LOCKED);
     assert_eq!(refused(unlock(&c, "wrong")).0, refuse::BAD_PASSPHRASE);
     assert!(matches!(unlock(&c, PASS), Response::WalletState(_)));
-    assert_eq!(seeds(&c, Some(PASS)), (other.clone(), other.clone()));
+    assert_eq!(seeds(&c, Some(PASS)), (fp(&other), other.clone()));
     assert!(matches!(ask(&c, Request::Lock), Response::WalletState(_)));
-    assert_eq!(refused(ask(&c, Request::YugenEngineSeed)).0, refuse::LOCKED);
+    assert_eq!(refused(ask(&c, Request::YugenViewKeys)).0, refuse::LOCKED);
     let _ = std::fs::remove_dir_all(&d);
 
     // encrypted first, adopted after (unlocked): written sealed from the start
@@ -236,7 +243,7 @@ fn the_adopted_seed_is_sealed_with_the_wallet() {
     drop(c);
     let c = SignerCore::open(Keystore::load(&d, Network::Regtest).unwrap(), &d).unwrap();
     assert!(matches!(unlock(&c, PASS), Response::WalletState(_)));
-    assert_eq!(seeds(&c, Some(PASS)).0, other);
+    assert_eq!(seeds(&c, Some(PASS)).0, fp(&other));
     // a backup carries the file
     assert!(yewd_signer::walletio::BACKUP_FILES.contains(&"yugen-account.json"));
     let _ = std::fs::remove_dir_all(&d);

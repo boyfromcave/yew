@@ -273,41 +273,6 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// Reads the seed from inherited descriptor `fd` and closes it: hex (64 to 128 characters) ended by
-/// `'\n'`, read byte by byte into a fixed buffer that is zeroed on drop; never read to end of file, so
-/// a writer that keeps the pipe open cannot stall the engine and nothing past the newline is consumed.
-pub fn read_seed_fd(fd: i32) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
-    use std::os::fd::FromRawFd;
-    if fd < 3 {
-        return Err("-seedfd: a descriptor above 2".into());
-    }
-    // SAFETY: the descriptor is inherited for this purpose and owned (and closed) here alone.
-    let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut buf = zeroize::Zeroizing::new([0u8; 128]);
-    let mut n = 0usize;
-    let mut b = zeroize::Zeroizing::new([0u8; 1]);
-    loop {
-        match std::io::Read::read(&mut f, &mut b[..]) {
-            Ok(0) => return Err("-seedfd: the seed must end with a newline".into()),
-            Ok(_) if b[0] == b'\n' => break,
-            Ok(_) if n < buf.len() => {
-                buf[n] = b[0];
-                n += 1;
-            }
-            Ok(_) => return Err("-seedfd: the seed must be 32 to 64 bytes".into()),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("-seedfd: {e}")),
-        }
-    }
-    if n < 64 || !n.is_multiple_of(2) {
-        return Err("-seedfd: the seed must be 32 to 64 bytes".into());
-    }
-    let mut out = zeroize::Zeroizing::new(vec![0u8; n / 2]);
-    hex::decode_to_slice(&buf[..n], &mut out[..]).map_err(|_| "-seedfd: the seed is not hex")?;
-    Ok(out)
-}
-
-
 /// Reads one line (to the newline, at most `max` bytes) from the inherited descriptor `fd` and
 /// closes it: the key bundle of `-keysfd` (decision record Y-W13 §5.1). The buffer is wiped
 /// when dropped.

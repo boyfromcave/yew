@@ -113,11 +113,29 @@ fn exports_of_an_encrypted_wallet_need_the_passphrase_each_time() {
     let Response::Dumped(exported) = seed(Some(PASS)) else {
         panic!("not exported")
     };
-    // the engine's per-run seed: unlock-gated only, the same seed
-    let Response::Dumped(engine) = ask(&c, Request::YugenEngineSeed) else {
-        panic!("no engine seed")
+    // Y-W13: no request gives the seed without the passphrase. The engine's keys are
+    // unlock-gated only, are of that same account, and carry neither the seed nor a
+    // signing key
+    let Response::YugenViewKeys(view) = ask(&c, Request::YugenViewKeys) else {
+        panic!("no view keys")
     };
-    assert_eq!(&*exported, &*engine);
+    assert_eq!(
+        view.seed_fp,
+        yewd_signer::yugen::yugen_seed_fp(&hex::decode(&*exported).unwrap())
+    );
+    let wire = serde_json::to_string(&view).unwrap();
+    assert!(
+        !wire.contains(&*exported),
+        "the seed is in the engine's keys"
+    );
+    assert!(
+        serde_json::from_str::<yewd_proto::Envelope>(&format!(
+            r#"{{"version":{},"op":"yugen_engine_seed"}}"#,
+            yewd_proto::PROTO_VERSION
+        ))
+        .is_err(),
+        "the engine-seed request is gone from the protocol"
+    );
 
     // the dump and the backup
     let dump = |p: Option<&str>, name: &str| {
@@ -151,7 +169,7 @@ fn exports_of_an_encrypted_wallet_need_the_passphrase_each_time() {
     // locked: the passphrase alone does not export a key
     assert!(matches!(ask(&c, Request::Lock), Response::WalletState(_)));
     assert_ne!(code(dump_key(Some(PASS))), "answered: true");
-    assert_ne!(code(ask(&c, Request::YugenEngineSeed)), "answered: true");
+    assert_eq!(code(ask(&c, Request::YugenViewKeys)), refuse::LOCKED);
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -5,20 +5,25 @@
 //! `yewd-yugen`: the Yugen wallet engine yewd runs for its `yugen_*` RPCs.
 //!
 //!   yewd-yugen [-datadir=D] [-node=host:port] [-rpcuser=U -rpcpassword=P | -rpccookiefile=F]
-//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M] | -seedfd=N] [-yugenhosts=h1:port,h2:port] <method> [json params array]
+//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M]] [-yugenhosts=h1:port,h2:port] <method> [json params array]
 //!   yewd-yugen prove a|b      statement JSON {public, witness} on stdin; proof hex on stdout
 //!   yewd-yugen verify a|b     {public, proof} JSON on stdin; exit 0 iff the proof verifies
 //!
 //! Methods: getaddress [{onetime?}] (the Yugen address: short by default, ruling 15), newaddress (= getaddress onetime), debug: newrequest,
-//! staticaddress, depositaddress; shield [fund_txid, static_to?, memo?], send [to, amount, memo?]
+//! staticaddress; send [to, amount, memo?]
 //! (to: a Yugen address; also a payment request string or a static full address in hex), withdraw [taddr, amount, memo?] (memo refused),
 //! depositbuild [to?, amount, memo?, vin, vout] (YW-1: a deposit over the caller's coins, built and proved, inputs unsigned),
 //! getbalance, getbalances, listreceived, listnotes, sync (scheduled, §17.8), syncstatus, status [nf1]. The result is one JSON value on stdout;
 //! an error is `{"error": message}` on stdout with exit status 1.
 //!
-//! The account seed is never on the command line, in the environment or in a file: the caller
-//! writes it (hex, one line) into a pipe whose read end this process inherits as fd N
-//! (`-seedfd=N`). Without it every wallet method is refused (the caller's wallet is locked).
+//! The engine holds no seed and no signing key (decision record Y-W13,
+//! `yewd/docs/decisions/2026-11-29-signer-trust-boundary.md`). The caller writes the account's
+//! **viewing keys** (yewd's signer's `yugen_view_keys` answer, JSON, one line) into a pipe whose
+//! read end this process inherits as fd N (`-keysfd=N`): never the command line, the
+//! environment or a file. Without it every wallet method is refused (the caller's wallet is
+//! locked). `-relayfd=M` is an inherited socket to the caller, which relays two requests to the
+//! signer: `rkh_d` of address identifiers, and the signature of a transfer this engine states
+//! by its parts (the caller adds the user's intent). `-seedfd` and `-seed` are refused.
 
 #[cfg(feature = "provers")]
 use std::io::Read;
@@ -120,32 +125,21 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
         _ => 2,
     };
     let dir = std::path::PathBuf::from(o.get("datadir").cloned().unwrap_or_else(|| ".".into()));
-    if o.contains_key("seed") {
-        return Err("-seed= is refused: pass the seed on an inherited descriptor (-seedfd=N)".into());
+    if o.contains_key("seed") || o.contains_key("seedfd") {
+        return Err("-seed and -seedfd are refused: this engine takes viewing keys only (-keysfd=N), never a seed".into());
     }
-    let seed = match o.get("seedfd") {
-        Some(n) => Some(yewd_yugen::store::read_seed_fd(n.parse().map_err(|_| "-seedfd: a descriptor number")?)?),
+    // decision record Y-W13 §5.1: the viewing keys on -keysfd, the line to the signer (through
+    // the façade) on -relayfd; the engine holds no seed
+    let n = o.get("keysfd").ok_or("the account's viewing keys were not supplied (-keysfd=N): the wallet is locked")?;
+    let line = yewd_yugen::store::read_line_fd(n.parse().map_err(|_| "-keysfd: a descriptor number")?, 1 << 14)?;
+    let mut v: Value = serde_json::from_slice(&line).map_err(|_| "-keysfd: not a key bundle".to_string())?;
+    let view = yewd_yugen::account::ViewKeys::from_json(&v);
+    wipe_json(&mut v);
+    let relay = match o.get("relayfd") {
+        Some(n) => Some(yewd_yugen::account::Relay::from_fd(n.parse().map_err(|_| "-relayfd: a descriptor number")?)?),
         None => None,
     };
-    // decision record Y-W13 §5.1: the viewing keys on -keysfd, the line to the signer (through
-    // the façade) on -relayfd; the engine then holds no seed
-    let mut e = match o.get("keysfd") {
-        Some(n) => {
-            if seed.is_some() {
-                return Err("-keysfd and -seedfd exclude each other".into());
-            }
-            let line = yewd_yugen::store::read_line_fd(n.parse().map_err(|_| "-keysfd: a descriptor number")?, 1 << 14)?;
-            let mut v: Value = serde_json::from_slice(&line).map_err(|_| "-keysfd: not a key bundle".to_string())?;
-            let view = yewd_yugen::account::ViewKeys::from_json(&v);
-            wipe_json(&mut v);
-            let relay = match o.get("relayfd") {
-                Some(n) => Some(yewd_yugen::account::Relay::from_fd(n.parse().map_err(|_| "-relayfd: a descriptor number")?)?),
-                None => None,
-            };
-            Engine::open_view(&dir, node, network, &view?, relay)?
-        }
-        None => Engine::open(&dir, node, network, seed)?,
-    };
+    let mut e = Engine::open_view(&dir, node, network, &view?, relay)?;
     if let Some(hs) = o.get("yugenhosts").filter(|s| !s.is_empty()) {
         e.set_hosts(yewd_yugen::hosts::Pair::new(hs)?);
     }
@@ -160,7 +154,6 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
         "newaddress" => e.get_address(true),
         // internal/debug forms, never shown to users (addendum ruling 9(a))
         "newrequest" => e.new_request().map(Value::from),
-        "depositaddress" => e.deposit_address().map(Value::from),
         // the scheduled sync (§17.8): run by yewd's scheduler, a session at most once per boundary
         "sync" => e.sync(),
         // what a user's "sync" gets: the chain scan and the schedule, never a host session
@@ -174,7 +167,6 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
             e.chain_scan()?;
             Ok(e.list_received())
         }
-        "shield" => e.shield_to(&s(0).ok_or("shield [fund_txid, static_to?, memo?]")?, s(1).as_deref(), s(2).as_deref()),
         "send" => e.send(&s(0).ok_or("send [to, amount, memo?]")?, amt(1)?, s(2).as_deref()),
         "withdraw" => e.withdraw(&s(0).ok_or("withdraw [taddr, amount, memo?]")?, amt(1)?, s(2).as_deref()),
         // YW-1: [to | null, amount, memo | null, [{txid, n, valueZat, script}], [{valueZat, script}]]

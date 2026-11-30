@@ -193,7 +193,6 @@ fn the_engine_opens_on_viewing_keys_and_keeps_only_the_table() {
     let (r, asked) = relay();
     let e = Engine::open_view(&dir, node(), 2, &keys, Some(r)).unwrap();
     assert_eq!(e.my_static(), full.static_address(0));
-    assert!(e.deposit_address().err().unwrap().contains("retired"));
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     drop(e);
     // the state file: the rkh table, and none of the bundle's keys

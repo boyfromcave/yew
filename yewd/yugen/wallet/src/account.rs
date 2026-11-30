@@ -112,6 +112,9 @@ impl Relay {
         if fd < 3 {
             return Err("-relayfd: a descriptor above 2".into());
         }
+        // the provers this process runs as children do not inherit the line to the signer
+        // SAFETY: `fd` is the caller's inherited descriptor; setting a flag on it is harmless if it is not open.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
         // SAFETY: the descriptor is inherited for this purpose and owned (and closed) here alone.
         let f = unsafe { std::fs::File::from_raw_fd(fd) };
         Relay::from_file(f)

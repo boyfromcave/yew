@@ -438,9 +438,6 @@ impl SignerCore {
                 .export_gate(x.passphrase.as_deref())
                 .and_then(|_| self.yugen_seed())
                 .map(|h| Response::Dumped(yewd_proto::Secret::new(h.to_string()))),
-            Request::YugenEngineSeed => self
-                .yugen_seed()
-                .map(|h| Response::Dumped(yewd_proto::Secret::new(h.to_string()))),
             Request::YugenAdoptSeed(a) => self.yugen_adopt(a).map(Response::YugenAdopted),
             Request::YugenViewKeys => self.yugen_view_keys().map(Response::YugenViewKeys),
             Request::YugenAddressKeys(ids) => {

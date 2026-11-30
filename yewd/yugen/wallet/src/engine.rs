@@ -47,10 +47,9 @@ pub struct Engine {
     pub dir: PathBuf,
     pub node: Rpc,
     pub st: Store,
+    /// The account on viewing keys ([`Engine::open_view`]): the engine holds no seed and no
+    /// signing key (decision record Y-W13 §5.1).
     pub acct: Account,
-    /// A seed-opened engine's seed ([`Engine::open`]: tests and an earlier yewd's façade). The
-    /// engine yewd runs has none: it is opened on viewing keys ([`Engine::open_view`]).
-    seed: Option<Zeroizing<Vec<u8>>>,
     /// The queued payment (its id) this run is sending, named to the façade with the signing
     /// request so that it states the intent from its own record.
     pub queued: Option<u32>,
@@ -71,43 +70,12 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 }
 
 impl Engine {
-    /// Opens `dir` with the account seed, creating the wallet state on first use. The seed is
-    /// never written: the state keeps its fingerprint and a call with another seed is refused. A
-    /// state file from before that rule (a `seed` field) opens only with that same seed, and the
-    /// next save rewrites it without the seed (the caller has stored the seed safely first).
-    pub fn open(dir: &Path, node: Rpc, network: u8, seed: Option<Zeroizing<Vec<u8>>>) -> Result<Self, String> {
-        let seed = seed.ok_or("the Yugen account seed was not supplied (the wallet is locked)")?;
-        let fp = crate::store::seed_fingerprint(&seed);
-        let mut st = match Store::load(dir) {
-            Some(s) => s,
-            None => Store { network, ..Default::default() },
-        };
-        if !st.legacy_seed.is_empty() {
-            let legacy = Zeroizing::new(hex::decode(&st.legacy_seed.0).map_err(|_| "the wallet state holds a malformed seed".to_string())?);
-            if !crate::store::ct_eq(legacy.as_slice(), seed.as_slice()) {
-                return Err("the wallet state holds another seed".into());
-            }
-        }
-        if st.seed_fp.is_empty() {
-            st.seed_fp = fp;
-        } else if st.seed_fp != fp {
-            return Err("the supplied seed is not this Yugen account's seed".into());
-        }
-        let migrate = !st.legacy_seed.is_empty() || !Store::path(dir).exists();
-        let acct = Account::from_seed(&seed, st.network).ok_or("seed refused (spec §4)")?;
-        let mut e = Engine { dir: dir.into(), node, st, acct, seed: Some(seed), queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None };
-        if migrate {
-            e.save()?;
-            e.st.legacy_seed.clear();
-        }
-        Ok(e)
-    }
     /// Opens `dir` on the account's viewing keys (decision record Y-W13 §5.1): the engine can
     /// scan and build, and signs no spend. `relay` is its line to the signer through the façade
     /// (`rkh_d` of new addresses, the signature of a transfer). The state keeps the account
-    /// seed's fingerprint as before, so a bundle of another account is refused. A state file that
+    /// seed's fingerprint, so a bundle of another account is refused. A state file that
     /// still holds a seed (an earlier yewd) is refused here: the façade moves that seed into the
-    /// signer first.
+    /// signer and rewrites the file without it first.
     pub fn open_view(dir: &Path, node: Rpc, network: u8, view: &crate::account::ViewKeys, relay: Option<crate::account::Relay>) -> Result<Self, String> {
         if view.network != network {
             return Err("the key bundle is of another network".into());
@@ -133,7 +101,7 @@ impl Engine {
         let fresh = !Store::path(dir).exists();
         let acct = Account::from_view(view, table, relay);
         acct.ensure(&[AddrId::stat(0)])?;
-        let e = Engine { dir: dir.into(), node, st, acct, seed: None, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None };
+        let e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None };
         if fresh {
             e.save()?;
         }
@@ -343,15 +311,6 @@ impl Engine {
         Ok(self.acct.request(day, c).to_string())
     }
 
-    /// The seed of a seed-opened engine; the engine yewd runs has none (Y-W4's deposit key is
-    /// retired there: a deposit is `depositbuild` over the caller's coins, YW-1).
-    fn seed(&self) -> Result<&[u8], String> {
-        self.seed.as_deref().map(|s| s.as_slice()).ok_or_else(|| "retired: this engine holds no seed and no deposit key; deposit with depositbuild (yewd: z_sendmany to a Yugen address)".to_string())
-    }
-    pub fn deposit_address(&self) -> Result<String, String> {
-        Ok(tx::taddr(&tx::deposit_key(self.seed()?), self.st.network))
-    }
-
     pub fn balance(&self) -> f64 {
         coins(self.st.balance())
     }
@@ -420,10 +379,10 @@ impl Engine {
     }
 
     /// Builds, proves (both systems, in two child processes) and returns the transaction.
+    /// Transparent inputs (a deposit's, the caller's coins) are left unsigned: yewd's signer
+    /// signs them (`SignYugenDeposit`).
     #[allow(clippy::too_many_arguments)]
-    /// `sign_deposit`: the inputs are the deposit key's (a shield) and are signed here; else
-    /// they are left unsigned (a caller's coins, `deposit_build`).
-    fn make(&mut self, i: &Info, spends: [Spend; 2], outputs: [Output; 2], ha: u32, abh: [u8; 32], vb: i64, vout: Vec<TxOut>, vin: Vec<TxIn>, sign_deposit: bool) -> Result<(Built, YugenTx), String> {
+    fn make(&mut self, i: &Info, spends: [Spend; 2], outputs: [Output; 2], ha: u32, abh: [u8; 32], vb: i64, vout: Vec<TxOut>, vin: Vec<TxIn>) -> Result<(Built, YugenTx), String> {
         let tree = self.st.tree_at(ha);
         let epoch = transfer::otag_epoch(ha);
         let oc = [self.st.next_otag(epoch), self.st.next_otag(epoch)];
@@ -488,10 +447,7 @@ impl Engine {
         yugen_ref::statement::check_statement(&built.public, &built.witness).map_err(|v| format!("statement refused: {v:?}"))?;
         let stmt = json!({"public": public_json(&built.public), "witness": witness_json(&built.witness)});
         let (pa, pb) = prove_both(&self.prover, &stmt)?;
-        let mut t = YugenTx { vin, vout, expiry: transfer::expiry_height(ha), transfer: built.transfer.encode(), proof_a: pa, proof_b: pb };
-        if sign_deposit && !t.vin.is_empty() {
-            t.sign_all(&tx::deposit_key(self.seed()?), i.branch_id);
-        }
+        let t = YugenTx { vin, vout, expiry: transfer::expiry_height(ha), transfer: built.transfer.encode(), proof_a: pa, proof_b: pb };
         Ok((built, t))
     }
 
@@ -502,44 +458,6 @@ impl Engine {
             Err(e) if e.code == -32601 => self.node.call("sendrawtransaction", json!([hexs])).map(|v| v.as_str().unwrap_or("").to_string()).map_err(err),
             Err(e) => Err(err(e)),
         }
-    }
-
-    /// Deposit: spends the outputs of `fund_txid` that pay the deposit address into a change
-    /// note of this wallet (`vb_in = amount`; the note holds amount minus the transfer fee).
-    pub fn shield(&mut self, fund_txid: &str) -> Result<Value, String> {
-        self.shield_to(fund_txid, None, None)
-    }
-
-    /// Deposit to a static full address (hex, §12.1) with an optional memo, or with `to = None`
-    /// to this wallet's change. The note goes straight to the recipient's static address in the
-    /// deposit transfer (shape: dummy + dummy, negative value balance).
-    pub fn shield_to(&mut self, fund_txid: &str, to: Option<&str>, memo: Option<&str>) -> Result<Value, String> {
-        let key = tx::deposit_key(self.seed()?);
-        let dest = self.deposit_dest(to, memo)?;
-        self.chain_scan()?;
-        let i = self.info()?;
-        let script = tx::p2pkh_script(&key);
-        let raw = self.node.call("getrawtransaction", json!([fund_txid, 1])).map_err(err)?;
-        let mut prev: [u8; 32] = h(fund_txid);
-        prev.reverse();
-        let (vin, total) = deposit_inputs(&raw, prev, &script).map_err(|e| format!("{fund_txid}: {e}"))?;
-        let fee = (BASE_FEE) + LEAF_PROOF_FEE;
-        if total <= fee {
-            return Err("deposit below the transfer fee".into());
-        }
-        let (ha, abh) = self.anchor(&i)?;
-        let n0 = self.st.next_change;
-        self.st.next_change += 2;
-        let spends = [self.dummy(ha)?, self.dummy(ha)?];
-        let first = match dest {
-            None => Output::Change { n: n0, v: total - fee },
-            Some((addr, memo)) => Output::Static { addr, v: total - fee, memo },
-        };
-        let outputs = [first, Output::Change { n: n0 + 1, v: 0 }];
-        let (built, t) = self.make(&i, spends, outputs, ha, abh, -(total as i64), vec![], vin, true)?;
-        let txid = self.submit(&t)?;
-        self.save()?;
-        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "amount": coins(total - fee), "fee": coins(fee)}))
     }
 
     /// A deposit's recipient: `None` for this wallet's change (no address, or its own address or
@@ -592,7 +510,7 @@ impl Engine {
             _ => None,
         };
         let opened = outputs.clone();
-        let (built, t) = self.make(&i, spends, outputs, ha, abh, -(total as i64), vout, vin, false)?;
+        let (built, t) = self.make(&i, spends, outputs, ha, abh, -(total as i64), vout, vin)?;
         let openings = self.openings(&opened, &built, i.branch_id);
         self.save()?;
         Ok(json!({"tx": hex::encode(t.serialize()), "txid": t.txid(), "nf1": hex::encode(built.transfer.nf[0]),
@@ -802,7 +720,7 @@ impl Engine {
             Choice::Static(addr) => Output::Static { addr, v: amount, memo: memo_bytes },
         };
         let outputs = [first, Output::Change { n: n0, v: sum - amount - fee }];
-        let (built, t) = self.make(&i, spends, outputs, ha, abh, 0, vec![], vec![], false)?;
+        let (built, t) = self.make(&i, spends, outputs, ha, abh, 0, vec![], vec![])?;
         let txid = self.submit(&t)?;
         self.mark_pending(&picked, &txid);
         if let Some(k) = paid_k {
@@ -874,7 +792,7 @@ impl Engine {
         self.st.next_change += 2;
         let outputs = [Output::Change { n: n0, v: sum - amount - fee }, Output::Change { n: n0 + 1, v: 0 }];
         let vout = vec![TxOut { value: amount, script }];
-        let (built, t) = self.make(&i, spends, outputs, ha, abh, amount as i64, vout, vec![], false)?;
+        let (built, t) = self.make(&i, spends, outputs, ha, abh, amount as i64, vout, vec![])?;
         let txid = self.submit(&t)?;
         self.mark_pending(&picked, &txid);
         self.save()?;
@@ -906,38 +824,9 @@ pub fn transfer_parts(spends: &[Spend; 2], outputs: &[Output; 2], bp: &BuildPara
            "value_balance": bp.value_balance, "vout": hex::encode(&bp.vout), "otag_counters": bp.otag_counter})
 }
 
-/// The deposit address's outputs of a funding transaction, from the node's verbose
-/// `getrawtransaction`, as the deposit's inputs, and their sum. Every value is the integer
-/// `valueZat` and every index the output's `n`, as the node reports them: an output without
-/// either (or without its script) refuses the deposit, never a float `value` or a default index,
-/// because SPEC-220 makes the deposit's balance an exact equation over these values.
-pub fn deposit_inputs(raw: &Value, prev: [u8; 32], script: &[u8]) -> Result<(Vec<TxIn>, u64), String> {
-    let outs = raw["vout"].as_array().ok_or("the node's transaction has no vout array")?;
-    let mut vin = Vec::new();
-    let mut total = 0u64;
-    for (k, o) in outs.iter().enumerate() {
-        let spk = o["scriptPubKey"]["hex"].as_str().ok_or_else(|| format!("output {k}: no scriptPubKey.hex from the node"))?;
-        let spk = hex::decode(spk).map_err(|e| format!("output {k}: scriptPubKey.hex: {e}"))?;
-        if spk != script {
-            continue;
-        }
-        let value = o["valueZat"].as_u64().ok_or_else(|| format!("output {k}: no integer valueZat from the node (a float value is never used)"))?;
-        let n = o["n"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("output {k}: no output index n from the node"))?;
-        if value == 0 || value > MAX_MONEY {
-            return Err(format!("output {n}: value {value} zatoshi out of range"));
-        }
-        total = total.checked_add(value).filter(|t| *t <= MAX_MONEY).ok_or("deposit inputs exceed MAX_MONEY")?;
-        vin.push(TxIn { prev, vout: n, value, script_pubkey: script.to_vec(), script_sig: vec![] });
-    }
-    if vin.is_empty() {
-        return Err("pays nothing to the deposit address".into());
-    }
-    Ok((vin, total))
-}
-
 /// The caller's coins and change of a `depositbuild` (YW-1): `vin` as `[{txid, n, valueZat,
 /// script}]` (display txid, the spent output's script hex), `vout` as `[{valueZat, script}]`.
-/// Integers only, as [`deposit_inputs`]: SPEC-220 is an exact equation over these values.
+/// Integers only (never a float `value`): SPEC-220 is an exact equation over these values.
 pub fn deposit_coins(vin: &Value, vout: &Value) -> Result<(Vec<TxIn>, Vec<TxOut>), String> {
     let zat = |o: &Value, what: &str| -> Result<u64, String> {
         o["valueZat"].as_u64().filter(|v| *v > 0 && *v <= MAX_MONEY).ok_or_else(|| format!("{what}: valueZat, an integer in (0, MAX_MONEY]"))
@@ -1039,7 +928,7 @@ mod tests {
         TxOut { value, script: SPK.to_vec() }
     }
 
-    /// SPEC-220: Σ vin = Σ vout + vb_in, the shape `shield_to` builds (no vout, vb = -total).
+    /// SPEC-220: Σ vin = Σ vout + vb_in, the shape of a deposit without change (no vout, vb = -total).
     #[test]
     fn deposit_coins_read_integers_only() {
         let t = "11".repeat(32);
@@ -1089,44 +978,5 @@ mod tests {
         assert!(check_leaf_balance(0, &[], &[]).is_ok());
         assert!(check_leaf_balance(0, &[], &[tout(1)]).is_err());
         assert!(check_leaf_balance(0, &[tin(1)], &[]).is_err());
-    }
-
-    fn raw(outs: Value) -> Value {
-        json!({ "vout": outs })
-    }
-
-    #[test]
-    fn deposit_inputs_read_valuezat_and_n_only() {
-        let spk = hex::encode(SPK);
-        let r = raw(json!([
-            {"value": 9.0, "valueZat": 900_000_000u64, "n": 0, "scriptPubKey": {"hex": "51"}},
-            {"value": 1.23456789, "valueZat": 123_456_789u64, "n": 1, "scriptPubKey": {"hex": spk}},
-            {"value": 0.5, "valueZat": 50_000_000u64, "n": 2, "scriptPubKey": {"hex": spk}},
-        ]));
-        let (vin, total) = deposit_inputs(&r, [7; 32], &SPK).unwrap();
-        assert_eq!(total, 173_456_789);
-        assert_eq!(vin.iter().map(|i| (i.vout, i.value)).collect::<Vec<_>>(), vec![(1, 123_456_789), (2, 50_000_000)]);
-        // the deposit built from these satisfies SPEC-220
-        assert!(check_leaf_balance(-(total as i64), &vin, &[]).is_ok());
-    }
-
-    #[test]
-    fn deposit_inputs_refuse_missing_or_float_fields() {
-        let spk = hex::encode(SPK);
-        let cases = [
-            json!([{"value": 1.0, "n": 0, "scriptPubKey": {"hex": spk}}]),
-            json!([{"value": 1.0, "valueZat": 1.0e8, "n": 0, "scriptPubKey": {"hex": spk}}]),
-            json!([{"value": 1.0, "valueZat": "100000000", "n": 0, "scriptPubKey": {"hex": spk}}]),
-            json!([{"value": 1.0, "valueZat": 100_000_000u64, "scriptPubKey": {"hex": spk}}]),
-            json!([{"value": 1.0, "valueZat": 100_000_000u64, "n": -1, "scriptPubKey": {"hex": spk}}]),
-            json!([{"value": 1.0, "valueZat": 100_000_000u64, "n": 4_294_967_296u64, "scriptPubKey": {"hex": spk}}]),
-            json!([{"value": 1.0, "valueZat": 100_000_000u64, "n": 0}]),
-            json!([{"value": 0.0, "valueZat": 0, "n": 0, "scriptPubKey": {"hex": spk}}]),
-            json!([{"valueZat": 100_000_000u64, "n": 0, "scriptPubKey": {"hex": "51"}}]),
-        ];
-        for c in cases {
-            assert!(deposit_inputs(&raw(c.clone()), [0; 32], &SPK).is_err(), "{c} accepted");
-        }
-        assert!(deposit_inputs(&json!({}), [0; 32], &SPK).is_err());
     }
 }

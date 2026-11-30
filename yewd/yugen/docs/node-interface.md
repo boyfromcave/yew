@@ -47,7 +47,8 @@ followed by `compactsize(len) transfer || compactsize(len) proof_a || compactsiz
 
 ## W-FINAL: yewd's own `yugen_*` RPCs
 
-`yugen_newaddress`, `yugen_shield [addr, amount]`, `yugen_send [addr, amount, {"route":"leaf"}]`,
+`yugen_newaddress`, `yugen_shield [addr, amount]` (one deposit over the wallet's transparent
+coins: `amount` leaves them, the note holds `amount` less the transfer fee), `yugen_send [addr, amount, {"route":"leaf"}]`,
 `yugen_getbalance`, `yugen_listreceived`, `yugen_sync`, `yugen_listnotes`, `yugen_status [nf1]`.
 yewd finds the engine binary `yewd-yugen` beside itself, under `yewd/yugen/target/{release,debug}/`,
 or by `-yugenbin=<path>`; its data lives in `<datadir>/yugen/`.
