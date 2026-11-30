@@ -57,6 +57,9 @@ fn main() {
     let cli = match Args::from_cli(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
+            // a password given in a form the parser refuses (its value as a word of its own)
+            // is erased too before the message
+            let _ = yewd_facade::argv::scrub_secrets();
             eprintln!("{e}\n\n{USAGE}");
             std::process::exit(1);
         }

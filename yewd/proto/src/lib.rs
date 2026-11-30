@@ -21,6 +21,7 @@
 //! public material only (K-24, plan §4.3 rule 2).
 
 pub mod act;
+pub mod argv;
 pub mod attest;
 pub mod client;
 pub mod preview;

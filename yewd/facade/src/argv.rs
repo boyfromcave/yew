@@ -14,93 +14,14 @@
 /// The options whose values are secrets.
 pub const SECRET_OPTIONS: [&str; 2] = ["rpcpassword", "backendrpcpassword"];
 
-/// The process's own `argc` and `argv`, as the system keeps them (the area other processes
-/// read).
-#[cfg(target_os = "macos")]
-fn raw_argv() -> Option<(usize, *mut *mut libc::c_char)> {
-    extern "C" {
-        fn _NSGetArgc() -> *mut libc::c_int;
-        fn _NSGetArgv() -> *mut *mut *mut libc::c_char;
-    }
-    // SAFETY: both return pointers to the process's own static argc/argv.
-    unsafe {
-        let c = _NSGetArgc();
-        let v = _NSGetArgv();
-        if c.is_null() || v.is_null() || (*v).is_null() {
-            return None;
-        }
-        Some((*c as usize, *v))
-    }
-}
-
-#[cfg(target_os = "linux")]
-static ARGV: std::sync::atomic::AtomicPtr<*mut libc::c_char> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-#[cfg(target_os = "linux")]
-static ARGC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// glibc and musl pass `argc, argv, envp` to the functions of `.init_array`: the argument
-/// strings the kernel placed, which `/proc/<pid>/cmdline` reads.
-#[cfg(target_os = "linux")]
-#[used]
-#[link_section = ".init_array"]
-static ARGV_INIT: extern "C" fn(libc::c_int, *mut *mut libc::c_char, *mut *mut libc::c_char) = {
-    extern "C" fn keep(argc: libc::c_int, argv: *mut *mut libc::c_char, _: *mut *mut libc::c_char) {
-        ARGC.store(argc.max(0) as usize, std::sync::atomic::Ordering::SeqCst);
-        ARGV.store(argv, std::sync::atomic::Ordering::SeqCst);
-    }
-    keep
-};
-
-#[cfg(target_os = "linux")]
-fn raw_argv() -> Option<(usize, *mut *mut libc::c_char)> {
-    let v = ARGV.load(std::sync::atomic::Ordering::SeqCst);
-    (!v.is_null()).then(|| (ARGC.load(std::sync::atomic::Ordering::SeqCst), v))
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn raw_argv() -> Option<(usize, *mut *mut libc::c_char)> {
-    None
-}
-
-/// The option an argument sets a secret of: `-name=value` or `--name=value`, `name` one of
-/// [`SECRET_OPTIONS`]; the offset of its value.
-pub fn secret_value_at(arg: &[u8]) -> Option<(&'static str, usize)> {
-    let a = arg.strip_prefix(b"-")?;
-    let a = a.strip_prefix(b"-").unwrap_or(a);
-    let dashes = arg.len() - a.len();
-    SECRET_OPTIONS.iter().find_map(|n| {
-        let rest = a.strip_prefix(n.as_bytes())?;
-        rest.starts_with(b"=").then_some((*n, dashes + n.len() + 1))
-    })
-}
-
 /// Overwrites the value of every secret option in this process's own arguments with zero
-/// bytes (what `ps` and the other processes see; Rust's own copy, already parsed, is not
-/// touched). The options found, `None` when this platform does not let a process reach its
-/// argument area (then nothing was changed).
+/// bytes, in every form yewd's own parser accepts (`-name=value`, `--name=value`, white space
+/// around the name, and a value left to the next word): what `ps` and the other processes
+/// see; Rust's own copy, already parsed, is not touched. The options found, `None` when this
+/// platform does not let a process reach its argument area (then nothing was changed; on
+/// Linux the area is reached through glibc only). The mechanism: `yewd_proto::argv`.
 pub fn scrub_secrets() -> Option<Vec<&'static str>> {
-    let (argc, argv) = raw_argv()?;
-    let mut found = Vec::new();
-    for i in 1..argc {
-        // SAFETY: argv holds argc pointers to NUL-ended strings the process owns; the bytes
-        // after the '=' up to the NUL are overwritten in place, never past it.
-        unsafe {
-            let p = *argv.add(i);
-            if p.is_null() {
-                continue;
-            }
-            let len = libc::strlen(p);
-            let s = std::slice::from_raw_parts_mut(p.cast::<u8>(), len);
-            if let Some((name, at)) = secret_value_at(s) {
-                for b in &mut s[at..] {
-                    std::ptr::write_volatile(b, 0);
-                }
-                found.push(name);
-            }
-        }
-    }
-    Some(found)
+    yewd_proto::argv::scrub(&SECRET_OPTIONS)
 }
 
 /// The warning for secrets found on the command line.
@@ -179,6 +100,9 @@ mod tests {
             ])
             .arg(format!("-rpcpassword={SECRET}"))
             .arg(format!("--backendrpcpassword={SECRET}"))
+            // the forms with white space and with the value in the next word
+            .arg(format!("-rpcpassword ={SECRET}"))
+            .args(["-backendrpcpassword", SECRET])
             .env_clear()
             .env("YW13_ARGV_PROBE", "1")
             .stdout(std::process::Stdio::piped())
@@ -207,17 +131,20 @@ mod tests {
     }
 
     #[test]
-    fn the_secret_options_are_found_with_one_or_two_dashes() {
-        assert_eq!(
-            secret_value_at(b"-rpcpassword=abc"),
-            Some(("rpcpassword", 13))
-        );
-        assert_eq!(
-            secret_value_at(b"--backendrpcpassword=x"),
-            Some(("backendrpcpassword", 21))
-        );
-        assert_eq!(secret_value_at(b"-rpcpasswordx=1"), None);
-        assert_eq!(secret_value_at(b"-rpcuser=u"), None);
-        assert_eq!(secret_value_at(b"rpcpassword=x"), None);
+    fn the_forms_yewds_parser_accepts_are_the_forms_erased() {
+        use crate::config::Args;
+        // each form, as yewd parses it, sets rpcpassword; the scrub finds each
+        for w in [
+            "-rpcpassword=v",
+            "--rpcpassword=v",
+            "-rpcpassword =v",
+            "- rpcpassword = v",
+        ] {
+            let a = Args::from_cli([w.to_string()]).unwrap();
+            assert_eq!(a.get("rpcpassword"), Some("v"), "{w}");
+            let e = yewd_proto::argv::erasures(&[b"yewd", w.as_bytes()], &SECRET_OPTIONS);
+            assert_eq!(e.len(), 1, "{w}");
+            assert_eq!(w.as_bytes()[e[0].1..].trim_ascii(), b"v", "{w}");
+        }
     }
 }
