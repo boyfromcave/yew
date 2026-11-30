@@ -12,9 +12,10 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$here"
 
 # Naming (workspace AGENTS.md rule 6) and no AI attribution (rule 8). This file is excluded:
-# it has to spell the patterns.
+# it has to spell the patterns. Vendored trees are not ours and are skipped: yugen/deps (the engine's
+# pinned dependencies, fetched by yugen/scripts/deps.sh, untracked) is the only directory named deps.
 pattern='digidollar|ydollar|\byd_|co-authored-by|claude|anthropic|generated with'
-if hits="$(grep -rniE "$pattern" --exclude=check-yewd.sh --exclude-dir=target . ../docs/plans/yewd-plan.md)"; then
+if hits="$(grep -rniE "$pattern" --exclude=check-yewd.sh --exclude-dir=target --exclude-dir=deps . ../docs/plans/yewd-plan.md)"; then
   echo "check-yewd: forbidden naming or attribution:" >&2
   printf '%s\n' "$hits" >&2
   exit 1
