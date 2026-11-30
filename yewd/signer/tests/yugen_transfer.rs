@@ -627,3 +627,60 @@ fn a_locked_wallet_signs_no_transfer() {
     let _ = c.handle(&Envelope::new(Request::Lock));
     refused(&c, &payment(), refuse::LOCKED, "");
 }
+
+/// The engine and this signer live in two Cargo workspaces. The request the engine writes is
+/// pinned by `qa/fixtures/yugen-transfer-parts.json`, which the engine's own test
+/// (`yugen/wallet/tests/signer_fixture.rs`) regenerates and compares: its `transfer_parts`
+/// JSON for four transfers, and the bytes its builder made on viewing keys. Here the real
+/// signer reads those parts as its wire type, rebuilds each transfer with the account keys in
+/// its custody and must arrive at the same bytes; its signature verifies under the account
+/// key. A drift of the format, the address text form, the transparent script or either
+/// builder fails here or there.
+#[test]
+fn the_engines_own_parts_are_rebuilt_to_the_engines_own_bytes() {
+    let f: serde_json::Value =
+        serde_json::from_str(include_str!("../../qa/fixtures/yugen-transfer-parts.json")).unwrap();
+    let c = core("fixture");
+    let seed = f["seed"].as_str().unwrap();
+    let adopted = c.handle(&Envelope::new(Request::YugenAdoptSeed(
+        yewd_proto::YugenAdopt::Plain {
+            seed: yewd_proto::Secret::new(seed.to_string()),
+        },
+    )));
+    assert!(matches!(adopted, Response::YugenAdopted(_)), "{adopted:?}");
+    let pk = own(&c).pk.clone();
+    let cases = f["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    let request = |parts: &serde_json::Value, intent: &serde_json::Value| {
+        let mut body = parts.clone();
+        body["intent"] = intent.clone();
+        serde_json::from_value::<YugenTransferRequest>(body).expect("the engine's parts parse")
+    };
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let s = signed(&c, &request(&case["parts"], &case["intent"]));
+        assert_eq!(s.transfer, case["transfer"].as_str().unwrap(), "{name}");
+        assert_eq!(
+            s.transfer_hash,
+            case["transfer_hash"].as_str().unwrap(),
+            "{name}"
+        );
+        let hash: [u8; 48] = hex::decode(&s.transfer_hash).unwrap().try_into().unwrap();
+        assert!(
+            YugenFalconVerifier.verify(
+                &pk,
+                &falcon::sig_digest(&hash),
+                &hex::decode(&s.sig).unwrap()
+            ),
+            "{name}"
+        );
+    }
+    // the same parts under another call's intent: refused
+    for (parts, intent) in [(0, 1), (1, 0), (2, 3), (3, 0)] {
+        let r = request(&cases[parts]["parts"], &cases[intent]["intent"]);
+        assert!(
+            matches!(ask(&c, &r), Response::Refused(_)),
+            "parts {parts} under intent {intent}"
+        );
+    }
+}

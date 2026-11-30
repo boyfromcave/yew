@@ -314,7 +314,7 @@ fn intents_save(p: &std::path::Path, m: &Intents) -> Result<(), String> {
 }
 
 /// Records the intent of queued payment `id` (replacing a stale record of that id).
-fn intents_put(p: &std::path::Path, id: u32, intent: &YugenIntent) -> Result<(), String> {
+pub fn intents_put(p: &std::path::Path, id: u32, intent: &YugenIntent) -> Result<(), String> {
     let mut m = intents_load(p)?;
     m.insert(id.to_string(), intent.clone());
     intents_save(p, &m)
