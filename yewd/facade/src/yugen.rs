@@ -1725,16 +1725,20 @@ fn run_engine_limited(
                 return Err(std::io::Error::last_os_error());
             }
             // a bound on the processes and the file size of the run (never above the
-            // limits it would have had): a fork without end stops at the margin
-            let mut rl: libc::rlimit = std::mem::zeroed();
-            if libc::getrlimit(libc::RLIMIT_NPROC, &mut rl) == 0 && nproc < rl.rlim_cur {
-                rl.rlim_cur = nproc;
-                libc::setrlimit(libc::RLIMIT_NPROC, &rl);
-            }
-            let fsize = ENGINE_FSIZE_MAX as libc::rlim_t;
-            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut rl) == 0 && fsize < rl.rlim_cur {
-                rl.rlim_cur = fsize;
-                libc::setrlimit(libc::RLIMIT_FSIZE, &rl);
+            // limits it would have had): a fork without end stops at the margin. The hard
+            // limit is lowered to the soft one, so the engine cannot raise it back (fifth
+            // review round, E)
+            for (res, cap) in [
+                (libc::RLIMIT_NPROC, nproc),
+                (libc::RLIMIT_FSIZE, ENGINE_FSIZE_MAX as libc::rlim_t),
+            ] {
+                let mut rl: libc::rlimit = std::mem::zeroed();
+                if libc::getrlimit(res, &mut rl) == 0 {
+                    let v = rl.rlim_cur.min(cap);
+                    rl.rlim_cur = v;
+                    rl.rlim_max = v;
+                    libc::setrlimit(res, &rl);
+                }
             }
             if libc::dup2(kfd, 3) < 0 || libc::dup2(sfd, 4) < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -2782,6 +2786,38 @@ mod seed_tests {
         )
         .unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "done");
+    }
+
+    /// Fifth review round, E: the run's process and file-size limits are hard limits too, so
+    /// the engine cannot raise them back (fails before: the hard limits were the user's,
+    /// above the soft ones, and a raise of the soft limit to them passed).
+    #[test]
+    fn the_engine_cannot_raise_its_process_or_file_size_limit() {
+        let script = "for o in u f; do s=$(ulimit -S$o); h=$(ulimit -H$o); \
+                      if (ulimit -S$o $((s + 1))) 2>/dev/null; then r=raised; else r=kept; fi; \
+                      echo \"$o $s $h $r\"; done";
+        let out = run_engine(
+            std::path::Path::new("/bin/sh"),
+            &["-c".into(), script.into()],
+            b"{}\n",
+            |_| json!({"ok": null}),
+        )
+        .unwrap();
+        let s = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<Vec<&str>> = s.lines().map(|l| l.split(' ').collect()).collect();
+        assert_eq!(lines.len(), 2, "{s}");
+        for l in &lines {
+            assert_eq!(l[1], l[2], "the hard limit is the soft one: {s}");
+            assert_ne!(l[1], "unlimited", "{s}");
+            assert_eq!(l[3], "kept", "the soft limit was raised: {s}");
+        }
+        // the file-size limit is ENGINE_FSIZE_MAX (in the shell's blocks: 512 or 1,024 bytes)
+        assert!(
+            [512, 1024]
+                .map(|b| (ENGINE_FSIZE_MAX / b).to_string())
+                .contains(&lines[1][1].to_string()),
+            "{s}"
+        );
     }
 
     /// Review item I: the relay's shutdown after the child exits is of the relay's own socket.
