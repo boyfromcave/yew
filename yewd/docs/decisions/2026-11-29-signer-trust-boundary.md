@@ -1092,9 +1092,14 @@ refuses further Yugen payments until then, or until its node shows the payment's
 option pay_while_undecided=true" (`signed_but_failed`, code -4). (b) The fifth round's
 check for an identical payment (bypassed by one zatoshi more) is replaced by
 `undecided_check`: **no Yugen payment** (`yugen_send`, `yugen_withdraw`, the Yugen account's
-`z_sendmany`, Yugen -> Sapling) while a transfer this wallet signed or asked the signer for
-can still be mined and the façade's node does not show its note spent, nor while a queued
-payment to the same recipient waits; refused with -4 "not sent: a payment of this wallet
+`z_sendmany`, Yugen -> Sapling) while a transfer this wallet signed for a call that did not
+answer the user with its txid (the engine reported a failure, gave no txid, or the run broke
+off) can still be mined and the façade's node does not show its note spent, nor while a
+queued payment to the same recipient waits. A call answered with the transfer's txid marks
+its entry `answered` (the user knows it went: back-to-back payments are not held back, which
+the walks' four sends in a row need), and a queued payment's signature is followed by the
+façade's own record, which the engine cannot hide; neither holds the next payment back. A
+signed call whose answer has no 64-hex txid is answered with the façade's text of (a); refused with -4 "not sent: a payment of this wallet
 (X to Y) was signed at anchor A and can still be mined until block A+96 (tip T); another
 payment now could pay twice. Wait until then and check the payment (yugen_listsubmitted,
 yugen_listqueued, the node's mempool), or, if you are sure it was not paid, repeat the call

@@ -580,9 +580,12 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
   anchor + 96 (the expiry height) + 100 blocks without it. A record still followed is never
   pruned. The `z_sendmany` operation of a queued payment reads this record, not the engine's
   files, and ends at `submitted` or `mined`. **No other Yugen payment is made while a
-  signed one can still be mined** (sixth review round, 4): while a transfer this wallet
-  signed (or asked the signer for) can still enter a block (`anchor + 96 > tip`) and the
-  node does not show its note spent, or while a queued payment to the same recipient waits,
+  signed one whose outcome the user was not told can still be mined** (sixth review round,
+  4): while a transfer this wallet signed for a call that did not answer its txid (the
+  engine reported a failure, or the run broke off) can still enter a block
+  (`anchor + 96 > tip`) and the node does not show its note spent, or while a queued
+  payment to the same recipient waits (payments answered with their txid, one after the
+  other, are not held back),
   `yugen_send`, `yugen_withdraw`, the Yugen account's `z_sendmany` and Yugen -> Sapling are
   refused (-4, the earlier payment named, how long, and the option); **the option
   `pay_while_undecided: true`** (in `yugen_send`'s options object, `yugen_withdraw`'s third

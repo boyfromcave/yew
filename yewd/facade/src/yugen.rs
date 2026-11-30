@@ -382,6 +382,9 @@ async fn engine_as_opts(
     // the anchor (plus one) of a signature handed to the engine in this run, 0: none
     let given = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let given_in = given.clone();
+    let entry = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let entry_in = entry.clone();
+    let log = signed_log_path(&c.intents);
     let out = tokio::task::spawn_blocking(
         move || -> Result<(EngineOutput, Option<String>), (i64, String)> {
             // Lock order (finding D): the engine lock first, the wallet's mutex inside it (the
@@ -456,6 +459,7 @@ async fn engine_as_opts(
             }
             if let Some(a) = relay.signed_at() {
                 given_in.store(u64::from(a) + 1, std::sync::atomic::Ordering::SeqCst);
+                *entry_in.lock().unwrap_or_else(|e| e.into_inner()) = relay.signed_entry();
             }
             let out = out.map_err(|e| (-1, format!("cannot run the Yugen engine: {e}")))?;
             // still under the engine lock: the scheduled sync cannot run before the record exists
@@ -507,9 +511,25 @@ async fn engine_as_opts(
     match v.get("error") {
         Some(Value::String(e)) if !out.status.success() && given > 0 => Err(signed_failure(e)),
         Some(Value::String(e)) if !out.status.success() => Err((-4, e.clone())),
+        // a signed payment answered without its transfer's txid is not taken as sent: the
+        // façade's own text, as for a failure
+        _ if given > 0
+            && !v["txid"]
+                .as_str()
+                .is_some_and(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())) =>
+        {
+            Err(signed_failure("an answer without the transfer's txid"))
+        }
         _ => {
             if let (Some(w), Some(o)) = (warning, v.as_object_mut()) {
                 o.insert("warning".into(), json!(w));
+            }
+            // the user is told it went: it holds no later payment back (a write that fails
+            // leaves it holding them back until its expiry height)
+            if let Some(id) = entry.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if let Err(e) = signed_log_answered(&log, &id) {
+                    eprintln!("yewd: {e}");
+                }
             }
             Ok(v)
         }
@@ -1334,6 +1354,10 @@ pub struct SignedRec {
     /// SHA-256 of the signed transfer's bytes (hex): "mined" is taken only for these bytes.
     #[serde(default)]
     pub digest: Option<String>,
+    /// The call it was signed for answered the user with success (the engine's txid): the
+    /// user knows it went, so it does not hold the next payment back.
+    #[serde(default)]
+    pub answered: bool,
 }
 
 fn signed_state() -> String {
@@ -1453,6 +1477,16 @@ fn signed_log_finish(
     signed_log_save(p, &l)
 }
 
+/// Marks entry `id` as answered to the user with success.
+fn signed_log_answered(p: &std::path::Path, id: &str) -> Result<(), String> {
+    let mut l = signed_log_load(p)?;
+    if let Some(r) = l.iter_mut().find(|x| x.id == id) {
+        r.answered = true;
+        signed_log_save(p, &l)?;
+    }
+    Ok(())
+}
+
 /// SHA-256 (hex) of a transfer given as hex; `None` for text that is not hex.
 fn transfer_digest(hex_text: &str) -> Option<String> {
     hex::decode(hex_text)
@@ -1494,7 +1528,11 @@ pub fn undecided_check(
          if you are sure it was not paid, repeat the call with the option {PAY_WHILE_UNDECIDED}=true"
     );
     for r in signed_log_load(log)?.iter().rev() {
-        if r.state == "refused" || !still_minable(r.anchor, tip) {
+        // a payment the user was told went (the call answered its txid), or a queued one the
+        // façade's own record follows, is not hidden by the engine: only a signature whose
+        // call failed after it (or never answered) holds the next payment back
+        if r.state == "refused" || r.answered || r.queued.is_some() || !still_minable(r.anchor, tip)
+        {
             continue;
         }
         let spent = r.state == "signed"
@@ -1556,6 +1594,8 @@ pub struct Relay {
     /// The anchor of the call's own signature, once handed to the engine (sixth review round,
     /// 4(a): a failure reported after it is answered with the façade's own text).
     signed_at: Option<u32>,
+    /// Its entry in the signature log.
+    signed_entry: Option<String>,
 }
 
 /// One node call of the façade's own (`method`, `params`) -> its result.
@@ -1658,6 +1698,7 @@ impl Relay {
             otag_reports: 0,
             node: None,
             signed_at: None,
+            signed_entry: None,
         }
     }
 
@@ -1780,6 +1821,11 @@ impl Relay {
     /// The anchor of the signature handed to the engine in this run, if one was.
     pub fn signed_at(&self) -> Option<u32> {
         self.signed_at
+    }
+
+    /// The signature log entry of that signature.
+    pub fn signed_entry(&self) -> Option<String> {
+        self.signed_entry.clone()
     }
 
     /// True while the call's own intent has not been used for a signature.
@@ -1911,6 +1957,7 @@ impl Relay {
                     state: String::new(),
                     tip,
                     digest: None,
+                    answered: false,
                 };
                 let entry_id = match signed_log_begin(&log, entry, tip) {
                     Ok(i) => i,
@@ -1960,6 +2007,7 @@ impl Relay {
                             ));
                         }
                         self.signed_at = Some(anchor);
+                        self.signed_entry = Some(entry_id);
                         serde_json::to_value(s).map_err(|e| e.to_string())
                     }
                     other => {
@@ -4858,6 +4906,12 @@ mod seed_tests {
         // still be mined (anchor 48: until block 144), a payment of one zatoshi more included
         let log = signed_log_path(&file);
         let st = |_: &str| Some(node_state.lock().unwrap().clone());
+        // the queued payment's own signature holds nothing back (the façade's record follows
+        // it, the engine cannot hide it); a user's payment whose call never answered its txid
+        // does
+        undecided_check(&log, &file, &pay("yr1n", 8), 100, &st).unwrap();
+        let mut r = Relay::new(Ctx::Intent(pay("yr1m", 9)), file.clone()).with_node(tip_node(60));
+        assert!(r.answer(&sign_line(Value::Null, parts(json!({}))), &signer)["ok"].is_object());
         for (amount, tip) in [(7, 100), (8, 100), (8, 143)] {
             let e = undecided_check(&log, &file, &pay("yr1n", amount), tip, &st).unwrap_err();
             assert!(e.contains("can still be mined until block 144"), "{e}");
@@ -4865,6 +4919,13 @@ mod seed_tests {
         }
         // at its expiry height it can no longer enter a block: nothing holds the wallet back
         undecided_check(&log, &file, &pay("yr1n", 8), 144, &st).unwrap();
+        // a call answered with its txid: the user knows it went, nothing is held back
+        let id = r.signed_entry().unwrap();
+        signed_log_answered(&log, &id).unwrap();
+        undecided_check(&log, &file, &pay("yr1n", 8), 100, &st).unwrap();
+        let mut l = signed_log_load(&log).unwrap();
+        l.iter_mut().for_each(|x| x.answered = false);
+        signed_log_save(&log, &l).unwrap();
         // sixth review round, 3: the node's block holds another transfer at the nullifier:
         // this payment was not paid (and its note being spent ends the refusal at once)
         *node_state.lock().unwrap() = json!({"state": "mined", "height": 150});
