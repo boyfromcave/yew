@@ -145,6 +145,13 @@ pub struct Store {
     /// `seed_fingerprint` of the account seed: refuses a call with another seed.
     #[serde(default)]
     pub seed_fp: String,
+    /// A fresh random value at every [`Store::save`], written here (before the note tree) and
+    /// into the summary beside it (decision record Y-W13, seventh review round, D): yewd's
+    /// façade takes a summary only when it carries the stamp of the state file it stands
+    /// for, so a summary left from an earlier state is never read as the current one,
+    /// whatever the two files' times say.
+    #[serde(default)]
+    pub stamp: std::cell::RefCell<String>,
     pub network: u8,
     /// Last block height applied (None: nothing scanned).
     pub scanned: Option<u32>,
@@ -276,12 +283,15 @@ impl Store {
         serde_json::from_slice(&b).ok()
     }
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let mut r = [0u8; 16];
+        getrandom::getrandom(&mut r).map_err(|e| std::io::Error::other(e.to_string()))?;
+        *self.stamp.borrow_mut() = hex::encode(r);
         // a file with the old `seed` field is overwritten in place before it is replaced
         write_private(dir, "wallet.json", &serde_json::to_vec_pretty(self)?, !self.legacy_seed.is_empty())?;
         // fifth review round, H: what yewd's façade reads for its balances, listings and
         // queued payments, without the note tree's leaves (wallet.json passes 256 MiB at about
         // 2.6 million leaves); written after the state, from the same values
-        let summary = serde_json::json!({"format": SUMMARY_FORMAT, "network": self.network, "scanned": self.scanned,
+        let summary = serde_json::json!({"format": SUMMARY_FORMAT, "stamp": *self.stamp.borrow(), "network": self.network, "scanned": self.scanned,
             "host_synced": self.host_synced, "notes": self.notes, "pending_sends": self.pending_sends, "submitted": self.submitted});
         write_private(dir, SUMMARY_FILE, &serde_json::to_vec(&summary)?, false)
     }

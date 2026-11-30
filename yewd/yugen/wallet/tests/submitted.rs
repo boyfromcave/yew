@@ -26,6 +26,11 @@ const ACTIVATION: u32 = 100;
 /// The façade's relay with a node of empty blocks up to `tip`, answering `gettransferstatus`
 /// "unknown" and recording every `submittransfer`.
 fn relay(seed: &[u8], tip: Arc<AtomicU32>) -> (Relay, Arc<Mutex<Vec<String>>>) {
+    relay_answering(seed, tip, Arc::new(Mutex::new(json!({"ok": {"result": {"txid": "x"}}}))))
+}
+
+/// [`relay`] whose answer to `submittransfer` is `answer` (the relay's whole line).
+fn relay_answering(seed: &[u8], tip: Arc<AtomicU32>, answer: Arc<Mutex<Value>>) -> (Relay, Arc<Mutex<Vec<String>>>) {
     let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
     let full = Account::from_seed(seed, 2).unwrap();
     let subs = Arc::new(Mutex::new(Vec::new()));
@@ -54,7 +59,7 @@ fn relay(seed: &[u8], tip: Arc<AtomicU32>) -> (Relay, Arc<Mutex<Vec<String>>>) {
                 (Some("node"), Some("gettransferstatus")) => json!({"ok": {"result": {"state": "unknown"}}}),
                 (Some("node"), Some("submittransfer")) => {
                     seen.lock().unwrap().push(v["params"][0]["tx"].as_str().unwrap_or("").to_string());
-                    json!({"ok": {"result": {"txid": "x"}}})
+                    answer.lock().unwrap().clone()
                 }
                 _ => json!({"error": "refused"}),
             };
@@ -135,6 +140,8 @@ fn a_transfer_never_mined_releases_its_notes_at_expiry_and_its_payment_says_so()
     // fifth round, H: the façade's summary beside the state, without the note tree
     let sum: Value = serde_json::from_slice(&std::fs::read(dir.join(yewd_yugen::store::SUMMARY_FILE)).unwrap()).unwrap();
     assert_eq!(sum["submitted"][1]["state"], "mined");
+    // seventh round, D: the summary carries the stamp of the state it was written with
+    assert!(sum["stamp"].as_str().is_some_and(|x| x.len() == 32 && x == st.stamp.borrow().as_str()));
     assert_eq!(sum["notes"].as_array().unwrap().len(), 3);
     assert!(sum.get("leaves").is_none());
     assert!(st.notes[0].pending.is_some());
@@ -266,9 +273,127 @@ fn only_the_nodes_refusal_codes_release_a_submission() {
     for c in [-25, -26, -22] {
         assert!(node_refused(c), "{c}");
     }
-    for c in [-1, -28, -32098, -32601, -8, 0] {
+    // -27: "transaction already in block chain" (both nodes): mined, not refused
+    for c in [-1, -27, -28, -32098, -32601, -8, 0] {
         assert!(!node_refused(c), "{c}");
     }
+}
+
+/// Seventh review round, D: a submission recorded before it is sent, against a node that
+/// REFUSES it (both nodes' codes: -26, -25, -22) and against an answer that is LOST (the
+/// façade's relay without the node's answer -32098, the node warming up -28, kogany's
+/// service error -1, "already in block chain" -27). A refusal releases the notes and ends the
+/// record (`failed`); a lost answer leaves the notes pending and the transfer followed, its
+/// bytes kept for a resubmission.
+#[test]
+fn a_refused_submission_is_released_and_a_lost_answer_is_followed() {
+    let dir = std::env::temp_dir().join(format!("yewd-yugen-subtrack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seed = [7u8; 32];
+    let keys = ViewKeys::from_json(&common::bundle(&seed)).unwrap();
+    let tip = Arc::new(AtomicU32::new(130));
+    let answer = Arc::new(Mutex::new(json!(null)));
+    let (r, subs) = relay_answering(&seed, tip, answer.clone());
+    let node = Rpc::relayed(r.another().unwrap(), true);
+    let mut e = Engine::open_view(&dir, node, 2, &keys, Some(r)).unwrap();
+    let mut k = 0u8;
+    let mut submit = |e: &mut Engine, ans: Value| -> (String, Result<String, String>) {
+        k += 1;
+        let (txid, nf) = (format!("{k:02x}").repeat(32), format!("a{k}"));
+        e.st.notes.push(note(&nf, None, None));
+        let picked = vec![e.st.notes.last().unwrap().clone()];
+        *answer.lock().unwrap() = ans;
+        let r = e.submit_recorded("abcd", &txid, vec![nf], 140, &picked);
+        (txid, r)
+    };
+    for code in [-26, -25, -22] {
+        let (txid, r) = submit(&mut e, json!({"ok": {"error": {"code": code, "message": "bad-yugen-proof"}}}));
+        assert!(r.unwrap_err().contains("bad-yugen-proof"), "{code}");
+        let st = Store::load(&dir).unwrap();
+        let s = st.submitted.iter().find(|s| s.txid == txid).unwrap();
+        assert_eq!(s.state, "failed", "{code}");
+        assert!(st.notes.iter().all(|n| n.pending.is_none()), "{code}: released");
+        assert!(!dir.join(PENDING_TX_DIR).join(format!("{txid}.hex")).exists());
+    }
+    let lost = [
+        json!({"ok": {"error": {"code": -32098, "message": "backend not answering"}}}),
+        json!({"ok": {"error": {"code": -28, "message": "Loading block index..."}}}),
+        json!({"ok": {"error": {"code": -1, "message": "service error"}}}),
+        json!({"ok": {"error": {"code": -27, "message": "transaction already in block chain"}}}),
+        // the relay itself fails (no node answer at all)
+        json!({"error": "relay: node: no node"}),
+    ];
+    for ans in lost {
+        let (txid, r) = submit(&mut e, ans.clone());
+        let m = r.unwrap_err();
+        assert!(m.contains("may have reached the node") && m.contains(&txid), "{ans}: {m}");
+        let st = Store::load(&dir).unwrap();
+        let s = st.submitted.iter().find(|s| s.txid == txid).unwrap();
+        assert_eq!(s.state, "submitted", "{ans}");
+        let n = st.notes.iter().find(|n| n.pending.as_deref() == Some(txid.as_str())).expect("pending");
+        assert_eq!(n.pending_expiry, Some(140));
+        assert!(dir.join(PENDING_TX_DIR).join(format!("{txid}.hex")).exists());
+    }
+    assert_eq!(subs.lock().unwrap().len(), 8);
+    // taken: the txid, the notes pending
+    let (txid, r) = submit(&mut e, json!({"ok": {"result": {"txid": "x"}}}));
+    assert_eq!(r.unwrap(), txid);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Seventh review round, A2: a replacement (`-mustspend`) spends the named notes, pending or
+/// not, with the rest from free notes; it is refused when the wallet has no such note, when
+/// the note is spent on chain, or when the amount cannot be reached with it; and the
+/// transfers it replaces are no longer followed or resubmitted.
+#[test]
+fn a_replacement_spends_the_named_notes_and_ends_the_following_of_the_replaced() {
+    let dir = std::env::temp_dir().join(format!("yewd-yugen-mustspend-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seed = [7u8; 32];
+    let keys = ViewKeys::from_json(&common::bundle(&seed)).unwrap();
+    let tip = Arc::new(AtomicU32::new(130));
+    let (r, _subs) = relay(&seed, tip);
+    let node = Rpc::relayed(r.another().unwrap(), true);
+    let mut e = Engine::open_view(&dir, node, 2, &keys, Some(r)).unwrap();
+    let old = "aa".repeat(32);
+    let (n1, n2, n3) = ("01".repeat(32), "02".repeat(32), "03".repeat(32));
+    e.st.sizes.insert(100, 10);
+    e.st.notes = vec![
+        // held by the earlier transfer
+        note(&n1, Some(&old), Some(140)),
+        // free notes: a larger and a smaller one
+        NoteRec { v: 9, ..note(&n2, None, None) },
+        NoteRec { v: 2, ..note(&n3, None, None) },
+    ];
+    e.st.submitted = vec![Submitted { nfs: vec![n1.clone(), "ff".repeat(32)], ..sub(&old, 140, None) }];
+    std::fs::create_dir_all(dir.join(PENDING_TX_DIR)).unwrap();
+    std::fs::write(dir.join(PENDING_TX_DIR).join(format!("{old}.hex")), "abcd").unwrap();
+    // without -mustspend the pending note is not spendable: the largest free notes
+    let (p, sum) = e.select(120, 10).unwrap();
+    assert_eq!((p.iter().map(|n| n.nf.clone()).collect::<Vec<_>>(), sum), (vec![n2.clone(), n3.clone()], 11));
+    // with it: the named note first, then the largest free one for the rest
+    e.must_spend = vec![n1.to_uppercase()];
+    let (p, sum) = e.select(120, 3).unwrap();
+    assert_eq!((p.iter().map(|n| n.nf.clone()).collect::<Vec<_>>(), sum), (vec![n1.clone()], 5));
+    let (p, sum) = e.select(120, 12).unwrap();
+    assert_eq!((p.iter().map(|n| n.nf.clone()).collect::<Vec<_>>(), sum), (vec![n1.clone(), n2.clone()], 14));
+    assert!(e.select(120, 15).unwrap_err().contains("insufficient"));
+    // the replacement recorded: the replaced transfer is no longer followed, its bytes gone
+    let picked = e.select(120, 3).unwrap().0;
+    let new = "bb".repeat(32);
+    e.submit_recorded("abcd", &new, vec![n1.clone()], 150, &picked).unwrap();
+    let st = Store::load(&dir).unwrap();
+    assert_eq!(st.submitted.iter().find(|s| s.txid == old).unwrap().state, "replaced");
+    assert_eq!(st.notes[0].pending.as_deref(), Some(new.as_str()));
+    assert!(!dir.join(PENDING_TX_DIR).join(format!("{old}.hex")).exists());
+    assert!(dir.join(PENDING_TX_DIR).join(format!("{new}.hex")).exists());
+    // no such note; a note spent on chain
+    e.must_spend = vec!["0f".repeat(32)];
+    assert!(e.select(120, 3).unwrap_err().contains("no note with nullifier"));
+    e.st.notes[0].spent_in = Some(old.clone());
+    e.must_spend = vec![n1.clone()];
+    assert!(e.select(120, 3).unwrap_err().contains("spent on chain"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Sixth review round, 10: a held pending spend always has an expiry, an earlier engine's

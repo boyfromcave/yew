@@ -145,6 +145,13 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
     if let Some(hs) = o.get("yugenhosts").filter(|s| !s.is_empty()) {
         e.set_hosts(yewd_yugen::hosts::Pair::new(hs)?);
     }
+    // yewd's -mustspend: this run's payment replaces earlier ones (it spends these notes)
+    if let Some(m) = o.get("mustspend").filter(|s| !s.is_empty()) {
+        e.must_spend = m.split(',').map(|x| x.trim().to_lowercase()).collect();
+        if e.must_spend.len() > 2 || e.must_spend.iter().any(|x| x.len() != 64 || !x.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err("-mustspend: one or two nullifiers (64 hex characters each)".into());
+        }
+    }
     // yewd's -rescan: the scan starts again from activation before this call
     if o.get("rescan").map(String::as_str) == Some("1") {
         e.rescan();

@@ -59,6 +59,13 @@ pub struct Engine {
     pub hosts: Option<crate::hosts::Pair>,
     /// The chain scan writes its state every this many blocks ([`SCAN_CHECKPOINT_BLOCKS`]).
     pub checkpoint_every: u32,
+    /// yewd's `-mustspend=<nf>[,<nf>]` (decision record Y-W13, seventh review round, A2): the
+    /// payment of this run REPLACES earlier signed transfers that yewd's node has not shown:
+    /// it must spend the notes with these nullifiers (hex), whatever spend is pending on
+    /// them, so that at most one of the replaced transfers and this one can be mined. yewd
+    /// puts the same nullifiers into the signing request and its signer refuses a transfer
+    /// that does not spend them; a payment that cannot spend them is refused here.
+    pub must_spend: Vec<String>,
 }
 
 /// How often a chain scan writes its state (blocks): a catch-up that a run's time limit
@@ -121,7 +128,7 @@ impl Engine {
         let fresh = !Store::path(dir).exists();
         let acct = Account::from_view(view, table, relay);
         acct.ensure(&[AddrId::stat(0)])?;
-        let e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS };
+        let e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS, must_spend: Vec::new() };
         if fresh {
             e.save()?;
         }
@@ -450,14 +457,14 @@ impl Engine {
 
     /// Records a submitted transfer (and keeps its bytes, for a resubmission while it can
     /// still be mined).
-    fn track(&mut self, t: &YugenTx, txid: &str, built: &Built) {
+    fn track(&mut self, tx_hex: &str, txid: &str, nfs: Vec<String>, expiry: u32) {
         if txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let _ = crate::store::write_private(&self.dir.join(PENDING_TX_DIR), &format!("{txid}.hex"), hex::encode(t.serialize()).as_bytes(), false);
+            let _ = crate::store::write_private(&self.dir.join(PENDING_TX_DIR), &format!("{txid}.hex"), tx_hex.as_bytes(), false);
         }
         self.st.submitted.push(Submitted {
             txid: txid.to_string(),
-            nfs: built.transfer.nf.iter().map(hex::encode).collect(),
-            expiry: t.expiry,
+            nfs,
+            expiry,
             state: "submitted".into(),
             height: None,
             queued: self.queued,
@@ -591,7 +598,10 @@ impl Engine {
                     // reach, notes still pending) is tried again at the next session; the
                     // payment fails for good after QUEUED_TRIES, or at once when yewd has no
                     // record of it to sign from
-                    e.tries += 1;
+                    // yewd holding the queue while a signed payment is undecided is no try
+                    if !m.contains("is not signed yet:") {
+                        e.tries += 1;
+                    }
                     if e.tries >= QUEUED_TRIES || m.contains("no intent is recorded") {
                         e.state = "failed".into();
                     }
@@ -850,11 +860,17 @@ impl Engine {
     /// notes free. A refusal the node states (its own error code) releases the record: the
     /// transfer is not in its mempool. Answers the transfer's txid.
     fn submit_tracked(&mut self, t: &YugenTx, built: &Built, picked: &[NoteRec]) -> Result<String, String> {
-        let txid = t.txid();
-        self.mark_pending(picked, &txid, t.expiry);
-        self.track(t, &txid, built);
+        self.submit_recorded(&hex::encode(t.serialize()), &t.txid(), built.transfer.nf.iter().map(hex::encode).collect(), t.expiry, picked)
+    }
+
+    /// [`Engine::submit_tracked`] on the transaction's bytes (hex), its txid, its nullifiers
+    /// and its expiry height.
+    pub fn submit_recorded(&mut self, tx_hex: &str, txid: &str, nfs: Vec<String>, expiry: u32, picked: &[NoteRec]) -> Result<String, String> {
+        let txid = txid.to_string();
+        self.mark_pending(picked, &txid, expiry);
+        self.track(tx_hex, &txid, nfs, expiry);
         self.save()?;
-        match self.submit(t) {
+        match self.submit(tx_hex) {
             Ok(_) => Ok(txid),
             Err((code, m)) if node_refused(code) => {
                 // stated by the node: not taken (sixth review round, 2: only these codes; any
@@ -875,11 +891,10 @@ impl Engine {
         }
     }
 
-    fn submit(&self, t: &YugenTx) -> Result<String, (i64, String)> {
-        let hexs = hex::encode(t.serialize());
+    fn submit(&self, hexs: &str) -> Result<String, (i64, String)> {
         let e2 = |e: crate::node::RpcError| (e.code, err(&e));
         match self.node.call("submittransfer", json!([{"tx": hexs, "route": "leaf"}])) {
-            Ok(v) => Ok(v["txid"].as_str().map(String::from).unwrap_or_else(|| t.txid())),
+            Ok(v) => Ok(v["txid"].as_str().map(String::from).unwrap_or_default()),
             Err(e) if e.code == -32601 => self.node.call("sendrawtransaction", json!([hexs])).map(|v| v.as_str().unwrap_or("").to_string()).map_err(e2),
             Err(e) => Err(e2(e)),
         }
@@ -982,12 +997,31 @@ impl Engine {
     }
 
     /// Picks up to two applied notes at anchor `ha` covering `need`. Returns (notes, sum).
-    fn select(&self, ha: u32, need: u64) -> Result<(Vec<NoteRec>, u64), String> {
+    pub fn select(&self, ha: u32, need: u64) -> Result<(Vec<NoteRec>, u64), String> {
         let size = self.st.size_at(ha);
-        let mut cand: Vec<_> = self.st.spendable().into_iter().filter(|n| n.pos < size).cloned().collect();
-        cand.sort_by_key(|n| std::cmp::Reverse(n.v));
         let mut picked = Vec::new();
         let mut sum = 0;
+        // a replacement (`-mustspend`): the named notes first, pending or not; the rest of the
+        // amount from the notes no transfer is pending on
+        for nf in &self.must_spend {
+            let n = self.st.notes.iter().find(|n| n.nf.eq_ignore_ascii_case(nf)).ok_or_else(|| format!("cannot replace: this wallet has no note with nullifier {nf}"))?;
+            if n.spent_in.is_some() {
+                return Err(format!("cannot replace: the note with nullifier {nf} is spent on chain (the earlier payment, or another, was mined)"));
+            }
+            if !n.applied || n.pos >= size || n.v == 0 {
+                return Err(format!("cannot replace: the note with nullifier {nf} is not in the note tree at anchor {ha}"));
+            }
+            if picked.iter().any(|p: &NoteRec| p.nf == n.nf) {
+                continue;
+            }
+            sum += n.v;
+            picked.push(n.clone());
+        }
+        if picked.len() > 2 {
+            return Err("cannot replace: a transfer spends two notes".into());
+        }
+        let mut cand: Vec<_> = self.st.spendable().into_iter().filter(|n| n.pos < size && !picked.iter().any(|p| p.nf == n.nf)).cloned().collect();
+        cand.sort_by_key(|n| std::cmp::Reverse(n.v));
         for n in cand {
             if sum >= need || picked.len() == 2 {
                 break;
@@ -1015,6 +1049,17 @@ impl Engine {
     }
 
     fn mark_pending(&mut self, picked: &[NoteRec], txid: &str, expiry: u32) {
+        // a replacement: the transfers it replaces (they spend one of its notes) are no longer
+        // followed or submitted again by this wallet; at most one of them and this one is mined
+        let nfs: Vec<&String> = picked.iter().map(|p| &p.nf).collect();
+        let mut gone = Vec::new();
+        for s in self.st.submitted.iter_mut().filter(|s| s.state == "submitted" && s.txid != txid && s.nfs.iter().any(|n| nfs.contains(&n))) {
+            s.state = "replaced".into();
+            gone.push(s.txid.clone());
+        }
+        for t in gone {
+            let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{t}.hex")));
+        }
         for p in picked {
             if let Some(n) = self.st.notes.iter_mut().find(|x| x.nf == p.nf) {
                 n.pending = Some(txid.to_string());
@@ -1352,6 +1397,12 @@ pub fn held_expiry(pending_expiry: Option<u32>, last_scanned: u32) -> u32 {
 
 /// The node's codes that state a transfer was not taken (sixth review round, 2):
 /// `RPC_VERIFY_ERROR` (-25), `RPC_VERIFY_REJECTED` (-26), `RPC_DESERIALIZATION_ERROR` (-22).
+/// Both nodes use exactly these for a refused `submittransfer` (seventh round, D): ycashd's
+/// `sendrawtransaction` path, and kogany's, which answers ycashd's codes for its mempool's
+/// rejections (its `ycash_reject`: -26 "<code>: <reason>", -25 "Missing inputs", -22 for
+/// bytes that do not decode). Not among them, on either node: -27 "transaction already in
+/// block chain" (it was mined), -1 (kogany's service errors, after which the transaction may
+/// be queued) and -8 (a malformed request this engine does not make).
 /// Only these release a submitted transfer's notes; every other failure (the node warming up,
 /// the façade's relay or the connection losing the answer) may hide an accepted submission,
 /// so the transfer is followed until it is mined or expires.
