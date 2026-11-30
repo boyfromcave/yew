@@ -1609,6 +1609,27 @@ fn undecided(r: &SignedRec, tip: u32) -> bool {
     r.state == "signed" && !shown_sent(r) && still_minable(r.anchor, tip)
 }
 
+/// True when `r` was replaced by a transfer the façade's node has shown: an entry that had
+/// to spend one of `r`'s notes ([`SignedRec::replaces`]) is sent or mined. At most one of
+/// the two can be mined and the replacement is on its way, so `r` holds no later payment
+/// back (seventh round, A2: after a replacement the wallet pays on at once, not only once
+/// the replacement is mined and `r` is seen conflicted).
+fn superseded(r: &SignedRec, all: &[SignedRec]) -> bool {
+    all.iter().any(|e| {
+        e.id != r.id
+            && (e.state == "mined" || (e.state == "signed" && shown_sent(e)))
+            && e.replaces.iter().any(|n| r.note_nfs.contains(n))
+    })
+}
+
+/// The entries that hold a new payment back: undecided ([`undecided`]) and not replaced by
+/// a transfer the node has shown ([`superseded`]).
+fn open_entries(all: &[SignedRec], tip: u32) -> Vec<&SignedRec> {
+    all.iter()
+        .filter(|r| undecided(r, tip) && !superseded(r, all))
+        .collect()
+}
+
 /// Write-ahead (sixth review round, 1): records `r` as `requested` before the signer is
 /// asked. Drops entries whose window ended before `tip`, those the signer refused, and
 /// those mined deeper than the reorganisation margin; refuses when [`SIGNED_LOG_MAX`]
@@ -1622,10 +1643,7 @@ fn signed_log_begin(p: &std::path::Path, mut r: SignedRec, tip: u32) -> Result<S
                     && x.height
                         .is_some_and(|h| tip >= h.saturating_add(yewd_proto::YUGEN_REORG_MARGIN)))
         });
-        let open = l
-            .iter()
-            .filter(|x| x.state == "requested" || undecided(x, tip))
-            .count();
+        let open = l.iter().filter(|x| x.state == "requested").count() + open_entries(l, tip).len();
         if open >= SIGNED_LOG_MAX {
             return Err(format!(
                 "{SIGNED_LOG_MAX} signatures are undecided or were never handed out: nothing more is \
@@ -1936,8 +1954,10 @@ fn signed_log_refresh(
 /// each decided by the façade's node (never by the engine): `sent` (the node took the signed
 /// bytes; `txid` is the node's), `mined`, `conflicted` (its note was spent by another
 /// transfer: not paid), `undecided` (signed, not shown by the node, still minable: a new
-/// payment must replace it), `expired` (not shown and past its expiry height: not paid),
-/// `requested` (asked for and never handed out: not paid), `refused`.
+/// payment must replace it), `replaced` (undecided, and a transfer that had to spend one of
+/// its notes is sent: at most one of the two is mined; it holds no payment back), `expired`
+/// (not shown and past its expiry height: not paid), `requested` (asked for and never
+/// handed out: not paid), `refused`.
 pub fn signed_list(
     p: &std::path::Path,
     tip: Option<u32>,
@@ -1956,6 +1976,9 @@ pub fn signed_list(
         .map(|r| {
             let state = match (r.state.as_str(), tip) {
                 ("signed", _) if shown_sent(r) => "sent",
+                ("signed", Some(t)) if still_minable(r.anchor, t) && superseded(r, &l) => {
+                    "replaced"
+                }
                 ("signed", Some(t)) if still_minable(r.anchor, t) => "undecided",
                 ("signed", Some(_)) => "expired",
                 ("signed", None) => "signed",
@@ -2109,7 +2132,7 @@ pub fn pay_check(
         });
     }
     // rule 3
-    let open: Vec<&SignedRec> = entries.iter().filter(|r| undecided(r, tip)).collect();
+    let open = open_entries(&entries, tip);
     if let Some(r) = open.last().filter(|_| !opts.replace) {
         return Err(format!(
             "not sent: a payment of this wallet ({}) was signed at anchor {} and yewd's node does not show \
@@ -2172,11 +2195,8 @@ fn undecided_hold(
     tip: u32,
     node: &dyn Fn(&str, Value) -> Option<Value>,
 ) -> Result<Option<String>, String> {
-    Ok(signed_log_refresh(log, tip, node)?
-        .iter()
-        .rev()
-        .find(|r| undecided(r, tip))
-        .map(|r| {
+    let all = signed_log_refresh(log, tip, node)?;
+    Ok(open_entries(&all, tip).last().map(|r| {
             format!(
                 "a signed payment of this wallet ({} to {}, anchor {}) is not decided: queued payments wait \
                  until yewd's node shows it or block {} has passed",
@@ -6197,6 +6217,29 @@ mod seed_tests {
                 .must_spend,
             std::slice::from_ref(&nf)
         );
+        // once the node has taken the replacement, the replaced transfer holds nothing back
+        // (at most one of the two is mined, and the replacement is on its way); the listing
+        // says `replaced`; taken back, both hold again
+        let rid = signed_log_load(&log).unwrap()[1].id.clone();
+        let set_sent = |v: Option<String>| {
+            signed_log_update(&log, |l| {
+                l.iter_mut().find(|x| x.id == rid).unwrap().sent = v;
+                Ok(((), true))
+            })
+            .unwrap()
+        };
+        set_sent(Some("99".repeat(32)));
+        assert!(check(&file, &pay("yr1c", 2), &PayOpts::default(), 60)
+            .unwrap()
+            .must_spend
+            .is_empty());
+        let l = signed_list(&log, Some(60), &quiet).unwrap();
+        assert_eq!(
+            (l[0]["state"].as_str(), l[1]["state"].as_str()),
+            (Some("sent"), Some("replaced"))
+        );
+        set_sent(None);
+        assert!(check(&file, &pay("yr1c", 2), &PayOpts::default(), 60).is_err());
         // a signer whose transfer does not spend the named note (one that does not know the
         // field): the façade withholds the signature
         let other_note = |r: Request| -> Result<Response, String> {

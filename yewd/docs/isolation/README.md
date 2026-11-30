@@ -134,7 +134,12 @@ the project's tests**; "What was exercised" at the end says what was.
    symbolic link on the socket's path as typed is refused unless the directory holding it is
    root's and writable by no other user (the system's `/var` and `/tmp` links on macOS pass);
    give the real path otherwise. It then checks the directories, the socket and the connected
-   process's user against that user before it asks for anything.
+   process's user against that user before it asks for anything. **The check of the
+   connected process's user (the kernel's word for the peer of the connection) is the
+   protection**: a passphrase goes only to a process of the signer's user. The walk over
+   the path's components and the ownership checks are advisory: they are made before the
+   connection, a path can change between a check and the connection, and they exist to say
+   early and clearly what is wrong, not to decide whom the tool talks to.
 
    The passphrase is read from the terminal with the echo off, or as one line of standard
    input when that is not a terminal (`systemd-ask-password | yewd-signer ... unlock`). It is
@@ -243,10 +248,12 @@ yewd-cli getbalance                                        # works
   `yewd-signer unlock` connects and take the passphrase typed there (open); it can lock
   the wallet, or encrypt one that is not encrypted with a passphrase of its own (denial).
   Payments that wait for the mailbox hosts are refused there. Give `-yugenwrap`.
-- Open in every install (decision record §5.7, §5.9, §5.11): an engine that hides a
-  successful payment can turn a retry into a second one only when the user overrides
-  yewd's refusal (`pay_while_undecided`) or after the first's expiry height followed by a
-  reorganisation back below it; the façade's node is trusted for that decision (a node
+- Open in every install (decision record §5.7, §5.9, §5.12): an engine that hides or
+  withholds a signed payment cannot get two mined: while yewd's node does not show the
+  first, a new payment must replace it (`pay_while_undecided`: it spends the same note).
+  Left: `pay_again` used on a payment a lying node reported as sent, a reorganisation
+  deeper than 100 blocks, and the façade's node itself, whose word decides what was sent
+  or mined (a node that invents blocks or heights, alone or
   colluding with the engine is out of reach); under the macOS profile the engine can still
   tell whether a path exists (the error of a denied call) and use System V semaphores and
   create shared-memory segments, which macOS's sandbox does not mediate (a narrow channel
