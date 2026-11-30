@@ -156,14 +156,29 @@ impl SocketClient {
     }
 
     /// The façade's end `s` of the socket pair its own signer inherited; `path` is for messages.
+    /// No read timeout (third review round, item 4): the signer is this process's child, so
+    /// a request that takes long is waited for (it would otherwise lose a channel that cannot
+    /// be reopened), and one whose signer ended ends at once with the end of the stream; the
+    /// façade then starts the signer again ([`SocketClient::lost`]).
     pub fn inherited(s: UnixStream, path: PathBuf) -> SocketClient {
-        s.set_read_timeout(Some(Duration::from_secs(120))).ok();
+        s.set_read_timeout(None).ok();
         SocketClient {
             path,
             conn: Mutex::new(Some(BufReader::new(s))),
             mode: Mode::Inherited,
             resume: Mutex::new(None),
         }
+    }
+
+    /// The inherited channel is gone (its signer ended, or the stream broke): no request on
+    /// this client can be answered any more.
+    pub fn lost(&self) -> bool {
+        matches!(self.mode, Mode::Inherited)
+            && self
+                .conn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
     }
 
     fn connect(&self) -> Result<BufReader<UnixStream>, String> {
@@ -296,6 +311,25 @@ mod tests {
             socket_path(&dir_for(MAX_SOCKET_PATH), 501),
             dir_for(MAX_SOCKET_PATH).join("signer.sock")
         );
+    }
+
+    /// Third review round, item 4: the inherited channel has no read timeout, so a slow
+    /// request does not lose it; a channel whose other end is gone is reported lost.
+    #[test]
+    fn the_inherited_channel_waits_and_reports_its_loss() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let c = SocketClient::inherited(a, PathBuf::from("pair"));
+        {
+            let slot = c.conn.lock().unwrap();
+            assert_eq!(
+                slot.as_ref().unwrap().get_ref().read_timeout().unwrap(),
+                None
+            );
+        }
+        assert!(!c.lost());
+        drop(b);
+        assert!(c.call(crate::Request::Hello).is_err());
+        assert!(c.lost());
     }
 
     /// Third review round, item 3: this user's fallback is a private directory of the system's

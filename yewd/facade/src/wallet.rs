@@ -106,9 +106,11 @@ impl Signer for ProcessSigner {
 
 /// The signer over its Unix socket (K-24 (a)): the protocol of `yewd-proto`.
 pub struct SocketSigner {
-    client: yewd_proto::client::SocketClient,
+    client: std::sync::Mutex<std::sync::Arc<yewd_proto::client::SocketClient>>,
     /// The signer process this façade started (killed with the façade).
-    _child: Option<std::sync::Mutex<std::process::Child>>,
+    child: std::sync::Mutex<Option<std::process::Child>>,
+    /// How to start it again when its channel is lost (`bin`, signer directory, network).
+    respawn: Option<(PathBuf, PathBuf, Network)>,
 }
 
 impl SocketSigner {
@@ -116,13 +118,38 @@ impl SocketSigner {
     /// request, which opening the wallet makes).
     pub fn connect(path: PathBuf) -> SocketSigner {
         SocketSigner {
-            client: yewd_proto::client::SocketClient::channel(path),
-            _child: None,
+            client: std::sync::Mutex::new(std::sync::Arc::new(
+                yewd_proto::client::SocketClient::channel(path),
+            )),
+            child: std::sync::Mutex::new(None),
+            respawn: None,
         }
     }
 
     /// Start `bin serve` for the signer directory `dir` and wait until it listens.
     pub fn spawn(bin: &Path, dir: &Path, network: Network) -> Result<SocketSigner, String> {
+        let (client, child) = Self::start(bin, dir, network)?;
+        Ok(SocketSigner {
+            client: std::sync::Mutex::new(std::sync::Arc::new(client)),
+            child: std::sync::Mutex::new(Some(child)),
+            respawn: Some((bin.into(), dir.into(), network)),
+        })
+    }
+
+    /// The PID of the signer this façade started (tests).
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|c| c.id())
+    }
+
+    fn start(
+        bin: &Path,
+        dir: &Path,
+        network: Network,
+    ) -> Result<(yewd_proto::client::SocketClient, std::process::Child), String> {
         use std::io::BufRead;
         use std::process::Stdio;
         let sock = yewd_proto::client::socket_path(dir, my_uid());
@@ -162,22 +189,50 @@ impl SocketSigner {
             .map_err(|e| format!("the signer did not start: {e}"))?;
         if !line.contains("listening") {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(format!("the signer did not start: {}", line.trim()));
         }
-        Ok(SocketSigner {
-            client: yewd_proto::client::SocketClient::inherited(
+        Ok((
+            yewd_proto::client::SocketClient::inherited(
                 std::os::unix::net::UnixStream::from(ours),
                 sock,
             ),
-            _child: Some(std::sync::Mutex::new(child)),
-        })
+            child,
+        ))
+    }
+
+    /// The channel to the signer this façade started is lost (the signer ended): the old
+    /// process is ended and reaped and a new one started (third review round, item 4). Its
+    /// wallet is locked until the operator unlocks it again; the request that met the loss is
+    /// not sent again (it may have been acted on).
+    fn restart(&self, why: &str) -> String {
+        let Some((bin, dir, network)) = &self.respawn else {
+            return why.to_string();
+        };
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut c) = child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        match Self::start(bin, dir, *network) {
+            Ok((client, c)) => {
+                *child = Some(c);
+                *self.client.lock().unwrap_or_else(|e| e.into_inner()) =
+                    std::sync::Arc::new(client);
+                format!(
+                    "{why}; yewd started the signer again: the wallet is locked until it is \
+                     unlocked again, and this request was not sent again"
+                )
+            }
+            Err(e) => format!("{why}; yewd could not start the signer again: {e}"),
+        }
     }
 }
 
 impl Drop for SocketSigner {
     fn drop(&mut self) {
-        if let Some(c) = &self._child {
-            if let Ok(mut c) = c.lock() {
+        if let Ok(mut c) = self.child.lock() {
+            if let Some(mut c) = c.take() {
                 let _ = c.kill();
                 let _ = c.wait();
             }
@@ -187,7 +242,7 @@ impl Drop for SocketSigner {
 
 impl Signer for SocketSigner {
     fn public(&self, req: &PublicRequest) -> Result<PublicBundle, String> {
-        match self.client.call(yewd_proto::Request::Public(req.clone()))? {
+        match self.request(yewd_proto::Request::Public(req.clone()))? {
             yewd_proto::Response::Public(b) => Ok(b),
             yewd_proto::Response::Refused(r) => Err(format!("{}: {}", r.code, r.reason)),
             other => Err(format!("unexpected signer answer {other:?}")),
@@ -195,7 +250,15 @@ impl Signer for SocketSigner {
     }
 
     fn request(&self, r: yewd_proto::Request) -> Result<yewd_proto::Response, String> {
-        self.client.call(r)
+        let c = self
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match c.call(r) {
+            Err(e) if self.respawn.is_some() && c.lost() => Err(self.restart(&e)),
+            other => other,
+        }
     }
 }
 

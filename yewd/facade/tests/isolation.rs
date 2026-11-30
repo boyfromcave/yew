@@ -119,3 +119,34 @@ async fn the_signer_yewd_starts_serves_its_channel_and_not_the_path() {
     drop(w);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Third review round, item 4: when the signer yewd started ends (its channel cannot be
+/// reopened), yewd starts it again: the request that met the loss answers an error that says
+/// so, and the next one is served by the new signer (its wallet locked until unlocked again).
+#[test]
+fn a_lost_signer_is_started_again() {
+    use yewd_wallet::Signer;
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.parent()?.parent()?.join("yewd-signer")));
+    let Some(bin) = bin.filter(|b| b.is_file()) else {
+        eprintln!("skipped: no yewd-signer binary beside the tests");
+        return;
+    };
+    let d = std::path::PathBuf::from(format!("/tmp/yw13rs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    WalletService::init_offline(Network::Regtest, &d, bin.clone(), None, false, None).unwrap();
+    let dir = d.join("regtest").join("signer");
+    let s = yewd_facade::wallet::SocketSigner::spawn(&bin, &dir, Network::Regtest).unwrap();
+    assert!(matches!(s.request(Request::Hello), Ok(Response::Hello(_))));
+    let first = s.child_pid().unwrap();
+    // SAFETY: a signal to the child this test's façade started.
+    unsafe { libc::kill(first as i32, libc::SIGKILL) };
+    let e = s.request(Request::Hello).unwrap_err();
+    assert!(e.contains("started the signer again"), "{e}");
+    assert_ne!(s.child_pid(), Some(first));
+    assert!(matches!(s.request(Request::Hello), Ok(Response::Hello(_))));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
