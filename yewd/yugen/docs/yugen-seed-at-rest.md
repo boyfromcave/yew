@@ -4,6 +4,12 @@ Supersedes Y-W5 ("seed in the clear, regtest/devnet only"). Provenance: Original
 developers, 2026), built on stock ycashd wallet encryption (`CCryptoKeyStore`) and yewd's existing
 signer sealing (`yewd/signer/src/seal.rs`); no paper is used.
 
+**Superseded in part (2026-11-29, decision record Y-W13,
+`yewd/docs/decisions/2026-11-29-signer-trust-boundary.md` §5.2):** in yewd an account seed that
+is not the phrase's is held by the signer (`yugen-account.json`, sealed with the wallet), not in
+`legacy-seed.sealed` in the engine's directory; item 5's yewd half and the `yugensealed=` export
+of item 8 describe the earlier layout, which is migrated at the first Yugen call after an unlock.
+
 ## Problem
 
 `yewd-yugen` kept the Yugen account seed in `<datadir>/wallet.json` in hex, written with default

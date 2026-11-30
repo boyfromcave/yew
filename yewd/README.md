@@ -550,11 +550,18 @@ more than it is:
   KEM coins are the seed's PRFs, that own change with value is recoverable from the seed (its
   `rseed`, `orec`, an empty memo, an `otag` a restore tries: any counter below 4,096 an epoch, decision record Y-W13), and that transparent change is a
   seed key below a fixed index bound, never an imported one. A wallet whose Yugen account is not
-  its phrase's (`legacy-seed.sealed`) deposits to other addresses only, with the `rseed` and KEM
-  coins unchecked (the signer does not hold that seed); the façade says which it is.
-- **Planned before mainnet** (not built): the signer under its own UID with its directory outside
-  the façade's tree; the engine sandboxed; the engine given the account's keys without the Falcon
-  signing seed, and a `SignYugenTransfer` signer request that signs its transfers.
+  its phrase's (an earlier yewd's own seed, an imported `yugenseed=` line) is checked the same
+  way: the signer holds that seed too (`yugen_adopt_seed`, `<signer dir>/yugen-account.json`,
+  sealed with the wallet; decision record Y-W13 §5.2). The façade moves a `legacy-seed.sealed`
+  or a plain seed of an old state file there at the first Yugen call after an unlock and removes
+  its own copy.
+- **Being built for beta5** (decision record `docs/decisions/2026-11-29-signer-trust-boundary.md`,
+  Y-W13; its implementation log says what is in): the engine given the account's viewing keys
+  without the Falcon signing seed or the recovery keys, and a `sign_yugen_transfer` signer request
+  that recomputes and signs its transfers; the signer under its own UID with a peer allow-list
+  and its directory outside the façade's tree; a passphrase path that does not cross the façade.
+  Until the log says so, the two bullets above ("Same user, same tree", "Unlock gives the engine
+  the Yugen seed") stand.
 
 **Protocol version 1** (`yewd-proto`). One JSON object per line each way, in order:
 `{"version": 1, "op": <op>, "body": <body>}` → `{"result": <kind>, "body": <body>}`. A request of
@@ -637,6 +644,7 @@ The public bundle gains `imported` (the imported keys' public keys, in store ord
 | `backup` | `{path, facade}` | `written` |
 | `sapling_build` | `SaplingBuildRequest` (`z_sendmany`) | `built` (the transaction, hex) |
 | `sign` | `SignRequest` with `sapling: SaplingPart` (a YED builder's Sapling part) | `signed` |
+| `yugen_adopt_seed` | `{form: "plain", seed}` \| `{form: "sealed", blob}` (Y-W13 §5.2: a Yugen account seed that is not the phrase's) | `yugen_adopted` `{stored, seed_fp}` |
 
 `hello` gains `encrypted` and `unlocked_until`. The encrypted store (`signer/src/seal.rs`): the phrase,
 and the imported keys, sealed with ChaCha20-Poly1305 under PBKDF2-HMAC-SHA256 (100,000 iterations) of

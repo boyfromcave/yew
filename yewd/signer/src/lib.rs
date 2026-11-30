@@ -23,6 +23,7 @@ pub mod sign;
 pub mod signonce;
 pub mod walletio;
 pub mod yugen;
+pub mod yugenacct;
 
 use std::path::{Path, PathBuf};
 

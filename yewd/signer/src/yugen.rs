@@ -64,10 +64,10 @@
 //! multiple of 4096 blocks (the anchor slot wraps: a façade that names such an anchor can still
 //! pick an otag of another epoch), that the change index is the wallet's next one, and that the
 //! proofs prove this transfer (the node verifies them). A wallet whose Yugen account is not its
-//! phrase's (`legacy-seed.sealed`: an earlier yewd's own seed or an imported `yugenseed=` line;
-//! the façade says so, [`yewd_proto::YugenDepositRequest::account_not_phrase`]) deposits to other
-//! addresses with rule 11 unchecked (the signer does not hold that seed: it is sealed in the
-//! façade's directory) and keeps no value in its own Yugen notes (refused, rule 10).
+//! phrase's (an earlier yewd's own seed, or an imported `yugenseed=` line) is checked like any
+//! other: the signer holds that seed too ([`yewd_proto::Request::YugenAdoptSeed`],
+//! `yugenacct.rs`, decision record Y-W13 §5.2), so rules 7, 10 and 11 read "the account seed in
+//! the signer's custody" wherever they say "the seed".
 
 use std::collections::BTreeSet;
 
@@ -665,23 +665,63 @@ fn open_output(o: &yewd_proto::YugenOpening, t: &Transfer, j: u8) -> Result<Open
 /// `IMPORTED_PQ_BASE`); within it, that the index is the wallet's next one is the façade's.
 pub const OWN_INDEX_BOUND: u32 = 100_000;
 
-/// Why a wallet whose Yugen account is not its phrase's cannot keep value in its own Yugen notes.
-const NOT_PHRASE: &str = "the wallet's Yugen account is not its recovery phrase's (an earlier \
-     yewd's own seed or an imported yugenseed= line): the signer cannot derive that account's \
-     change address, so it signs no deposit that keeps value in this wallet's own Yugen notes; \
-     deposit to another Yugen address";
+/// The Yugen engine's seed fingerprint (`yewd-yugen` `store.rs` `seed_fingerprint`, ycashd
+/// `FingerprintHex`): `BLAKE2b-256(personal "Ycash_YugenSd_FP", seed)`, hex.
+pub fn yugen_seed_fp(seed: &[u8]) -> String {
+    hex::encode(
+        blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(b"Ycash_YugenSd_FP")
+            .hash(seed)
+            .as_bytes(),
+    )
+}
 
-impl SignerCore {
-    /// Yugen account 0 of the signer's own Yugen seed (decision N-A2), its Falcon key by
-    /// yugen-falcon (spec §4, §5.1).
-    fn own_yugen_wallet(&self) -> Result<yugen_ref::wallet::Wallet, Refused> {
-        drop(self.keys()?);
-        let seed = self.keystore().yugen_seed_hex().ok_or_else(|| {
+/// Opens an earlier yewd's `legacy-seed.sealed` content (hex of `nonce (12) || ciphertext`,
+/// ChaCha20-Poly1305 under `BLAKE2b-256(personal "Ycash_YugenWrap_", the phrase's Yugen seed)`,
+/// decision record Y-W12 item 5) with the phrase's Yugen seed `derived_hex`: the seed it holds.
+pub fn open_legacy_sealed(
+    derived_hex: &str,
+    blob_hex: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, Refused> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+    let derived = zeroize::Zeroizing::new(
+        hex::decode(derived_hex).map_err(|_| (refuse::FAILED, "Yugen seed".to_string()))?,
+    );
+    let mut k = zeroize::Zeroizing::new([0u8; 32]);
+    k.copy_from_slice(
+        blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(b"Ycash_YugenWrap_")
+            .hash(&derived)
+            .as_bytes(),
+    );
+    let b = hex::decode(blob_hex.trim())
+        .map_err(|_| (refuse::MALFORMED, "yugensealed: not hex".to_string()))?;
+    if b.len() < 12 {
+        return no(refuse::MALFORMED, "yugensealed: truncated");
+    }
+    let plain = ChaCha20Poly1305::new(Key::from_slice(&k[..]))
+        .decrypt(Nonce::from_slice(&b[..12]), &b[12..])
+        .map(zeroize::Zeroizing::new)
+        .map_err(|_| {
             (
                 refuse::FAILED,
-                "the wallet has no mnemonic seed".to_string(),
+                "yugensealed: not sealed under this wallet's phrase".to_string(),
             )
         })?;
+    if !(32..=64).contains(&plain.len()) {
+        return no(refuse::MALFORMED, "yugensealed: not a Yugen seed");
+    }
+    Ok(plain)
+}
+
+impl SignerCore {
+    /// Yugen account 0 of the account seed in the signer's custody (the adopted one, Y-W13
+    /// §5.2, else the phrase's, decision N-A2), its Falcon key by yugen-falcon (spec §4, §5.1).
+    fn own_yugen_wallet(&self) -> Result<yugen_ref::wallet::Wallet, Refused> {
+        let seed = self.yugen_seed()?;
         let mut bytes = zeroize::Zeroizing::new(
             hex::decode(&*seed).map_err(|_| (refuse::FAILED, "Yugen seed".to_string()))?,
         );
@@ -720,13 +760,9 @@ impl SignerCore {
         if a.v == 0 {
             return no(refuse::GATE, "output 1 pays nothing");
         }
-        // the phrase's Yugen account; none when the account is another seed (the signer does not
-        // hold it: it is sealed in the façade's directory, so it could not hold it soundly)
-        let w = if r.account_not_phrase {
-            None
-        } else {
-            Some(self.own_yugen_wallet()?)
-        };
+        // the Yugen account of the seed in the signer's custody (the phrase's, or the adopted
+        // one: Y-W13 §5.2)
+        let w = self.own_yugen_wallet()?;
         let nf1 = t.nf[0];
         // rule 10: an own note that holds value is recoverable from the seed (yugen-ref
         // `Wallet::recover_change`, which a restore runs for every c < OTAG_SIGN_BOUND of the
@@ -739,9 +775,6 @@ impl SignerCore {
                     format!("output {j} is neither the recipient's nor this wallet's"),
                 )
             })?;
-            let w = w
-                .as_ref()
-                .ok_or_else(|| (refuse::GATE, format!("output {j}: {NOT_PHRASE}")))?;
             let dd = AddrId::internal(n);
             let (auth, nkc) = (w.auth(dd), w.address_keys(dd).nkc_d);
             if (auth, nkc) != (x.auth, x.nkc) {
@@ -789,9 +822,6 @@ impl SignerCore {
         if o1.change.is_some() {
             // rule 7c: a recipient named with own change is this wallet's own address only
             if let Some(typed) = r.recipient.as_deref() {
-                let w = w
-                    .as_ref()
-                    .ok_or_else(|| (refuse::GATE, format!("output 1: {NOT_PHRASE}")))?;
                 let d0 = AddrId::stat(0);
                 let mine = (w.auth(d0), w.address_keys(d0).nkc_d);
                 let full = r
@@ -870,17 +900,14 @@ impl SignerCore {
             }
             .encode();
             // rule 11: rseed and the KEM coins are the spec's PRFs of rsk (§5.4, §10.2), so the
-            // engine chooses neither (no covert channel in them). An account of another seed is
-            // not checked here: the signer does not hold its rsk.
-            if let Some(w) = &w {
-                let rid = note::rid(&full.auth, &full.nkc);
-                let want = note::rseed(&w.keys.rsk, &nf1, 1, a.v, &rid, &note::memo_hash(&a.memo));
-                if a.rseed != want || coins != kem_coins(&w.keys.rsk, &ad, &plain) {
-                    return no(
-                        refuse::GATE,
-                        "output 1: rseed or the KEM coins are not the seed's (spec §5.4, §10.2)",
-                    );
-                }
+            // engine chooses neither (no covert channel in them)
+            let rid = note::rid(&full.auth, &full.nkc);
+            let want = note::rseed(&w.keys.rsk, &nf1, 1, a.v, &rid, &note::memo_hash(&a.memo));
+            if a.rseed != want || coins != kem_coins(&w.keys.rsk, &ad, &plain) {
+                return no(
+                    refuse::GATE,
+                    "output 1: rseed or the KEM coins are not the seed's (spec §5.4, §10.2)",
+                );
             }
             let sealed = seal_with_coins(&full.ek, &coins, &ad, &plain);
             if sealed.as_deref() != Some(&pkg[2..]) {
@@ -891,8 +918,7 @@ impl SignerCore {
             }
         }
         // output 2: a zero note without a package moves nothing (whatever its change field
-        // says: the phrase's change address or not, an account of another seed included); a
-        // note with value is this wallet's own change
+        // says); a note with value is this wallet's own change
         if b.v != 0 {
             own(o2, &b, 2)?;
         } else if t.pkg[1].is_some() {

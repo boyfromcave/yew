@@ -253,13 +253,6 @@ pub struct YugenDepositRequest {
     /// The openings of the transfer's two output notes, in output order (exactly two).
     #[serde(default)]
     pub outputs: Vec<YugenOpening>,
-    /// The wallet's Yugen account is not its recovery phrase's (the façade holds another seed in
-    /// `legacy-seed.sealed`: an earlier yewd's own, or an imported `yugenseed=` line's). The
-    /// signer then cannot check the recipient note's `rseed` and KEM coins (it does not hold
-    /// that seed) and refuses any value kept in the wallet's own Yugen notes. The façade's word:
-    /// a compromised façade can set it (the signer is not a boundary against the façade).
-    #[serde(default)]
-    pub account_not_phrase: bool,
 }
 
 /// One output note of a Yugen deposit's transfer, opened (spec 0.5.2 §5, §10): enough for the
@@ -516,6 +509,31 @@ pub struct YugenSeedExport {
     pub passphrase: Option<Secret>,
 }
 
+/// A Yugen account seed the signer takes into its custody (decision record Y-W13 §5.2): the
+/// account's seed when it is not the recovery phrase's. Equal to the phrase's own Yugen seed:
+/// nothing is stored. Another seed already adopted: refused. Refused while locked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "form", rename_all = "snake_case")]
+pub enum YugenAdopt {
+    /// The seed itself, hex (64 to 128 characters): a dump's `yugenseed=` line, or the seed an
+    /// earlier yewd left in its Yugen state file.
+    Plain { seed: Secret },
+    /// An earlier yewd's `legacy-seed.sealed` content (or a dump's `yugensealed=` line), hex:
+    /// `nonce (12) || ChaCha20-Poly1305 ciphertext` under `BLAKE2b-256("Ycash_YugenWrap_",
+    /// the phrase's Yugen seed)`. The signer opens it itself.
+    Sealed { blob: String },
+}
+
+/// What [`Request::YugenAdoptSeed`] did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenAdopted {
+    /// The seed was stored now (false: it is the phrase's own seed, or it was held already).
+    pub stored: bool,
+    /// The account seed's fingerprint as the Yugen engine keeps it
+    /// (`BLAKE2b-256("Ycash_YugenSd_FP", seed)`, hex).
+    pub seed_fp: String,
+}
+
 /// `importwallet` / `z_importwallet`: read the dump at `path`; the signer keeps its secrets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportDumpRequest {
@@ -700,7 +718,8 @@ pub enum Request {
     /// a pending imported key among them sets the restore marker (ycashd's `VaultCheckJoins`).
     /// Answered with [`Response::Acknowledged`].
     JoinsSeen(Vec<String>),
-    /// The Yugen account seed (decision N-A2: `BLAKE2b-256("Ycash_YugenSeed_", BIP 39 seed)`),
+    /// The Yugen account seed (the one the signer adopted, [`Request::YugenAdoptSeed`], else
+    /// decision N-A2's `BLAKE2b-256("Ycash_YugenSeed_", BIP 39 seed)`),
     /// hex, as an **export** (a dump's `yugenseed=` line), answered with [`Response::Dumped`]:
     /// refused while an encrypted wallet is locked, and without its passphrase.
     YugenSeed(YugenSeedExport),
@@ -712,6 +731,9 @@ pub enum Request {
     /// A transparent → Yugen deposit as one transaction (YW-1), answered with
     /// [`Response::Signed`].
     SignYugenDeposit(YugenDepositRequest),
+    /// Take a Yugen account seed that is not the phrase's into the signer's custody (Y-W13
+    /// §5.2), answered with [`Response::YugenAdopted`].
+    YugenAdoptSeed(YugenAdopt),
 }
 
 /// A request with its protocol version.
@@ -766,6 +788,7 @@ pub enum Response {
     ImportedPq(PqImported),
     /// A built transaction, hex (`sapling_build`).
     Built(String),
+    YugenAdopted(YugenAdopted),
     Refused(Refusal),
 }
 

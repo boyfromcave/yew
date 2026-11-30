@@ -188,7 +188,10 @@ pub fn serve_connection(core: &Mutex<SignerCore>, s: UnixStream) {
 /// A request that carries a passphrase or a private key.
 pub fn carries_secret(r: &Request) -> bool {
     match r {
-        Request::Encrypt(_) | Request::Unlock(_) | Request::ImportKey(_) => true,
+        Request::Encrypt(_)
+        | Request::Unlock(_)
+        | Request::ImportKey(_)
+        | Request::YugenAdoptSeed(_) => true,
         Request::DumpKey(x) => x.passphrase.is_some(),
         Request::Dump(x) => x.passphrase.is_some(),
         Request::Backup(x) => x.passphrase.is_some(),

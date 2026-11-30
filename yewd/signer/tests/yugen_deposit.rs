@@ -234,7 +234,6 @@ struct Case {
     recipient: Option<String>,
     recipient_full: Option<String>,
     outputs: Vec<yewd_proto::YugenOpening>,
-    account_not_phrase: bool,
 }
 
 impl Case {
@@ -314,7 +313,6 @@ fn case(c: &SignerCore) -> Case {
         recipient: Some(typed_full(&to)),
         recipient_full: Some(hex::encode(to.to_bytes())),
         outputs: vec![],
-        account_not_phrase: false,
     }
     .with(
         c,
@@ -345,7 +343,6 @@ fn request(k: &Case, amount: i64) -> YugenDepositRequest {
         recipient: k.recipient.clone(),
         recipient_full: k.recipient_full.clone(),
         outputs: k.outputs.clone(),
-        account_not_phrase: k.account_not_phrase,
     }
 }
 
@@ -672,58 +669,110 @@ fn a_hostile_engine_cannot_redirect_split_or_rebranch() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Review fix 1: a wallet whose Yugen account is not its phrase's (an earlier yewd's own seed, an
-/// imported `yugenseed=` line) deposits to another address: its zero output 2 is accepted whatever
-/// change index it names (it moves nothing); value kept in its own Yugen notes is refused with
-/// the reason; without the façade's word the seed's rseed check refuses it.
+/// Y-W13 §5.2 (review finding D): a wallet whose Yugen account is not its phrase's (an earlier
+/// yewd's own seed, an imported `yugenseed=` line) is checked like any other once the signer
+/// holds that seed: it deposits to other addresses with the rseed and KEM coins checked, and
+/// keeps value in its own notes. Before the signer holds the seed, the same requests are
+/// refused (the notes are not the account's in its custody); there is no flag the façade can
+/// set to skip a check.
 #[test]
-fn a_wallet_on_another_yugen_seed_deposits_to_others_only() {
+fn a_wallet_on_another_yugen_seed_is_checked_once_the_signer_holds_it() {
     let d = dir("legacy");
     let c = core(&d);
-    let legacy = account(&[0x7e; 32]);
+    let legacy_seed = [0x7e; 32];
+    let legacy = account(&legacy_seed);
     let to = recipient();
     let vb_in = AMOUNT + YUGEN_LEAF_FEE_ZAT;
-    let mut k = case(&c).with_x(
+    let cases = |c: &SignerCore| {
+        let to_other = case(c).with_x(
+            &legacy,
+            [
+                Out::Static(to.clone(), AMOUNT as u64, vec![]),
+                Out::Change(1, 0),
+            ],
+            vb_in,
+            Tweak::default(),
+        );
+        let mut to_self = case(c).with_x(
+            &legacy,
+            [Out::Change(0, AMOUNT as u64), Out::Change(1, 0)],
+            vb_in,
+            Tweak::default(),
+        );
+        to_self.recipient = None;
+        to_self.recipient_full = None;
+        let split = case(c).with_x(
+            &legacy,
+            [
+                Out::Static(to.clone(), AMOUNT as u64 - 1_000, vec![]),
+                Out::Change(1, 1_000),
+            ],
+            vb_in,
+            Tweak::default(),
+        );
+        [to_other, to_self, split]
+    };
+    let req = |k: &Case| {
+        let mut r = request(k, k.outputs[0].v as i64);
+        r.outflow_cap_zat = vb_in;
+        r
+    };
+    // the signer holds only the phrase's account: none of them is that account's
+    for k in cases(&c) {
+        assert_eq!(refused(ask(&c, req(&k))).0, refuse::GATE);
+    }
+    // the signer adopts the seed: all three are signed, with every check applied
+    let r = c.handle(&Envelope::new(Request::YugenAdoptSeed(
+        yewd_proto::YugenAdopt::Plain {
+            seed: hex::encode(legacy_seed).into(),
+        },
+    )));
+    assert!(
+        matches!(r, Response::YugenAdopted(ref a) if a.stored),
+        "{r:?}"
+    );
+    for k in cases(&c) {
+        let r = ask(&c, req(&k));
+        assert!(matches!(r, Response::Signed(_)), "{r:?}");
+    }
+    // ... and the engine still cannot choose the recipient's randomness on that account
+    let k = case(&c).with_x(
         &legacy,
         [
             Out::Static(to.clone(), AMOUNT as u64, vec![]),
             Out::Change(1, 0),
         ],
         vb_in,
-        Tweak::default(),
+        Tweak {
+            rseed: Some((1, [0x42; 32])),
+            ..Tweak::default()
+        },
     );
-    k.account_not_phrase = true;
-    assert!(matches!(ask(&c, request(&k, AMOUNT)), Response::Signed(_)));
-    // the façade did not say: the recipient note's rseed is not this signer's seed's
-    k.account_not_phrase = false;
-    let (code, why) = refused(ask(&c, request(&k, AMOUNT)));
+    let (code, why) = refused(ask(&c, req(&k)));
     assert_eq!(code, refuse::GATE);
     assert!(why.contains("not the seed's"), "{why}");
-    // value to its own change (a deposit to self, or a split): refused, saying why
-    for outs in [
+    // the phrase's own account is no longer this wallet's Yugen account
+    let phrase_acct = account(
+        &hex::decode(
+            &*Keystore::from_mnemonic(Network::Regtest, PHRASE)
+                .yugen_seed_hex()
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut k = case(&c).with_x(
+        &phrase_acct,
         [Out::Change(0, AMOUNT as u64), Out::Change(1, 0)],
-        [
-            Out::Static(to.clone(), AMOUNT as u64 - 1_000, vec![]),
-            Out::Change(1, 1_000),
-        ],
-    ] {
-        let mut k = case(&c).with_x(&legacy, outs.clone(), vb_in, Tweak::default());
-        k.account_not_phrase = true;
-        if let Out::Change(..) = outs[0] {
-            k.recipient = None;
-            k.recipient_full = None;
-        }
-        let amount = k.outputs[0].v as i64;
-        let mut r = request(&k, amount);
-        r.outflow_cap_zat = vb_in;
-        let (code, why) = refused(ask(&c, r));
-        assert_eq!(code, refuse::GATE);
-        assert!(why.contains("not its recovery phrase's"), "{why}");
-    }
-    // the phrase's own wallet: a zero output 2 naming any change index is accepted too
-    let mut k = case(&c);
+        vb_in,
+        Tweak::default(),
+    );
+    k.recipient = None;
+    k.recipient_full = None;
+    assert_eq!(refused(ask(&c, req(&k))).0, refuse::GATE);
+    // a zero output 2 naming any change index is accepted (it moves nothing)
+    let [mut k, _, _] = cases(&c);
     k.outputs[1].change = Some(4_000_000);
-    assert!(matches!(ask(&c, request(&k, AMOUNT)), Response::Signed(_)));
+    assert!(matches!(ask(&c, req(&k)), Response::Signed(_)));
     let _ = std::fs::remove_dir_all(&d);
 }
 

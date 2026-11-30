@@ -880,15 +880,13 @@ async fn to_yugen_sendmany(p: Vec<Value>) -> RpcResult<J> {
                     .await
                     .map_err(|(c, m)| yewd_wallet::RpcError::new(c, m))?;
                     *nf1_out.lock().unwrap_or_else(|e| e.into_inner()) = r["nf1"].clone();
-                    let mut d =
+                    let d =
                         yewd_wallet::yugendeposit::EngineDeposit::from_engine(&r).map_err(|e| {
                             yewd_wallet::RpcError::new(
                                 -1,
                                 format!("Yugen: the engine's deposit: {e}"),
                             )
                         })?;
-                    // the façade's own file, after the engine call that seals a plain seed
-                    d.account_not_phrase = crate::yugen::account_not_phrase();
                     Ok(d)
                 },
             )

@@ -36,9 +36,10 @@ pub fn set_wallet(w: std::sync::Arc<crate::wallet::WalletService>) {
 /// Records how to run the engine (called once at start).
 pub fn init(cfg: &Config) {
     let _ = yewd_wallet::admin::YUGEN_SEALED.set(yewd_wallet::admin::YugenSealed {
-        import: import_sealed,
+        legacy,
+        legacy_done,
         export_seed,
-        import_seed,
+        import_check,
     });
     let exe = std::env::current_exe().unwrap_or_default();
     let dir = exe.parent().map(PathBuf::from).unwrap_or_default();
@@ -92,14 +93,6 @@ pub fn init(cfg: &Config) {
 /// The engine's data directory (`<netdir>/yugen`), once configured.
 pub fn engine_dir() -> Option<PathBuf> {
     CFG.get().map(|c| c.dir.clone())
-}
-
-/// The Yugen account is not the phrase's: another seed is sealed in `legacy-seed.sealed` (an
-/// earlier yewd's own, or an imported `yugenseed=` line's; [`account_seed`] moves a plain one
-/// there at the first engine call). The signer's deposit check needs to know
-/// (`YugenDepositRequest::account_not_phrase`).
-pub fn account_not_phrase() -> bool {
-    engine_dir().is_some_and(|d| d.join("legacy-seed.sealed").exists())
 }
 
 /// The wallet service the engine's seed comes from, once recorded.
@@ -172,7 +165,9 @@ pub async fn engine(method: &str, params: Value) -> Result<Value, (i64, String)>
     let out =
         tokio::task::spawn_blocking(move || -> Result<std::process::Output, (i64, String)> {
             let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let seed = account_seed(&dir, &derived).map_err(|e| (-4, e))?;
+            // the account seed in the signer's custody (a seed an earlier yewd left here was
+            // moved there by `WalletService::yugen_seed`: Y-W13 §5.2)
+            let seed = derived;
             let cred = match CFG.get().and_then(|c| c.userpass.as_ref()) {
                 Some(up) => Some(CredFile::new(&dir, up).map_err(|e| {
                     (
@@ -201,7 +196,7 @@ pub async fn engine(method: &str, params: Value) -> Result<Value, (i64, String)>
 static LEGACY_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The warning for a plain seed of an earlier yewd still in `wallet.json` while the wallet is
-/// locked (it moves into `legacy-seed.sealed` at the first engine call after `walletpassphrase`).
+/// locked (it moves into the signer's custody at the first engine call after `walletpassphrase`).
 fn legacy_plain_warning(dir: &std::path::Path) -> Option<String> {
     let p = dir.join("wallet.json");
     let b = read_or_absent(&p).ok()??;
@@ -216,7 +211,7 @@ fn legacy_plain_warning(dir: &std::path::Path) -> Option<String> {
     held.then(|| {
         format!(
             "yewd: WARNING: {} still holds the Yugen seed of an earlier yewd in plain text while the wallet is locked; \
-             unlock the wallet (walletpassphrase) so the next Yugen call seals it",
+             unlock the wallet (walletpassphrase) so the next Yugen call moves it into the signer",
             p.display()
         )
     })
@@ -338,145 +333,68 @@ fn read_or_absent(p: &std::path::Path) -> Result<Option<zeroize::Zeroizing<Vec<u
     }
 }
 
-/// The seed the engine's state was made with: the derived seed (N-A2), or, for a state written
-/// by an earlier yewd with its own random seed, that seed, kept from then on in
-/// `legacy-seed.sealed` encrypted under a key derived from the derived seed (so it is as safe as
-/// the wallet's phrase: sealed with it, unlocked with it) and removed from `wallet.json` by the
-/// engine on the call that follows. Any read error other than "not found" is an error (never a
-/// silent fall-back to the derived seed). The sealed seed is also in the wallet's backup
-/// (`legacy_seed_hex`, the signer's dump; decision record Y-W12).
-fn account_seed(
-    dir: &std::path::Path,
-    derived: &str,
-) -> Result<yew_core::keys::SecretString, String> {
-    use chacha20poly1305::aead::Aead;
-    use chacha20poly1305::Nonce;
-    let aead = wrap_aead(derived)?;
-    if let Some(plain) = unseal(dir, &aead)? {
-        return Ok(plain);
-    }
-    let legacy = match read_or_absent(&dir.join("wallet.json"))? {
-        Some(b) => {
-            let mut v = serde_json::from_slice::<Value>(&b)
-                .map_err(|_| "wallet.json: damaged (not JSON)".to_string())?;
-            match v.get_mut("seed") {
-                Some(Value::String(s)) => {
-                    Some(yew_core::keys::SecretString::new(std::mem::take(s)))
-                }
-                _ => None,
-            }
-        }
-        None => None,
-    };
-    match legacy {
-        Some(l) if !ct_eq_str(&l, derived) => {
-            let mut lb = zeroize::Zeroizing::new(
-                hex::decode(&*l).map_err(|_| "wallet.json: the old seed is not hex")?,
-            );
-            let mut nonce = [0u8; 12];
-            getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
-            let ct = aead
-                .encrypt(Nonce::from_slice(&nonce), lb.as_slice())
-                .map_err(|_| "seal failed")?;
-            yew_core::keys::wipe(&mut lb);
-            let mut out = nonce.to_vec();
-            out.extend_from_slice(&ct);
-            write_private(dir, "legacy-seed.sealed", &out).map_err(|e| e.to_string())?;
-            Ok(l)
-        }
-        _ => Ok(yew_core::keys::SecretString::new(derived.to_string())),
+/// A Yugen seed an earlier yewd left in this directory, to be moved into the signer's custody
+/// (decision record Y-W13 §5.2; the wallet service asks before every engine call, dump and
+/// import): the content of `legacy-seed.sealed` (which the signer opens itself, under the
+/// phrase's own Yugen seed), else a seed still in `wallet.json` in the clear (older still). The
+/// façade keeps neither: [`legacy_done`] removes the sealed file once the signer holds its
+/// seed, and the engine rewrites `wallet.json` without the seed on the call that follows. Any
+/// read error other than "not found" is an error, never "nothing to move".
+pub fn legacy() -> Result<Option<yewd_wallet::admin::YugenLegacy>, String> {
+    match CFG.get() {
+        Some(c) => legacy_in(&c.dir),
+        None => Ok(None),
     }
 }
 
-/// The key that seals `legacy-seed.sealed`: BLAKE2b-256("Ycash_YugenWrap_", derived seed); the
-/// hash value is wiped once the cipher is keyed.
-fn wrap_aead(derived: &str) -> Result<chacha20poly1305::ChaCha20Poly1305, String> {
-    use chacha20poly1305::aead::KeyInit;
-    use chacha20poly1305::{ChaCha20Poly1305, Key};
-    let mut dbytes = zeroize::Zeroizing::new(
-        hex::decode(derived).map_err(|_| "the signer's Yugen seed is not hex")?,
-    );
-    let mut k = blake2b_simd::Params::new()
-        .hash_length(32)
-        .personal(b"Ycash_YugenWrap_")
-        .hash(&dbytes);
-    yew_core::keys::wipe(&mut dbytes);
-    let mut kb = zeroize::Zeroizing::new([0u8; 32]);
-    kb.copy_from_slice(k.as_bytes());
-    // SAFETY: blake2b_simd::Hash is plain bytes and a length; zeroing it leaves a valid value
-    // (length 0 is never read again).
-    unsafe { std::ptr::write_volatile(&mut k as *mut blake2b_simd::Hash, std::mem::zeroed()) };
-    Ok(ChaCha20Poly1305::new(Key::from_slice(&kb[..])))
-}
-
-/// The seed sealed in `legacy-seed.sealed`, if the file exists.
-fn unseal(
-    dir: &std::path::Path,
-    aead: &chacha20poly1305::ChaCha20Poly1305,
-) -> Result<Option<yew_core::keys::SecretString>, String> {
-    use chacha20poly1305::aead::Aead;
-    use chacha20poly1305::Nonce;
-    let sealed_path = dir.join("legacy-seed.sealed");
-    let Some(b) = read_or_absent(&sealed_path)? else {
+fn legacy_in(dir: &std::path::Path) -> Result<Option<yewd_wallet::admin::YugenLegacy>, String> {
+    use yewd_wallet::admin::YugenLegacy;
+    let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(b) = read_or_absent(&dir.join("legacy-seed.sealed"))? {
+        return Ok(Some(YugenLegacy::Sealed(hex::encode(&b[..]))));
+    }
+    let Some(b) = read_or_absent(&dir.join("wallet.json"))? else {
         return Ok(None);
     };
-    if b.len() < 12 {
-        return Err(format!("{}: truncated", sealed_path.display()));
-    }
-    let plain = zeroize::Zeroizing::new(
-        aead.decrypt(Nonce::from_slice(&b[..12]), &b[12..])
-            .map_err(|_| {
-                format!(
-                    "{}: not sealed under this wallet's seed",
-                    sealed_path.display()
-                )
-            })?,
-    );
-    Ok(Some(yew_core::keys::SecretString::new(hex::encode(
-        &plain[..],
-    ))))
+    let mut v = serde_json::from_slice::<Value>(&b)
+        .map_err(|_| "wallet.json: damaged (not JSON)".to_string())?;
+    Ok(match v.get_mut("seed") {
+        Some(Value::String(s)) => Some(YugenLegacy::Plain(yew_core::keys::SecretString::new(
+            std::mem::take(s),
+        ))),
+        _ => None,
+    })
 }
 
-/// The `yugensealed=` line an earlier yewd wrote (`legacy-seed.sealed`, hex); dumps now carry
-/// ycashd's `yugenseed=` line ([`export_seed`]), and an import still restores this one.
-#[cfg(test)]
-fn export_sealed_in(dir: &std::path::Path, derived: &str) -> Result<Option<String>, String> {
+/// The signer holds the seed [`legacy`] returned: `legacy-seed.sealed` is overwritten with
+/// zeros and removed.
+pub fn legacy_done() -> Result<(), String> {
+    match CFG.get() {
+        Some(c) => legacy_done_in(&c.dir),
+        None => Ok(()),
+    }
+}
+
+fn legacy_done_in(dir: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    drop(account_seed(dir, derived)?);
-    Ok(read_or_absent(&dir.join("legacy-seed.sealed"))?.map(|b| hex::encode(&b[..])))
-}
-
-/// `z_importwallet` of a dump with a `yugensealed=` line: writes `legacy-seed.sealed` so the next
-/// engine call opens that account. The blob must open under this wallet's derived seed; a wallet
-/// that has another one sealed already refuses it.
-pub fn import_sealed(derived: &str, sealed_hex: &str) -> Result<(), String> {
-    let c = CFG.get().ok_or(
-        "the Yugen engine is not configured: the dump's yugensealed line cannot be restored",
-    )?;
-    import_sealed_in(&c.dir, derived, sealed_hex)
-}
-
-fn import_sealed_in(dir: &std::path::Path, derived: &str, sealed_hex: &str) -> Result<(), String> {
-    use chacha20poly1305::aead::Aead;
-    use chacha20poly1305::Nonce;
-    let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let aead = wrap_aead(derived)?;
-    let b = hex::decode(sealed_hex).map_err(|_| "yugensealed: not hex")?;
-    if b.len() < 12 {
-        return Err("yugensealed: truncated".into());
+    let p = dir.join("legacy-seed.sealed");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&p)
+    {
+        Ok(mut f) => {
+            let n = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+            let _ = f.write_all(&vec![0u8; n]).and_then(|_| f.sync_all());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", p.display())),
     }
-    let given = zeroize::Zeroizing::new(
-        aead.decrypt(Nonce::from_slice(&b[..12]), &b[12..])
-            .map_err(|_| "yugensealed: not sealed under this wallet's phrase")?,
-    );
-    if let Some(have) = unseal(dir, &aead)? {
-        return if ct_eq_str(&have, &hex::encode(&given[..])) {
-            Ok(())
-        } else {
-            Err("another earlier Yugen seed is sealed in this wallet".into())
-        };
-    }
-    write_private(dir, "legacy-seed.sealed", &b).map_err(|e| e.to_string())
+    std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
 }
 
 /// ycashd `SeedFromHex` (`src/wallet/yugenaccount.cpp`): 64 to 128 hex characters, even.
@@ -506,41 +424,22 @@ fn seed_fp(seed: &[u8]) -> String {
     )
 }
 
-/// Seals `seed` under the phrase's derived seed into `legacy-seed.sealed` (the account seed that
-/// is not the phrase's, opened by [`account_seed`]).
-fn seal_seed(dir: &std::path::Path, derived: &str, seed: &[u8]) -> Result<(), String> {
-    use chacha20poly1305::aead::Aead;
-    use chacha20poly1305::Nonce;
-    let aead = wrap_aead(derived)?;
-    let mut nonce = [0u8; 12];
-    getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
-    let ct = aead
-        .encrypt(Nonce::from_slice(&nonce), seed)
-        .map_err(|_| "seal failed")?;
-    let mut out = nonce.to_vec();
-    out.extend_from_slice(&ct);
-    write_private(dir, "legacy-seed.sealed", &out).map_err(|e| e.to_string())
-}
-
 /// `z_exportwallet`/`dumpwallet`: ycashd's backup line (doc/yugen-node.md N-A4,
 /// `WriteWalletDumpToFile`): the Yugen account's seed (hex) and its first address, when the
-/// account exists (a state file or a sealed seed). The seed is the phrase's derived one (N-A2)
-/// or the one sealed in `legacy-seed.sealed` (an earlier yewd's own, or an imported line's), so
-/// the line restores the account in yewd and in ycashd alike.
-pub fn export_seed(
-    derived: &str,
-) -> Result<Option<(yew_core::keys::SecretString, String)>, String> {
+/// account exists (a state file). `seed` is the account seed as the signer exports it (the
+/// phrase's, N-A2, or the one it adopted), so the line restores the account in yewd and in
+/// ycashd alike.
+pub fn export_seed(seed: &str) -> Result<Option<(yew_core::keys::SecretString, String)>, String> {
     let Some(c) = CFG.get() else { return Ok(None) };
-    export_seed_in(&c.dir, derived)
+    export_seed_in(&c.dir, seed)
 }
 
 fn export_seed_in(
     dir: &std::path::Path,
-    derived: &str,
+    seed: &str,
 ) -> Result<Option<(yew_core::keys::SecretString, String)>, String> {
     let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let seed = account_seed(dir, derived)?;
-    if !dir.join("wallet.json").exists() && !dir.join("legacy-seed.sealed").exists() {
+    if !dir.join("wallet.json").exists() {
         return Ok(None); // no Yugen account
     }
     let first = std::fs::read_to_string(dir.join("yewd-addresses.txt"))
@@ -549,33 +448,32 @@ fn export_seed_in(
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .to_string();
-    Ok(Some((seed, first)))
+    Ok(Some((
+        yew_core::keys::SecretString::new(seed.to_string()),
+        first,
+    )))
 }
 
 /// `z_importwallet` of a dump with a `yugenseed=` line (ycashd's or yewd's; ycashd
-/// `yugenwallet::RestoreSeed`): the account is this seed. The phrase's own seed needs nothing; any
-/// other seed is sealed in `legacy-seed.sealed` for the next engine call, unless this wallet
-/// already has an account with another seed (ycashd's refusal, word for word).
-pub fn import_seed(derived: &str, seed_hex: &str) -> Result<(), String> {
+/// `yugenwallet::RestoreSeed`): whether the signer has to adopt `seed_hex`. `held` is the
+/// account's seed now. The same seed needs nothing (`false`); another one is adopted (`true`)
+/// unless this wallet already has an account made with another seed (ycashd's refusal, word
+/// for word; the signer refuses the same way when it holds an adopted seed already).
+pub fn import_check(held: &str, seed_hex: &str) -> Result<bool, String> {
     let c = CFG.get().ok_or(
         "the Yugen engine is not configured: the dump's yugenseed line cannot be restored",
     )?;
-    import_seed_in(&c.dir, derived, seed_hex)
+    import_check_in(&c.dir, held, seed_hex)
 }
 
-fn import_seed_in(dir: &std::path::Path, derived: &str, seed_hex: &str) -> Result<(), String> {
+fn import_check_in(dir: &std::path::Path, held: &str, seed_hex: &str) -> Result<bool, String> {
     const OTHER: &str = "a Yugen account with another seed exists in this wallet";
     let given = seed_from_hex(seed_hex)?;
     let given_hex = yew_core::keys::SecretString::new(hex::encode(&given[..]));
+    if ct_eq_str(held, &given_hex) {
+        return Ok(false);
+    }
     let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // the account's seed now (a plain seed of an earlier yewd is sealed first)
-    let held = account_seed(dir, derived)?;
-    if ct_eq_str(&held, &given_hex) {
-        return Ok(());
-    }
-    if dir.join("legacy-seed.sealed").exists() {
-        return Err(OTHER.into());
-    }
     if let Some(b) = read_or_absent(&dir.join("wallet.json"))? {
         let fp = serde_json::from_slice::<Value>(&b)
             .ok()
@@ -585,30 +483,7 @@ fn import_seed_in(dir: &std::path::Path, derived: &str, seed_hex: &str) -> Resul
             return Err(OTHER.into());
         }
     }
-    seal_seed(dir, derived, &given)
-}
-
-/// `dir/name`, mode 0600, written atomically (temporary file, fsync, rename, directory fsync).
-fn write_private(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let tmp = dir.join(format!("{name}.tmp"));
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, dir.join(name))?;
-    std::fs::File::open(dir)?.sync_all()
+    Ok(true)
 }
 
 /// The fee of the Sapling leg of a Yugen -> Sapling payment (a transparent-input, one-output
@@ -988,41 +863,35 @@ mod seed_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Y-W13 §5.2: what an earlier yewd left here is handed to the signer (the sealed file as
+    /// it is, else a plain seed of an older state file), and the sealed file is removed once
+    /// the signer holds its seed. The façade opens nothing itself.
     #[test]
-    fn legacy_seed_is_sealed_under_the_derived_seed() {
+    fn a_seed_left_by_an_earlier_yewd_is_handed_over_and_removed() {
+        use yewd_wallet::admin::YugenLegacy;
         let dir = std::env::temp_dir().join(format!("yewd-yugen-legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let derived = "11".repeat(32);
-        // no state: the derived seed
-        assert_eq!(&*account_seed(&dir, &derived).unwrap(), derived.as_str());
-        // a state with the derived seed: the derived seed, nothing sealed
+        assert!(legacy_in(&dir).unwrap().is_none(), "no state: nothing");
+        std::fs::write(dir.join("wallet.json"), br#"{"seed_fp":"00"}"#).unwrap();
+        assert!(legacy_in(&dir).unwrap().is_none(), "a state without a seed");
+        let old = "7e".repeat(32);
         std::fs::write(
             dir.join("wallet.json"),
-            format!("{{\"seed\":\"{derived}\"}}"),
+            format!(r#"{{"seed":"{old}","network":2}}"#),
         )
         .unwrap();
-        assert_eq!(&*account_seed(&dir, &derived).unwrap(), derived.as_str());
-        assert!(!dir.join("legacy-seed.sealed").exists());
-        // an earlier yewd's own seed: kept, sealed (0600), no hex of it in the sealed file
-        let old = "7e".repeat(32);
-        std::fs::write(dir.join("wallet.json"), format!("{{\"seed\":\"{old}\"}}")).unwrap();
-        assert_eq!(&*account_seed(&dir, &derived).unwrap(), old.as_str());
-        let sealed = std::fs::read(dir.join("legacy-seed.sealed")).unwrap();
-        assert!(!sealed.windows(32).any(|w| w == [0x7e; 32]));
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(dir.join("legacy-seed.sealed"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
+        assert!(matches!(legacy_in(&dir).unwrap(), Some(YugenLegacy::Plain(s)) if *s == *old));
+        // the sealed file comes first, byte for byte
+        std::fs::write(dir.join("legacy-seed.sealed"), [0xabu8; 60]).unwrap();
+        assert!(
+            matches!(legacy_in(&dir).unwrap(), Some(YugenLegacy::Sealed(h)) if h == "ab".repeat(60))
         );
-        // once the engine has dropped the field, the sealed file still gives it, and only to this wallet
-        std::fs::write(dir.join("wallet.json"), "{}").unwrap();
-        assert_eq!(&*account_seed(&dir, &derived).unwrap(), old.as_str());
-        assert!(account_seed(&dir, &"22".repeat(32)).is_err());
+        legacy_done_in(&dir).unwrap();
+        assert!(!dir.join("legacy-seed.sealed").exists());
+        legacy_done_in(&dir).unwrap(); // nothing left: fine
+        std::fs::write(dir.join("wallet.json"), b"not json").unwrap();
+        assert!(legacy_in(&dir).is_err(), "a damaged state is an error");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1053,124 +922,59 @@ mod seed_tests {
     }
 
     #[test]
-    fn an_unreadable_sealed_file_is_an_error_not_the_derived_seed() {
-        let dir =
-            std::env::temp_dir().join(format!("yewd-yugen-unreadable-{}", std::process::id()));
+    fn an_unreadable_sealed_file_is_an_error_not_nothing_to_move() {
+        let dir = std::env::temp_dir().join(format!("yewd-yugen-unread-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("legacy-seed.sealed")).unwrap(); // read fails (a directory), not NotFound
-        assert!(account_seed(&dir, &"11".repeat(32)).is_err());
+        assert!(legacy_in(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// ycashd's `yugenseed=` line: written for an account that exists, with the seed the signer
+    /// exports; an import says whether the signer has to adopt the dump's seed, and refuses a
+    /// wallet whose Yugen state was made with another seed (ycashd's text).
     #[test]
-    fn earlier_yewd_seed_survives_dump_and_restore() {
-        let a = std::env::temp_dir().join(format!("yewd-yugen-dump-a-{}", std::process::id()));
-        let b = std::env::temp_dir().join(format!("yewd-yugen-dump-b-{}", std::process::id()));
+    fn yugenseed_line_is_ycashds_and_its_import_is_checked() {
+        const N_A2: &str = "3a3287aac7b77e6a5e1a1fd4931a267e6ee3f1b874f60513a5ba4fe0eafd538c";
+        const OTHER: &str = "a Yugen account with another seed exists in this wallet";
+        let base = std::env::temp_dir().join(format!("yewd-yugen-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (a, b) = (base.join("a"), base.join("b"));
         for d in [&a, &b] {
-            let _ = std::fs::remove_dir_all(d);
             std::fs::create_dir_all(d).unwrap();
         }
-        let derived = "11".repeat(32);
-        let old = "7e".repeat(32);
-        // a wallet whose Yugen account was made by an earlier yewd's own seed
-        std::fs::write(a.join("wallet.json"), format!("{{\"seed\":\"{old}\"}}")).unwrap();
-        let line = export_sealed_in(&a, &derived)
-            .unwrap()
-            .expect("the dump carries the sealed seed");
-        assert!(!line.contains(&old), "the dump line holds no plain seed");
-        // a fresh install restored from the phrase and the dump: the engine gets the earlier seed,
-        // which opens the account that holds the funds
-        assert_eq!(&*account_seed(&b, &derived).unwrap(), derived.as_str());
-        import_sealed_in(&b, &derived, &line).unwrap();
-        assert_eq!(&*account_seed(&b, &derived).unwrap(), old.as_str());
-        // idempotent; another phrase's wallet refuses it
-        import_sealed_in(&b, &derived, &line).unwrap();
-        let c = std::env::temp_dir().join(format!("yewd-yugen-dump-c-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&c);
-        assert!(import_sealed_in(&c, &"22".repeat(32), &line).is_err());
-        // a wallet with no earlier seed puts no line in its dump
-        let d = std::env::temp_dir().join(format!("yewd-yugen-dump-d-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        assert_eq!(export_sealed_in(&d, &derived).unwrap(), None);
-        for x in [&a, &b, &c, &d] {
-            let _ = std::fs::remove_dir_all(x);
-        }
-    }
-
-    /// ycash6 N-A2's shared vector: the phrase "abandon x11 about" gives this Yugen seed in
-    /// yewd-signer, yewd-yugen and ycashd (`qa/rpc-tests/yugen_wallet_encrypted.py`).
-    const N_A2: &str = "3a3287aac7b77e6a5e1a1fd4931a267e6ee3f1b874f60513a5ba4fe0eafd538c";
-
-    #[test]
-    fn yugenseed_line_is_ycashds_and_imports_both_ways() {
-        let tmp = |n: &str| {
-            let d = std::env::temp_dir()
-                .join(format!("yewd-yugen-seedline-{n}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&d);
-            std::fs::create_dir_all(&d).unwrap();
-            d
-        };
-        // no account yet: no line (ycashd writes none without an account)
-        let a = tmp("a");
+        // no Yugen account: no line
         assert!(export_seed_in(&a, N_A2).unwrap().is_none());
-        // a phrase account: the line is the N-A2 seed, ycashd's line for the same phrase
+        let fp = |h: &str| seed_fp(&hex::decode(h).unwrap());
         std::fs::write(
             a.join("wallet.json"),
-            format!(
-                "{{\"seed_fp\":\"{}\"}}",
-                seed_fp(&hex::decode(N_A2).unwrap())
-            ),
+            format!(r#"{{"seed_fp":"{}","network":2}}"#, fp(N_A2)),
         )
         .unwrap();
         std::fs::write(a.join("yewd-addresses.txt"), "yqrf1first\nyqrf1second\n").unwrap();
         let (seed, addr) = export_seed_in(&a, N_A2).unwrap().unwrap();
         assert_eq!((&*seed, addr.as_str()), (N_A2, "yqrf1first"));
-        // ycashd's dump line (WriteWalletDumpToFile) read back by the import's parser
-        let dump =
-            format!("# Yugen account\nyugenseed={N_A2} # yugenaddr=yqrf1first\n\n# End of dump\n");
-        assert_eq!(yewd_wallet::admin::yugenseed_line(&dump), Some(N_A2));
-        // the same phrase in another yewd (or a ycashd dump of it): nothing to do
-        let b = tmp("b");
-        import_seed_in(&b, N_A2, N_A2).unwrap();
-        assert!(!b.join("legacy-seed.sealed").exists());
-        assert_eq!(&*account_seed(&b, N_A2).unwrap(), N_A2);
-        // a ycashd account whose seed is not this phrase's: sealed, then the account's seed
-        let other = "5c".repeat(48); // 96 hex characters: ycashd takes 64 to 128
-        let c = tmp("c");
-        import_seed_in(&c, N_A2, &other).unwrap();
-        assert_eq!(&*account_seed(&c, N_A2).unwrap(), other.as_str());
-        import_seed_in(&c, N_A2, &other).unwrap(); // idempotent
+        // the account's own seed: nothing to adopt, upper case or not
+        assert!(!import_check_in(&b, N_A2, N_A2).unwrap());
+        assert!(!import_check_in(&b, N_A2, &N_A2.to_uppercase()).unwrap());
+        // another seed into a wallet without a Yugen state: adopted by the signer
+        let other = "5c".repeat(32);
+        assert!(import_check_in(&b, N_A2, &other).unwrap());
+        // ... into a wallet whose state was made with this wallet's seed: refused
+        assert_eq!(import_check_in(&a, N_A2, &other).unwrap_err(), OTHER);
+        // ... into a wallet whose state was made with that very seed (a restore of the dump
+        // after the state): adopted
         std::fs::write(
-            c.join("wallet.json"),
-            format!(
-                "{{\"seed_fp\":\"{}\"}}",
-                seed_fp(&hex::decode(&other).unwrap())
-            ),
+            b.join("wallet.json"),
+            format!(r#"{{"seed_fp":"{}","network":2}}"#, fp(&other)),
         )
         .unwrap();
-        let (seed, _) = export_seed_in(&c, N_A2).unwrap().unwrap();
-        assert_eq!(
-            &*seed,
-            other.as_str(),
-            "the dump gives the imported seed back"
-        );
-        // ycashd's refusals: another seed held, an account of another seed, a bad length
-        assert_eq!(
-            import_seed_in(&c, N_A2, N_A2).unwrap_err(),
-            "a Yugen account with another seed exists in this wallet"
-        );
-        assert_eq!(
-            import_seed_in(&a, N_A2, &other).unwrap_err(),
-            "a Yugen account with another seed exists in this wallet"
-        );
-        assert_eq!(
-            import_seed_in(&b, N_A2, "abc").unwrap_err(),
-            "bad Yugen seed (3 hex characters, need 64 to 128)"
-        );
-        assert!(import_seed_in(&b, N_A2, &"zz".repeat(32)).is_err());
-        for d in [&a, &b, &c] {
-            let _ = std::fs::remove_dir_all(d);
-        }
+        assert!(import_check_in(&b, N_A2, &other).unwrap());
+        assert!(import_check_in(&b, N_A2, "abc")
+            .unwrap_err()
+            .contains("bad Yugen seed"));
+        assert!(import_check_in(&b, N_A2, &"zz".repeat(32)).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

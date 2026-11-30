@@ -32,6 +32,7 @@ pub const BACKUP_FILES: &[&str] = &[
     crate::PUBLIC_CACHE,
     crate::imported::FILE,
     crate::pqimported::FILE,
+    crate::yugenacct::FILE,
     "signonce.json",
     "attest-signed.jsonl",
 ];
