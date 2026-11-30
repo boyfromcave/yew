@@ -1,0 +1,34 @@
+# Example unit: the yewd signer under its own user (yewd/docs/isolation/README.md).
+# Replace 0000 with `id -u yewd` and 1111 with the operator's `id -u`.
+[Unit]
+Description=yewd signer (keys, isolated from the wallet facade)
+Before=yewd.service
+
+[Service]
+User=yewd-signer
+Group=yewd
+UMask=0007
+RuntimeDirectory=yewd-signer
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/yewd-signer -datadir=/var/lib/yewd-signer serve \
+    -socket=/run/yewd-signer/signer.sock \
+    -allowuid=0000 -adminuid=1111 \
+    -norpcpassphrase -exchangedir=/var/lib/yewd-exchange
+Restart=on-failure
+
+# The signer needs no network and no other user's files.
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/yewd-signer /var/lib/yewd-exchange
+
+[Install]
+WantedBy=multi-user.target

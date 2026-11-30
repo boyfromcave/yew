@@ -1,0 +1,26 @@
+# Example unit: the yewd facade, using a signer another user runs
+# (yewd/docs/isolation/README.md). Fill in the node's RPC port and cookie file.
+[Unit]
+Description=yewd wallet facade
+Requires=yewd-signer.service
+After=yewd-signer.service
+
+[Service]
+User=yewd
+Group=yewd
+UMask=0007
+ExecStart=/usr/local/bin/yewd -datadir=/var/lib/yewd \
+    -signer=/run/yewd-signer/signer.sock \
+    -exportdir=/var/lib/yewd-exchange \
+    -yugenwrap=/usr/local/libexec/yewd-yugen-sandbox \
+    -backendrpcport=8832 -backendrpccookiefile=/var/lib/koganyd/.cookie
+Restart=on-failure
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/yewd /var/lib/yewd-exchange
+
+[Install]
+WantedBy=multi-user.target

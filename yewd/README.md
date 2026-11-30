@@ -211,6 +211,8 @@ ycashd's wallet arguments (`-keypool`, `-exportdir`, …) and a ycashd-format `y
 | `-stopbackend` | off | `stop` also sends `stop` to the node (the harness bundle: the pair is one node, H6) |
 | `-signer=<socket>` | — | a signer someone else runs (`yewd-signer serve`): its Unix socket; without it yewd starts its own |
 | `-signerbin=<file>` | `yewd-signer` beside `yewd` | the signer binary yewd runs: `init` (and `public` for `-initwallet`), then `serve -watchstdin` |
+| `-signerdir=<dir>` | `<datadir>/<net>/signer` | the directory of the signer yewd starts (it need not be inside yewd's tree; the `wallet.dat` stand-in is then off) |
+| `-yugenwrap=<command>` | — | run the Yugen engine under this command, split at spaces (a sandbox launcher; "The signer's trust model", `docs/isolation/`) |
 | `-walletpoll=<ms>` | 1000 | how often the wallet follows the node between calls (the poll fallback); 0 = only at calls (every wallet RPC syncs first anyway: the barrier, H1) |
 | `-initwallet` | | create the wallet (the seed in `<datadir>/<net>/signer/`, birthday 0), print `{"mineaddress": "<s…>"}` and exit; needs no backend (H8, below) |
 | `-exportdir=<dir>` | — | where `z_exportwallet` and `backupwallet` write (ycashd's) |
@@ -525,43 +527,96 @@ child's standard input open; the signer exits when the façade does. The socket 
 `<datadir>/<net>/signer/signer.sock`, or `/tmp/yewd-<uid>/<16 hex of SHA-256(signer dir)>.sock` when
 that path is longer than a Unix socket address takes (macOS: 104 bytes; F-S2-1); both ends compute it
 with `yewd_proto::client::socket_path`. Mode 0600, the directory 0700 and the caller's own, and the
-signer checks every connection's peer UID (`getpeereid`, `SO_PEERCRED`) against its own.
+signer checks every connection's peer UID (`getpeereid`, `SO_PEERCRED`) against its own, or,
+started with `-allowuid`/`-adminuid`, against those lists (the isolated install, below).
 
-**The signer's trust model.** Stated plainly, because the split into two processes can read as
-more than it is:
-- **Same user, same tree.** The signer, the façade and the Yugen engine (`yewd-yugen`, which the
-  façade spawns) run as the same OS user, and the signer's files live under the façade's data
-  directory (`<datadir>/<net>/signer/`). The peer-UID check admits any process of that user. So the
-  signer is **defence in depth against bugs and against RPC callers** (it signs only what it can
-  parse and check itself, and every key export needs the passphrase), **not a boundary against a
-  compromised façade or engine**: code running as that user can read the signer's files, wait for
-  an unlock, or talk to the socket like the façade does.
-- **Unlock gives the engine the Yugen seed.** `walletpassphrase` lets the façade fetch the Yugen
-  account seed for the engine's run (`yugen_engine_seed`, unlock-gated, not an export): the engine
-  then holds spend and view authority over the account's Yugen notes, outside the signer. The
-  passphrase asked again on a seed or key export (`yugen_seed`, `dump_key`, `dump`, `backup`)
-  protects against RPC clients only, not against the engine or the façade.
-- **What the façade and the engine still choose in a Yugen deposit** (`sign_yugen_deposit`,
-  `signer/src/yugen.rs`): the package bucket (a wrong one **hides** the payment from the
-  recipient's normal mailbox sync until a full restore; it is not merely delayed), the memo, the
-  expiry and lock time beyond the anchor rule, the zero note's fields, the otag where it is not
-  checked (the anchor height is known only up to a multiple of 4096 blocks), and that a change index
-  is the wallet's next one. The signer checks the recipient's note and package, that `rseed` and the
-  KEM coins are the seed's PRFs, that own change with value is recoverable from the seed (its
-  `rseed`, `orec`, an empty memo, an `otag` a restore tries: any counter below 4,096 an epoch, decision record Y-W13), and that transparent change is a
-  seed key below a fixed index bound, never an imported one. A wallet whose Yugen account is not
-  its phrase's (an earlier yewd's own seed, an imported `yugenseed=` line) is checked the same
-  way: the signer holds that seed too (`yugen_adopt_seed`, `<signer dir>/yugen-account.json`,
-  sealed with the wallet; decision record Y-W13 §5.2). The façade moves a `legacy-seed.sealed`
-  or a plain seed of an old state file there at the first Yugen call after an unlock and removes
-  its own copy.
-- **Being built for beta5** (decision record `docs/decisions/2026-11-29-signer-trust-boundary.md`,
-  Y-W13; its implementation log says what is in): the engine given the account's viewing keys
-  without the Falcon signing seed or the recovery keys, and a `sign_yugen_transfer` signer request
-  that recomputes and signs its transfers; the signer under its own UID with a peer allow-list
-  and its directory outside the façade's tree; a passphrase path that does not cross the façade.
-  Until the log says so, the two bullets above ("Same user, same tree", "Unlock gives the engine
-  the Yugen seed") stand.
+**The signer's trust model.** Stated plainly, because a split into processes can read as more
+than it is. Design and reasons: decision record
+`docs/decisions/2026-11-29-signer-trust-boundary.md` (Y-W13). There are three processes: the
+**signer** (`yewd-signer`: every spending key, the recovery phrase), the **façade** (`yewd`: it
+parses RPC input and the node's answers) and the **Yugen engine** (`yewd-yugen`: it parses chain
+data and mailbox-host answers, talks to the hosts and runs the provers).
+
+*What holds in every install.*
+- **No spend authority leaves the signer.** The engine runs on the Yugen account's *viewing*
+  keys (`yugen_view_keys`: no Falcon signing seed, no recovery keys, no account key, no seed)
+  and holds no transparent key. It states a transfer by its parts; the signer rebuilds the
+  whole transfer with its own keys, checks it against what the user asked for, and signs only
+  its own bytes (`sign_yugen_transfer`). No request gives the Yugen seed, the recovery phrase
+  or any private key without the export passphrase.
+- **The engine cannot name a recipient.** It reaches the signer only through the façade, on a
+  socket pair it inherits. The façade attaches the intent of the RPC it is serving (the typed
+  address, amount and memo, or the withdrawal address), one signature a call; a payment queued
+  for the next sync is signed from the façade's own record (`<datadir>/<net>/yugen-intents.json`,
+  outside the engine's directory), once. A read call gets no signature.
+- **A deposit** (`sign_yugen_deposit`): the signer checks the recipient's note and package,
+  that `rseed` and the KEM coins are the seed's PRFs, that own change with value is recoverable
+  from the seed (any outgoing-tag counter below 4,096 an epoch), and that transparent change is
+  a seed key below a fixed index bound. The engine's two dummy spends are signed by a throw-away
+  key; the value is authorized by the transparent inputs, which the signer signs.
+- **Every Yugen account seed is the signer's** (`yugen_adopt_seed`,
+  `<signer dir>/yugen-account.json`, sealed with the wallet): the phrase's, an earlier yewd's
+  own, or an imported `yugenseed=` line's. The façade hands over what an earlier yewd left in
+  its directory at the first Yugen call after an unlock and removes its copy.
+
+*What a compromised engine can still do* (it holds the viewing keys and a network connection):
+1. read everything the account does (balances, notes, counterparties, memos) and send it
+   anywhere;
+2. refuse or delay service, build transfers the node rejects, leave a signed transfer
+   unsubmitted (the signature is good for that transfer only, within its anchor's window);
+3. show a wrong *receiving* address to the user;
+4. delete or replace this wallet's address record at the mailbox hosts (payers then fail to
+   resolve it: denial, not misdirection, since a short address commits to its record);
+5. publish the wallet's future dummy nullifiers, or leave gaps in the outgoing-tag counters
+   (denial; a restore still finds every counter the signer signs);
+6. in a deposit, choose what the signer does not check: the package bucket (a wrong one hides
+   the payment from the recipient's normal sync until a full restore), the expiry beyond the
+   anchor rule, the zero note's fields.
+
+It cannot sign a spend, use the hash-only exit or mode 1, or change a recipient, amount, memo,
+fee or withdrawal script.
+
+*What a compromised façade can still do*, in every install: all of the above (it can ask for
+the viewing keys), and **substitute the intent**: what the user typed reaches the signer
+through the façade, so a façade that replaces the recipient and amount before the signer sees
+them is not detected, while the wallet is unlocked. Only a display the façade does not control
+(a hardware signer, a confirmation in the signer's own terminal) closes that; it is not built.
+It also sees every passphrase typed over the RPC (`walletpassphrase`, `encryptwallet`, the
+export passphrase).
+
+*What the default single-user install does not protect.* By default the three processes run as
+**one OS user**, the signer's files are in `<datadir>/<net>/signer/`, and the socket admits any
+process of that user. Code running as that user (a compromised façade or engine among it) can
+read the signer's files (the phrase in the clear unless the wallet is encrypted; sealed if it
+is), wait for an unlock and talk to the signer's socket itself, where it is the operator: it
+can then export keys with a passphrase it observed, or ask for signatures with intents of its
+own. So in this install the split is **defence in depth against bugs and against RPC callers**,
+and the key split above bounds a compromised *engine that stays inside its own interface*; it
+is **not** a boundary against arbitrary code running as the wallet's user. `-yugenwrap` (below)
+can take the engine out of that user's reach without a second OS user.
+
+*The isolated install* (operator-activated; `docs/isolation/README.md` has the steps and
+example units). The signer runs as its own OS user with its directory outside the façade's
+tree, `-allowuid=<façade uid>` and `-adminuid=<operator uid>` instead of "its own user",
+`-exchangedir` for the files it exchanges, and the façade is started with `-signer=<socket>`.
+Then a compromised façade or engine **cannot read or replace the signer's files**, cannot run
+`yewd-signer init` or `restore`, and reaches the signer only through checked requests in the
+façade role. With `-norpcpassphrase`, and the operator using `yewd-signer unlock | lock |
+encrypt` (which read the passphrase from the terminal and talk to the signer directly), **no
+passphrase crosses the façade** and the façade role can neither unlock nor export. What
+remains for a compromised façade there: the viewing keys, intent substitution while the wallet
+is unlocked, and denial. Root, the kernel and physical access are out of scope in both installs.
+
+| Option | Where | Meaning |
+|---|---|---|
+| `-allowuid=<uid>` (repeatable) | `yewd-signer serve` | users in the façade role; with it or `-adminuid`, only listed users connect |
+| `-adminuid=<uid>` (repeatable) | `yewd-signer serve` | users in the operator role (every request) |
+| `-norpcpassphrase` | `yewd-signer serve` | the façade role makes no request that carries a passphrase, imports or exports a key (refused with code `role`) |
+| `-exchangedir=<dir>` | `yewd-signer serve` | `dump`, `backup`, `import_dump` name regular files directly inside this directory only; an isolated signer without it refuses the three |
+| `unlock [-timeout=<s>]`, `lock`, `encrypt` | `yewd-signer` | the operator's commands, on the signer's socket (`-socket` or `-datadir`); passphrase from the terminal (echo off) or standard input |
+| `-signer=<socket>` | `yewd` | a signer someone else runs; the façade then never runs `init` or `restore`, and refuses a backup named with `-wallet` with the command to run |
+| `-signerdir=<dir>` | `yewd` | the directory of the signer the façade starts itself, instead of `<datadir>/<net>/signer` |
+| `-yugenwrap=<command>` | `yewd` | run the engine under this command (a sandbox launcher that execs its arguments and keeps descriptors 3 and 4 open); examples in `docs/isolation/` |
 
 **Protocol version 2** (`yewd-proto`; version 2 removed `yugen_engine_seed`, decision record Y-W13). One JSON object per line each way, in order:
 `{"version": 2, "op": <op>, "body": <body>}` → `{"result": <kind>, "body": <body>}`. A request of
@@ -645,8 +700,9 @@ The public bundle gains `imported` (the imported keys' public keys, in store ord
 | `sapling_build` | `SaplingBuildRequest` (`z_sendmany`) | `built` (the transaction, hex) |
 | `sign` | `SignRequest` with `sapling: SaplingPart` (a YED builder's Sapling part) | `signed` |
 | `yugen_adopt_seed` | `{form: "plain", seed}` \| `{form: "sealed", blob}` (Y-W13 §5.2: a Yugen account seed that is not the phrase's) | `yugen_adopted` `{stored, seed_fp}` |
-| `yugen_view_keys` | — (Y-W13 §5.1: the Yugen account's keys without the Falcon signing seed, `rkm`, `sk_a`, `delm`; not yet used by the engine) | `yugen_view_keys` `{network, account, nk, ovk_view, rsk, ivk_req, dkm, saltm, falcon_pk, seed_fp, host_del_token}` |
+| `yugen_view_keys` | — (Y-W13 §5.1: the Yugen account's keys without the Falcon signing seed, `rkm`, `sk_a`, `delm`; what the engine runs on) | `yugen_view_keys` `{network, account, nk, ovk_view, rsk, ivk_req, dkm, saltm, falcon_pk, seed_fp, host_del_token}` |
 | `yugen_address_keys` | `[{kind, a, b}]` (at most 4,096 address identifiers) | `yugen_address_keys` `[rkh_d hex]` |
+| `sign_yugen_transfer` | `{branch_id, spends, outputs, anchor_height, anchor_root, anchor_block_hash, value_balance, vout, otag_counters, intent}` (Y-W13 §5.1: the parts of a transfer that spends the account's notes, and the user's intent, which the façade states) | `yugen_transfer_signed` `{transfer, transfer_hash, sig}` (the signer's own rebuild and its signature) |
 
 `hello` gains `encrypted` and `unlocked_until`. The encrypted store (`signer/src/seal.rs`): the phrase,
 and the imported keys, sealed with ChaCha20-Poly1305 under PBKDF2-HMAC-SHA256 (100,000 iterations) of

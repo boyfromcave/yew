@@ -251,6 +251,11 @@ pub struct WalletArgs {
     /// `-wallet=<file>`: a `backupwallet` file to restore at open (relative to `<datadir>/<net>`;
     /// default `wallet.dat`).
     pub wallet_file: Option<PathBuf>,
+    /// `-signerdir=<dir>`: the directory of the signer this façade starts, instead of
+    /// `<datadir>/<net>/signer` (decision record Y-W13 §5.4: it need not be inside the façade's
+    /// tree). The wallet-file stand-in (`wallet.dat` removed = a new wallet) is then off: the
+    /// façade never moves a signer directory it was pointed at.
+    pub signer_dir: Option<PathBuf>,
     /// `-rescan`: read the chain again from the wallet's birthday at open.
     pub rescan: bool,
     /// `-salvagewallet`: a restored backup carries the sign-once restore marker (07/NEW-1).
@@ -370,7 +375,7 @@ impl WalletService {
     fn restore(&self, bin: &Path, from: &Path, digest: &str) -> Result<(), String> {
         let salvage = self.opts.lock().unwrap_or_else(|e| e.into_inner()).salvage;
         let mut cmd = Command::new(bin);
-        cmd.arg(format!("-datadir={}", self.dir.join("signer").display()));
+        cmd.arg(format!("-datadir={}", self.signer_dir().display()));
         if let Some(f) = net_flag(self.network) {
             cmd.arg(f);
         }
@@ -471,6 +476,17 @@ impl WalletService {
         self.dir.join("yewd")
     }
 
+    /// The directory of the signer this façade starts: `-signerdir`, else `<netdir>/signer`.
+    fn signer_dir(&self) -> PathBuf {
+        let given = self
+            .opts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .signer_dir
+            .clone();
+        given.unwrap_or_else(|| self.dir.join("signer"))
+    }
+
     /// Create the wallet without a node (`-initwallet`): a new seed's birthday is 0, so a
     /// backend started afterwards with `-mineraddress=<the coinbase address>` pays it from its
     /// first block (H8). Returns the coinbase address.
@@ -480,16 +496,19 @@ impl WalletService {
         signer_bin: PathBuf,
         mnemonic_file: Option<&Path>,
         wallet_file_given: bool,
+        signer_dir: Option<&Path>,
     ) -> Result<(String, Option<String>, Option<PathBuf>), String> {
         let dir = datadir.join(network.subdir());
-        let moved = if wallet_file_given {
+        let moved = if wallet_file_given || signer_dir.is_some() {
             None
         } else {
             retire_wiped_wallet(&dir)?
         };
         let ps = ProcessSigner {
             bin: signer_bin,
-            dir: dir.join("signer"),
+            dir: signer_dir
+                .map(PathBuf::from)
+                .unwrap_or_else(|| dir.join("signer")),
             network,
         };
         let birthday = ps.init(0, mnemonic_file)?;
@@ -529,7 +548,9 @@ impl WalletService {
         };
         let args = self.opts.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // the wallet file stands in for a wallet whose seed this façade's own signer holds
-        let own_files = matches!(source, SignerSource::Process(_)) && args.wallet_file.is_none();
+        let own_files = matches!(source, SignerSource::Process(_))
+            && args.wallet_file.is_none()
+            && args.signer_dir.is_none();
         if own_files {
             match retire_wiped_wallet(&self.dir) {
                 Ok(Some(to)) => eprintln!(
@@ -542,6 +563,30 @@ impl WalletService {
                     *self.signer.lock().unwrap_or_else(|e| e.into_inner()) = Some(source);
                     return Err(RpcError::new(code::WALLET_ERROR, format!("yewd: {e}")));
                 }
+            }
+        }
+        // a signer someone else runs (-signer=<socket>): its files are not this process's to
+        // write. A backup named with -wallet is refused, with the command its operator runs
+        // (decision record Y-W13 §5.4); the façade never runs `init` or `restore` there.
+        if let (SignerSource::Socket(_), Some(file)) = (&source, &args.wallet_file) {
+            let file = if file.is_absolute() {
+                file.clone()
+            } else {
+                self.dir.join(file)
+            };
+            if yewd_proto::backup_digest(&file).is_some() {
+                *self.signer.lock().unwrap_or_else(|e| e.into_inner()) = Some(source);
+                return Err(RpcError::new(
+                    code::WALLET_ERROR,
+                    format!(
+                        "yewd: -wallet={} is a backup, and with -signer=<socket> the signer's files are its operator's: \
+                         as the signer's user run `yewd-signer -datadir=<signer dir> restore -from={}`, \
+                         install the state it prints as {}, and start yewd without -wallet",
+                        file.display(),
+                        file.display(),
+                        self.wallet_dir().join("wallet.json").display()
+                    ),
+                ));
             }
         }
         if let (SignerSource::Process(bin), Some((from, digest))) =
@@ -568,7 +613,7 @@ impl WalletService {
         };
         let (signer, birthday): (Box<dyn Signer>, u32) = match source {
             SignerSource::Process(bin) => {
-                let dir = self.dir.join("signer");
+                let dir = self.signer_dir();
                 let ps = ProcessSigner {
                     bin: bin.clone(),
                     dir: dir.clone(),

@@ -85,6 +85,8 @@ pub const KNOWN: &[&str] = &[
     "stopbackend",
     "signer",
     "signerbin",
+    "signerdir",
+    "yugenwrap",
     "yugenbin",
     "yugenhosts",
     "yugensyncdelay",
@@ -140,6 +142,10 @@ pub struct Config {
     pub signer_bin: Option<PathBuf>,
     /// The Yugen wallet engine `yewd-yugen` (`-yugenbin`; default: beside `yewd`, then `yewd/yugen/target`).
     pub yugen_bin: Option<PathBuf>,
+    /// `-yugenwrap=<command>`: a command the engine is run under (a sandbox launcher that
+    /// execs its arguments in place), split at spaces; the engine's command line follows it
+    /// (decision record Y-W13 §5.4).
+    pub yugen_wrap: Vec<String>,
     /// The Yugen mailbox host pair (`-yugenhosts=h1:port,h2:port`, spec §17; M3): the short address.
     pub yugen_hosts: Option<String>,
     /// The upper bound of the scheduled Yugen sync's delay after a 16-block boundary, seconds
@@ -440,6 +446,10 @@ impl Config {
             signer: a.get("signer").map(PathBuf::from),
             signer_bin: a.get("signerbin").map(PathBuf::from),
             yugen_bin: a.get("yugenbin").map(PathBuf::from),
+            yugen_wrap: a
+                .get("yugenwrap")
+                .map(|w| w.split_whitespace().map(String::from).collect())
+                .unwrap_or_default(),
             yugen_hosts: a.get("yugenhosts").map(String::from),
             yugen_sync_delay: a
                 .get("yugensyncdelay")
@@ -475,6 +485,7 @@ impl Config {
                     params_dir: a.get("paramsdir").map(PathBuf::from),
                 },
                 wallet_file: a.get("wallet").map(PathBuf::from),
+                signer_dir: a.get("signerdir").map(PathBuf::from),
                 rescan: a.flag("rescan"),
                 salvage: a.flag("salvagewallet"),
                 mnemonic_file: a.get("mnemonicfile").map(PathBuf::from),

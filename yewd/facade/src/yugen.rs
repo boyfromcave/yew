@@ -20,6 +20,8 @@ pub struct YugenCfg {
     /// `-backendrpcuser/-backendrpcpassword`: written per call to a 0600 cookie-format file the
     /// engine reads (`-rpccookiefile`), never put on the command line (visible to every local user).
     pub userpass: Option<yew_core::keys::SecretString>,
+    /// `-yugenwrap`: the command the engine is run under (empty: run directly).
+    pub wrap: Vec<String>,
     /// The engine's data directory (`<netdir>/yugen`).
     pub dir: PathBuf,
     /// The façade's record of queued payments' intents (`<netdir>/yugen-intents.json`):
@@ -90,6 +92,7 @@ pub fn init(cfg: &Config) {
         bin,
         args,
         userpass,
+        wrap: cfg.yugen_wrap.clone(),
         intents: cfg
             .datadir
             .join(cfg.network.subdir())
@@ -247,6 +250,8 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
                 _ => None,
             };
             let mut relay = Relay::new(ctx, intents.clone());
+            let wrap = CFG.get().map(|c| c.wrap.as_slice()).unwrap_or(&[]);
+            let (bin, args) = command_line(wrap, &bin, args);
             let out = run_engine(&bin, &args, &line, |l| relay.answer(l, &signer))
                 .map_err(|e| (-1, format!("cannot run the Yugen engine: {e}")))?;
             // still under the engine lock: the scheduled sync cannot run before the record exists
@@ -267,6 +272,27 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
     match v.get("error") {
         Some(Value::String(e)) if !out.status.success() => Err((-4, e.clone())),
         _ => Ok(v),
+    }
+}
+
+/// The engine's command line under `-yugenwrap=<command>` (decision record Y-W13 §5.4): the
+/// wrapper's words, then the engine binary and its arguments. The wrapper is a sandbox
+/// launcher that execs its arguments in place and keeps the inherited descriptors 3 (the
+/// viewing keys) and 4 (the relay) open: `bwrap`, `sandbox-exec`, `setpriv`, a script ending
+/// in `exec "$@"`. Without a wrapper: the engine itself.
+fn command_line(
+    wrap: &[String],
+    bin: &std::path::Path,
+    args: Vec<String>,
+) -> (PathBuf, Vec<String>) {
+    match wrap.split_first() {
+        None => (bin.to_path_buf(), args),
+        Some((program, rest)) => {
+            let mut all = rest.to_vec();
+            all.push(bin.display().to_string());
+            all.extend(args);
+            (PathBuf::from(program), all)
+        }
     }
 }
 
@@ -1242,6 +1268,33 @@ mod seed_tests {
         assert!(!l[1].contains("c0ffee"), "not in argv");
         assert_eq!(l[2], "{\"ok\":\"pong\"}");
         assert_eq!(asked, vec!["{\"op\":\"ping\"}".to_string()]);
+    }
+
+    /// `-yugenwrap`: the engine's command line follows the wrapper's words, and a wrapper that
+    /// execs in place hands the key bundle and the relay on to it.
+    #[test]
+    fn the_engine_runs_under_a_wrapper_with_its_descriptors() {
+        let args = vec!["-keysfd=3".to_string(), "getbalance".to_string()];
+        let (p, a) = command_line(&[], std::path::Path::new("/x/yewd-yugen"), args.clone());
+        assert_eq!((p, a), (PathBuf::from("/x/yewd-yugen"), args.clone()));
+        let wrap = ["/usr/bin/env".to_string(), "-i".to_string()];
+        let (p, a) = command_line(&wrap, std::path::Path::new("/x/yewd-yugen"), args);
+        assert_eq!(p, PathBuf::from("/usr/bin/env"));
+        assert_eq!(a, ["-i", "/x/yewd-yugen", "-keysfd=3", "getbalance"]);
+        // a real wrapper (env, which execs its argument): fd 3 and fd 4 reach the wrapped program
+        let script = "read k <&3; echo \"$k\"; echo ping >&4; read a <&4; echo \"$a\"";
+        let (p, a) = command_line(
+            &wrap,
+            std::path::Path::new("/bin/sh"),
+            vec!["-c".into(), script.into()],
+        );
+        let out = run_engine(&p, &a, b"keys\n", |l| json!({ "ok": l })).unwrap();
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            s.lines().collect::<Vec<_>>(),
+            ["keys", "{\"ok\":\"ping\"}"],
+            "{s}"
+        );
     }
 
     /// A child that never reads its relay, or exits with a request unanswered, does not hang

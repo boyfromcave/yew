@@ -1,0 +1,18 @@
+;; Example sandbox-exec profile for the Yugen engine (yewd/docs/isolation/README.md).
+;; Parameters: DATADIR (the engine's directory, <datadir>/<net>/yugen), HOME.
+;; Both must be real paths: with a symbolic link in one (such as /tmp on macOS, which is
+;; /private/tmp) the rules match nothing and the profile denies nothing.
+;; The engine may read the system and its own binary, write only inside DATADIR, and use the
+;; network (the node's RPC, the mailbox hosts). It may not read or write anything else under
+;; HOME: the wallet's other files, the signer's directory, keys of other programs.
+;;
+;; Checked on macOS only this far: under this profile a shell can write inside DATADIR, cannot
+;; write or read elsewhere under HOME, and still reads an inherited descriptor 3. Proving
+;; inside it was not run: send a test-network payment through it before relying on it.
+(version 1)
+(allow default)
+(deny file-write* (subpath (param "HOME")))
+(deny file-read* (subpath (param "HOME")))
+(allow file-read* file-write* (subpath (param "DATADIR")))
+;; the path components above DATADIR must be traversable
+(allow file-read-metadata (subpath (param "HOME")))

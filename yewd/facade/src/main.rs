@@ -73,6 +73,7 @@ fn main() {
                 bin,
                 mnemonic.as_deref(),
                 a.has("wallet"),
+                a.get("signerdir").map(std::path::Path::new),
             )
             .map_err(yewd_facade::config::ConfigError)
         }) {
