@@ -61,6 +61,12 @@ fn tip(t: u32) -> yewd_facade::yugen::NodeRead {
     })
 }
 
+/// A relay whose signer reads a recipient's text as itself (without the signer's reading
+/// no payment is signed).
+fn canon_relay(ctx: Ctx, intents: std::path::PathBuf) -> Relay {
+    Relay::new(ctx, intents).with_canon(Box::new(|t| Some(format!("k:{}", t.trim()))))
+}
+
 fn intent(case: &Value) -> YugenIntent {
     serde_json::from_value(case["intent"].clone()).unwrap()
 }
@@ -85,7 +91,7 @@ fn the_engines_lines_reach_the_signer_with_the_facades_intent() {
         let ccore = signer(&cdir, f["seed"].as_str().unwrap());
         let cask = |r: Request| -> Result<Response, String> { Ok(ccore.handle(&Envelope::new(r))) };
         let mut relay =
-            Relay::new(Ctx::Intent(intent(case)), cdir.join("intents.json")).with_node(tip(60));
+            canon_relay(Ctx::Intent(intent(case)), cdir.join("intents.json")).with_node(tip(60));
         let a = relay.answer(&line(Value::Null, case), &cask);
         assert_eq!(a["ok"]["transfer"], case["transfer"], "{name}: {a}");
         assert_eq!(a["ok"]["transfer_hash"], case["transfer_hash"], "{name}");
@@ -102,7 +108,7 @@ fn the_engines_lines_reach_the_signer_with_the_facades_intent() {
     // payment of case 1 during a call that asked for case 0, and a withdrawal during a
     // payment): the signer refuses, with its reason
     for (asked, stated) in [(0, 1), (0, 3), (3, 0)] {
-        let mut relay = Relay::new(Ctx::Intent(intent(&cases[asked])), dir.join("intents.json"))
+        let mut relay = canon_relay(Ctx::Intent(intent(&cases[asked])), dir.join("intents.json"))
             .with_node(tip(60));
         let a = relay.answer(&line(Value::Null, &cases[stated]), &ask);
         assert!(
@@ -123,7 +129,7 @@ fn a_queued_payment_is_signed_at_the_sync_from_the_facades_record() {
     let record = dir.join("intents.json");
     // the user asked for the payment of case 1 (a short address); the engine queued it as 7
     intents_put(&record, 7, &intent(&cases[1]), 100).unwrap();
-    let mut relay = Relay::new(Ctx::Queue, record.clone())
+    let mut relay = canon_relay(Ctx::Queue, record.clone())
         .with_node(tip(60))
         .confined(true);
     // the engine, at the sync, states another payment under that id: refused, and the record
@@ -162,7 +168,7 @@ fn a_queued_payment_that_fails_or_expires_is_reported_and_listed() {
     let cases = f["cases"].as_array().unwrap();
     let record = dir.join("intents.json");
     let at = |tip: u32| -> Relay {
-        Relay::new(Ctx::Queue, record.clone())
+        canon_relay(Ctx::Queue, record.clone())
             .confined(true)
             .with_node(Box::new(move |m, _| match m {
                 "getblockcount" => Ok(json!(tip)),

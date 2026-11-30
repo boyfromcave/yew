@@ -375,22 +375,20 @@ fn store_file() -> Option<PathBuf> {
 
 /// The account's addresses (default first): the façade's own list, outside the engine's
 /// directory, of addresses the signer confirmed (sixth review round, 5; [`crate::yugen::own_addresses`]).
-pub async fn addresses() -> Vec<String> {
-    match crate::yugen::own_addresses().await {
-        Ok(l) => l,
-        // a list that cannot be read is said so (seventh round, C); z_listaddresses answers
-        // the error itself ([`listed`])
-        Err((_, e)) => {
-            eprintln!("yewd: {e}");
-            Vec::new()
-        }
-    }
+///
+/// A list that cannot be read is an error to every caller (eighth review round, 5), never
+/// an account without addresses.
+pub async fn addresses() -> RpcResult<Vec<String>> {
+    crate::yugen::own_addresses().await
 }
 
 /// An address of this wallet's Yugen account: on the façade's list, which holds only
 /// addresses the signer confirmed for the account's seed (sixth review round, 5). Nothing
 /// the engine writes decides it, locked or unlocked.
-async fn is_own(a: &str) -> bool {
+///
+/// `Err` when the list cannot be read (eighth review round, 5): the caller answers that
+/// error, never "not this wallet's".
+async fn is_own(a: &str) -> RpcResult<bool> {
     crate::yugen::is_own(a).await
 }
 
@@ -538,8 +536,8 @@ fn summary_current(summary: &std::path::Path, state: &std::path::Path) -> bool {
     }
 }
 
-async fn default_addr() -> String {
-    addresses().await.into_iter().next().unwrap_or_default()
+async fn default_addr() -> RpcResult<String> {
+    Ok(addresses().await?.into_iter().next().unwrap_or_default())
 }
 
 async fn get_balances() -> RpcResult<Balances> {
@@ -759,7 +757,7 @@ const QUEUED_OP_POLLS: u32 = 48_000;
 /// ycashd `YugenAccountSendMany` (N-A3).
 async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
     let from = p[0].as_str().unwrap_or("");
-    if !exists().await || !is_own(from).await {
+    if !exists().await || !is_own(from).await? {
         return Err((
             -5,
             "Invalid from address: not a Yugen address of this wallet's Yugen account".into(),
@@ -1215,7 +1213,11 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                 .map(|_| J::Str(a.to_string()).text())
         }
         "z_getbalance" if yugen_arg => {
-            if !exists().await || !is_own(s0.as_deref().unwrap_or("")).await {
+            let own = match is_own(s0.as_deref().unwrap_or("")).await {
+                Ok(o) => o,
+                Err(e) => return Some(Err(e)),
+            };
+            if !exists().await || !own {
                 return Some(Err((
                     -5,
                     "From address does not belong to this node, Yugen address not found.".into(),
@@ -1234,7 +1236,11 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
             run.await
         }
         "z_listreceivedbyaddress" if yugen_arg => {
-            if !exists().await || !is_own(s0.as_deref().unwrap_or("")).await {
+            let own = match is_own(s0.as_deref().unwrap_or("")).await {
+                Ok(o) => o,
+                Err(e) => return Some(Err(e)),
+            };
+            if !exists().await || !own {
                 return Some(Err((
                     -5,
                     "From address does not belong to this node, Yugen address not found.".into(),
@@ -1246,7 +1252,7 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                 Ok(J::Arr(note_rows(
                     &st,
                     tip().await,
-                    &default_addr().await,
+                    &default_addr().await?,
                     false,
                     minconf,
                     true,
@@ -1397,7 +1403,11 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
             if any_yugen {
                 for a in filter.into_iter().flatten() {
                     let y = a.as_str().is_some_and(looks_like_yugen);
-                    if y && !is_own(a.as_str().unwrap_or("")).await {
+                    let own = match is_own(a.as_str().unwrap_or("")).await {
+                        Ok(o) => o,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if y && !own {
                         return Some(Err((
                             -8,
                             format!(
@@ -1424,7 +1434,7 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                     let maxconf = p.get(1).and_then(Value::as_i64).unwrap_or(9_999_999);
                     let st = state(true).await?;
                     let t = tip().await;
-                    let addr = default_addr().await;
+                    let addr = default_addr().await?;
                     Ok::<_, (i64, String)>(
                         note_rows(&st, t, &addr, true, minconf, true)
                             .into_iter()
@@ -1477,7 +1487,11 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),
             };
-            let rows = tx_rows(&st, tip().await, &default_addr().await);
+            let addr = match default_addr().await {
+                Ok(a) => a,
+                Err(e) => return Some(Err(e)),
+            };
+            let rows = tx_rows(&st, tip().await, &addr);
             // every wallet row, newest first, then the merge and the paging
             let mut wp = p.clone();
             wp.resize(3, Value::Null);
@@ -1510,8 +1524,12 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
             if !exists().await {
                 return None;
             }
+            let addr = match default_addr().await {
+                Ok(a) => a,
+                Err(e) => return Some(Err(e)),
+            };
             let detail = match state(true).await {
-                Ok(st) => tx_detail(tx_rows(&st, tip().await, &default_addr().await), &txid),
+                Ok(st) => tx_detail(tx_rows(&st, tip().await, &addr), &txid),
                 Err(e) => return Some(Err(e)),
             };
             let detail = detail?;

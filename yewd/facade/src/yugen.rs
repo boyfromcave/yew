@@ -309,27 +309,14 @@ pub fn engine_says(text: &str) -> String {
     format!("engine output (not verified by yewd): {text}")
 }
 
-/// The façade's answer to a call whose signature was handed to the engine at `anchor` and
-/// whose transfer its node does not show (seventh round, A1): the engine's own answer,
-/// success or failure, is not passed on.
-pub fn signed_undecided(anchor: u32) -> String {
-    format!(
-        "Yugen: this payment was SIGNED (anchor {anchor}) and yewd's node does not show it (not in its \
-         mempool, not in a block): it is UNDECIDED and can still be mined until block {}. Do not simply pay \
-         again. To pay now, repeat the call with the option {PAY_WHILE_UNDECIDED}=true: the new payment then \
-         replaces this one (it spends the same note, so at most one of the two can be mined). \
-         yugen_listsigned shows its state",
-        anchor.saturating_add(yewd_proto::YUGEN_ANCHOR_WINDOW)
-    )
-}
-
 /// What one engine run came to.
 enum Ran {
     /// No signature of the call's own was handed out: the engine's output is the answer.
     Plain(EngineOutput),
     /// The call's signature was handed out: its log entry after the run, read against the
-    /// node; the engine's output is kept for the log only.
-    Signed(Box<SignedRec>, Option<EngineOutput>),
+    /// node, and the façade's refusal if the node does not show it ([`signed_refusal`]);
+    /// the engine's output is kept for the log only.
+    Signed(Box<SignedRec>, Option<EngineOutput>, Option<String>),
 }
 
 /// [`engine_as`] with a payment's options ([`PayOpts`]).
@@ -369,6 +356,8 @@ async fn engine_as_opts(
         args.push("-rescan=1".into());
     }
     let (method, params) = (method.to_string(), params.to_string());
+    // a payment call: its answer is the façade's own, signature or not ([`signed_answer`])
+    let payment = matches!(ctx, Ctx::Intent(_));
     let handle = tokio::runtime::Handle::current();
     let (w1, w2, w3, h1, h2) = (
         w.clone(),
@@ -487,18 +476,18 @@ async fn engine_as_opts(
                         eprintln!("yewd: {e}");
                     }
                 }
-                if let Some(t) = tip {
-                    if let Err(e) = signed_log_refresh(&log, t, &nodeq) {
-                        eprintln!("yewd: {e}");
-                    }
+                // the reading the answer is made from; without a tip, the log as it is
+                let all = match tip {
+                    Some(t) => signed_log_refresh(&log, t, &nodeq),
+                    None => signed_log_all(&log),
                 }
-                let entry = signed_log_entry(&log, &id)
-                    .map_err(|e| (-4, format!("Yugen: {e}")))?
-                    .ok_or((
-                        -4,
-                        "Yugen: the signature log lost this payment's entry".to_string(),
-                    ))?;
-                return Ok((Ran::Signed(Box::new(entry), out), warning));
+                .map_err(|e| (-4, format!("Yugen: {e}")))?;
+                let entry = all.iter().find(|r| r.id == id).cloned().ok_or((
+                    -4,
+                    "Yugen: the signature log lost this payment's entry".to_string(),
+                ))?;
+                let refusal = signed_refusal(&entry, &all, tip);
+                return Ok((Ran::Signed(Box::new(entry), out, refusal), warning));
             }
             let out = out.map_err(|e| (-1, format!("cannot run the Yugen engine: {e}")))?;
             after(&out).map_err(|e| (-1, e))?;
@@ -514,25 +503,43 @@ async fn engine_as_opts(
             }
         });
     let (ran, warning) = out?;
-    signed_answer(ran, warning)
+    signed_answer(ran, warning, payment)
 }
 
-/// The answer of a run (seventh round, A1, A6). **A call whose signature was handed out** is
-/// answered from the façade's log entry alone: `sent` (its node took, or shows, exactly the
-/// signed bytes) is the success, with the node's txid; anything else is
-/// [`signed_undecided`], whatever the engine reported (its text goes to yewd's log only).
-/// **A call without a signature** is answered with the engine's output, its texts marked as
-/// the engine's ([`engine_says`]).
-fn signed_answer(ran: Ran, warning: Option<String>) -> Result<Value, (i64, String)> {
+/// The values of `route` a payment's answer passes on from the engine (how the recipient
+/// was paid: its payment request or its static address); anything else is dropped.
+const ROUTES: [&str; 2] = ["request", "static"];
+
+/// The refusal of a payment call that ended without a signature and without an error of the
+/// engine's (eighth review round, 3).
+const NOTHING_SIGNED: &str =
+    "Yugen: nothing was signed: not paid (the engine answered a payment call \
+     without asking for its signature; its answer is not passed on)";
+
+/// The answer of a run (seventh round, A1, A6; eighth, 3). **A call whose signature was
+/// handed out** is answered from the façade's log entry alone: mined, or in its node's
+/// mempool now, is the success, with the node's txid; anything else is the façade's refusal
+/// ([`signed_refusal`]), whatever the engine reported (its text goes to yewd's log only).
+/// Of the engine's answer a success carries `route` when it is one of [`ROUTES`], and
+/// nothing else: no txid, script, warning or other key of the engine's.
+///
+/// **A payment call without a signature** (`payment`) paid nothing. It is answered with the
+/// engine's error, marked as the engine's ([`engine_says`]), or, for a payment the engine
+/// queued and yewd recorded, with exactly `{status: "pending", id, message}`, the message
+/// yewd's own; any other answer (a "success" with a txid of the engine's making) is
+/// refused: "nothing was signed: not paid".
+///
+/// **Any other call** is answered with the engine's output ([`engine_read`] marks what a
+/// read passes on to the user).
+fn signed_answer(ran: Ran, warning: Option<String>, payment: bool) -> Result<Value, (i64, String)> {
     let parse = |out: &EngineOutput| -> Result<Value, String> {
         serde_json::from_slice(&out.stdout)
             .map_err(|_| String::from_utf8_lossy(&out.stderr).into_owned())
     };
     match ran {
-        Ran::Signed(entry, out) => {
+        Ran::Signed(entry, out, refusal) => {
             let engine = out.as_ref().map(parse);
-            let shown = shown_sent(&entry) || entry.state == "mined";
-            if !shown {
+            if let Some(mut m) = refusal {
                 let said = match &engine {
                     Some(Ok(v)) => v.to_string(),
                     Some(Err(e)) => e.clone(),
@@ -543,13 +550,12 @@ fn signed_answer(ran: Ran, warning: Option<String>) -> Result<Value, (i64, Strin
                     entry.anchor,
                     short_text(&said)
                 );
-                let mut m = signed_undecided(entry.anchor);
                 if let Some(w) = warning {
                     m = format!("{m}. ({w})");
                 }
                 return Err((-4, m));
             }
-            // the façade's own facts; of the engine's answer only what the signer fixed anyway
+            // the façade's own facts
             let mut v = json!({
                 "txid": entry.sent,
                 "anchor": entry.anchor,
@@ -557,10 +563,8 @@ fn signed_answer(ran: Ran, warning: Option<String>) -> Result<Value, (i64, Strin
                 "fee": coins_str(yewd_proto::YUGEN_LEAF_FEE_ZAT as u64),
             });
             if let Some(Ok(e)) = &engine {
-                for k in ["route", "script"] {
-                    if let Some(x) = e.get(k) {
-                        v[k] = x.clone();
-                    }
+                if let Some(r) = e["route"].as_str().filter(|r| ROUTES.contains(r)) {
+                    v["route"] = json!(r);
                 }
             }
             if let Some(w) = warning {
@@ -568,35 +572,37 @@ fn signed_answer(ran: Ran, warning: Option<String>) -> Result<Value, (i64, Strin
             }
             Ok(v)
         }
+        Ran::Plain(out) if payment => {
+            let v = parse(&out).map_err(|e| (-1, engine_says(&e)))?;
+            if let Some(Value::String(e)) = v.get("error") {
+                return Err((-4, engine_says(e)));
+            }
+            // a queued payment: `intents_after_run` has recorded it under this id (or the
+            // run was refused there), and the record is all that is ever signed
+            match queued_id(&out.stdout) {
+                Some(id) if out.status.success() => Ok(json!({
+                    "status": "pending",
+                    "id": id,
+                    "message": format!(
+                        "queued as payment {id}: signed from yewd's record and sent at a scheduled sync, \
+                         once its address is resolved and no earlier payment is undecided; \
+                         yugen_listqueued shows it, yugen_cancelqueued {id} removes it"
+                    ),
+                })),
+                _ => {
+                    eprintln!(
+                        "yewd: the engine answered a payment call without a signature: {}",
+                        short_text(&v.to_string())
+                    );
+                    Err((-4, NOTHING_SIGNED.to_string()))
+                }
+            }
+        }
         Ran::Plain(out) => {
-            let mut v = parse(&out).map_err(|e| (-1, engine_says(&e)))?;
+            let v = parse(&out).map_err(|e| (-1, engine_says(&e)))?;
             match v.get("error") {
                 Some(Value::String(e)) if !out.status.success() => Err((-4, engine_says(e))),
-                _ => {
-                    // a queued payment: recorded by yewd (intents_after_run); the engine's
-                    // message is shown as the engine's
-                    if v["status"].as_str() == Some("pending") {
-                        if let Some(o) = v.as_object_mut() {
-                            let id = o.get("id").cloned().unwrap_or(Value::Null);
-                            if let Some(m) = o.get("message").and_then(Value::as_str) {
-                                let m = engine_says(m);
-                                o.insert("engine_message".into(), json!(m));
-                            }
-                            o.insert(
-                                "message".into(),
-                                json!(format!(
-                                    "queued as payment {id}: signed from yewd's record and sent at a scheduled \
-                                     sync, once its address is resolved; yugen_listqueued shows it, \
-                                     yugen_cancelqueued {id} removes it"
-                                )),
-                            );
-                        }
-                    }
-                    if let (Some(w), Some(o)) = (warning, v.as_object_mut()) {
-                        o.insert("warning".into(), json!(w));
-                    }
-                    Ok(v)
-                }
+                _ => Ok(v),
             }
         }
     }
@@ -1363,6 +1369,22 @@ fn intents_outcome_signed(
 ///   nullifiers and no transfer of that block has the digest: this one cannot be mined on
 ///   that chain;
 /// - else **undecided** while it can still be mined (`anchor + 96 > tip`).
+///
+/// **The rule of the hold** (eighth review round, 1; decision record §5.13). A signed entry
+/// holds later payments back ([`holds`]) until one of exactly these:
+/// 1. it is **mined by its digest** on the façade's node (kept as decided through the
+///    reorganisation margin: a block that goes away makes it signed again);
+/// 2. it is **past its last minable height plus [`SIGNED_HOLD_MARGIN`]** (for a `conflicted`
+///    entry: that many blocks past the conflicting block, if that is earlier).
+///
+/// **Sent** is a live view ([`live_sent`]): in the node's mempool at this reading and still
+/// minable; an entry the mempool no longer shows is undecided again. An entry is
+/// **superseded** by `e` ([`superseded`]) only while `e` is mined, or sent in that sense,
+/// and `e` had to spend one of the entry's notes ([`SignedRec::replaces`]). Every holding
+/// entry that is neither sent nor superseded is **open** ([`open_entries`]): no payment
+/// without `pay_while_undecided`, and with it the new transfer spends a note of every open
+/// entry and of every holding entry an open or targeted one had replaced
+/// ([`replacement`]), or is refused.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SignedRec {
     /// Random, to find the entry again for its outcome.
@@ -1386,17 +1408,24 @@ pub struct SignedRec {
     /// SHA-256 of the signed transfer's bytes (hex).
     #[serde(default)]
     pub digest: Option<String>,
-    /// An earlier yewd's mark (the engine's txid was answered to the user): read as `sent`
-    /// without a txid of the node's, never written.
+    /// An earlier yewd's mark (the engine's txid was answered to the user): read, never
+    /// written, and it decides nothing (eighth review round, 1: such an entry is undecided
+    /// until the node shows it or its hold ends).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answered: bool,
     /// Those of `nfs` that are nullifiers of notes (not of a dummy spend): a replacement
     /// must spend one of them (seventh round, A2). Empty in an earlier yewd's entry.
     #[serde(default)]
     pub note_nfs: Vec<String>,
-    /// The txid under which the façade's node took or showed the signed bytes.
+    /// The txid under which the façade's node last took or showed the signed bytes: history
+    /// ("was sent"), never a state by itself (eighth review round, 1).
     #[serde(default)]
     pub sent: Option<String>,
+    /// The node's mempool held the signed bytes at the last reading ([`signed_log_refresh`]),
+    /// or the node has just taken them: with [`still_minable`] this is "sent" ([`live_sent`]).
+    /// Cleared by every reading that does not show them there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_mempool: bool,
     /// The height it was mined (or its note spent by another transfer) at.
     #[serde(default)]
     pub height: Option<u32>,
@@ -1487,26 +1516,30 @@ fn intent_for_log(i: &YugenIntent) -> YugenIntent {
 
 /// The canonical recipient of an intent (seventh round, A2): for a payment the signer's
 /// short hash of the static address the text names (`canon`: full or short form, a payment
-/// request stripped, any letter case; `None` for text it does not read), else, and for a
-/// withdrawal, the text trimmed.
-pub fn canonical_recipient(i: &YugenIntent, canon: &dyn Fn(&str) -> Option<String>) -> String {
+/// request stripped, any letter case); for a withdrawal, the text trimmed. `None` for a
+/// payment whose text the signer does not read, or when it cannot be asked: the caller
+/// refuses (eighth review round, 5: a key made of the lower-cased text gave one recipient
+/// two keys, so "the same payment again" was not seen).
+pub fn canonical_recipient(
+    i: &YugenIntent,
+    canon: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
     match i {
-        YugenIntent::Send { to, .. } => {
-            canon(to).unwrap_or_else(|| format!("text:{}", to.trim().to_lowercase()))
-        }
-        YugenIntent::Withdraw { to, .. } => format!("t:{}", to.trim()),
+        YugenIntent::Send { to, .. } => canon(to),
+        YugenIntent::Withdraw { to, .. } => Some(format!("t:{}", to.trim())),
     }
 }
 
 /// What makes two payments the same payment (seventh round, A3): the kind, the canonical
 /// recipient, the amount and the memo, as one SHA-256 (hex); or the caller's `label` (a
 /// Yugen -> Sapling payment goes through a fresh transparent address each time: its label
-/// names the Sapling recipient, the amount and the memo).
+/// names the Sapling recipient, the amount and the memo). `None` when the recipient cannot
+/// be made canonical ([`canonical_recipient`]).
 pub fn payment_key(
     i: &YugenIntent,
     label: Option<&str>,
     canon: &dyn Fn(&str) -> Option<String>,
-) -> String {
+) -> Option<String> {
     let text = match (label, i) {
         (Some(l), _) => format!("label|{l}"),
         (
@@ -1515,13 +1548,16 @@ pub fn payment_key(
                 amount_zat, memo, ..
             },
         ) => {
-            format!("send|{}|{amount_zat}|{memo}", canonical_recipient(i, canon))
+            format!(
+                "send|{}|{amount_zat}|{memo}",
+                canonical_recipient(i, canon)?
+            )
         }
         (None, YugenIntent::Withdraw { amount_zat, .. }) => {
-            format!("withdraw|{}|{amount_zat}", canonical_recipient(i, canon))
+            format!("withdraw|{}|{amount_zat}", canonical_recipient(i, canon)?)
         }
     };
-    hex::encode(yew_core::keys::sha256(text.as_bytes()))
+    Some(hex::encode(yew_core::keys::sha256(text.as_bytes())))
 }
 
 /// The log, or an error: a file that cannot be read, is not a regular file, is larger than
@@ -1597,37 +1633,123 @@ fn signed_log_update<T>(
     Ok(v)
 }
 
-/// True for a signed entry the façade's node has shown under its own bytes (or, an earlier
-/// yewd's entry, one whose call answered the user).
-fn shown_sent(r: &SignedRec) -> bool {
-    r.sent.is_some() || r.answered
+/// The blocks an entry keeps its hold past its expiry height, and past the block of a
+/// conflicting transfer, before either is final (eighth review round, 1): a reorganisation
+/// that short can make it minable again. A replacement stays possible all the while (it
+/// spends the entry's note), so this locks nobody out. Deeper reorganisations: decision
+/// record §5.13, "left open".
+pub const SIGNED_HOLD_MARGIN: u32 = 6;
+
+/// The fewest blocks of validity a signing request's anchor must leave (eighth review round,
+/// 1): the relay passes a request only while `anchor + 96 - tip >= 16`. An honest engine
+/// anchors at most 18 blocks below the tip (`wallet_anchor`: 3 blocks deep, on the grid of
+/// 16), so it always has 78 or more left; a transfer with fewer than 16 (one grid step,
+/// about 20 minutes) is one an engine built to die: a replacement on such an anchor would
+/// leave the mempool after a block or two.
+pub const SIGN_MIN_VALIDITY: u32 = 16;
+
+/// True when a signature at `anchor` may be asked for at `tip`: a current anchor of the
+/// chain that leaves at least [`SIGN_MIN_VALIDITY`] blocks.
+fn anchor_signable(anchor: u32, tip: u32) -> bool {
+    yewd_proto::yugen_anchor_current(anchor, tip)
+        && still_minable(anchor, tip.saturating_add(SIGN_MIN_VALIDITY - 1))
 }
 
-/// Undecided (seventh round, A2): signed and handed out, not shown by the façade's node (in
-/// its mempool or a block, by digest), its note not shown spent, and still minable.
+/// **Sent**, a live view (eighth review round, 1): signed, in the node's mempool under its
+/// own bytes at the last reading, and still minable. Never a flag that stays: an entry the
+/// mempool dropped, or whose expiry height passed, is not sent.
+fn live_sent(r: &SignedRec, tip: u32) -> bool {
+    r.state == "signed" && r.in_mempool && r.sent.is_some() && still_minable(r.anchor, tip)
+}
+
+/// The first tip at which `r` holds nothing back any more by rule 2 of the hold: its expiry
+/// height plus the margin, or for a conflicted entry the conflicting block plus the margin
+/// if that is earlier.
+fn hold_end(r: &SignedRec) -> u32 {
+    let expiry = r
+        .anchor
+        .saturating_add(yewd_proto::YUGEN_ANCHOR_WINDOW)
+        .saturating_add(SIGNED_HOLD_MARGIN);
+    match (r.state.as_str(), r.height) {
+        ("conflicted" | "spent", Some(h)) => expiry.min(h.saturating_add(SIGNED_HOLD_MARGIN)),
+        _ => expiry,
+    }
+}
+
+/// True while the hold of `r` is not released (the rule at [`SignedRec`]): handed out, not
+/// mined, and not past its last minable height (or its conflict) by the margin.
+fn holds(r: &SignedRec, tip: u32) -> bool {
+    matches!(r.state.as_str(), "signed" | "conflicted" | "spent") && tip < hold_end(r)
+}
+
+/// Undecided: holding, and not sent ([`live_sent`]).
 fn undecided(r: &SignedRec, tip: u32) -> bool {
-    r.state == "signed" && !shown_sent(r) && still_minable(r.anchor, tip)
+    holds(r, tip) && !live_sent(r, tip)
 }
 
-/// True when `r` was replaced by a transfer the façade's node has shown: an entry that had
-/// to spend one of `r`'s notes ([`SignedRec::replaces`]) is sent or mined. At most one of
-/// the two can be mined and the replacement is on its way, so `r` holds no later payment
-/// back (seventh round, A2: after a replacement the wallet pays on at once, not only once
-/// the replacement is mined and `r` is seen conflicted).
-fn superseded(r: &SignedRec, all: &[SignedRec]) -> bool {
-    all.iter().any(|e| {
-        e.id != r.id
-            && (e.state == "mined" || (e.state == "signed" && shown_sent(e)))
-            && e.replaces.iter().any(|n| r.note_nfs.contains(n))
-    })
+/// True when `e` was signed as a replacement of `r`: it had to spend, as a note, one of
+/// `r`'s note nullifiers (the relay recorded `replaces` and withheld the signature unless
+/// the transfer spends them), so consensus admits at most one of the two.
+fn replaced_by(r: &SignedRec, e: &SignedRec) -> bool {
+    e.id != r.id && e.replaces.iter().any(|n| r.note_nfs.contains(n))
 }
 
-/// The entries that hold a new payment back: undecided ([`undecided`]) and not replaced by
-/// a transfer the node has shown ([`superseded`]).
+/// True **while** a replacement of `r` is mined, or sent ([`live_sent`]): at most one of the
+/// two is mined and the replacement is on its way or in, so `r` holds no later payment back.
+/// A replacement that left the mempool unmined, or expired, supersedes nothing: `r` is open
+/// again (eighth review round, 1; before, the first sight of the replacement ended the hold
+/// for good).
+fn superseded(r: &SignedRec, all: &[SignedRec], tip: u32) -> bool {
+    all.iter()
+        .any(|e| replaced_by(r, e) && (e.state == "mined" || live_sent(e, tip)))
+}
+
+/// The entries that hold a new payment back: undecided ([`undecided`]) and not superseded.
 fn open_entries(all: &[SignedRec], tip: u32) -> Vec<&SignedRec> {
     all.iter()
-        .filter(|r| undecided(r, tip) && !superseded(r, all))
+        .filter(|r| undecided(r, tip) && !superseded(r, all, tip))
         .collect()
+}
+
+/// What one new transfer must spend to replace every open entry and `extra` (sent entries
+/// the caller asked to replace), **and every holding entry one of those had replaced, and
+/// so on**: a replacement of a replacement must still conflict with the original, which is
+/// open again the moment its first replacement stops being sent (eighth review round, 1;
+/// before, the nullifier was picked among the last replacement's notes only and could miss
+/// the original). `Ok`: the targets and at most two nullifiers that hit every one of them
+/// ([`hitting_pair`]; a chain shares its original's note, so one). `Err`: the tip from
+/// which none of them holds any more, when two spends cannot hit them all or one names no
+/// note (an entry of an earlier yewd).
+fn replacement<'a>(
+    all: &'a [SignedRec],
+    tip: u32,
+    extra: &[&'a SignedRec],
+) -> Result<(Vec<&'a SignedRec>, Vec<String>), u32> {
+    let mut targets = open_entries(all, tip);
+    for r in extra {
+        if !targets.iter().any(|t| t.id == r.id) {
+            targets.push(r);
+        }
+    }
+    loop {
+        let more: Vec<&SignedRec> = all
+            .iter()
+            .filter(|r| {
+                holds(r, tip)
+                    && !targets.iter().any(|t| t.id == r.id)
+                    && targets.iter().any(|t| replaced_by(r, t))
+            })
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        targets.extend(more);
+    }
+    let sets: Vec<Vec<String>> = targets.iter().map(|r| r.note_nfs.clone()).collect();
+    match hitting_pair(&sets) {
+        Some(must) => Ok((targets, must)),
+        None => Err(targets.iter().map(|r| hold_end(r)).max().unwrap_or(tip)),
+    }
 }
 
 /// Write-ahead (sixth review round, 1): records `r` as `requested` before the signer is
@@ -1643,7 +1765,11 @@ fn signed_log_begin(p: &std::path::Path, mut r: SignedRec, tip: u32) -> Result<S
                     && x.height
                         .is_some_and(|h| tip >= h.saturating_add(yewd_proto::YUGEN_REORG_MARGIN)))
         });
-        let open = l.iter().filter(|x| x.state == "requested").count() + open_entries(l, tip).len();
+        // every entry whose hold is not released counts, sent or not (it can be undecided again)
+        let open = l
+            .iter()
+            .filter(|x| x.state == "requested" || holds(x, tip))
+            .count();
         if open >= SIGNED_LOG_MAX {
             return Err(format!(
                 "{SIGNED_LOG_MAX} signatures are undecided or were never handed out: nothing more is \
@@ -1687,8 +1813,8 @@ fn signed_log_finish(
 }
 
 /// Seventh round, A1: the façade's node took (or shows) a transaction carrying the transfer
-/// with `digest`, under `txid`: the signed entry with that digest is `sent`. True when an
-/// entry was marked.
+/// with `digest`, under `txid`: the signed entry with that digest is in the node's mempool
+/// until the next reading says otherwise. True when an entry was marked.
 fn signed_log_sent(p: &std::path::Path, digest: &str, txid: &str) -> Result<bool, String> {
     signed_log_update(p, |l| {
         let mut hit = false;
@@ -1696,8 +1822,9 @@ fn signed_log_sent(p: &std::path::Path, digest: &str, txid: &str) -> Result<bool
             .iter_mut()
             .filter(|r| r.state == "signed" && r.digest.as_deref() == Some(digest))
         {
-            if r.sent.is_none() {
+            if r.sent.as_deref() != Some(txid) || !r.in_mempool {
                 r.sent = Some(txid.to_string());
+                r.in_mempool = true;
                 hit = true;
             }
         }
@@ -1705,10 +1832,10 @@ fn signed_log_sent(p: &std::path::Path, digest: &str, txid: &str) -> Result<bool
     })
 }
 
-/// The entry `id`, as the log has it now.
-fn signed_log_entry(p: &std::path::Path, id: &str) -> Result<Option<SignedRec>, String> {
+/// The log as it is now, without asking the node.
+fn signed_log_all(p: &std::path::Path) -> Result<Vec<SignedRec>, String> {
     let _g = SIGNED_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(signed_log_load(p)?.into_iter().find(|r| r.id == id))
+    signed_log_load(p)
 }
 
 /// SHA-256 (hex) of a transfer given as hex; `None` for text that is not hex.
@@ -1894,32 +2021,62 @@ fn node_view(
 
 /// Brings the log's entries up to the façade's node (seventh round, A1, A5): every signed
 /// entry inside its window is read again ([`node_view`]), so a reorganisation corrects an
-/// earlier decision. A node that does not answer changes nothing.
+/// earlier decision and an entry the mempool no longer shows stops being sent (eighth
+/// review round, 1). A node that does not answer decides nothing, and shows nothing in its
+/// mempool.
+///
+/// The log's lock is **not held across the node's calls** (eighth round, 5): the entries
+/// are read under it, the node is asked without it, and each reading is applied under it
+/// again only to an entry that is still as it was read (one changed meanwhile keeps the
+/// newer state and is read at the next refresh).
 fn signed_log_refresh(
     p: &std::path::Path,
     tip: u32,
     node: &dyn Fn(&str, Value) -> Option<Value>,
 ) -> Result<Vec<SignedRec>, String> {
+    let face = |r: &SignedRec| {
+        (
+            r.state.clone(),
+            r.height,
+            r.sent.clone(),
+            r.in_mempool,
+            r.digest.clone(),
+        )
+    };
+    let snapshot = {
+        let _g = SIGNED_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        signed_log_load(p)?
+    };
+    let mut views = Vec::new();
+    for r in &snapshot {
+        let live = matches!(
+            r.state.as_str(),
+            "signed" | "mined" | "conflicted" | "spent"
+        ) && signed_window_end(r.anchor) >= tip
+            && !r.nfs.is_empty();
+        let deep = r.state == "mined"
+            && r.height
+                .is_some_and(|h| tip >= h.saturating_add(yewd_proto::YUGEN_REORG_MARGIN));
+        if live && !deep {
+            views.push((
+                r.id.clone(),
+                face(r),
+                node_view(&r.nfs, r.digest.as_deref(), node),
+            ));
+        }
+    }
     signed_log_update(p, |l| {
         let mut changed = false;
-        for r in l.iter_mut() {
-            let live = matches!(
-                r.state.as_str(),
-                "signed" | "mined" | "conflicted" | "spent"
-            ) && signed_window_end(r.anchor) >= tip
-                && !r.nfs.is_empty();
-            let deep = r.state == "mined"
-                && r.height
-                    .is_some_and(|h| tip >= h.saturating_add(yewd_proto::YUGEN_REORG_MARGIN));
-            if !live || deep {
+        for (id, was, view) in views {
+            let Some(r) = l.iter_mut().find(|r| r.id == id && face(r) == was) else {
                 continue;
-            }
-            let before = (r.state.clone(), r.height, r.sent.clone());
-            match node_view(&r.nfs, r.digest.as_deref(), node) {
+            };
+            match view {
                 NodeView::Mined(h, txid) => {
                     r.state = "mined".into();
                     r.height = Some(h);
                     r.sent = Some(txid);
+                    r.in_mempool = false;
                 }
                 NodeView::Conflicted(h, _) => {
                     // an earlier yewd's entry has no digest: its note is spent, by which
@@ -1931,33 +2088,91 @@ fn signed_log_refresh(
                     }
                     .into();
                     r.height = Some(h);
+                    r.in_mempool = false;
                 }
                 NodeView::Mempool(txid) => {
                     r.state = "signed".into();
                     r.height = None;
                     r.sent = Some(txid);
+                    r.in_mempool = true;
                 }
                 NodeView::Unknown => {
-                    // mined or conflicted once, gone from the chain now: followed again
+                    // mined, conflicted or in the mempool once, not shown now: followed
+                    // again, and not sent (`sent` keeps the txid it was last seen under)
                     r.state = "signed".into();
                     r.height = None;
+                    r.in_mempool = false;
                 }
-                NodeView::NoAnswer => {}
+                // nothing is decided on no answer; "in the mempool" is a reading, so none
+                NodeView::NoAnswer => r.in_mempool = false,
             }
-            changed |= before != (r.state.clone(), r.height, r.sent.clone());
+            changed |= was != face(r);
         }
         Ok((l.clone(), changed))
     })
 }
 
+/// How the listing and the messages name a signed entry at `tip` (eighth review round, 1):
+/// the state and, where the bare word would mislead, a sentence. Every word is true of the
+/// reading just made: `sent` only while the node's mempool shows it.
+fn entry_state(r: &SignedRec, all: &[SignedRec], tip: Option<u32>) -> (String, Option<String>) {
+    let Some(t) = tip else {
+        return (r.state.clone(), None);
+    };
+    let expiry = r.anchor.saturating_add(yewd_proto::YUGEN_ANCHOR_WINDOW);
+    let was = |r: &SignedRec| match &r.sent {
+        Some(x) => format!("was sent (txid {x}), no longer in the node's mempool"),
+        None => "the node has not shown it".to_string(),
+    };
+    match r.state.as_str() {
+        "conflicted" | "spent" if holds(r, t) && !superseded(r, all, t) => (
+            r.state.clone(),
+            Some(format!(
+                "its note was spent by another transfer in block {}: not paid on this chain; held as \
+                 undecided until block {} (a reorganisation that short could bring it back)",
+                r.height.unwrap_or(0),
+                hold_end(r)
+            )),
+        ),
+        "conflicted" => (
+            r.state.clone(),
+            Some("its note was spent by another transfer: not paid".into()),
+        ),
+        "signed" if live_sent(r, t) => ("sent".into(), None),
+        "signed" if holds(r, t) && superseded(r, all, t) => (
+            "replaced".into(),
+            Some(format!(
+                "{}; a transfer that replaces it is sent or mined, so at most one of the two is mined",
+                was(r)
+            )),
+        ),
+        "signed" if still_minable(r.anchor, t) => (
+            "undecided".into(),
+            Some(format!("{}; it can be mined until block {expiry}", was(r))),
+        ),
+        "signed" if holds(r, t) => (
+            "expired".into(),
+            Some(format!(
+                "{}; past its expiry height {expiry}, held as undecided until block {}",
+                was(r),
+                hold_end(r)
+            )),
+        ),
+        "signed" => ("expired".into(), Some(format!("{}: not paid", was(r)))),
+        s => (s.to_string(), None),
+    }
+}
+
 /// `yugen_listsigned`: the façade's own record of the transfers it had signed, newest first,
-/// each decided by the façade's node (never by the engine): `sent` (the node took the signed
-/// bytes; `txid` is the node's), `mined`, `conflicted` (its note was spent by another
-/// transfer: not paid), `undecided` (signed, not shown by the node, still minable: a new
-/// payment must replace it), `replaced` (undecided, and a transfer that had to spend one of
-/// its notes is sent: at most one of the two is mined; it holds no payment back), `expired`
-/// (not shown and past its expiry height: not paid), `requested` (asked for and never
-/// handed out: not paid), `refused`.
+/// each decided by the façade's node (never by the engine): `sent` (the node's mempool holds
+/// the signed bytes now; `txid` is the node's), `mined`, `conflicted` (its note was spent by
+/// another transfer: not paid), `undecided` (signed, not in the node's mempool, still
+/// minable: a new payment must replace it; `detail` says "was sent … no longer in the node's
+/// mempool" for one the node had taken), `replaced` (a transfer that had to spend one of its
+/// notes is sent or mined now: at most one of the two is mined; it holds no payment back
+/// while that lasts), `expired` (past its expiry height: not paid), `requested` (asked for
+/// and never handed out: not paid), `refused`. `holds` is true for an entry that holds a new
+/// payment back at this reading; `txid` is the last one the node showed it under.
 pub fn signed_list(
     p: &std::path::Path,
     tip: Option<u32>,
@@ -1970,30 +2185,99 @@ pub fn signed_list(
             signed_log_load(p)?
         }
     };
+    let open: Vec<&str> = match tip {
+        Some(t) => open_entries(&l, t).iter().map(|r| r.id.as_str()).collect(),
+        None => Vec::new(),
+    };
     Ok(json!(l
         .iter()
         .rev()
         .map(|r| {
-            let state = match (r.state.as_str(), tip) {
-                ("signed", _) if shown_sent(r) => "sent",
-                ("signed", Some(t)) if still_minable(r.anchor, t) && superseded(r, &l) => {
-                    "replaced"
-                }
-                ("signed", Some(t)) if still_minable(r.anchor, t) => "undecided",
-                ("signed", Some(_)) => "expired",
-                ("signed", None) => "signed",
-                (s, _) => s,
-            };
+            let (state, detail) = entry_state(r, &l, tip);
             json!({"kind": if matches!(r.intent, YugenIntent::Send { .. }) { "send" } else { "withdraw" },
                    "to": intent_to(&r.intent), "amount": intent_amount(&r.intent),
-                   "state": state, "txid": r.sent, "height": r.height, "anchor": r.anchor,
+                   "state": state, "detail": detail, "holds": open.contains(&r.id.as_str()),
+                   "txid": r.sent, "height": r.height, "anchor": r.anchor,
                    "expiry": r.anchor.saturating_add(yewd_proto::YUGEN_ANCHOR_WINDOW),
                    "queued": r.queued, "nullifiers": r.nfs, "replaces": r.replaces})
         })
         .collect::<Vec<_>>()))
 }
 
-/// The option that makes a payment REPLACE the undecided ones (seventh round, A2):
+/// What the user can do about the open entries, true of this reading (eighth review round,
+/// 1): replace them when one transfer can ([`replacement`]), else wait, with the height.
+fn replace_hint(all: &[SignedRec], tip: u32) -> String {
+    match replacement(all, tip, &[]) {
+        Ok((targets, must)) if !must.is_empty() => format!(
+            "To pay now, repeat the call with the option {PAY_WHILE_UNDECIDED}=true: the new payment then \
+             REPLACES the {} undecided payment(s) (it spends a note of each, so at most one of them and the \
+             new one can be mined)",
+            targets.len()
+        ),
+        Ok(_) => "No payment of this wallet is undecided now".into(),
+        Err(h) => format!(
+            "The undecided payments cannot be replaced by one transfer (it spends two notes and cannot spend \
+             one of each of them, or one of them was signed by an earlier yewd that kept no note): no option \
+             pays now; wait until block {h}, after which none of them can be mined"
+        ),
+    }
+}
+
+/// What holds a payment back, in words: the open entry `r` as the façade's node shows it.
+fn open_text(r: &SignedRec, all: &[SignedRec], tip: u32) -> String {
+    let what = format!("{} to {}", intent_amount(&r.intent), intent_to(&r.intent));
+    let (state, detail) = entry_state(r, all, Some(tip));
+    format!(
+        "a payment of this wallet ({what}) was signed at anchor {} and is {state} (tip {tip}): {}",
+        r.anchor,
+        detail.unwrap_or_default()
+    )
+}
+
+/// The façade's answer to a call whose signature was handed to the engine (seventh round,
+/// A1; eighth, 1): `None` when its node shows the transfer (mined by its digest, or in its
+/// mempool now), else the refusal, every sentence of it true of this reading: what the node
+/// shows of this payment, and what can be done ([`replace_hint`]). The engine's own answer,
+/// success or failure, is not passed on.
+fn signed_refusal(entry: &SignedRec, all: &[SignedRec], tip: Option<u32>) -> Option<String> {
+    let shown = entry.state == "mined"
+        || match tip {
+            Some(t) => live_sent(entry, t),
+            // no tip to read: the node took the bytes in this very run
+            None => entry.state == "signed" && entry.in_mempool,
+        };
+    if shown {
+        return None;
+    }
+    let (state, detail) = entry_state(entry, all, tip);
+    let head = match (entry.state.as_str(), tip) {
+        ("conflicted" | "spent", _) => format!(
+            "Yugen: this payment was SIGNED (anchor {}) and is CONFLICTED: {}. It was NOT paid",
+            entry.anchor,
+            detail.unwrap_or_default()
+        ),
+        (_, Some(_)) => format!(
+            "Yugen: this payment was SIGNED (anchor {}) and yewd's node does not show it in its mempool or in \
+             a block: it is {} ({}). Do not simply pay again",
+            entry.anchor,
+            state.to_uppercase(),
+            detail.unwrap_or_default()
+        ),
+        (_, None) => format!(
+            "Yugen: this payment was SIGNED (anchor {}) and yewd's node could not be asked about it: it is \
+             UNDECIDED and can be mined until block {}. Do not simply pay again",
+            entry.anchor,
+            entry.anchor.saturating_add(yewd_proto::YUGEN_ANCHOR_WINDOW)
+        ),
+    };
+    let hint = match tip {
+        Some(t) if !open_entries(all, t).is_empty() => format!(". {}", replace_hint(all, t)),
+        _ => String::new(),
+    };
+    Some(format!("{head}{hint}. yugen_listsigned shows its state"))
+}
+
+/// The option that makes a payment REPLACE the open ones (seventh round, A2):
 /// `yugen_send`'s and `yugen_withdraw`'s options object, and the recipient object of
 /// `z_sendmany` from the Yugen account. The name is the sixth round's; its meaning changed:
 /// the new transfer must spend a note of every undecided transfer, so at most one of them
@@ -2063,23 +2347,33 @@ fn hitting_pair(sets: &[Vec<String>]) -> Option<Vec<String>> {
     None
 }
 
-/// The rule against paying twice (seventh review round, A2 and A3; it replaces the sixth
-/// round's timed hold). With the log brought up to the façade's node ([`signed_log_refresh`]):
+/// The rule against paying twice (seventh review round, A2 and A3; eighth, 1 and 2; the
+/// hold's rule is at [`SignedRec`]). With the log brought up to the façade's node
+/// ([`signed_log_refresh`]):
 ///
-/// 1. A log or a queued-payment record that cannot be read refuses, whatever the options.
-/// 2. **The same payment already sent** (A3; [`payment_key`]): refused with its txid, "already
-///    sent", unless [`PAY_AGAIN`] (a second payment is meant) or, while it is not mined,
-///    [`PAY_WHILE_UNDECIDED`] (it is replaced: rule 3).
-/// 3. **Undecided transfers** ([`undecided`]): refused, unless [`PAY_WHILE_UNDECIDED`]. The
-///    new transfer then must spend a note of each of them (and of each unmined identical one
-///    of rule 2): [`PayPlan::must_spend`], at most two nullifiers. The signer signs only a
-///    transfer that spends them as notes of the account, so consensus admits at most one of
-///    the replaced transfers and the new one. If two nullifiers cannot cover them all, or an
-///    earlier yewd's entry does not say which nullifier is a note's, the payment is refused
-///    until their expiry height.
-/// 4. **A queued payment waiting for the same canonical recipient**: refused, whatever the
-///    options (nothing is signed yet, so nothing can be replaced): `yugen_cancelqueued`
-///    removes it.
+/// 1. A log or a queued-payment record that cannot be read refuses, whatever the options;
+///    so does a recipient the signer does not read ([`canonical_recipient`]).
+/// 2. **The same payment already sent** (A3; [`payment_key`]): while a copy is sent
+///    ([`live_sent`]: in the node's mempool now) or was mined less than
+///    `YUGEN_REORG_MARGIN` (100) blocks ago, refused with its txid, "already sent". The
+///    time is part of the rule, not of the log's pruning. [`PAY_AGAIN`]: a further payment
+///    is meant; rule 2 then refuses nothing and replaces nothing. Without it,
+///    [`PAY_WHILE_UNDECIDED`] replaces **every** copy that is sent and not mined (rule 3)
+///    and ignores the mined ones; with no such copy a mined one still refuses.
+/// 3. **Open entries** ([`open_entries`]): refused, unless [`PAY_WHILE_UNDECIDED`]. The new
+///    transfer then must spend a note of each of them, of each copy of rule 2, and of every
+///    holding entry one of those had replaced ([`replacement`]): [`PayPlan::must_spend`],
+///    at most two nullifiers. The signer signs only a transfer that spends them as notes
+///    of the account, so consensus admits at most one of the replaced transfers and the
+///    new one. If two nullifiers cannot cover them all, or an earlier yewd's entry does not
+///    say which nullifier is a note's, the payment is refused until their holds end. The
+///    refusal names the option only when it would work ([`replace_hint`]).
+/// 4. **A queued payment waiting for the same canonical recipient** (not past its expiry):
+///    refused, whatever the options (nothing is signed yet, so nothing can be replaced):
+///    `yugen_cancelqueued` removes it.
+///
+/// **The two options together**: `pay_again` decides rule 2 (the sent and mined copies are
+/// left alone), `pay_while_undecided` rule 3 (what is open is replaced).
 #[allow(clippy::too_many_arguments)]
 pub fn pay_check(
     log: &std::path::Path,
@@ -2090,6 +2384,11 @@ pub fn pay_check(
     node: &dyn Fn(&str, Value) -> Option<Value>,
     canon: &dyn Fn(&str) -> Option<String>,
 ) -> Result<PayPlan, String> {
+    let unread = || {
+        "not sent: the wallet's signer does not read this recipient's address (or cannot be asked): \
+         whether this payment was made before cannot be told, so it is not made"
+            .to_string()
+    };
     let entries = signed_log_refresh(log, tip, node)?;
     let queued = intents_load(intents).map_err(|e| {
         format!(
@@ -2097,68 +2396,74 @@ pub fn pay_check(
              by hand"
         )
     })?;
-    let key = payment_key(intent, opts.label.as_deref(), canon);
+    let key = payment_key(intent, opts.label.as_deref(), canon).ok_or_else(unread)?;
     let show = |r: &SignedRec| format!("{} to {}", intent_amount(&r.intent), intent_to(&r.intent));
-    let expiry = |r: &SignedRec| r.anchor.saturating_add(yewd_proto::YUGEN_ANCHOR_WINDOW);
-    let mut targets: Vec<&SignedRec> = Vec::new();
-    // rule 2
-    for r in entries
-        .iter()
-        .rev()
-        .filter(|r| !r.key.is_empty() && r.key == key)
-    {
-        let mined = r.state == "mined";
-        let sent_unmined = r.state == "signed" && shown_sent(r) && still_minable(r.anchor, tip);
-        if !(mined || sent_unmined) || opts.again {
-            continue;
-        }
-        if sent_unmined && opts.replace {
-            targets.push(r);
-            continue;
-        }
-        let txid = r.sent.as_deref().unwrap_or("not recorded");
-        return Err(match r.height.filter(|_| mined) {
-            Some(h) => format!(
-                "not sent: this payment ({}) was already sent, txid {txid}, mined in block {h}. If a second \
-                 payment is meant, repeat the call with the option {PAY_AGAIN}=true",
-                show(r)
-            ),
-            None => format!(
-                "not sent: this payment ({}) was already sent, txid {txid} (taken by yewd's node, not mined \
-                 yet). If a second payment is meant, repeat the call with the option {PAY_AGAIN}=true; to \
-                 replace the first (at most one of the two is then mined), with {PAY_WHILE_UNDECIDED}=true",
-                show(r)
-            ),
+    // rule 2: the same payment, sent (in the node's mempool now) or mined. The retention
+    // is part of the rule (eighth review round, 2): mined counts for 100 blocks after its
+    // block, whatever the log still holds.
+    let mut extra: Vec<&SignedRec> = Vec::new();
+    if !opts.again {
+        let same = || {
+            entries
+                .iter()
+                .rev()
+                .filter(|r| !r.key.is_empty() && r.key == key)
+        };
+        let live: Vec<&SignedRec> = same().filter(|r| live_sent(r, tip)).collect();
+        let mined = same().find(|r| {
+            r.state == "mined"
+                && r.height
+                    .is_none_or(|h| tip < h.saturating_add(yewd_proto::YUGEN_REORG_MARGIN))
         });
+        if opts.replace && !live.is_empty() {
+            // every copy that is sent and not mined is replaced; mined ones stay paid
+            extra = live;
+        } else if let Some(r) = live.first() {
+            // the second option is named only when it would work (eighth round, 1)
+            let replace = match replacement(&entries, tip, &live) {
+                Ok(_) => format!(
+                    "; to replace the first (at most one of the two is then mined), with \
+                     {PAY_WHILE_UNDECIDED}=true"
+                ),
+                Err(_) => String::new(),
+            };
+            return Err(format!(
+                "not sent: this payment ({}) was already sent, txid {} (in yewd's node's mempool, not mined \
+                 yet). If a second payment is meant, repeat the call with the option {PAY_AGAIN}=true{replace}",
+                show(r),
+                r.sent.as_deref().unwrap_or("not recorded")
+            ));
+        } else if let Some(r) = mined {
+            return Err(format!(
+                "not sent: this payment ({}) was already sent, txid {}, mined in block {}. If a second \
+                 payment is meant, repeat the call with the option {PAY_AGAIN}=true",
+                show(r),
+                r.sent.as_deref().unwrap_or("not recorded"),
+                r.height.unwrap_or(0)
+            ));
+        }
     }
     // rule 3
     let open = open_entries(&entries, tip);
     if let Some(r) = open.last().filter(|_| !opts.replace) {
         return Err(format!(
-            "not sent: a payment of this wallet ({}) was signed at anchor {} and yewd's node does not show \
-             it (not in its mempool, not in a block); it can still be mined until block {} (tip {tip}), so \
-             another payment now could pay twice. To pay now, repeat the call with the option \
-             {PAY_WHILE_UNDECIDED}=true: the new payment then REPLACES it (it spends the same note, so at \
-             most one of the two can be mined). yugen_listsigned shows the signed payments",
-            show(r),
-            r.anchor,
-            expiry(r),
+            "not sent: {}. Another payment now could pay twice. {}. yugen_listsigned shows the signed \
+             payments",
+            open_text(r, &entries, tip),
+            replace_hint(&entries, tip)
         ));
     }
-    targets.extend(open);
     let mut warning = None;
     let mut must_spend = Vec::new();
-    if !targets.is_empty() {
-        let last = targets.iter().map(|r| expiry(r)).max().unwrap_or(tip);
-        let sets: Vec<Vec<String>> = targets.iter().map(|r| r.note_nfs.clone()).collect();
-        must_spend = hitting_pair(&sets).ok_or_else(|| {
+    if !open.is_empty() || !extra.is_empty() {
+        let (targets, must) = replacement(&entries, tip, &extra).map_err(|last| {
             format!(
-                "not sent: {} earlier payment(s) of this wallet are not decided and one transfer cannot \
-                 replace them all (it spends two notes; an entry of an earlier yewd names none): wait \
-                 until block {last}, after which none of them can be mined (yugen_listsigned)",
-                targets.len()
+                "not sent: earlier payments of this wallet are not decided and one transfer cannot replace \
+                 them all (it spends two notes; an entry of an earlier yewd names none): wait until block \
+                 {last}, after which none of them can be mined (yugen_listsigned)"
             )
         })?;
+        must_spend = must;
         warning = Some(format!(
             "{PAY_WHILE_UNDECIDED}: this payment replaces {} earlier payment(s) ({}): it spends a note of \
              each, so at most one of them and this one can be mined; which one is the miners' choice",
@@ -2167,9 +2472,15 @@ pub fn pay_check(
         ));
     }
     // rule 4
-    let want = canonical_recipient(intent, canon);
+    let want = canonical_recipient(intent, canon).ok_or_else(unread)?;
     for (id, r) in &queued {
-        if open_state(r) && canonical_recipient(&r.intent, canon) == want {
+        // a record past its expiry is never signed (the next sync marks it expired)
+        let expired = r.queued != 0 && tip >= r.queued.saturating_add(INTENT_EXPIRY_BLOCKS);
+        // a waiting record whose recipient cannot be read counts as this one (fail closed)
+        if open_state(r)
+            && !expired
+            && canonical_recipient(&r.intent, canon).is_none_or(|c| c == want)
+        {
             return Err(format!(
                 "not sent: queued payment {id} ({} to {}) is still waiting to be sent to this recipient; \
                  another payment now could pay twice. yugen_cancelqueued {id} removes it (it is then never \
@@ -2197,15 +2508,15 @@ fn undecided_hold(
 ) -> Result<Option<String>, String> {
     let all = signed_log_refresh(log, tip, node)?;
     Ok(open_entries(&all, tip).last().map(|r| {
-            format!(
-                "a signed payment of this wallet ({} to {}, anchor {}) is not decided: queued payments wait \
-                 until yewd's node shows it or block {} has passed",
-                intent_amount(&r.intent),
-                intent_to(&r.intent),
-                r.anchor,
-                r.anchor.saturating_add(yewd_proto::YUGEN_ANCHOR_WINDOW)
-            )
-        }))
+        format!(
+            "a signed payment of this wallet ({} to {}, anchor {}) is not decided: queued payments wait \
+             until yewd's node shows it or block {} has passed",
+            intent_amount(&r.intent),
+            intent_to(&r.intent),
+            r.anchor,
+            hold_end(r)
+        )
+    }))
 }
 
 /// `yugen_cancelqueued <id>` (seventh round, A2): a queued payment still `waiting` becomes
@@ -2603,9 +2914,12 @@ impl Relay {
                     .and_then(|h| u32::try_from(h).ok())
                     .ok_or("relay: sign_transfer: anchor_height")?;
                 let tip = self.tip()?;
-                let anchor_refused = (!yewd_proto::yugen_anchor_current(anchor, tip)).then(|| {
+                // eighth review round, 1: and it leaves at least SIGN_MIN_VALIDITY blocks (an
+                // engine's own anchor always does; a transfer built to expire is not signed)
+                let anchor_refused = (!anchor_signable(anchor, tip)).then(|| {
                     format!(
-                        "anchor height {anchor} is not a current anchor of this node's chain (tip {tip}): nothing is signed"
+                        "anchor height {anchor} is not a current anchor of this node's chain that leaves \
+                         {SIGN_MIN_VALIDITY} blocks or more to be mined in (tip {tip}): nothing is signed"
                     )
                 });
                 let intent = match v.get("queued") {
@@ -2669,14 +2983,24 @@ impl Relay {
                     Some(_) => PayPlan::default(),
                 };
                 parts.insert("must_spend_nfs".into(), json!(plan.must_spend));
+                // the payment's key: the plan's, or (a queued payment) from the signer's
+                // reading of its recipient; without one nothing is signed (eighth round, 5)
                 let key = if plan.key.is_empty() {
-                    let none = |_: &str| None;
-                    match &self.canon {
-                        Some(c) => payment_key(&intent, None, &|t| c(t)),
-                        None => payment_key(&intent, None, &none),
-                    }
+                    self.canon
+                        .as_ref()
+                        .and_then(|c| payment_key(&intent, None, &|t| c(t)))
                 } else {
-                    plan.key.clone()
+                    Some(plan.key.clone())
+                };
+                let Some(key) = key else {
+                    let e = "not signed: the wallet's signer does not read this payment's recipient (or cannot \
+                             be asked), so the payment cannot be told from one made before"
+                        .to_string();
+                    if let Some(id) = queued_id {
+                        // back to waiting: a signer that can be asked again passes
+                        let _ = intents_outcome(&self.intents, id, &Err((e.clone(), true)));
+                    }
+                    return Err(e);
                 };
                 let req = serde_json::from_value::<YugenTransferRequest>(body)
                     .map_err(|e| format!("relay: sign_transfer: {e}"));
@@ -2704,6 +3028,7 @@ impl Relay {
                     answered: false,
                     note_nfs: Vec::new(),
                     sent: None,
+                    in_mempool: false,
                     height: None,
                     key,
                     replaces: plan.must_spend.clone(),
@@ -4211,20 +4536,16 @@ pub async fn confirm_own(address: &str) -> Result<(), (i64, String)> {
 
 /// True when `address` is the account's: on the façade's list, or (an address with a payment
 /// request, which is not listed; the wallet unlocked) confirmed by the signer now.
-pub async fn is_own(address: &str) -> bool {
+///
+/// A list that cannot be read is the caller's error (eighth review round, 5): "not this
+/// wallet's address" would be a wrong answer.
+pub async fn is_own(address: &str) -> Result<bool, (i64, String)> {
     if address.is_empty() {
-        return false;
+        return Ok(false);
     }
-    match own_addresses().await {
-        Ok(l) if l.iter().any(|x| x == address) => true,
-        Ok(_) => {
-            crate::yugen_account::address_text_ok(address) && confirm_own(address).await.is_ok()
-        }
-        Err((_, e)) => {
-            eprintln!("yewd: {e}");
-            false
-        }
-    }
+    let l = own_addresses().await?;
+    Ok(l.iter().any(|x| x == address)
+        || (crate::yugen_account::address_text_ok(address) && confirm_own(address).await.is_ok()))
 }
 
 /// Adds the confirmed static address `address` to `l`.
@@ -4271,36 +4592,29 @@ where
         "yugen_newaddress" | "yugen_getnewaddress" => {
             confirmed_address(engine("newaddress", json!([])).await?).await
         }
-        "yugen_getbalance" => engine("getbalance", json!([])).await,
+        // The reads below are the ENGINE's own answers (eighth review round, 3): marked
+        // ([`engine_read`]), so no text in them reads as yewd's.
+        "yugen_getbalance" => engine("getbalance", json!([])).await.map(engine_read),
         // spendable, pending (found, not yet anchored; change), outgoing_pending, the schedule
-        "yugen_getbalances" => engine("getbalances", json!([])).await,
-        "yugen_listreceived" | "yugen_listnotes" => engine("listreceived", json!([])).await,
+        "yugen_getbalances" => engine("getbalances", json!([])).await.map(engine_read),
+        "yugen_listreceived" | "yugen_listnotes" => {
+            engine("listreceived", json!([])).await.map(engine_read)
+        }
         // never a host session on demand (ruling 16): the chain scan and the schedule's state
-        "yugen_sync" => engine("syncstatus", json!([])).await,
+        "yugen_sync" => engine("syncstatus", json!([])).await.map(engine_read),
         // the chain scan again from activation (recovery after a reorganisation deeper than
         // the engine keeps, without deleting files by hand; `-rescan` does it at the first call)
-        "yugen_rescan" => engine("rescan", json!([])).await,
+        "yugen_rescan" => engine("rescan", json!([])).await.map(engine_read),
         // the transfers this wallet submitted: submitted, mined or unmined (past their expiry)
         // The ENGINE's own list (seventh round, A6): nothing in it is checked by yewd, and
         // every row says so. What yewd itself knows is `yugen_listsigned`.
-        "yugen_listsubmitted" => {
-            let mut v = engine("listsubmitted", json!([])).await?;
-            if let Some(rows) = v.as_array_mut() {
-                for r in rows.iter_mut().filter_map(Value::as_object_mut) {
-                    r.insert(
-                        "source".into(),
-                        json!("engine output (not verified by yewd); see yugen_listsigned"),
-                    );
-                }
-            }
-            Ok(v)
-        }
+        "yugen_listsubmitted" => engine("listsubmitted", json!([])).await.map(engine_read),
         // the façade's own record of queued payments: waiting, signed, failed, expired
         "yugen_listqueued" => match CFG.get() {
             Some(c) => intents_list(&c.intents).map_err(|e| (-4, e)),
             None => Err((-1, "Yugen is not configured".to_string())),
         },
-        "yugen_status" => engine("status", json!(params)).await,
+        "yugen_status" => engine("status", json!(params)).await.map(engine_read),
         "yugen_send" => {
             // [to, amount, {"route": "leaf", "memo": text}] or [to, amount, memo text]
             let opt = params.get(2);
@@ -4418,11 +4732,40 @@ where
 
 /// A payment's answer for `yugen_send` and `yugen_withdraw`: the txid alone, as before; the
 /// whole object when it carries a warning (a replacement; seventh round, A6) or no txid (a
-/// queued payment).
+/// queued payment). The object is the façade's own ([`signed_answer`]): a txid in it is its
+/// node's.
 fn txid_or_all(r: Value) -> Value {
     match r["txid"].as_str() {
-        Some(t) if r.get("warning").is_none() => Value::String(t.to_string()),
+        Some(t) if is_txid(t) && r.get("warning").is_none() => Value::String(t.to_string()),
         _ => r,
+    }
+}
+
+/// The mark on what a read call passes on from the engine (eighth review round, 3).
+pub const ENGINE_SOURCE: &str = "engine output (not verified by yewd)";
+
+/// A read call's answer from the engine, marked as such (eighth review round, 3): an object
+/// gets `source`, each object row of a list too, a text is prefixed ([`engine_says`]); a
+/// number, a boolean and null are passed as they are. So a text of the engine's ("pay again
+/// to …", "sent") cannot pose as yewd's advice: what yewd itself knows of a payment is
+/// `yugen_listsigned` and `yugen_listqueued`.
+pub fn engine_read(v: Value) -> Value {
+    let mark = |o: &mut serde_json::Map<String, Value>| {
+        o.insert("source".into(), json!(ENGINE_SOURCE));
+    };
+    match v {
+        Value::Object(mut o) => {
+            mark(&mut o);
+            Value::Object(o)
+        }
+        Value::Array(mut rows) => {
+            for r in rows.iter_mut().filter_map(Value::as_object_mut) {
+                mark(r);
+            }
+            Value::Array(rows)
+        }
+        Value::String(t) => Value::String(engine_says(&t)),
+        other => other,
     }
 }
 
@@ -4518,13 +4861,24 @@ where
     // The withdrawal goes to a fresh address each time, so the payment is named by what the
     // user asked for (seventh round, A3): the same Sapling recipient, amount and memo again
     // is "already sent" while the first one's withdrawal is on the signature log.
+    // (a Sapling address is bech32: one address in capitals or not is one recipient; eighth
+    // review round, 5)
     opts.label = Some(format!(
         "sapling|{}|{z}|{}",
-        to.trim(),
+        to.trim().to_ascii_lowercase(),
         memo_hex.as_deref().unwrap_or("")
     ));
     let w = withdraw(&hop, z + SAPLING_HOP_FEE, opts).await?;
-    let wtxid = w["txid"].as_str().unwrap_or("").to_string();
+    // the withdrawal's txid is the façade's node's ([`signed_answer`]); without one nothing
+    // was withdrawn and no Sapling send is made
+    let wtxid = w["txid"]
+        .as_str()
+        .filter(|t| is_txid(t))
+        .ok_or((
+            -4,
+            "Yugen -> Sapling: nothing was signed: not paid".to_string(),
+        ))?
+        .to_string();
     // the wallet sees the withdrawal in the mempool (every wallet call reconciles first)
     let mut seen = false;
     for _ in 0..60 {
@@ -5224,7 +5578,7 @@ mod seed_tests {
         // what an engine with the user's files writes: a payment to itself
         intents_put(&file, 7, &pay("ys1attacker", 5_000), 100).unwrap();
         let (seen, signer) = recorder();
-        let mut r = Relay::new(Ctx::Queue, file.clone()).with_node(tip_node(60));
+        let mut r = canon_relay(Ctx::Queue, file.clone()).with_node(tip_node(60));
         let ans = r.answer(&sign_line(json!(7), parts(json!({}))), &signer);
         assert!(
             ans["error"].as_str().unwrap().contains("runs confined"),
@@ -5232,7 +5586,7 @@ mod seed_tests {
         );
         assert!(seen.lock().unwrap().is_empty(), "the signer was asked");
         // the same request of a confined engine's sync is the recorded payment's
-        let mut r = Relay::new(Ctx::Queue, file.clone())
+        let mut r = canon_relay(Ctx::Queue, file.clone())
             .with_node(tip_node(60))
             .confined(true);
         let _ = r.answer(&sign_line(json!(7), parts(json!({}))), &signer);
@@ -5400,7 +5754,7 @@ mod seed_tests {
             (48, 200, false),
         ] {
             let mut r =
-                Relay::new(Ctx::Intent(mine.clone()), dir.join("i.json")).with_node(tip_node(tip));
+                canon_relay(Ctx::Intent(mine.clone()), dir.join("i.json")).with_node(tip_node(tip));
             let a = r.answer(
                 &sign_line(Value::Null, parts(json!({"anchor_height": anchor}))),
                 &signer,
@@ -5445,7 +5799,7 @@ mod seed_tests {
         // a payment: the façade's intent, not the engine's
         let mine = pay("yr1user-typed", 5);
         let mut r =
-            Relay::new(Ctx::Intent(mine.clone()), dir.join("i.json")).with_node(tip_node(60));
+            canon_relay(Ctx::Intent(mine.clone()), dir.join("i.json")).with_node(tip_node(60));
         let forged = json!({"intent": {"kind": "send", "to": "yr1thief", "amount_zat": 500}});
         let a = r.answer(&sign_line(Value::Null, parts(forged)), &signer);
         assert_eq!(a["ok"]["sig"], "cc", "{a}");
@@ -5458,7 +5812,7 @@ mod seed_tests {
         );
         // a queued payment's record is not reachable from a user's call
         intents_put(&dir.join("i.json"), 3, &pay("yr1queued", 9), 100).unwrap();
-        let mut r = Relay::new(Ctx::Intent(mine), dir.join("i.json")).with_node(tip_node(60));
+        let mut r = canon_relay(Ctx::Intent(mine), dir.join("i.json")).with_node(tip_node(60));
         let a = r.answer(&sign_line(json!(3), parts(json!({}))), &signer);
         assert!(
             a["error"].as_str().unwrap().contains("scheduled sync only"),
@@ -5499,7 +5853,7 @@ mod seed_tests {
             0o600
         );
         let (seen, signer) = recorder();
-        let mut r = Relay::new(Ctx::Queue, file.clone())
+        let mut r = canon_relay(Ctx::Queue, file.clone())
             .with_node(tip_node(60))
             .confined(true);
         // the sync has no intent of its own
@@ -5551,7 +5905,7 @@ mod seed_tests {
             ))
         };
         let mut r =
-            Relay::new(Ctx::Intent(pay("yr1a", 1)), dir.join("i.json")).with_node(tip_node(60));
+            canon_relay(Ctx::Intent(pay("yr1a", 1)), dir.join("i.json")).with_node(tip_node(60));
         let a = r.answer(&sign_line(Value::Null, parts(json!({}))), &signer);
         assert!(
             a["error"]
@@ -5873,7 +6227,7 @@ mod seed_tests {
         let (nf1, nf2) = ("ab".repeat(32), "cd".repeat(32));
         let signed_bytes = fake_transfer(&nf1, &nf2, "");
         let (_, signer) = recorder();
-        let mut r = Relay::new(Ctx::Queue, file.clone())
+        let mut r = canon_relay(Ctx::Queue, file.clone())
             .with_node(tip_node(60))
             .confined(true);
         assert!(r.answer(&sign_line(json!(3), parts(json!({}))), &signer)["ok"].is_object());
@@ -5987,8 +6341,15 @@ mod seed_tests {
         (m == "gettransferstatus").then(|| json!({"state": "unknown"}))
     }
 
-    fn no_canon(_: &str) -> Option<String> {
-        None
+    /// The signer's reading of an address text, for tests: the text itself, trimmed.
+    fn text_canon(t: &str) -> Option<String> {
+        Some(format!("k:{}", t.trim()))
+    }
+
+    /// A relay with [`text_canon`] as the signer's reading of a recipient (without one no
+    /// payment is signed: eighth review round, 5).
+    fn canon_relay(ctx: Ctx, intents: PathBuf) -> Relay {
+        Relay::new(ctx, intents).with_canon(Box::new(text_canon))
     }
 
     fn check(
@@ -5997,7 +6358,7 @@ mod seed_tests {
         o: &PayOpts,
         tip: u32,
     ) -> Result<PayPlan, String> {
-        pay_check(&signed_log_path(file), file, i, o, tip, &quiet, &no_canon)
+        pay_check(&signed_log_path(file), file, i, o, tip, &quiet, &text_canon)
     }
 
     const REPLACE: PayOpts = PayOpts {
@@ -6011,11 +6372,136 @@ mod seed_tests {
         label: None,
     };
 
+    /// A node for the signature log's tests: what its mempool and its blocks hold, each
+    /// transfer by its bytes (hex).
+    #[derive(Default)]
+    struct FakeNode {
+        /// (txid, transfer)
+        mempool: std::sync::Mutex<Vec<(String, String)>>,
+        /// height -> (txid, transfer)
+        blocks: std::sync::Mutex<std::collections::BTreeMap<u32, Vec<(String, String)>>>,
+    }
+
+    impl FakeNode {
+        fn call(&self, m: &str, p: Value) -> Option<Value> {
+            let has =
+                |t: &str, nf: &str| transfer_nfs(t).is_some_and(|f| f.iter().any(|g| g == nf));
+            match m {
+                "gettransferstatus" => {
+                    let nf = p[0].as_str()?;
+                    for (h, ts) in self.blocks.lock().unwrap().iter() {
+                        if ts.iter().any(|(_, t)| has(t, nf)) {
+                            return Some(json!({"state": "mined", "height": h}));
+                        }
+                    }
+                    Some(
+                        match self
+                            .mempool
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(_, t)| has(t, nf))
+                        {
+                            Some((txid, _)) => json!({"state": "mempool", "txid": txid}),
+                            None => json!({"state": "unknown"}),
+                        },
+                    )
+                }
+                "getrawtransaction" => {
+                    let txid = p[0].as_str()?;
+                    let mp = self.mempool.lock().unwrap();
+                    let (_, t) = mp.iter().find(|(x, _)| x == txid)?;
+                    Some(json!(fake_tx(t, "51", "00")))
+                }
+                "yugen_getblockdata" => {
+                    let h = u32::try_from(p[0].as_u64()?).ok()?;
+                    let b = self.blocks.lock().unwrap();
+                    Some(json!({"transfers": b.get(&h)?.iter()
+                        .map(|(x, t)| json!({"txid": x, "transfer": t})).collect::<Vec<_>>()}))
+                }
+                _ => None,
+            }
+        }
+        fn mempool(&self, v: &[(&str, &str)]) {
+            *self.mempool.lock().unwrap() = v
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect();
+        }
+        fn mine(&self, h: u32, txid: &str, transfer: &str) {
+            self.mempool.lock().unwrap().retain(|(_, t)| t != transfer);
+            self.blocks
+                .lock()
+                .unwrap()
+                .entry(h)
+                .or_default()
+                .push((txid.to_string(), transfer.to_string()));
+        }
+    }
+
+    /// A signed entry written straight into the log: `tag` (one hex byte) names it; its
+    /// transfer spends the notes `notes` (64 hex each; a second spend that is a dummy when one
+    /// is given). The transfer's bytes.
+    fn log_entry(
+        log: &std::path::Path,
+        tag: &str,
+        anchor: u32,
+        notes: &[&str],
+        replaces: &[&str],
+        key: &str,
+    ) -> String {
+        let nf2 = notes
+            .get(1)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| format!("d0{}", tag.repeat(31)));
+        let transfer = fake_transfer(notes[0], &nf2, tag);
+        let r = SignedRec {
+            id: tag.repeat(16),
+            intent: pay(&format!("yr1{tag}"), 5),
+            queued: None,
+            nfs: vec![notes[0].to_string(), nf2],
+            anchor,
+            state: "signed".into(),
+            tip: anchor,
+            digest: transfer_digest(&transfer),
+            answered: false,
+            note_nfs: notes.iter().map(|n| n.to_string()).collect(),
+            sent: None,
+            in_mempool: false,
+            height: None,
+            key: key.into(),
+            replaces: replaces.iter().map(|n| n.to_string()).collect(),
+        };
+        signed_log_update(log, |l| {
+            l.push(r);
+            Ok(((), true))
+        })
+        .unwrap();
+        transfer
+    }
+
+    /// The answer of a payment call whose signature (entry `id`) was handed out, as
+    /// `engine_as_opts` makes it at `tip`: the log read against `node`, then the façade's
+    /// own answer whatever the engine's output `out` says.
+    fn answer_signed(
+        log: &std::path::Path,
+        id: &str,
+        out: Option<EngineOutput>,
+        warning: Option<String>,
+        tip: u32,
+        node: &dyn Fn(&str, Value) -> Option<Value>,
+    ) -> Result<Value, (i64, String)> {
+        let all = signed_log_refresh(log, tip, node).unwrap();
+        let entry = all.iter().find(|r| r.id == id).cloned().unwrap();
+        let refusal = signed_refusal(&entry, &all, Some(tip));
+        signed_answer(Ran::Signed(Box::new(entry), out, refusal), warning, true)
+    }
+
     /// Signs `intent` through a relay (as a direct call), with `plan`; the relay and what the
     /// signer was asked.
     fn sign_direct(file: &std::path::Path, intent: YugenIntent, plan: PayPlan) -> (Relay, Value) {
         let (_, signer) = recorder();
-        let mut r = Relay::new(Ctx::Intent(intent), file.to_path_buf())
+        let mut r = canon_relay(Ctx::Intent(intent), file.to_path_buf())
             .with_node(tip_node(60))
             .with_plan(plan);
         let a = r.answer(&sign_line(Value::Null, parts(json!({}))), &signer);
@@ -6032,7 +6518,7 @@ mod seed_tests {
         let dir = tmp("sent");
         let file = dir.join("i.json");
         let log = signed_log_path(&file);
-        let key = payment_key(&pay("yr1a", 5), None, &no_canon);
+        let key = payment_key(&pay("yr1a", 5), None, &text_canon).unwrap();
         let plan = PayPlan {
             key: key.clone(),
             ..Default::default()
@@ -6040,7 +6526,13 @@ mod seed_tests {
         let (mut r, a) = sign_direct(&file, pay("yr1a", 5), plan);
         let signed = a["ok"]["transfer"].as_str().unwrap().to_string();
         let id = r.signed_entry().unwrap();
-        let entry = || signed_log_entry(&log, &id).unwrap().unwrap();
+        let entry = || {
+            signed_log_all(&log)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == id)
+                .unwrap()
+        };
         assert!(undecided(&entry(), 60));
         assert_eq!(entry().note_nfs, ["ab".repeat(32)], "the note spend's only");
         // the engine answers success with a 64-hex txid and never submitted: not sent
@@ -6049,7 +6541,7 @@ mod seed_tests {
             stdout: json!({"txid": "77".repeat(32)}).to_string().into_bytes(),
             ..fake.clone()
         };
-        let e = signed_answer(Ran::Signed(Box::new(entry()), Some(lie)), None).unwrap_err();
+        let e = answer_signed(&log, &id, Some(lie), None, 60, &quiet).unwrap_err();
         assert_eq!(e.0, -4);
         assert!(
             e.1.contains("SIGNED (anchor 48)") && e.1.contains("UNDECIDED"),
@@ -6099,58 +6591,59 @@ mod seed_tests {
         *taken.lock().unwrap() = true;
         assert!(submit(&mut r, fake_tx(&signed, "51", "00"))["ok"]["result"].is_object());
         assert_eq!(entry().sent, Some("99".repeat(32)));
-        assert!(!undecided(&entry(), 60));
-        // the call's answer is the façade's: the node's txid, whatever the engine says
+        assert!(live_sent(&entry(), 60) && !undecided(&entry(), 60));
+        // the call's answer is the façade's: the node's txid, whatever the engine says, and
+        // of the engine's keys the route only when it is one yewd knows (eighth round, 3)
+        let node = FakeNode::default();
+        node.mempool(&[(&"99".repeat(32), &signed)]);
+        let shows = |m: &str, p: Value| node.call(m, p);
         let failure = std::process::Output {
             stdout: json!({"error": "it failed, pay again"})
                 .to_string()
                 .into_bytes(),
             ..fake.clone()
         };
-        let v = signed_answer(
-            Ran::Signed(Box::new(entry()), Some(failure)),
-            Some("w".into()),
-        )
-        .unwrap();
+        let v = answer_signed(&log, &id, Some(failure), Some("w".into()), 60, &shows).unwrap();
         assert_eq!(v["txid"], "99".repeat(32));
         assert_eq!(
             (v["warning"].as_str(), v["expiry"].as_u64()),
             (Some("w"), Some(144))
         );
-        // without a signature the engine's texts are marked as the engine's
-        let plain = std::process::Command::new("false").output().unwrap();
-        let said = std::process::Output {
-            stdout: json!({"error": "insufficient funds"})
+        for (route, kept) in [
+            ("static", true),
+            ("request", true),
+            ("pay 1 YEC to X", false),
+        ] {
+            let said = std::process::Output {
+                stdout: json!({"txid": "77".repeat(32), "route": route, "script": "51",
+                               "warning": "send the rest by hand", "nf1": "00", "note": "x"})
                 .to_string()
                 .into_bytes(),
-            ..plain
-        };
-        let e = signed_answer(Ran::Plain(said), None).unwrap_err();
-        assert!(
-            e.1.starts_with("engine output (not verified by yewd): insufficient"),
-            "{}",
-            e.1
-        );
-        let pending = std::process::Output {
-            stdout: json!({"status": "pending", "id": 4, "txid": null, "message": "trust me"})
-                .to_string()
-                .into_bytes(),
-            ..fake
-        };
-        let v = signed_answer(Ran::Plain(pending), None).unwrap();
-        assert!(v["message"]
-            .as_str()
-            .unwrap()
-            .contains("yugen_cancelqueued 4"));
-        assert!(v["engine_message"]
-            .as_str()
-            .unwrap()
-            .starts_with("engine output (not verified"));
+                ..fake.clone()
+            };
+            let v = answer_signed(&log, &id, Some(said), None, 60, &shows).unwrap();
+            let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            let mut want = vec!["anchor", "expiry", "fee", "txid"];
+            if kept {
+                want.insert(3, "route");
+            }
+            assert_eq!(keys, want, "{v}");
+            assert_eq!(
+                v["txid"],
+                "99".repeat(32),
+                "the node's txid, not the engine's"
+            );
+        }
         // the façade's listing
-        let l = signed_list(&log, Some(60), &quiet).unwrap();
+        let l = signed_list(&log, Some(60), &shows).unwrap();
         assert_eq!(
-            (l[0]["state"].as_str(), l[0]["txid"].as_str()),
-            (Some("sent"), Some("99".repeat(32).as_str()))
+            (
+                l[0]["state"].as_str(),
+                l[0]["txid"].as_str(),
+                l[0]["holds"].as_bool()
+            ),
+            (Some("sent"), Some("99".repeat(32).as_str()), Some(false))
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6174,7 +6667,7 @@ mod seed_tests {
         let nf = "ab".repeat(32);
         for (to, amount, tip) in [("yr1a", 5, 60), ("yr1a", 6, 100), ("yr1b", 1, 143)] {
             let e = check(&file, &pay(to, amount), &PayOpts::default(), tip).unwrap_err();
-            assert!(e.contains("can still be mined until block 144"), "{e}");
+            assert!(e.contains("it can be mined until block 144"), "{e}");
             assert!(
                 e.contains(PAY_WHILE_UNDECIDED) && e.contains("REPLACES"),
                 "{e}"
@@ -6182,9 +6675,25 @@ mod seed_tests {
             // pay_again is not the option for it
             assert!(check(&file, &pay(to, amount), &AGAIN, tip).is_err());
         }
-        // at its expiry height it can no longer enter a block: nothing holds the wallet back
+        // at its expiry height it can no longer enter a block; it holds for the margin (a
+        // short reorganisation could make it minable again; eighth round, 1), then nothing
+        // holds the wallet back
+        for tip in [144, 149] {
+            let e = check(&file, &pay("yr1b", 1), &PayOpts::default(), tip).unwrap_err();
+            assert!(
+                e.contains("expired") && e.contains("until block 150"),
+                "{e}"
+            );
+            assert_eq!(
+                check(&file, &pay("yr1b", 1), &REPLACE, tip)
+                    .unwrap()
+                    .must_spend
+                    .len(),
+                1
+            );
+        }
         assert_eq!(
-            check(&file, &pay("yr1b", 1), &PayOpts::default(), 144)
+            check(&file, &pay("yr1b", 1), &PayOpts::default(), 150)
                 .unwrap()
                 .must_spend
                 .len(),
@@ -6196,7 +6705,7 @@ mod seed_tests {
         assert!(plan.warning.as_deref().unwrap().contains("at most one"));
         // the relay puts it into the request, whatever the engine wrote there
         let (seen, signer) = recorder();
-        let mut r = Relay::new(Ctx::Intent(pay("yr1b", 9)), file.clone())
+        let mut r = canon_relay(Ctx::Intent(pay("yr1b", 9)), file.clone())
             .with_node(tip_node(60))
             .with_plan(plan.clone());
         let a = r.answer(
@@ -6219,29 +6728,9 @@ mod seed_tests {
                 .must_spend,
             std::slice::from_ref(&nf)
         );
-        // once the node has taken the replacement, the replaced transfer holds nothing back
-        // (at most one of the two is mined, and the replacement is on its way); the listing
-        // says `replaced`; taken back, both hold again
-        let rid = signed_log_load(&log).unwrap()[1].id.clone();
-        let set_sent = |v: Option<String>| {
-            signed_log_update(&log, |l| {
-                l.iter_mut().find(|x| x.id == rid).unwrap().sent = v;
-                Ok(((), true))
-            })
-            .unwrap()
-        };
-        set_sent(Some("99".repeat(32)));
-        assert!(check(&file, &pay("yr1c", 2), &PayOpts::default(), 60)
-            .unwrap()
-            .must_spend
-            .is_empty());
-        let l = signed_list(&log, Some(60), &quiet).unwrap();
-        assert_eq!(
-            (l[0]["state"].as_str(), l[1]["state"].as_str()),
-            (Some("sent"), Some("replaced"))
-        );
-        set_sent(None);
-        assert!(check(&file, &pay("yr1c", 2), &PayOpts::default(), 60).is_err());
+        // (what a replacement the node shows does to the replaced transfer, and what its
+        // leaving the mempool does: `a_replacement_of_a_replacement_still_spends_the_originals_note`,
+        // `a_replacement_that_expires_unmined_reopens_the_original`)
         // a signer whose transfer does not spend the named note (one that does not know the
         // field): the façade withholds the signature
         let other_note = |r: Request| -> Result<Response, String> {
@@ -6255,7 +6744,7 @@ mod seed_tests {
                 },
             ))
         };
-        let mut r = Relay::new(Ctx::Intent(pay("yr1c", 2)), file.clone())
+        let mut r = canon_relay(Ctx::Intent(pay("yr1c", 2)), file.clone())
             .with_node(tip_node(60))
             .with_plan(plan);
         let a = r.answer(&sign_line(Value::Null, parts(json!({}))), &other_note);
@@ -6278,7 +6767,7 @@ mod seed_tests {
                 },
             ))
         };
-        let mut r = Relay::new(Ctx::Intent(pay("yr1c", 2)), file.clone()).with_node(tip_node(60));
+        let mut r = canon_relay(Ctx::Intent(pay("yr1c", 2)), file.clone()).with_node(tip_node(60));
         assert!(r.answer(&sign_line(Value::Null, parts(json!({}))), &odd)["error"].is_string());
         // three undecided transfers over disjoint notes cannot be replaced by one transfer;
         // two can (a pair); an earlier yewd's entry (no note nullifiers) cannot
@@ -6294,7 +6783,7 @@ mod seed_tests {
         // the scheduled sync signs no queued payment while one is undecided (its record waits)
         intents_put(&file, 7, &pay("yr1q", 3), 50).unwrap();
         let (seen, signer) = recorder();
-        let mut r = Relay::new(Ctx::Queue, file.clone())
+        let mut r = canon_relay(Ctx::Queue, file.clone())
             .with_node(Box::new(|m, _| match m {
                 "getblockcount" => Ok(json!(60)),
                 "gettransferstatus" => Ok(json!({"state": "unknown"})),
@@ -6309,6 +6798,561 @@ mod seed_tests {
         assert!(seen.lock().unwrap().is_empty());
         let m = intents_load(&file).unwrap();
         assert_eq!((m["7"].state.as_str(), m["7"].tries), ("waiting", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Eighth review round, 1 (H-2): a replacement of a replacement still conflicts with the
+    /// ORIGINAL. O spends notes b, d; R1 replaced it spending b (and a note a of its own);
+    /// while R1 is in the mempool O holds nothing back. Replacing R1 must again spend b:
+    /// before, the nullifier was picked among R1's notes alone, the first in order (a), so
+    /// the second replacement and O shared no note and both could be mined.
+    #[test]
+    fn a_replacement_of_a_replacement_still_spends_the_originals_note() {
+        let dir = tmp("chain");
+        let file = dir.join("i.json");
+        let log = signed_log_path(&file);
+        let (a, b, d) = ("0a".repeat(32), "bb".repeat(32), "dd".repeat(32));
+        let key = payment_key(&pay("yr1p", 5), None, &text_canon).unwrap();
+        let _o = log_entry(&log, "01", 48, &[&b, &d], &[], &key);
+        let r1 = log_entry(&log, "02", 48, &[&b, &a], &[&b], &key);
+        let node = FakeNode::default();
+        node.mempool(&[(&"91".repeat(32), &r1)]);
+        let n = |m: &str, p: Value| node.call(m, p);
+        let chk = |i: &YugenIntent, o: &PayOpts, tip: u32| {
+            pay_check(&log, &file, i, o, tip, &n, &text_canon)
+        };
+        // R1 is sent: O is replaced, another payment needs no option
+        let l = signed_list(&log, Some(60), &n).unwrap();
+        assert_eq!(
+            (l[0]["state"].as_str(), l[1]["state"].as_str()),
+            (Some("sent"), Some("replaced"))
+        );
+        assert!(chk(&pay("yr1q", 1), &PayOpts::default(), 60)
+            .unwrap()
+            .must_spend
+            .is_empty());
+        // the same payment again is "already sent"; replacing R1 names b, the note O spends
+        // too, never a (R1's own): R2 conflicts with both
+        let e = chk(&pay("yr1p", 5), &PayOpts::default(), 60).unwrap_err();
+        assert!(
+            e.contains("already sent") && e.contains("not mined yet"),
+            "{e}"
+        );
+        let plan = chk(&pay("yr1p", 5), &REPLACE, 60).unwrap();
+        assert_eq!(plan.must_spend, std::slice::from_ref(&b));
+        assert!(
+            plan.warning
+                .as_deref()
+                .unwrap()
+                .contains("replaces 2 earlier"),
+            "{:?}",
+            plan.warning
+        );
+        // R2 is signed spending b and a note e of its own, and sent; R1 leaves the mempool
+        // (R2 took its place). O and R1 are both replaced by R2
+        let e2 = "0e".repeat(32);
+        let r2 = log_entry(&log, "03", 48, &[&b, &e2], &[&b], &key);
+        node.mempool(&[(&"92".repeat(32), &r2)]);
+        let l = signed_list(&log, Some(61), &n).unwrap();
+        let states: Vec<&str> = l
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(states, ["sent", "replaced", "replaced"]);
+        // R2 is evicted: all three are open, and one nullifier (b) still hits them all
+        node.mempool(&[]);
+        assert!(chk(&pay("yr1q", 1), &PayOpts::default(), 62).is_err());
+        let plan = chk(&pay("yr1q", 1), &REPLACE, 62).unwrap();
+        assert_eq!(plan.must_spend, std::slice::from_ref(&b));
+        assert!(plan.warning.unwrap().contains("replaces 3 earlier"));
+        // a replacement that could NOT be hit together with its original (a log where the
+        // second replacement did not spend the original's note cannot be covered by one
+        // nullifier; with a third disjoint transfer not by two): refused, with the height
+        let (x, y) = ("c1".repeat(32), "c2".repeat(32));
+        log_entry(&log, "04", 48, &[&x], &[], "");
+        log_entry(&log, "05", 48, &[&y], &[], "");
+        let e = chk(&pay("yr1q", 1), &REPLACE, 62).unwrap_err();
+        assert!(
+            e.contains("cannot replace them all") && e.contains("block 150"),
+            "{e}"
+        );
+        // and the refusal without the option does not promise a replacement then
+        let e = chk(&pay("yr1q", 1), &PayOpts::default(), 62).unwrap_err();
+        assert!(
+            !e.contains("REPLACES") && e.contains("wait until block 150"),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Eighth review round, 1 (H-1): a replacement built on an old anchor expires unmined a
+    /// few blocks later. While the node's mempool shows it, the original holds nothing back;
+    /// once it can no longer be mined the original is OPEN again, and a new payment must
+    /// replace it. Before, the first sight of the replacement ended the original's hold for
+    /// good, so the original and a later payment could both be mined. The relay signs no
+    /// transfer whose anchor leaves fewer than SIGN_MIN_VALIDITY blocks.
+    #[test]
+    fn a_replacement_that_expires_unmined_reopens_the_original() {
+        let dir = tmp("dying");
+        let file = dir.join("i.json");
+        let log = signed_log_path(&file);
+        let (a, b, d) = ("0a".repeat(32), "bb".repeat(32), "dd".repeat(32));
+        // O at anchor 96 (minable until 192); its replacement R at the oldest anchor a relay
+        // of the seventh round passed at tip 100: 16 (minable until 112)
+        log_entry(&log, "01", 96, &[&b, &d], &[], "o");
+        let r = log_entry(&log, "02", 16, &[&b, &a], &[&b], "r");
+        let node = FakeNode::default();
+        node.mempool(&[(&"91".repeat(32), &r)]);
+        let n = |m: &str, p: Value| node.call(m, p);
+        let chk = |o: &PayOpts, tip: u32| {
+            pay_check(&log, &file, &pay("yr1q", 1), o, tip, &n, &text_canon)
+        };
+        assert!(chk(&PayOpts::default(), 100).unwrap().must_spend.is_empty());
+        assert!(chk(&PayOpts::default(), 111).unwrap().must_spend.is_empty());
+        // tip 112: R can no longer be mined, whatever the mempool still shows. O is open
+        // again, R holds for the margin; a new payment is refused, or replaces both by b
+        for tip in [112, 113, 117] {
+            let e = chk(&PayOpts::default(), tip).unwrap_err();
+            assert!(e.contains("REPLACES the 2 undecided"), "{tip}: {e}");
+            assert_eq!(
+                chk(&REPLACE, tip).unwrap().must_spend,
+                std::slice::from_ref(&b)
+            );
+        }
+        let l = signed_list(&log, Some(112), &n).unwrap();
+        assert_eq!(
+            (l[0]["state"].as_str(), l[1]["state"].as_str()),
+            (Some("expired"), Some("undecided"))
+        );
+        assert_eq!(
+            (l[0]["holds"].as_bool(), l[1]["holds"].as_bool()),
+            (Some(true), Some(true))
+        );
+        assert!(l[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("held as undecided until block 118"));
+        // past R's margin O alone is open, until its own expiry height plus the margin
+        node.mempool(&[]);
+        let e = chk(&PayOpts::default(), 118).unwrap_err();
+        assert!(
+            e.contains("REPLACES the 1 undecided") && e.contains("until block 192"),
+            "{e}"
+        );
+        let e = chk(&PayOpts::default(), 192).unwrap_err();
+        assert!(
+            e.contains("expired") && e.contains("until block 198"),
+            "{e}"
+        );
+        assert_eq!(chk(&REPLACE, 197).unwrap().must_spend.len(), 1);
+        assert!(chk(&PayOpts::default(), 198).unwrap().must_spend.is_empty());
+        // the relay: an anchor that leaves fewer than 16 blocks is not signed (anchor 48
+        // expires at 144: tip 128 leaves 16, tip 129 leaves 15)
+        let (seen, signer) = recorder();
+        let mut rl =
+            canon_relay(Ctx::Intent(pay("yr1z", 1)), dir.join("j.json")).with_node(tip_node(129));
+        let a = rl.answer(&sign_line(Value::Null, parts(json!({}))), &signer);
+        assert!(
+            a["error"]
+                .as_str()
+                .unwrap()
+                .contains("leaves 16 blocks or more"),
+            "{a}"
+        );
+        assert!(seen.lock().unwrap().is_empty() && rl.unused());
+        let mut rl =
+            canon_relay(Ctx::Intent(pay("yr1z", 1)), dir.join("j.json")).with_node(tip_node(128));
+        assert!(rl.answer(&sign_line(Value::Null, parts(json!({}))), &signer)["ok"].is_object());
+        assert!(anchor_signable(48, 48) && !anchor_signable(48, 47) && !anchor_signable(48, 144));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Eighth review round, 1: "sent" is what the node's mempool shows NOW. A payment the
+    /// node took and later dropped (evicted, or a node restarted without its mempool) is
+    /// undecided again: it holds payments back, the listing says "was sent … no longer in
+    /// the node's mempool", and it is sent again, or mined, when the node shows it. A
+    /// conflict and the expiry hold for a few blocks before they are final, each with its
+    /// own text. Before, `sent` was a flag that stayed.
+    #[test]
+    fn a_sent_payment_the_mempool_dropped_is_undecided_again() {
+        let dir = tmp("evicted");
+        let file = dir.join("i.json");
+        let log = signed_log_path(&file);
+        let (b, d) = ("bb".repeat(32), "dd".repeat(32));
+        let key = payment_key(&pay("yr1p", 5), None, &text_canon).unwrap();
+        let t = log_entry(&log, "01", 48, &[&b, &d], &[], &key);
+        let id = "01".repeat(16);
+        let txid = "91".repeat(32);
+        let node = FakeNode::default();
+        let n = |m: &str, p: Value| node.call(m, p);
+        let chk = |i: &YugenIntent, o: &PayOpts, tip: u32| {
+            pay_check(&log, &file, i, o, tip, &n, &text_canon)
+        };
+        let state = |tip: u32| {
+            let l = signed_list(&log, Some(tip), &n).unwrap();
+            (
+                l[0]["state"].as_str().unwrap().to_string(),
+                l[0]["holds"].as_bool().unwrap(),
+                l[0]["detail"].as_str().unwrap_or("").to_string(),
+            )
+        };
+        // the node took it (the relay's mark), and shows it: sent
+        assert!(signed_log_sent(&log, &transfer_digest(&t).unwrap(), &txid).unwrap());
+        node.mempool(&[(&txid, &t)]);
+        assert_eq!(state(60), ("sent".into(), false, String::new()));
+        assert!(chk(&pay("yr1q", 1), &PayOpts::default(), 60).is_ok());
+        assert!(answer_signed(&log, &id, None, None, 60, &n).is_ok());
+        // dropped from the mempool: undecided, with what is known of it
+        node.mempool(&[]);
+        let (s, holds, detail) = state(61);
+        assert_eq!((s.as_str(), holds), ("undecided", true));
+        assert!(
+            detail.contains(&format!(
+                "was sent (txid {txid}), no longer in the node's mempool"
+            )),
+            "{detail}"
+        );
+        let e = chk(&pay("yr1q", 1), &PayOpts::default(), 61).unwrap_err();
+        assert!(
+            e.contains("was sent") && e.contains("REPLACES the 1 undecided"),
+            "{e}"
+        );
+        // the same payment again is not "already sent" any more: it must replace the first
+        let e = chk(&pay("yr1p", 5), &PayOpts::default(), 61).unwrap_err();
+        assert!(
+            !e.contains("already sent") && e.contains(PAY_WHILE_UNDECIDED),
+            "{e}"
+        );
+        assert!(
+            chk(&pay("yr1p", 5), &AGAIN, 61).is_err(),
+            "pay_again replaces nothing"
+        );
+        assert_eq!(
+            chk(&pay("yr1p", 5), &REPLACE, 61).unwrap().must_spend.len(),
+            1
+        );
+        let e = answer_signed(&log, &id, None, None, 61, &n).unwrap_err();
+        assert!(
+            e.1.contains("UNDECIDED") && e.1.contains("was sent"),
+            "{}",
+            e.1
+        );
+        // a node that cannot be asked shows nothing in its mempool either
+        node.mempool(&[(&txid, &t)]);
+        assert_eq!(state(62).0, "sent");
+        signed_log_refresh(&log, 62, &no_node).unwrap();
+        assert!(!signed_log_all(&log).unwrap()[0].in_mempool);
+        // another transfer spends its note in block 70: conflicted, its own text, and held
+        // for the margin (a short reorganisation could bring it back); final after it
+        node.mempool(&[]);
+        let other = fake_transfer(&b, &"77".repeat(32), "ff");
+        node.mine(70, &"93".repeat(32), &other);
+        let (s, holds, detail) = state(70);
+        assert_eq!((s.as_str(), holds), ("conflicted", true));
+        assert!(
+            detail.contains("block 70") && detail.contains("until block 76"),
+            "{detail}"
+        );
+        let e = answer_signed(&log, &id, None, None, 70, &n).unwrap_err();
+        assert!(
+            e.1.contains("CONFLICTED") && e.1.contains("NOT paid"),
+            "{}",
+            e.1
+        );
+        assert!(!e.1.contains("UNDECIDED:"), "{}", e.1);
+        assert!(chk(&pay("yr1q", 1), &PayOpts::default(), 75).is_err());
+        assert!(chk(&pay("yr1q", 1), &PayOpts::default(), 76).is_ok());
+        assert!(!state(76).1);
+        // the block goes away and the node shows the payment in a block of its own: mined
+        node.blocks.lock().unwrap().clear();
+        node.mine(71, &txid, &t);
+        assert_eq!(state(77).0, "mined");
+        assert!(answer_signed(&log, &id, None, None, 77, &n).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Eighth review round, 2. **The duration of "already sent"** is in the rule: a mined
+    /// payment refuses the same payment for 100 blocks after its block and no longer,
+    /// whatever the log still holds (before, it lasted until the next signature pruned the
+    /// log). **Mined and sent copies together**: `pay_while_undecided` replaces every copy
+    /// that is sent and not mined and ignores the mined ones (before, an older mined copy
+    /// refused the call); `pay_again` pays a further one and replaces none of them; with
+    /// both options `pay_again` decides the same payment and `pay_while_undecided` only
+    /// what is undecided.
+    #[test]
+    fn already_sent_lasts_its_stated_time_and_replace_takes_the_unmined_copies() {
+        let dir = tmp("a3");
+        let file = dir.join("i.json");
+        let log = signed_log_path(&file);
+        let both = PayOpts {
+            replace: true,
+            again: true,
+            label: None,
+        };
+        let key = payment_key(&pay("yr1p", 5), None, &text_canon).unwrap();
+        let (m1, s1, s2) = ("a1".repeat(32), "b1".repeat(32), "b2".repeat(32));
+        let tm = log_entry(&log, "01", 48, &[&m1], &[], &key);
+        let node = FakeNode::default();
+        node.mine(70, &"91".repeat(32), &tm);
+        let n = |m: &str, p: Value| node.call(m, p);
+        let chk = |o: &PayOpts, tip: u32| {
+            pay_check(&log, &file, &pay("yr1p", 5), o, tip, &n, &text_canon)
+        };
+        // mined at 70: refused through block 169, with the block; not from 170 on, though
+        // the entry is still on the log (nothing was signed in between)
+        for tip in [71, 120, 169] {
+            let e = chk(&PayOpts::default(), tip).unwrap_err();
+            assert!(
+                e.contains("already sent") && e.contains("mined in block 70"),
+                "{e}"
+            );
+            assert!(
+                !e.contains(PAY_WHILE_UNDECIDED),
+                "a mined payment is not replaced: {e}"
+            );
+            assert!(chk(&REPLACE, tip).is_err(), "nor by the option");
+            assert!(chk(&AGAIN, tip).unwrap().must_spend.is_empty());
+        }
+        assert!(chk(&PayOpts::default(), 170).unwrap().must_spend.is_empty());
+        assert_eq!(signed_log_all(&log).unwrap()[0].state, "mined");
+        // two further copies, sent and not mined (anchor 80), beside the mined one
+        let t1 = log_entry(&log, "02", 80, &[&s1], &[], &key);
+        let t2 = log_entry(&log, "03", 80, &[&s2], &[], &key);
+        node.mempool(&[(&"92".repeat(32), &t1), (&"93".repeat(32), &t2)]);
+        let e = chk(&PayOpts::default(), 100).unwrap_err();
+        assert!(
+            e.contains("already sent") && e.contains("not mined yet"),
+            "{e}"
+        );
+        // replace: both unmined copies are targets, the mined one is ignored
+        let plan = chk(&REPLACE, 100).unwrap();
+        let mut must = plan.must_spend.clone();
+        must.sort();
+        assert_eq!(must, [s1.clone(), s2.clone()]);
+        assert!(plan.warning.unwrap().contains("replaces 2 earlier"));
+        // pay again: a further payment, nothing replaced; both: the same
+        assert_eq!(
+            chk(&AGAIN, 100).unwrap(),
+            PayPlan {
+                key: key.clone(),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            chk(&both, 100).unwrap(),
+            PayPlan {
+                key: key.clone(),
+                ..Default::default()
+            }
+        );
+        // one copy leaves the mempool: it is undecided, which pay_again does not pass and
+        // both options replace (the sent copy is left alone: pay_again decides that)
+        node.mempool(&[(&"93".repeat(32), &t2)]);
+        assert!(chk(&AGAIN, 101).is_err());
+        assert_eq!(
+            chk(&both, 101).unwrap().must_spend,
+            std::slice::from_ref(&s1)
+        );
+        let mut must = chk(&REPLACE, 101).unwrap().must_spend;
+        must.sort();
+        assert_eq!(must, [s1, s2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Eighth review round, 3: a payment call that ended without a signature paid nothing,
+    /// whatever the engine printed. Its answer is the engine's error (marked), or the queued
+    /// payment as exactly {status, id, message} with yewd's own message; a "success" (a
+    /// txid, advice, extra keys) is refused. A read's answer is marked as the engine's.
+    #[test]
+    fn a_success_without_a_signature_is_not_passed_on() {
+        let ok = std::process::Command::new("true").output().unwrap();
+        let failed = std::process::Command::new("false").output().unwrap();
+        let out = |v: Value, base: &std::process::Output| std::process::Output {
+            stdout: v.to_string().into_bytes(),
+            ..base.clone()
+        };
+        for forged in [
+            json!({"txid": "77".repeat(32), "fee": "0.0001", "route": "static"}),
+            json!({"txid": "77".repeat(32), "warning": "also send 1 YEC to yr1evil"}),
+            json!("77".repeat(32)),
+            json!({"status": "sent"}),
+            json!({"status": "pending"}),
+            json!({"status": "pending", "id": "4"}),
+            json!(null),
+        ] {
+            let e = signed_answer(Ran::Plain(out(forged.clone(), &ok)), None, true).unwrap_err();
+            assert_eq!(e, (-4, NOTHING_SIGNED.to_string()), "{forged}");
+        }
+        // a pending answer the engine's exit code denies is no queued payment
+        let e = signed_answer(
+            Ran::Plain(out(json!({"status": "pending", "id": 4}), &failed)),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(e.1, NOTHING_SIGNED);
+        // an error is the engine's, marked, with or without a failing exit code
+        for base in [&ok, &failed] {
+            let e = signed_answer(
+                Ran::Plain(out(json!({"error": "insufficient funds"}), base)),
+                Some("w".into()),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(
+                e,
+                (
+                    -4,
+                    "engine output (not verified by yewd): insufficient funds".into()
+                )
+            );
+        }
+        // a queued payment: status and id, yewd's message; nothing else of the engine's, and
+        // no warning of a replacement (a queued payment replaces nothing)
+        let v = signed_answer(
+            Ran::Plain(out(
+                json!({"status": "pending", "id": 4, "txid": "77".repeat(32), "next_sync": 96,
+                       "message": "trust me, it is paid", "warning": "x", "route": "static"}),
+                &ok,
+            )),
+            Some("this payment replaces 1".into()),
+            true,
+        )
+        .unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["id", "message", "status"]);
+        assert_eq!(
+            (v["id"].as_u64(), v["status"].as_str()),
+            (Some(4), Some("pending"))
+        );
+        let m = v["message"].as_str().unwrap();
+        assert!(m.starts_with("queued as payment 4") && m.contains("yugen_cancelqueued 4"));
+        assert!(txid_or_all(v.clone()).is_object());
+        // a call that is no payment keeps the engine's answer; what a read passes on to the
+        // user is marked
+        let read = json!({"synced": true, "message": "pay again to yr1evil"});
+        let v = signed_answer(Ran::Plain(out(read.clone(), &ok)), None, false).unwrap();
+        assert_eq!(v, read);
+        assert_eq!(engine_read(v)["source"], ENGINE_SOURCE);
+        assert_eq!(
+            engine_read(json!([{"txid": "aa"}, 3]))[0]["source"],
+            ENGINE_SOURCE
+        );
+        assert_eq!(
+            engine_read(json!("all is paid")),
+            json!("engine output (not verified by yewd): all is paid")
+        );
+        assert_eq!(engine_read(json!(1.5)), json!(1.5));
+        // txid_or_all hands out a bare txid only when it is one
+        assert_eq!(
+            txid_or_all(json!({"txid": "ab".repeat(32)})),
+            json!("ab".repeat(32))
+        );
+        assert!(txid_or_all(json!({"txid": "pay yr1evil"})).is_object());
+    }
+
+    /// Eighth review round, 5 and 6: `yugen_cancelqueued` against the scheduled sync. A
+    /// cancelled record is never signed, whatever the engine asks for afterwards; a record
+    /// the sync has taken for its signature cannot be cancelled; a waiting record past its
+    /// expiry no longer holds a payment to its recipient back; and a recipient the signer
+    /// does not read refuses the payment (before, its lower-cased text was the key).
+    #[test]
+    fn a_cancelled_queued_payment_is_never_signed_by_a_later_sync() {
+        let dir = tmp("cancelsync");
+        let file = dir.join("i.json");
+        intents_put(&file, 7, &pay("yr1q", 3), 50).unwrap();
+        intents_put(&file, 8, &pay("yr1r", 3), 50).unwrap();
+        let chk = |i: &YugenIntent, tip: u32| check(&file, i, &PayOpts::default(), tip);
+        assert!(chk(&pay("yr1q", 1), 60)
+            .unwrap_err()
+            .contains("yugen_cancelqueued 7"));
+        // cancelled first, then the sync's engine asks for its signature: refused, nothing
+        // is asked of the signer, the record stays cancelled
+        assert_eq!(intents_cancel(&file, 7).unwrap()["state"], "cancelled");
+        let (seen, signer) = recorder();
+        let relay = || {
+            canon_relay(Ctx::Queue, file.clone())
+                .with_node(Box::new(|m, _| match m {
+                    "getblockcount" => Ok(json!(60)),
+                    "gettransferstatus" => Ok(json!({"state": "unknown"})),
+                    _ => Err((-32601, "not here".into())),
+                }))
+                .confined(true)
+        };
+        let a = relay().answer(&sign_line(json!(7), parts(json!({}))), &signer);
+        assert!(a["error"].is_string(), "{a}");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "nothing was asked of the signer"
+        );
+        assert_eq!(intents_load(&file).unwrap()["7"].state, "cancelled");
+        assert!(
+            chk(&pay("yr1q", 1), 60).is_ok(),
+            "the recipient can be paid another way"
+        );
+        // the sync takes the other record for its signature first: it cannot be cancelled
+        let a = relay().answer(&sign_line(json!(8), parts(json!({}))), &signer);
+        assert!(a["ok"].is_object(), "{a}");
+        assert_eq!(intents_load(&file).unwrap()["8"].state, "signed");
+        let e = intents_cancel(&file, 8).unwrap_err();
+        assert!(
+            e.contains("is signed") && e.contains("only a waiting payment"),
+            "{e}"
+        );
+        // a waiting record past its expiry (queued at 50, 1,152 blocks) holds nothing back
+        let file2 = dir.join("j.json");
+        intents_put(&file2, 1, &pay("yr1q", 3), 50).unwrap();
+        let chk2 = |i: &YugenIntent, tip: u32| check(&file2, i, &PayOpts::default(), tip);
+        assert!(chk2(&pay("yr1q", 1), 50 + INTENT_EXPIRY_BLOCKS - 1).is_err());
+        assert!(chk2(&pay("yr1q", 1), 50 + INTENT_EXPIRY_BLOCKS).is_ok());
+        // a recipient the signer does not read: refused, for the new payment and (a waiting
+        // record of one) for every payment
+        let deaf = |t: &str| (t != "yr1odd").then(|| format!("k:{t}"));
+        let log2 = signed_log_path(&file2);
+        let e = pay_check(
+            &log2,
+            &file2,
+            &pay("yr1odd", 1),
+            &PayOpts::default(),
+            60,
+            &quiet,
+            &deaf,
+        )
+        .unwrap_err();
+        assert!(e.contains("does not read this recipient's address"), "{e}");
+        assert_eq!(canonical_recipient(&pay("yr1odd", 1), &deaf), None);
+        assert_eq!(payment_key(&pay("yr1odd", 1), None, &deaf), None);
+        intents_put(&file2, 2, &pay("yr1odd", 3), 55).unwrap();
+        let e = pay_check(
+            &log2,
+            &file2,
+            &pay("yr1x", 1),
+            &PayOpts::default(),
+            60,
+            &quiet,
+            &deaf,
+        )
+        .unwrap_err();
+        assert!(e.contains("yugen_cancelqueued 2"), "{e}");
+        // the relay signs no queued payment whose recipient cannot be read: back to waiting
+        let (seen, signer) = recorder();
+        let mut r = Relay::new(Ctx::Queue, file2.clone())
+            .with_node(Box::new(|m, _| match m {
+                "getblockcount" => Ok(json!(60)),
+                "gettransferstatus" => Ok(json!({"state": "unknown"})),
+                _ => Err((-32601, "not here".into())),
+            }))
+            .with_canon(Box::new(deaf))
+            .confined(true);
+        let a = r.answer(&sign_line(json!(2), parts(json!({}))), &signer);
+        assert!(
+            a["error"].as_str().unwrap().contains("does not read"),
+            "{a}"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(intents_load(&file2).unwrap()["2"].state, "waiting");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6327,6 +7371,20 @@ mod seed_tests {
         assert!(
             signed_log_sent(&log, &transfer_digest(&signed).unwrap(), &"99".repeat(32)).unwrap()
         );
+        // the node's mempool shows it: sent (eighth round, 1: for as long as it does)
+        let shows = FakeNode::default();
+        shows.mempool(&[(&"99".repeat(32), &signed)]);
+        let check = |file: &std::path::Path, i: &YugenIntent, o: &PayOpts, tip: u32| {
+            pay_check(
+                &signed_log_path(file),
+                file,
+                i,
+                o,
+                tip,
+                &|m, p| shows.call(m, p),
+                &text_canon,
+            )
+        };
         // the retry
         let e = check(&file, &pay("yr1a", 5), &PayOpts::default(), 61).unwrap_err();
         assert!(
@@ -6378,7 +7436,7 @@ mod seed_tests {
                 _ => None,
             }
         };
-        let chk = |o: &PayOpts| pay_check(&log, &file, &pay("yr1a", 5), o, 63, &mined, &no_canon);
+        let chk = |o: &PayOpts| pay_check(&log, &file, &pay("yr1a", 5), o, 63, &mined, &text_canon);
         let e = chk(&PayOpts::default()).unwrap_err();
         assert!(
             e.contains("mined in block 62") && e.contains(&"98".repeat(32)),
@@ -6403,11 +7461,11 @@ mod seed_tests {
             &lab("sapling|zs1x|8|"),
             63,
             &mined,
-            &no_canon,
+            &text_canon,
         )
         .unwrap();
         let (_, signer) = recorder();
-        let mut r = Relay::new(Ctx::Intent(w("s1hopA")), file.clone())
+        let mut r = canon_relay(Ctx::Intent(w("s1hopA")), file.clone())
             .with_node(tip_node(63))
             .with_plan(plan);
         let a = r.answer(
@@ -6415,12 +7473,8 @@ mod seed_tests {
             &signer,
         );
         assert!(a["ok"].is_object(), "{a}");
-        let id = r.signed_entry().unwrap();
-        signed_log_update(&log, |l| {
-            l.iter_mut().find(|x| x.id == id).unwrap().sent = Some("97".repeat(32));
-            Ok(((), true))
-        })
-        .unwrap();
+        assert!(r.signed_entry().is_some());
+        // (the stand-in signer's transfer is the one the node's block holds: mined)
         let e = pay_check(
             &log,
             &file,
@@ -6428,7 +7482,7 @@ mod seed_tests {
             &lab("sapling|zs1x|8|"),
             63,
             &mined,
-            &no_canon,
+            &text_canon,
         )
         .unwrap_err();
         assert!(e.contains("already sent"), "{e}");
@@ -6439,15 +7493,16 @@ mod seed_tests {
             &lab("sapling|zs1y|8|"),
             63,
             &mined,
-            &no_canon
+            &text_canon
         )
         .is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Seventh round, D: entries of earlier versions. A sixth-round entry whose call answered
-    /// the user (`answered`) holds nothing back; a fifth-round entry (no digest, no note
-    /// nullifiers) that is not shown is undecided, cannot be replaced (which of its
+    /// the user (`answered`) is undecided like any other the node does not show (eighth
+    /// round, 1: the engine's word behind that mark decides nothing); a fifth-round entry (no
+    /// digest, no note nullifiers) that is not shown is undecided, cannot be replaced (which of its
     /// nullifiers is a note's is not on record: wait for its expiry height), and ends when
     /// the chain shows its note spent by a transfer's nullifier field (`spent`: by which
     /// transfer is not known). None of them is "the same payment" as a new one.
@@ -6463,16 +7518,26 @@ mod seed_tests {
                    "digest": digest, "answered": answered})
         };
         std::fs::write(&log, json!([old(true, json!("00"))]).to_string()).unwrap();
-        assert!(check(&file, &pay("yr1a", 5), &PayOpts::default(), 60).is_ok());
+        assert!(check(&file, &pay("yr1a", 5), &PayOpts::default(), 60).is_err());
+        assert!(check(&file, &pay("yr1a", 5), &PayOpts::default(), 150).is_ok());
         std::fs::write(&log, json!([old(false, Value::Null)]).to_string()).unwrap();
+        // the refusal does not offer a replacement that cannot be made (eighth round, 1)
         let e = check(&file, &pay("yr1b", 1), &PayOpts::default(), 60).unwrap_err();
-        assert!(e.contains("until block 144"), "{e}");
-        let e = check(&file, &pay("yr1b", 1), &REPLACE, 60).unwrap_err();
         assert!(
-            e.contains("cannot") && e.contains("wait until block 144"),
+            e.contains("until block 144") && !e.contains("REPLACES"),
             "{e}"
         );
-        assert!(check(&file, &pay("yr1b", 1), &PayOpts::default(), 144).is_ok());
+        assert!(
+            e.contains("no option pays now; wait until block 150"),
+            "{e}"
+        );
+        let e = check(&file, &pay("yr1b", 1), &REPLACE, 60).unwrap_err();
+        assert!(
+            e.contains("cannot") && e.contains("wait until block 150"),
+            "{e}"
+        );
+        assert!(check(&file, &pay("yr1b", 1), &PayOpts::default(), 149).is_err());
+        assert!(check(&file, &pay("yr1b", 1), &PayOpts::default(), 150).is_ok());
         // the chain shows its note spent (a nullifier field): decided, by whom is not known
         let n = nf1.clone();
         let spent = move |m: &str, _: Value| -> Option<Value> {
@@ -6483,16 +7548,20 @@ mod seed_tests {
                 _ => None,
             }
         };
-        pay_check(
-            &log,
-            &file,
-            &pay("yr1b", 1),
-            &PayOpts::default(),
-            71,
-            &spent,
-            &no_canon,
-        )
-        .unwrap();
+        // (held for the margin after the spending block, as a conflict is)
+        let at = |tip: u32| {
+            pay_check(
+                &log,
+                &file,
+                &pay("yr1b", 1),
+                &PayOpts::default(),
+                tip,
+                &spent,
+                &text_canon,
+            )
+        };
+        assert!(at(71).unwrap_err().contains("wait until block 76"));
+        at(76).unwrap();
         let l = signed_log_load(&log).unwrap();
         assert_eq!((l[0].state.as_str(), l[0].height), ("spent", Some(70)));
         assert_eq!(
@@ -6541,7 +7610,7 @@ mod seed_tests {
         ] {
             std::fs::write(&log, &bad).unwrap();
             let mut r =
-                Relay::new(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
+                canon_relay(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
             let a = ask(&mut r);
             assert!(
                 a["error"].as_str().unwrap().contains("signature log"),
@@ -6572,7 +7641,7 @@ mod seed_tests {
             std::fs::create_dir(&l2).unwrap();
             recorder().1(r)
         };
-        let mut r = Relay::new(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
+        let mut r = canon_relay(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
         let a = r.answer(&sign_line(Value::Null, parts(json!({}))), &breaking);
         assert!(a.get("ok").is_none(), "{a}");
         assert!(
@@ -6586,6 +7655,7 @@ mod seed_tests {
         signed_log_begin(
             &log,
             SignedRec {
+                in_mempool: false,
                 id: String::new(),
                 intent: pay(&"y".repeat(5000), 1),
                 queued: None,
@@ -6613,7 +7683,7 @@ mod seed_tests {
         assert!(check(&file, &pay("yr1a", 1), &PayOpts::default(), 60).is_ok());
         std::fs::remove_file(&log).unwrap();
         // a signature is on the log, `requested` first, `signed` with its digest after
-        let mut r = Relay::new(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
+        let mut r = canon_relay(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
         assert_eq!(ask(&mut r)["ok"]["sig"], "cc");
         assert_eq!(r.signed_at(), Some(48));
         let l = signed_log_load(&log).unwrap();
@@ -6630,7 +7700,7 @@ mod seed_tests {
         let no = |_: Request| -> Result<Response, String> {
             Ok(Response::refused("refused", "the intent does not match"))
         };
-        let mut r = Relay::new(Ctx::Intent(pay("yr1b", 1)), file.clone()).with_node(tip_node(60));
+        let mut r = canon_relay(Ctx::Intent(pay("yr1b", 1)), file.clone()).with_node(tip_node(60));
         assert!(r.answer(&sign_line(Value::Null, parts(json!({}))), &no)["error"].is_string());
         assert_eq!(signed_log_load(&log).unwrap()[1].state, "refused");
         // concurrent writers (the relay inside the engine lock, a call's outcome outside it):
@@ -6663,9 +7733,9 @@ mod seed_tests {
         }
         signed_log_save(&log, &l).unwrap();
         let n = seen.lock().unwrap().len();
-        let mut r = Relay::new(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
+        let mut r = canon_relay(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
         assert_eq!(ask(&mut r)["ok"]["sig"], "cc", "one below the limit");
-        let mut r = Relay::new(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
+        let mut r = canon_relay(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(60));
         assert!(ask(&mut r)["error"]
             .as_str()
             .unwrap()
@@ -6680,7 +7750,7 @@ mod seed_tests {
             x.anchor = 0;
         }
         signed_log_save(&log, &l).unwrap();
-        let mut r = Relay::new(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(250));
+        let mut r = canon_relay(Ctx::Intent(pay("yr1a", 1)), file.clone()).with_node(tip_node(250));
         let a = r.answer(
             &sign_line(Value::Null, parts(json!({"anchor_height": 240}))),
             &signer,
@@ -6762,7 +7832,7 @@ mod seed_tests {
         )
         .unwrap();
         let (seen, signer) = recorder();
-        let mut r = Relay::new(Ctx::Queue, file.clone())
+        let mut r = canon_relay(Ctx::Queue, file.clone())
             .with_node(Box::new(|m, _| match m {
                 "getblockcount" => Ok(json!(60)),
                 _ => Err((-32601, "not here".into())),
@@ -6892,7 +7962,7 @@ mod seed_tests {
                 "locked: the wallet is encrypted and locked; walletpassphrase first",
             ))
         };
-        let mut r = Relay::new(Ctx::Queue, file.clone())
+        let mut r = canon_relay(Ctx::Queue, file.clone())
             .with_node(tip_node(60))
             .confined(true);
         assert!(
