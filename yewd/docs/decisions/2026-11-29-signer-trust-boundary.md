@@ -319,7 +319,7 @@ isolation and documents. Each line is updated by the commit that does the work.
 | Step | State | Notes |
 |---|---|---|
 | Decision record | done | this file |
-| 1. Scan widening, signer bound (C) | not started | |
+| 1. Scan widening, signer bound (C) | done | engine `scan.rs` `OtagTables` (table per epoch, widened on a hit, next counter moved); `yewd_proto::OTAG_SIGN_BOUND`; deposit rule 10 uses it. Tests: engine `tests/scan.rs` (two new, both fail on the old scan), signer `tests/yugen_deposit.rs` `own_change_is_recoverable_from_the_seed` |
 | 2. Legacy/imported seed in the signer (D) | not started | |
 | 3a. Signer: `yugen_view_keys`, `yugen_address_keys`, `sign_yugen_transfer` | not started | |
 | 3b. Engine without the signing seed, façade relay, `YugenEngineSeed` removed, protocol 2 | not started | |

@@ -728,8 +728,8 @@ fn a_wallet_on_another_yugen_seed_deposits_to_others_only() {
 }
 
 /// Review fix 2: an own change note with value is one a restore finds from the seed: the seed's
-/// rseed, an empty memo, its outgoing record and an outgoing tag below OTAG_GAP of the anchor's
-/// epoch; the expiry names that anchor.
+/// rseed, an empty memo, its outgoing record and an outgoing tag below OTAG_SIGN_BOUND of the
+/// anchor's epoch (Y-W13 §5.3: past OTAG_GAP, which the restore scan no longer stops at); the expiry names that anchor.
 #[test]
 fn own_change_is_recoverable_from_the_seed() {
     let d = dir("recover");
@@ -771,23 +771,31 @@ fn own_change_is_recoverable_from_the_seed() {
     k.y.transfer = t.encode();
     assert!(gate(&k).1.contains("outgoing record"));
     // an outgoing tag past what a restore tries
+    let bound = yewd_proto::OTAG_SIGN_BOUND;
     let k = to_self(Tweak {
-        counter: Some([20, 21]),
+        counter: Some([bound, bound + 1]),
         ..Tweak::default()
     });
     assert!(gate(&k).1.contains("outgoing tag"));
-    let k = to_self(Tweak {
-        counter: Some([19, 0]),
-        ..Tweak::default()
-    });
-    assert!(matches!(ask(&c, request(&k, AMOUNT)), Response::Signed(_)));
+    // past OTAG_GAP (20) and up to the bound: signed (review finding C: more than ten
+    // transfers an epoch)
+    for n in [19, 20, 21, 500, bound - 1] {
+        let k = to_self(Tweak {
+            counter: Some([n, 0]),
+            ..Tweak::default()
+        });
+        assert!(
+            matches!(ask(&c, request(&k, AMOUNT)), Response::Signed(_)),
+            "counter {n}"
+        );
+    }
     // an expiry that is not the anchor's: another height, off the grid
     for e in [EXPIRY + 16, EXPIRY + 1, 50] {
         let mut k = to_self(Tweak::default());
         k.y.expiry = e;
         assert!(gate(&k).1.contains("expiry"), "{e}");
     }
-    // the split case: output 2 with value, its tag past the gap
+    // the split case: output 2 with value, its tag past the bound
     let k = case(&c).with_x(
         &w,
         [
@@ -796,7 +804,7 @@ fn own_change_is_recoverable_from_the_seed() {
         ],
         vb_in,
         Tweak {
-            counter: Some([0, 25]),
+            counter: Some([0, bound + 5]),
             ..Tweak::default()
         },
     );

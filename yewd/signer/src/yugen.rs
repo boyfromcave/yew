@@ -45,7 +45,8 @@
 //!     the seed exactly as yugen-ref `Wallet::recover_change` finds it: no package, an empty memo,
 //!     `rseed = PRF_rseed(rsk, nf_1, j, v, rid, memo_hash(empty))`, `orec` opening under
 //!     `ovk_view` to `(v, n)`, and `otag = PRF_otag(ovk_view, epoch(ha), c)` for some
-//!     `c < OTAG_GAP` (a restore starts every epoch's counter at 0 and tries `OTAG_GAP` of them);
+//!     `c < OTAG_SIGN_BOUND` (the engine's restore scan tries every counter below that bound in
+//!     every epoch and widens past it on a hit: decision record Y-W13 §5.3);
 //!     output 1 is own change only with no recipient named, or with this wallet's own static
 //!     address 0 named (its full form, or a short form the given full address hashes to);
 //! 11. the recipient's note: its `rseed` and the package's KEM coins are the spec's PRFs of `rsk`
@@ -73,7 +74,9 @@ use std::collections::BTreeSet;
 use yew_core::build::hybrid as hybrid_sign;
 use yew_core::params::{SIGHASH_ALL, YUGEN_VERSION_GROUP_ID};
 use yew_core::tx::{blake2b_256, Transaction};
-use yewd_proto::{refuse, KeyRef, Prevout, Signed, YugenDepositRequest, YUGEN_LEAF_FEE_ZAT};
+use yewd_proto::{
+    refuse, KeyRef, Prevout, Signed, YugenDepositRequest, OTAG_SIGN_BOUND, YUGEN_LEAF_FEE_ZAT,
+};
 
 use yugen_ref::address::FullAddress;
 use yugen_ref::hash::{B32, B48};
@@ -81,7 +84,7 @@ use yugen_ref::keys::AddrId;
 use yugen_ref::note;
 use yugen_ref::package::{associated_data, kem_coins, seal_with_coins, Plain};
 use yugen_ref::params::{
-    ANCHOR_GRID, ANCHOR_WINDOW, ASSET_YEC, BRANCH_ID as YUGEN_BRANCH_ID, MEMO_LEN, OTAG_GAP,
+    ANCHOR_GRID, ANCHOR_WINDOW, ASSET_YEC, BRANCH_ID as YUGEN_BRANCH_ID, MEMO_LEN,
 };
 use yugen_ref::transfer::{anchor_slot, orec_parse, orec_xor, otag, otag_epoch, Transfer};
 
@@ -726,7 +729,8 @@ impl SignerCore {
         };
         let nf1 = t.nf[0];
         // rule 10: an own note that holds value is recoverable from the seed (yugen-ref
-        // `Wallet::recover_change`, which a restore runs for c < OTAG_GAP of the anchor's epoch)
+        // `Wallet::recover_change`, which a restore runs for every c < OTAG_SIGN_BOUND of the
+        // anchor's epoch: Y-W13 §5.3)
         let own = |o: &yewd_proto::YugenOpening, x: &Opened, j: u8| -> Result<(), Refused> {
             let i = j as usize - 1;
             let n = o.change.ok_or_else(|| {
@@ -770,12 +774,12 @@ impl SignerCore {
                 );
             }
             let epoch = otag_epoch(ha);
-            if !(0..OTAG_GAP).any(|c| otag(ovk, epoch, c) == t.otag[i]) {
+            if !(0..OTAG_SIGN_BOUND).any(|c| otag(ovk, epoch, c) == t.otag[i]) {
                 return no(
                     refuse::GATE,
                     format!(
                         "output {j}: the outgoing tag is not one a restore finds (epoch {epoch}, \
-                         counter below {OTAG_GAP})"
+                         counter below {OTAG_SIGN_BOUND})"
                     ),
                 );
             }

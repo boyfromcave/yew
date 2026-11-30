@@ -110,6 +110,9 @@ pub struct Store {
     pub requests: Vec<(u32, u16)>,
     pub next_change: u32,
     pub otag_counters: BTreeMap<u32, u32>,
+    /// The scan's outgoing-tag tables (memory only, never written).
+    #[serde(skip)]
+    pub otag_tables: crate::scan::OtagTables,
     /// Unused since the dummy rule reads the chain (spec §5.6); kept so older files load.
     #[serde(default, skip_serializing)]
     pub dummy_counter: u32,

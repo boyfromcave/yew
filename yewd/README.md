@@ -548,7 +548,7 @@ more than it is:
   checked (the anchor height is known only up to a multiple of 4096 blocks), and that a change index
   is the wallet's next one. The signer checks the recipient's note and package, that `rseed` and the
   KEM coins are the seed's PRFs, that own change with value is recoverable from the seed (its
-  `rseed`, `orec`, an empty memo, an `otag` a restore tries), and that transparent change is a
+  `rseed`, `orec`, an empty memo, an `otag` a restore tries: any counter below 4,096 an epoch, decision record Y-W13), and that transparent change is a
   seed key below a fixed index bound, never an imported one. A wallet whose Yugen account is not
   its phrase's (`legacy-seed.sealed`) deposits to other addresses only, with the `rseed` and KEM
   coins unchecked (the signer does not hold that seed); the façade says which it is.

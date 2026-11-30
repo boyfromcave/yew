@@ -203,6 +203,13 @@ pub struct SignRequest {
 /// `YUGEN_LEAF_TRANSFER_FEE`), the only fee a [`YugenDepositRequest`] is signed with.
 pub const YUGEN_LEAF_FEE_ZAT: i64 = 100_000 + 155_600;
 
+/// The largest outgoing-tag counter (exclusive) the signer signs for a note that holds this
+/// wallet's own value, per outgoing-tag epoch (decision record Y-W13 §5.3,
+/// `yewd/docs/decisions/2026-11-29-signer-trust-boundary.md`). The Yugen engine's restore scan
+/// tries every counter below it in every epoch (`yewd/yugen/wallet/src/scan.rs`, the same
+/// constant), so such a note is found from the seed whatever counters went unused before it.
+pub const OTAG_SIGN_BOUND: u32 = 4096;
+
 /// A transparent → Yugen payment as ONE transaction (kogany Yugen M5 YW-1, ycashd `YugenSendMany`):
 /// a version-group `0x59474e47` transaction whose `vin` are the wallet's own coins (P2PKH or
 /// `TX_PQPKH`), whose `vout` are only the wallet's own change, and whose Yugen field is a leaf
