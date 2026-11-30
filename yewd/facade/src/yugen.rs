@@ -91,11 +91,15 @@ pub fn init(cfg: &Config) {
                 .filter(|x| !x.is_empty()),
         );
     }
-    let (wrap, wrap_error) =
-        match engine_wrap(&cfg.yugen_wrap, cfg.yugen_sandbox, &ydir, &bin, &tcp) {
-            Ok(w) => (w, None),
-            Err(e) => (EngineWrap::default(), Some(e)),
-        };
+    let mut own_ports: Vec<u16> = cfg.bind.iter().map(|a| a.port()).collect();
+    own_ports.push(cfg.backend.port());
+    let (wrap, wrap_error) = match mailbox_port_clash(&tcp, &own_ports).map_or_else(
+        || engine_wrap(&cfg.yugen_wrap, cfg.yugen_sandbox, &ydir, &bin, &tcp),
+        Err,
+    ) {
+        Ok(w) => (w, None),
+        Err(e) => (EngineWrap::default(), Some(e)),
+    };
     // under the built-in sandbox the engine is run by the real paths the profile names
     let bin = match &wrap.real {
         Some((d, b)) => {
@@ -446,6 +450,21 @@ pub struct EngineWrap {
     /// directory and binary, the only forms the profile's rules match; the engine is run by
     /// them.
     pub real: Option<(PathBuf, PathBuf)>,
+}
+
+/// A mailbox host on the port yewd listens on or the node's (fifth review round, J): the
+/// sandbox filters TCP by port, so such a host would open the engine a line to yewd's RPC or
+/// to the node itself. Refused (Yugen is off with the reason).
+pub fn mailbox_port_clash(dests: &[String], own: &[u16]) -> Option<String> {
+    dests.iter().find_map(|d| {
+        let port: u16 = d.rsplit_once(':')?.1.parse().ok()?;
+        own.contains(&port).then(|| {
+            format!(
+                "-yugenhosts names {d}, on the port of yewd's RPC or of its node: refused (the engine \
+                 would reach them); give the mailbox hosts their own ports"
+            )
+        })
+    })
 }
 
 /// The built-in profile's TCP rules for the destinations `dests` (`host:port` each): one
@@ -3609,6 +3628,17 @@ mod seed_tests {
 
     /// The profile's TCP rules: this machine by name, any other host by port; a name needs
     /// the resolver; more destinations than the profile has rules for are refused.
+    /// Fifth review round, J: a mailbox host on yewd's RPC port or the node's is refused.
+    #[test]
+    fn a_mailbox_host_on_yewds_or_the_nodes_port_is_refused() {
+        let own = [8232u16, 8832];
+        assert!(mailbox_port_clash(&["127.0.0.1:8232".into()], &own).is_some());
+        assert!(mailbox_port_clash(&["host.example:8832".into()], &own).is_some());
+        assert!(
+            mailbox_port_clash(&["127.0.0.1:18232".into(), "[::1]:9000".into()], &own).is_none()
+        );
+    }
+
     #[test]
     fn the_sandbox_names_tcp_destinations_by_port() {
         let d = |v: &[&str]| sandbox_tcp(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
