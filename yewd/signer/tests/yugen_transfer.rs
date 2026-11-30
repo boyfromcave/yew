@@ -765,6 +765,88 @@ fn counters_follow_the_spec_gap_and_the_record_is_rebuilt_from_the_chain() {
     assert!(matches!(at(&r, [23, 24]), Response::YugenTransferSigned(_)));
 }
 
+/// The counter stall (decision record Y-W13 §5.3, second review round, item 4): someone who
+/// holds the account's viewing keys pays for deposits carrying its tags at counters 18, 37,
+/// ... up to the ceiling; the façade reads them from its node and the signer's top follows the
+/// chain there. The signer then still signs every pair below the ceiling that the engine
+/// takes (counters below the top among them: the engine's `otag_choice`), a hostile engine's
+/// counter past the ceiling stays refused, and losing the record file loses nothing: the next
+/// report rebuilds it from the same chain.
+#[test]
+fn a_chain_of_paid_deposits_never_stalls_the_signer_and_a_lost_record_is_rebuilt() {
+    let c = core("otag-stuffed");
+    let dir = std::env::temp_dir().join(format!(
+        "yewd-signer-ytr-otag-stuffed-{}",
+        std::process::id()
+    ));
+    let at = |c: &SignerCore, k: [u32; 2]| {
+        let mut r = payment();
+        r.otag_counters = k;
+        ask(c, &r)
+    };
+    let Response::YugenTransferSigned(t) = at(&c, [0, 1]) else {
+        panic!()
+    };
+    let epoch = transfer::otag_epoch(HA);
+    let ovk = own(&c).keys.ovk_view;
+    // a deposit an outsider built: the account's tag at counter `k` on output 1
+    let deposit = |k: u32| {
+        let mut d = Transfer::decode(&hex::decode(&t.transfer).unwrap()).unwrap();
+        d.otag[0] = transfer::otag(&ovk, epoch, k);
+        yewd_proto::YugenOtagEvidence {
+            height: HA + 2,
+            transfer: hex::encode(d.encode()),
+            j: 1,
+            c: k,
+        }
+    };
+    let stuffed: Vec<u32> = (0..)
+        .map(|k| 18 + 19 * k)
+        .take_while(|&k| k < OTAG_SIGN_BOUND)
+        .collect();
+    let report = |c: &SignerCore, ks: &[u32]| {
+        let mut top = Response::YugenOtagTop(0);
+        for chunk in ks.chunks(yewd_proto::YUGEN_OTAG_REPORT_MAX) {
+            top = c.handle(&Envelope::new(Request::YugenOtagReport(
+                yewd_proto::YugenOtagReport {
+                    epoch,
+                    activation: 16,
+                    hits: chunk.iter().map(|&k| deposit(k)).collect(),
+                },
+            )));
+        }
+        top
+    };
+    let last = *stuffed.last().unwrap();
+    assert_eq!(report(&c, &stuffed), Response::YugenOtagTop(last + 1));
+    // the engine's pairs: below the top, between the deposits, and the last ones to the ceiling
+    for k in [[2, 3], [4, 5], [last + 1, last + 2], [OTAG_SIGN_BOUND - 1, 6]] {
+        assert!(
+            matches!(at(&c, k), Response::YugenTransferSigned(_)),
+            "{k:?}"
+        );
+    }
+    // the ceiling stays: a counter past it is refused whatever the top
+    assert!(matches!(
+        at(&c, [7, OTAG_SIGN_BOUND]),
+        Response::Refused(_)
+    ));
+    // a fresh account's record: the hostile engine's 4095 is refused
+    let fresh = core("otag-stuffed-fresh");
+    assert!(matches!(
+        at(&fresh, [OTAG_SIGN_BOUND - 1, 0]),
+        Response::Refused(_)
+    ));
+    // the record is lost (the file removed): a counter past the gap is refused until the
+    // report, which brings the record back along the same chain
+    drop(c);
+    std::fs::remove_file(dir.join(yewd_signer::yugenotag::FILE)).unwrap();
+    let c = SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), &dir).unwrap();
+    assert!(matches!(at(&c, [100, 101]), Response::Refused(_)));
+    assert!(matches!(report(&c, &stuffed), Response::YugenOtagTop(t) if t == last + 1));
+    assert!(matches!(at(&c, [100, 101]), Response::YugenTransferSigned(_)));
+}
+
 /// The two workspaces' constants are one (decision record Y-W13 §5.3): the engine's
 /// (`yewd/yugen/wallet/tests/otag_counters.rs`) are checked against the same file, and
 /// `OTAG_GAP` is also yugen-ref's own, which the signer builds with.

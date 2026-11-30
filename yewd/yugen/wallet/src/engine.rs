@@ -451,13 +451,13 @@ impl Engine {
         Ok((built, t))
     }
 
-    /// The two outgoing-tag counters of the next transfer in `epoch` (spec §7.5: one per output,
-    /// output 1 first). yewd's signer signs a counter only within `OTAG_GAP` of the highest it
-    /// has signed or been shown on chain in the epoch (decision record Y-W13 §5.3, finding G):
-    /// the engine asks it for that top first, reports the account's tags its scan found above
-    /// it (a restored signer's record is behind the chain), and starts at its own next counter
-    /// when that is within the gap, else at the signer's top (counters between were never
-    /// signed, so no tag of this account is on chain there). A full account (fixtures) counts
+    /// The outgoing-tag counters of a transfer's two outputs in `epoch` (spec §7.5; output 1
+    /// first). yewd's signer signs a counter only within `OTAG_GAP` of the highest it has signed
+    /// or been shown on chain in the epoch, and below `OTAG_SIGN_BOUND` (decision record Y-W13
+    /// §5.3, finding G): the engine asks it for that top first, reports the account's tags its
+    /// scan found above it (a restored signer's record is behind the chain), and picks the pair
+    /// with [`otag_choice`]. A report the signer refuses (a hit the façade could not confirm)
+    /// leaves the top as first answered: the transfer goes on. A full account (fixtures) counts
     /// on its own.
     pub fn otag_pair(&mut self, epoch: u32) -> Result<[u32; 2], String> {
         if !self.acct.is_view() {
@@ -470,12 +470,19 @@ impl Engine {
         let mut top = ask(Vec::new())?;
         let above: Vec<Value> = self.st.otag_hits.get(&epoch).map(|v| v.iter().filter(|h| h.c >= top).map(|h| json!({"height": h.height, "txid": h.txid, "j": h.j, "c": h.c})).collect()).unwrap_or_default();
         if !above.is_empty() {
-            top = ask(above)?;
+            if let Ok(t) = ask(above) {
+                top = top.max(t);
+            }
         }
-        let next = self.st.otag_counters.get(&epoch).copied().unwrap_or(0).max(top);
-        let start = if next < top.saturating_add(OTAG_GAP) { next } else { top };
-        self.st.otag_counters.insert(epoch, start + 2);
-        Ok([start, start + 1])
+        let on_chain: std::collections::BTreeSet<u32> = self.st.otag_hits.get(&epoch).map(|v| v.iter().map(|h| h.c).collect()).unwrap_or_default();
+        let assigned = self.st.otag_assigned.get(&epoch).cloned().unwrap_or_default();
+        let own = self.st.otag_counters.get(&epoch).copied().unwrap_or(0);
+        let pair = otag_choice(top, own, &on_chain, &assigned);
+        if pair[0] >= top {
+            self.st.otag_counters.insert(epoch, pair[1] + 1);
+        }
+        self.st.otag_assign(epoch, &pair);
+        Ok(pair)
     }
 
     fn submit(&self, t: &YugenTx) -> Result<String, String> {
@@ -942,6 +949,42 @@ fn random_dummy_start() -> u32 {
     (1u32 << 31) + u32::from_le_bytes(b) % ((1u32 << 31) - (1u32 << 20))
 }
 
+/// The counter pair for a transfer, given the signer's `top` for the epoch, the engine's own
+/// next counter `own`, the counters the scan found on chain and those this engine put in
+/// earlier builds (decision record Y-W13 §5.3, the counter stall). Every pair it answers is one
+/// the signer admits at `top` (each counter below `min(top + OTAG_GAP, OTAG_SIGN_BOUND)`, which
+/// a restore that walks the chain by the spec's gap reaches, since the top was reached that
+/// way), so a chain of deposits at the account's tags can never bring the wallet to a refusal:
+///
+/// - normally the engine's own next counter when it is within the gap of the top, else the top
+///   (counters at or above the top were never signed, so only the chain can hold one there);
+/// - when that pair would reach the limit (the ceiling, or a chain of other deposits brought
+///   the top there), the lowest counters below the limit that neither the chain nor an earlier
+///   build holds (`admit` takes a counter below the top; it moves nothing);
+/// - when fewer than two such counters are left (more than 4,000 counters of the epoch used),
+///   counters already used: first ones only the chain holds, then any, from the limit down. Two
+///   outputs then share a tag, which links them publicly (spec §7.5: "loses nothing"); the
+///   wallet still sends.
+pub fn otag_choice(top: u32, own: u32, on_chain: &std::collections::BTreeSet<u32>, assigned: &std::collections::BTreeSet<u32>) -> [u32; 2] {
+    let limit = top.saturating_add(OTAG_GAP).min(crate::scan::OTAG_SIGN_BOUND);
+    let next = own.max(top);
+    let start = if next < top.saturating_add(OTAG_GAP) { next } else { top };
+    if start.saturating_add(1) < limit && !on_chain.contains(&start) && !on_chain.contains(&(start + 1)) {
+        return [start, start + 1];
+    }
+    let mut pick: Vec<u32> = (0..limit).filter(|c| !on_chain.contains(c) && !assigned.contains(c)).take(2).collect();
+    for c in (0..limit).rev().filter(|c| !assigned.contains(c)).chain((0..limit).rev()) {
+        if pick.len() == 2 {
+            break;
+        }
+        if !pick.contains(&c) {
+            pick.push(c);
+        }
+    }
+    [pick[0], pick[1]]
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,3 +1050,4 @@ mod tests {
         assert!(check_leaf_balance(0, &[tin(1)], &[]).is_err());
     }
 }
+

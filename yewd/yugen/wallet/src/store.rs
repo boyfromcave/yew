@@ -48,6 +48,14 @@ impl Store {
             self.otag_hits.remove(&oldest);
         }
     }
+    /// Records counters this engine put in a transfer (the oldest epochs drop out).
+    pub fn otag_assign(&mut self, epoch: u32, cs: &[u32]) {
+        self.otag_assigned.entry(epoch).or_default().extend(cs.iter().copied());
+        while self.otag_assigned.len() > OTAG_HIT_EPOCHS {
+            let oldest = *self.otag_assigned.keys().next().expect("non-empty");
+            self.otag_assigned.remove(&oldest);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,6 +151,11 @@ pub struct Store {
     /// decision record Y-W13 §5.3, finding G). The most recent epochs only.
     #[serde(default)]
     pub otag_hits: BTreeMap<u32, Vec<OtagHit>>,
+    /// The counters this engine has put in transfers it built, per epoch (the most recent
+    /// epochs only): a counter chosen below the signer's top is one neither the chain nor an
+    /// earlier build of this wallet holds (decision record Y-W13 §5.3, the counter stall).
+    #[serde(default)]
+    pub otag_assigned: BTreeMap<u32, std::collections::BTreeSet<u32>>,
     /// The scan's outgoing-tag tables (memory only, never written).
     #[serde(skip)]
     pub otag_tables: crate::scan::OtagTables,

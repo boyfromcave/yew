@@ -283,15 +283,45 @@ encrypted wallet. M3 stays as the façade's bookkeeping of the one-time move.
   (one deposit an attacker paid for, built with the leaked `ovk_view`) is not reached. A
   *chain* of such deposits is reached, and **it does cost the wallet** (second review round,
   item 4; the first text said "nothing"): about 110 deposits at counters spaced 19 apart
-  bring the top to the ceiling `OTAG_SIGN_BOUND`, after which the signer refuses every
-  transfer of the account until the epoch ends, and the attacker can repeat it every epoch
-  for the price of the deposits' fees. **Open**: the fix planned is that reports raise the
-  top only as far as a restore needs (never past what the signer's own signed history or
-  spendable own change proves), and that near the ceiling the engine takes an unused
-  counter below the top (`admit` allows it) instead of failing. Before
-  every transfer the engine asks for the epoch's top (`otag_report` with no hits), reports its
-  hits at or above it, and starts at its own next counter when that is within the gap, else at
-  the signer's top (counters between were never signed, so no tag of the account is there).
+  bring the top to the ceiling `OTAG_SIGN_BOUND`; the engine, which continued after the
+  top, then reached 4,096 within five transfers and every later transfer of the account was
+  refused until the epoch ended, repeatable every epoch for the price of the deposits' fees.
+  **Closed (third round, below).** Before every transfer the engine asks for the epoch's top
+  (`otag_report` with no hits), reports its hits at or above it, and picks its pair with
+  `otag_choice` (`yugen/wallet/src/engine.rs`).
+- **The counter stall, closed** (**Original**, the Ycash developers 2026). What blocked the
+  wallet was never the signer's window but the engine's choice: the signer admits every
+  counter below `min(top + OTAG_GAP, OTAG_SIGN_BOUND)` (`admit` takes one below the top and
+  moves nothing), and a top raised by reports only widens that window. The engine walked up
+  to the ceiling because it always continued above the top. Options:
+
+  | | Option | Verdict |
+  |---|---|---|
+  | a | two records per epoch: counters the signer **signed** (its own monotone record) and a "restore floor" from observed hits, the refusal bound measured on the first only | not taken as a separate record: the floor only ever widens the window, never narrows it, so the refusal bound is already untouched by reports; what (a) adds is that observed counters are not *reused*, which is the engine's job (it knows the hits; the signer does not see the chain) and is done by (c) |
+  | b | the spec gap measured against the signer's own signed sequence only | rejected: after a record loss (d) the signed sequence is empty, so a restored wallet could only reuse counters already on chain for the rest of the epoch (public linking of every own output); and it buys nothing against the façade, which can spend anyway (§3 residual) |
+  | **c** | **near the ceiling the engine takes unused counters below the top** | **chosen**: the lowest counters below the limit that neither the chain (its scan's hits) nor an earlier build of its own (`otag_assigned` in `wallet.json`, eight epochs) holds; when fewer than two are left (more than 4,000 counters of the epoch used), counters already used, first ones only the chain holds: two outputs then share a tag, linked publicly, and the wallet still sends |
+  | **d** | **a lost record** | **kept as built**: the report rebuilds it from the chain, read by the façade from its node; with (c) a rebuilt record that a chain of deposits took to the ceiling still sends |
+
+  Also: a report the signer refuses (a hit the façade could not confirm, a reorg) leaves the
+  top as first answered and the transfer goes on (it was an error that failed the transfer).
+  **Why the restore property stays.** Every counter the engine takes is below the limit the
+  signer admits; the signer's top was reached along a chain with no step above the gap,
+  every element of which is on chain (a verified report) or signed by this signer; a spec
+  restore walking that chain tests every counter below the top. So a counter below the top
+  is found by a spec restore exactly when the top is (the residual (a) below, unmined signed
+  transfers, is unchanged). The hostile engine's 4095 is refused on a record that is not at
+  the chain's top, as before: the engine still cannot raise the top without a chain on the
+  node. **What the attacker keeps:** with viewing keys it can make the honest wallet's
+  counters be taken from between its deposits (privacy only: it already reads every tag), and
+  with more than about 2,000 deposits in an epoch force tag reuse; a hostile façade can still
+  refuse to relay, as it always can, but no report can make the signer refuse. Tests:
+  `yugen/wallet/tests/otag_counters.rs`
+  `a_chain_of_paid_deposits_at_the_accounts_tags_never_stalls_the_wallet` (fails before: the
+  pair reaches 4,096), `an_epoch_with_every_counter_used_still_gives_an_admitted_pair`;
+  `signer/tests/yugen_transfer.rs`
+  `a_chain_of_paid_deposits_never_stalls_the_signer_and_a_lost_record_is_rebuilt` (the
+  stuffed record signs pairs below its top, 4096 stays refused, a fresh record refuses 4095,
+  a removed record file is rebuilt by the next report).
 - Options considered for finding G: (G1) keep the stateless bound: rejected, the finding;
   (G2) the stateless spec bound `c < OTAG_GAP`: rejected, review finding C (more than ten
   transfers an epoch); (G3) SPEC-53's "exactly the next counter": rejected, one failed run

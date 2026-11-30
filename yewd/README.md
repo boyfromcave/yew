@@ -635,11 +635,12 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
 9. **hide a success**: answer an error for a payment it did submit. The user's retry is then
    a second payment, signed as a new request (the signer cannot know the first went out).
    Check `yugen_status`, the balance or the recipient before repeating a payment that failed;
-10. **stall the wallet's Yugen payments for an epoch with a leaked `ovk_view`** (anyone who
-   holds that viewing key, a past engine compromise for instance): about 110 cheap deposits
-   carrying the account's own tags at counters spaced under the gap walk the signer's
-   record to its ceiling (4,096), and every transfer is refused until the epoch (8,064
-   blocks) ends, every epoch the attacker pays for. **Open** (second review round, item 4);
+10. with a leaked viewing key (`ovk_view`; a past engine compromise for instance), **pay for
+   deposits carrying the account's own tags**: the signer's record follows them up to its
+   ceiling (4,096), and the wallet's counters are then taken from between them (the engine's
+   `otag_choice`; closed in the third review round, decision record §5.3: no report can bring
+   the wallet to a refusal). It costs the wallet privacy only: with more than about 2,000
+   such deposits in an epoch two outputs share a tag (they are linked publicly);
 11. be stopped for good by a long catch-up: the chain scan saves its state only at the end
    of its range, and a run past `-yugentimeout` (1,800 s) is killed, so a wallet far behind
    on a slow node never catches up unless the limit is raised for that run. **Open** (item 5).
