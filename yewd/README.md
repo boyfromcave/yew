@@ -580,44 +580,59 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
   anchor + 96 (the expiry height) + 100 blocks without it. A record still followed is never
   pruned. The `z_sendmany` operation of a queued payment reads this record, not the engine's
   files, and ends at `submitted` or `mined`. **No payment twice** (seventh review round,
-  A; it replaces the sixth round's timed hold). yewd keeps its own log of every transfer it
-  had signed (`yugen_listsigned`) and decides each on its own node, never on the engine's
-  word: `sent` only when its node took, or shows in its mempool, a transaction carrying
-  exactly the signed bytes (the txid answered is the node's; a txid the engine answers
-  proves nothing); `mined` only for a block's transfer with those bytes; `conflicted` when
-  a nullifier *field* of another mined transfer is one of its nullifiers; else, while it
-  can still be mined (`anchor + 96 > tip`), **undecided**. A call whose signature was
-  handed out and whose transfer the node does not show is answered -4 "this payment was
-  SIGNED … UNDECIDED …", whatever the engine reported. Then:
-  - **while a signed transfer is undecided, every new payment** (`yugen_send`,
+  A; eighth, 1 and 2). yewd keeps its own log of every transfer it had signed
+  (`yugen_listsigned`) and decides each on its own node, never on the engine's word.
+  **The rule**: a signed transfer holds later payments back until it is **mined** (a
+  block's transfer with exactly the signed bytes) or **six blocks past its last minable
+  height** (`anchor + 96`; for a `conflicted` one, six blocks past the block whose
+  transfer spent its note). Nothing else ends the hold. Meanwhile it is **sent** for as
+  long as yewd's node shows it in its mempool (the txid is the node's; a txid the engine
+  answers proves nothing, and a transfer the mempool dropped is undecided again: "was
+  sent …, no longer in the node's mempool"), **replaced** for as long as a transfer that
+  had to spend one of its notes is sent or mined, and otherwise **open**. A call whose
+  signature was handed out and whose transfer the node does not show is answered -4 "this
+  payment was SIGNED … UNDECIDED …" (or "CONFLICTED … NOT paid"), whatever the engine
+  reported. Then:
+  - **while a signed transfer is open, every new payment** (`yugen_send`,
     `yugen_withdraw`, the Yugen account's `z_sendmany`, Yugen -> Sapling) **is refused**
     (-4, the earlier payment named), unless the call carries
     **`pay_while_undecided: true`** (in `yugen_send`'s options object, `yugen_withdraw`'s
-    third or fourth parameter, or the `z_sendmany` recipient object), which now means
-    **replace**: the new transfer must spend a note of every undecided transfer. yewd
-    names the nullifiers (from its log) in the signing request, tells the engine which
-    notes to spend (`-mustspend`), and the signer signs only a transfer that spends them
-    as notes of the account; consensus then admits **at most one** of the replaced
-    transfers and the new one. The answer carries a `warning` saying so (`yugen_send` and
-    `yugen_withdraw` then answer the object, not the bare txid). No waiting window: a
-    user can always replace, and once yewd's node has taken the replacement the replaced
-    transfer (`replaced` in `yugen_listsigned`) holds nothing back. Not replaceable: more undecided transfers over different
-    notes than one transfer's two spends cover, and an entry signed by an earlier yewd
-    (which did not record which nullifier is a note's): those wait for the expiry height;
+    third or fourth parameter, or the `z_sendmany` recipient object), which means
+    **replace**: the new transfer must spend a note of every open transfer, and of every
+    transfer one of those had replaced that could still be mined (a replacement of a
+    replacement still conflicts with the original). yewd names the nullifiers (from its
+    log) in the signing request, tells the engine which notes to spend (`-mustspend`),
+    and the signer signs only a transfer that spends them as notes of the account;
+    consensus then admits **at most one** of the replaced transfers and the new one. The
+    answer carries a `warning` saying so (`yugen_send` and `yugen_withdraw` then answer
+    the object, not the bare txid). No waiting window: a user can replace at once, and
+    while yewd's node shows the replacement the replaced transfer holds nothing back; if
+    the replacement leaves the mempool unmined, the replaced one is open again. The
+    refusal names the option only when it would work. Not replaceable: more open
+    transfers over different notes than one transfer's two spends cover, and an entry
+    signed by an earlier yewd (which did not record which nullifier is a note's): the
+    refusal then says so and names the block their holds end at. yewd signs no transfer
+    whose anchor leaves fewer than 16 blocks to be mined in (the engine's own anchor
+    always leaves 78 or more);
   - **the same payment again** (the same canonical recipient, amount and memo; for Yugen
-    -> Sapling the same Sapling address, amount and memo) while yewd's node shows the
-    first copy in its mempool or a block is refused: "already sent, txid …" (a client that
-    timed out and retries does not pay twice). **`pay_again: true`** pays a second time on
-    purpose; `pay_while_undecided: true` replaces a first copy that is not mined yet. This
-    lasts while the first copy is on the log (until it is 100 blocks deep, at most its
-    anchor + 196 blocks). A different payment is not held back;
-  - **a queued payment still waiting** holds back a payment to the same canonical
-    recipient (the short hash of the static address, read by the signer: full or short
-    form, a payment request stripped, any letter case), whatever the options;
-    **`yugen_cancelqueued <id>`** removes it (it is then never signed), so a mailbox host
-    that withholds a record cannot keep the user from paying. A queued payment that was
-    signed is on the same log, undecided like a direct one until the node shows it, and
-    the scheduled sync signs no queued payment while any transfer is undecided.
+    -> Sapling the same Sapling address, amount and memo) while the first copy is sent, or
+    was mined less than 100 blocks ago, is refused: "already sent, txid …" (a client that
+    timed out and retries does not pay twice). **`pay_again: true`** pays a further time
+    on purpose and replaces none of the copies; without it `pay_while_undecided: true`
+    replaces every copy that is sent and not mined (a mined one stays paid; with only a
+    mined copy the call is still refused). With both options `pay_again` decides the same
+    payment and `pay_while_undecided` what is open. yewd's node refuses a transfer that
+    conflicts with one in its mempool, so a replacement of a copy that is still **sent**
+    stays undecided until the first is mined: the option is of use once the first copy
+    has left the mempool. A different payment is not held back;
+  - **a queued payment still waiting** (and not past its expiry) holds back a payment to
+    the same canonical recipient (the short hash of the static address, read by the
+    signer: full or short form, a payment request stripped, any letter case), whatever
+    the options; **`yugen_cancelqueued <id>`** removes it (it is then never signed), so a
+    mailbox host that withholds a record cannot keep the user from paying. A recipient
+    the signer does not read is refused. A queued payment that was signed is on the same
+    log, held like a direct one, and the scheduled sync signs no queued payment while any
+    transfer is open.
 
   The engine records a transfer
   (its notes pending, its bytes kept) before it submits it, so an accepted submission whose
@@ -625,12 +640,20 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
   plus the same 100 blocks. `yugen_listqueued` lists the façade's record with what the user
   asked for and the transfer's txid, newest first; `yugen_listsigned` the façade's log of
   signed transfers, each decided by its node (`sent`, `mined`, `conflicted`, `undecided`,
-  `replaced`, `expired`, `requested`, `refused`; the nullifiers; what it replaced);
-  `yugen_listsubmitted` the **engine's** own list (submitted, mined, unmined, replaced; a
-  transfer the node lost while it can still be mined is submitted again, the same bytes),
-  every row marked `source: engine output (not verified by yewd)`. Text of the engine's
-  that reaches a user (an error of a call that signed nothing, a queued payment's failure,
-  its `engine_message`) is prefixed "engine output (not verified by yewd):"
+  `replaced`, `expired`, `requested`, `refused`; `detail`, a sentence where the word alone
+  would mislead; `holds`, true when it holds a payment back now; the nullifiers; what it
+  replaced). **A payment call is answered by yewd, not by the engine**: a success is
+  yewd's own object (the node's txid, anchor, expiry, fee, and `route` when it is
+  `request` or `static`); a call that ended without a signature is the engine's error,
+  marked as such, or a queued payment as exactly `{status: "pending", id, message}`, or
+  -4 "nothing was signed: not paid". **What a read passes on from the engine**
+  (`yugen_status`, `yugen_sync`, `yugen_getbalance`, `yugen_getbalances`,
+  `yugen_listreceived`, `yugen_rescan`, and `yugen_listsubmitted`, the engine's own list:
+  submitted, mined, unmined, replaced; a transfer the node lost while it can still be
+  mined is submitted again, the same bytes) is marked: `source: "engine output (not
+  verified by yewd)"` on an object and on each row, the same words before a text. Text of
+  the engine's that reaches a user (an error of a call that signed nothing, a queued
+  payment's failure) carries that prefix
   (decision record §5.9, M4; §5.10; §5.12).
 - **Reorganisations.** The engine's chain scan keeps the hashes of its last 100 blocks
   (above the node's deepest reorganisation, 99), checks the last one at the start of every
@@ -734,19 +757,28 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
    the gap (review finding G: decision record §5.3);
 8. lock the wallet (`lock` by the socket's path) where it can reach a Unix socket (not under
    the macOS sandbox): denial;
-9. **hide a success, or withhold a signed transfer**: answer an error (or a made-up txid)
-   for a payment, submit it later, or never. The user is told by yewd, not the engine,
-   what yewd's node shows: SENT with the node's txid, or SIGNED and UNDECIDED. While
-   undecided a new payment must replace it (`pay_while_undecided`: it spends the same
-   note), so the engine cannot get two mined, and it cannot lock the user out either
-   (decision record §5.12, A). Left: it can make a payment fail, and after a replacement
-   **which** of the two is mined is not the user's choice (a miner's, or the engine's if
-   it reaches a miner first);
+9. **hide a success, withhold a signed transfer, or claim a success it never asked a
+   signature for**: answer an error, or a made-up txid, for a payment, submit it later, or
+   never. The user is told by yewd, not the engine: SENT with the node's txid while
+   yewd's node shows the transfer, SIGNED and UNDECIDED (or CONFLICTED) otherwise, and
+   "nothing was signed: not paid" for a "success" of a call that had no signature (a
+   payment call passes on nothing of the engine's but its error text, marked, and whether
+   the recipient was paid by request or static address). While a signed transfer is open
+   a new payment must replace it (`pay_while_undecided`: it spends a note of every open
+   transfer and of those they replaced), so the engine cannot get two mined, also not by
+   a replacement built to expire or a transfer the mempool drops (decision record §5.12,
+   A; §5.13). Left: it can make a payment fail; after a replacement **which** of the two
+   is mined is not the user's choice (a miner's, or the engine's if it reaches a miner
+   first); and what the engine prints in a **read** (`yugen_status`, `yugen_sync`, the
+   balances, `yugen_listsubmitted`) is its own, marked `source: engine output (not
+   verified by yewd)`, never checked;
 10. with a leaked viewing key (`ovk_view`; a past engine compromise for instance), **pay for
    deposits carrying the account's own tags**. Since the seventh review round this no
    longer stalls an intact signer: its counter record is complete for every epoch after
-   the one it was begun in (`born_epoch`, the epoch of its first signature's anchor + 95),
-   and there the signer follows only its own signatures; chain reports are ignored. The
+   the one it was begun in (`born_epoch`: the epoch of yewd's node's tip + 95 at the
+   record's first contact, or of its first signature's anchor + 95; since the eighth
+   round a record that never signed has one too), and there the signer follows only its
+   own signatures; chain reports are ignored. The
    planted tag is then on chain twice (the planted output and, later, the wallet's own at
    that counter), which shows the public that the two transactions belong together: only
    what the key's holder knows and could publish anyway. **A leaked viewing key cannot be
@@ -759,7 +791,10 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
    record**: counters signed before the loss whose tags the engine leaves out of its
    report can be signed again (linked outputs, no loss of funds); when restoring the
    signer's directory from a backup, delete `yugen-otag.json` so the record is rebuilt
-   from the chain. No counter is signed twice by one record, and none is skipped;
+   from the chain. A restore made just after a reorganisation of more than 95 blocks across
+   an epoch boundary can set `born_epoch` one too low (the same linking). Two signers on
+   one seed keep two records and sign the same counters: never run two. No counter is
+   signed twice by one record, and none is skipped;
 11. slow a long catch-up: a run past `-yugentimeout` (1,800 s) is still stopped, but the
    chain scan writes its state every 500 blocks (atomically), so the next call or scheduled
    sync goes on from the last checkpoint (third review round, item 2; before, a wallet far
@@ -843,8 +878,8 @@ the RPC (`walletpassphrase`, `encryptwallet`, the export passphrase).
 | **Façade**: unlock, export keys, import keys, adopt a seed, clear the sign-once record | yes | yes | no, with `-norpcpassphrase` (the operator's) |
 | Another process of the user attaching to the signer or the façade | refused as far as a process can arrange it (Linux: not dumpable; macOS: `PT_DENY_ATTACH`); not exercised by a test | same | same |
 | **Residual**: a reorganisation deeper than 100 blocks | a payment the façade decided (`unmined`, `conflicted`, `mined`) or a refusal that ended can be wrong afterwards; the engine scans again from activation | same | same |
-| **Residual**: a malicious node, alone or with the engine | yewd decides `sent`, `mined`, `conflicted` and the tip on its own node's word. **What holds whatever the node says**: a payment made as a replacement (`pay_while_undecided`) shares a note with the transfers it replaces, so at most one of them is mined; and no signature is given without the log entry. **What a lying node can still do**: hide or delay a transfer it took (the user sees `sent` and waits), refuse one (the user sees `undecided` and may replace), and, by inventing a block that spends the note, a height past the expiry or a mempool entry, make yewd take a transfer for decided or sent when it is not: a later payment is then not a replacement, and both can be mined | same | same |
-| **Residual**: a second payment | not while one is undecided (it must be a replacement), and not the same payment again while the first is shown sent or mined, unless the user says `pay_again`. Left: `pay_again` after a lying node's "sent"; a reorganisation deeper than 100 blocks; an entry of an earlier yewd, which holds payments back until its expiry height instead of being replaceable | same | same |
+| **Residual**: a malicious node, alone or with the engine | yewd decides `sent`, `mined`, `conflicted` and the tip on its own node's word. **What holds whatever the node says**: a payment made as a replacement (`pay_while_undecided`) shares a note with the transfers it replaces, so at most one of them is mined; and no signature is given without the log entry. **What a lying node can still do**: hide or delay a transfer it took (the user sees `sent` and waits), refuse one (the user sees `undecided` and may replace), and, by inventing a block that spends the note, a height past the expiry or a mempool entry (for as long as it keeps saying so), make yewd take a transfer for decided or sent when it is not: a later payment is then not a replacement, and both can be mined | same | same |
+| **Residual**: a second payment | not while a signed one is open: neither mined, nor in the node's mempool now, nor replaced by one that is, and not yet six blocks past its expiry (it must be a replacement, which also spends a note of what the open ones replaced); and not the same payment again while the first is sent or was mined less than 100 blocks ago, unless the user says `pay_again`. Left: `pay_again` after a lying node's "sent"; a reorganisation deeper than six blocks that brings back an expired or conflicted transfer, or deeper than 100 that removes a mined one; an entry of an earlier yewd, and more open transfers than one replacement covers, which hold payments back until their holds end instead of being replaceable. A node that loses its mempool makes the payments it held undecided until they are mined or replaced | same | same |
 | **Residual**: the disk the engine writes | the signature log is on the same volume: an engine that fills it stops every Yugen payment (denial, never a double payment) | same | the log is the façade's; the launcher decides the engine's volume |
 | **Residual**: what the sandbox cannot hide | n/a (no sandbox) | macOS: whether a path outside its rules exists (the error tells: the existence oracle); System V semaphores and shared-memory segment creation, which macOS's sandbox does not mediate (a narrow channel to another process of the user; POSIX named shared memory and semaphores are refused, tested) | as the column to the left |
 | **Residual**: network reach on the mailbox ports | any host, any port | TCP to the mailbox hosts' **ports** on any host (the profile filters by port, and by host only for this machine), plus the resolver when a host is a name: what the engine sees can leave through those ports | as the launcher allows |

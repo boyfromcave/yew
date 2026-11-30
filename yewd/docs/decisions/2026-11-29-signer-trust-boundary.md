@@ -1420,6 +1420,166 @@ the profile (test `the_built_in_sandbox_refuses_posix_shared_memory_and_semaphor
 System V semaphores and segment creation stay as §5.11, 9. *The operator's tool*: the
 peer-uid check is the protection, the path walk is advisory (the guide says so).
 
+### 5.13 Eighth review round: the hold's rule, stated once and followed everywhere
+
+Two reviews of `72a3bff..1d7a61b` found the signer's side of §5.12 sound (a transfer that
+replaces others is signed only when it spends the named notes) and the façade's bookkeeping
+around it leaking. A narrow round: no new design, the rule written down and the code made
+to follow it, the missing tests added.
+
+**What leaked** (both reviews, H-1 and H-2). `sent` was a flag that stayed: an entry the
+node's mempool had held once never held a payment back again, also after the mempool
+dropped it. `superseded` never lapsed: the first sight of a replacement ended the
+original's hold for good, so a replacement built on the oldest anchor the relay passed
+(one block of validity left) took the hold away and died, and the original and a later
+payment could both be mined. A replacement of a replacement took its nullifier from the
+last replacement's notes alone, the first in order (`hitting_pair`), which need not be the
+note the original spends: the original and the second replacement could both be mined.
+
+**The rule** (`SignedRec`'s documentation carries it; `holds`, `live_sent`, `superseded`,
+`open_entries`, `replacement` in `facade/src/yugen.rs` are it, one function per clause):
+
+1. **A hold on a signed entry is released only** (i) by the entry being **mined by its
+   digest** on the façade's node (it stays decided through the reorganisation margin: a
+   block that goes away makes it signed again), or (ii) by the entry being **past its last
+   minable height plus `SIGNED_HOLD_MARGIN`** (6 blocks; for a `conflicted` entry, 6 blocks
+   past the conflicting block if that is earlier). Nothing else ends it: not a txid, not a
+   submission the node took, not a replacement.
+2. **Sent is a live view**: in the node's mempool at this reading (`in_mempool`, written
+   by every `signed_log_refresh` and by the relay when the node takes the bytes) **and**
+   still minable. An entry the mempool no longer shows is undecided again
+   (`yugen_listsigned`: `undecided`, "was sent (txid …), no longer in the node's
+   mempool"). A node that does not answer shows nothing in its mempool.
+3. **An entry is superseded by `e` only while** `e` is mined, or sent in that sense,
+   **and** the entry was a recorded target of `e` (`e.targets`, the ids of the entries
+   `replacement` named for it, and `e.replaces` holds one of its note nullifiers: the
+   relay recorded both and withheld the signature unless the transfer spends them). A
+   replacement that left the mempool unmined, or expired, supersedes nothing. The ids
+   matter: the transfers of one chain share a note, so by the nullifiers alone an earlier
+   replacement that comes back into the mempool (the engine submits a lost transfer
+   again) read as the replacement of a later one. The exercise with real proofs found
+   this; an entry of the seventh round, which recorded no ids, keeps the nullifier rule.
+4. **Every holding entry that is neither sent nor superseded is open.** While one is open
+   no payment is made without `pay_while_undecided`.
+5. **With `pay_while_undecided` the new transfer spends a note of every open entry and of
+   every holding entry an open or targeted one had replaced, and so on** (`replacement`:
+   the closure is taken first, then at most two nullifiers that hit every set; a chain of
+   replacements shares its original's note, so one). If two spends cannot cover them, or
+   one names no note, the payment is **refused** until the last hold ends.
+
+*Options considered for 5.* (a) Restrict a replacement's candidate nullifiers to
+`replaces ∩ note_nfs`, so that hitting the replacement hits its original; (b) **chosen**:
+put the replaced entries themselves into the set to hit. (b) also covers a replacement
+that had two targets and an original whose replacement is no longer on the log; (a) alone
+would leave an original uncovered when its replacement is hit through the other target's
+nullifier. *What would reverse it*: a log that no longer keeps `note_nfs` of expired
+entries inside their margin.
+
+*Why a margin, and why 6.* At `anchor + 96` a transfer can no longer enter the next block;
+a reorganisation of a few blocks makes it minable again, and one that removes a
+conflicting block brings the conflicted transfer back. Six blocks (about 7.5 minutes)
+cover the reorganisations a node sees in practice; the reorganisation margin of 100
+blocks would bring the sixth round's lockout back. A replacement stays possible during an
+expired entry's margin (its note is unspent), so nobody waits there. *Not so for a
+conflict by a transfer yewd did not record as a replacement* (a second wallet on the
+seed, a payment made while the entry was sent): if the entry's only note is the one the
+chain shows spent, the replacement cannot be mined either and the user waits up to six
+blocks. A conflict by the recorded replacement, the usual case, holds nothing (clause 3).
+
+**The anchor a signature may have** (`SIGN_MIN_VALIDITY = 16`, `anchor_signable`). The
+relay passes a signing request only while its anchor leaves 16 blocks or more
+(`anchor + 96 - tip >= 16`). The engine anchors three blocks deep on the grid of 16
+(`wallet_anchor`), so its anchor is at most 18 blocks old and always has 78 or more left:
+an honest engine is never refused and always picks a fresh anchor. Sixteen is one grid
+step, about 20 minutes: room for a transfer to reach a block, and well above the margin.
+A queued payment refused for its anchor goes back to `waiting` as before. With clause 3
+a dying replacement no longer does harm; the bound keeps the log free of them.
+
+**The texts are true of the reading they are made from** (`entry_state`, `open_text`,
+`replace_hint`, `signed_refusal`). The refusal names `pay_while_undecided` and "REPLACES"
+only when `replacement` succeeds on the same entries; otherwise it says that no option
+pays now and until which block. A `conflicted` entry has its own text (the block, "NOT
+paid", the height its hold ends); an expired one says until when it is held; one that was
+sent says so with its txid. `yugen_listsigned` adds `detail` and `holds`.
+
+**A3** (line review M1, M2). *Duration*: a mined copy refuses the same payment while
+`tip < height + 100`, inside `pay_check`, whatever the log holds (before: until the next
+signature pruned the log). A sent copy refuses it while it is sent. *The options*:
+`pay_again` decides rule 2 (the sent and mined copies are left alone, nothing of them is
+replaced); without it `pay_while_undecided` replaces **every** copy that is sent and not
+mined and ignores the mined ones (before, an older mined copy refused the call), and with
+no such copy a mined one still refuses; with both, `pay_again` decides the same payment
+and `pay_while_undecided` what is open. *Limit, not changed here*: the façade's node
+keeps the first transfer in its mempool and refuses a conflicting one, so a replacement
+of a payment that is still **sent** is signed and then not taken by that node; it is
+undecided until the first is mined (it is then conflicted, final six blocks later). The
+option is safe and of use only once the first copy has left the mempool.
+
+**A success without a signature** (adversarial review M-1; `signed_answer`). A payment
+call that ended without its signature paid nothing. It is answered with the engine's
+error, marked as the engine's, or, for a payment the engine queued and yewd recorded,
+with exactly `{status: "pending", id, message}`, the message yewd's own; anything else is
+-4 "nothing was signed: not paid". A success carries yewd's own fields and, of the
+engine's, `route` when it is `request` or `static`; no txid, `script`, `warning` or other
+key of the engine's (the withdrawal's script is not answered any more: the signer does
+not return it, and the caller named the address). `yugen_send`'s bare txid is given only
+for a txid; Yugen -> Sapling goes on only with one. **Reads** (`yugen_status`,
+`yugen_sync`, `yugen_getbalance(s)`, `yugen_listreceived`, `yugen_listsubmitted`,
+`yugen_rescan`) are the engine's answers and marked: `source: "engine output (not
+verified by yewd)"` on an object and on each row, the prefix on a text (`engine_read`).
+
+**Counters** (adversarial review M-2). A record without `born_epoch` (a wallet that only
+receives, a restored signer, a lost file, an earlier format) followed chain reports in
+every epoch, so about 103 planted deposits per epoch stalled it for as long as someone
+paid for them. `born_epoch` is now set at the record's **first contact**: the first
+report the façade passes on (the engine asks for the top before every transfer and
+deposit) carries the façade's own node's tip (`YugenOtagReport.tip`), and the record takes
+the epoch of `tip + 95`. Epochs up to it still follow verified reports (the restore
+path); later ones are complete. *Left open*: (1) the epoch equal to `born_epoch` can
+still be used up, once; (2) a restore made just after a reorganisation that took the tip
+back by more than 95 blocks across an epoch boundary sets `born_epoch` one too low, and
+counters of the later epoch signed before the loss can be signed again (linked outputs,
+no loss of funds); (3) two signers on one seed keep two records, each complete for
+itself, and sign the same counters (linked outputs): never run two.
+
+**Smaller items.** A recipient the signer does not read (or a signer that cannot be
+asked) refuses the payment, and a waiting queued record of such a recipient holds every
+payment back until it is cancelled (before: the lower-cased text was the key, so one
+recipient had two). The Yugen -> Sapling key lower-cases the bech32 address. A waiting
+queued record past its expiry holds nothing back. The address list's error is every
+caller's (`is_own`, `addresses`: before, "not this wallet's address" or an empty list).
+The log's lock is not held across the node's calls: the entries are read under it, the
+node is asked without it, and each reading is applied under it only to an entry that is
+still as it was read. A scan stopped by the relay's cap on address identifiers (outputs
+planted with the account's tags make a view account ask for one each) writes the keys it
+fetched into the last checkpoint's state, so the next run gets further instead of
+stopping at the same block (`keep_address_keys`). `qa/yugen_hold_proxy.py` says it is a
+test tool and bounds what it remembers.
+
+**What is guaranteed now, and what is not.** Whatever the engine does, and whatever the
+node's mempool drops: a payment made while any earlier signed payment could still be
+mined, and is neither in the node's mempool nor replaced by one that is, shares a note
+with it; of the transfers that share a note consensus admits one. **Not**: a lying node
+(§5.12, A7; a mempool entry it invents makes an entry sent for as long as it says so); a
+reorganisation deeper than 6 blocks that brings back an expired or conflicted entry, or
+deeper than 100 that removes a mined one; `pay_again`. *Costs accepted*: a node that
+loses its mempool (a restart) makes the payments it held undecided until they are mined
+or replaced; the scheduled sync signs queued payments while an earlier one is merely
+sent, so if several over different notes leave the mempool together one transfer may not
+cover them and payments wait for their holds to end (fail closed; §5.12's "an honest
+user is never locked out" does not hold in that corner); the six blocks after a foreign
+conflict.
+
+Tests: façade `a_replacement_of_a_replacement_still_spends_the_originals_note`,
+`a_replacement_that_expires_unmined_reopens_the_original` (and the relay's anchor bound),
+`a_sent_payment_the_mempool_dropped_is_undecided_again` (the conflict's and the expiry's
+margins, the texts), `already_sent_lasts_its_stated_time_and_replace_takes_the_unmined_copies`,
+`a_success_without_a_signature_is_not_passed_on`,
+`a_cancelled_queued_payment_is_never_signed_by_a_later_sync` (the expired record, the
+unread recipient); signer `the_record_is_born_at_its_first_contact` and the first-contact
+part of `a_complete_epoch_ignores_reports_and_an_incomplete_one_follows_them`; engine
+`a_scan_stopped_by_the_address_key_cap_keeps_the_keys_it_fetched`.
+
 ## 6. What each install protects
 
 After the review fixes. "Sandbox" is the engine under a `-yugenwrap` launcher that confines
@@ -1572,3 +1732,7 @@ isolation and documents. Each line is updated by the commit that does the work.
 | Seventh round: A, no payment twice by consensus | done (bbe8895, 6bb8306, 79df740, 627b600, 34e19a8) | §5.12 A. `yewd-proto` `must_spend_nfs`, `YugenRecipientKey`; signer `sign_yugen_transfer`, `yugen_recipient_key`; engine `-mustspend`, `select`, `mark_pending` (`replaced`), `submit_recorded`; façade `SignedRec` (`note_nfs`, `sent`, `key`, `replaces`), `signed_log_update`, `node_view`, `tx_parts`, `transfer_nfs`, `signed_log_refresh`, `pay_check`, `hitting_pair`, `superseded`, `undecided_hold`, `signed_answer`, `intents_cancel`; RPCs `yugen_listsigned`, `yugen_cancelqueued`, options `pay_while_undecided` (replace) and `pay_again`. Tests named there |
 | Seventh round: D, smaller items | done (6bb8306, 79df740, 627b600) | §5.12 D. `NODE_NOT_TAKEN` checked against kogany's `ycash_reject`; `submit_recorded` test; `Store::stamp` and `summary_stands_for`; the POSIX IPC sandbox test; the operator guide |
 | Seventh round: tests and end to end, binaries of 627b600 | done | yewd workspace: `cargo fmt --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace` pass. Engine workspace without provers (every test target but `proofs`): all pass; clippy `-D warnings` clean for the lib, the binary and the touched tests. Release build (provers) from a copy of the tree at 627b600 in a target directory of its own, one heavy-slot job (peak 5.6 GB); then, as further jobs, with `YEWD_REGTEST_ENGINE_IN_GROUP=1`, engines under the built-in sandbox, ycash6 at the Yugen line's revision with the node's leaf verifier (the timings of these runs are void: the machine was loaded). **The replacement exercise (A2), 28 of 28 checks**: wallet 0 behind `qa/yugen_hold_proxy.py`, which keeps `submittransfer` from node A while a flag file exists and saves the transaction. *Variant 1*: `yugen_send 0.7` kept from the node is answered -4 SIGNED and UNDECIDED, `yugen_listsigned` says `undecided`, another payment, the same payment again and a withdrawal are refused; `yugen_send 0.9 {pay_while_undecided: true}` is sent (its `replaces` is a nullifier of the first, the answer carries the warning); the first transfer released to node A is refused, -26 `bad-yugen-nullifier-in-mempool`, and after the block -26 `bad-yugen-nullifier-spent`; wallet 1 holds exactly 0.9; the log says `mined` and `conflicted`; the same payment again is "already sent" with its txid, and `pay_again` pays a second time (1.8). *Variant 2*: 0.4 and its replacement 0.6 are both kept; the first released to node A is taken, the replacement refused (the same two codes, before and after the block); wallet 1 holds exactly 2.2; the log says `conflicted` for the replacement and `mined` for the first; the next payment goes without an option. **e2e: 18 of 18 legs** (deposit 9.997444, send 1.0, withdrawal 2.0, both followed to mined, passwords erased, no engine process between runs, façade restart, encrypted wallet with locked refusals, unlocked send and withdrawal, locked again after a restart, `yugen_listqueued`): the honest path is answered from the façade's log (`sent` by the relay's own observation of the node's answer). **Walk m3: PASS** on the first run (the scratch copy of the sixth round, unchanged; the queued payment to a short address signed from the façade's record at the scheduled sync, `z_sendmany` to short addresses, Yugen -> Sapling). Not run: the devnet tool's other walks, whose repeated identical sends (`yugen_send <address> 0.5` four times) now need `pay_again: true` (A3); kogany as the backend; Linux; an injected reorganisation on a live node; a real second wallet process racing two calls (the log's mutex and the engine lock are unit tested) |
+| Eighth round: 4, counters born at the first contact | done (261fe58) | §5.13. `yewd-proto` `YugenOtagReport.tip`; signer `OtagBook::reported`, `yugen_otag_report`; relay `otag_report` passes its node's tip. Tests named there |
+| Eighth round: 5, the scan and the address-key cap | done (cb7865b) | §5.13. Engine `keep_address_keys` in `chain_scan`; test `a_scan_stopped_by_the_address_key_cap_keeps_the_keys_it_fetched` |
+| Eighth round: 1, 2, 3, 5, 6, the hold's rule, A3, answers without a signature, smaller items | done (0d17981, 6bc785b) | §5.13. Façade `SignedRec` (`in_mempool`, `targets`), `SIGNED_HOLD_MARGIN`, `SIGN_MIN_VALIDITY`, `anchor_signable`, `live_sent`, `hold_end`, `holds`, `replaced_by`, `superseded`, `open_entries`, `replacement`, `signed_log_refresh` (lock not held across node calls), `entry_state`, `replace_hint`, `open_text`, `signed_refusal`, `signed_answer`, `engine_read`, `pay_check`, `canonical_recipient` / `payment_key` (`Option`), `is_own` / `addresses` (`Result`); `qa/yugen_hold_proxy.py`. `signed_undecided` and `shown_sent` are gone. Tests named there |
+| Eighth round: tests and end to end, yewd of 6bc785b, engine of cb7865b | done | yewd workspace: `cargo fmt --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace` pass (41 test targets). Engine workspace without provers (every test target but `proofs`): all pass; clippy `-D warnings` clean for the lib and the binary. Release build with the provers in the tree's own target directories, heavy-slot jobs (peak 5.5 GB); the runs below as further jobs, `YEWD_REGTEST_ENGINE_IN_GROUP=1`, engines under the built-in sandbox, ycash6 at the Yugen line's revision with the node's leaf verifier; a scratch copy of the devnet tool with the phases added (timings void: the machine was loaded). **47 of 47 checks in one run.** *End to end (15)*: three deposits, `yugen_send 1.0` answered the node's txid and `sent`; another payment while it is in the mempool needs no option; the same payment again is "already sent" (not mined yet, then "mined in block"); `pay_again`; a withdrawal; the log says `mined`; `yugen_getbalances`, `yugen_sync` and `yugen_listsubmitted` carry `source`; `yugen_listqueued`; a façade restart keeps the log and leaves no engine process. *(a) a replacement of a replacement (14)*: wallet 0 behind `qa/yugen_hold_proxy.py`; 0.7 kept from the node is SIGNED and UNDECIDED, another payment and a withdrawal are refused; a replacement 0.8 and its replacement 0.9, both kept, each had to spend a nullifier of the **original** (`replaces 1`, `replaces 2`); the original released is taken, both replacements are refused (-26 `bad-yugen-nullifier-in-mempool`, after the block `bad-yugen-nullifier-spent`); the log says `mined`, `conflicted`, `conflicted`; wallet 1 gained exactly 0.7; the conflict holds for its six blocks. *(b1) a replacement the mempool loses (10)*: 0.4 kept, its replacement 0.6 sent (`sent`, `replaced`, nothing held); node A restarted, its mempool empty: both `undecided` and held, "was sent …, no longer in the node's mempool"; a payment without the option is refused ("REPLACES the 2 undecided"), with it 0.5 had to spend a nullifier of the original; the original released is refused (in mempool, then spent) and so is the lost replacement; wallet 1 gained exactly 0.5. *(b2) a replacement that expires unmined (8)*: 0.21 kept, its replacement 0.22 sent, node A restarted, the chain mined to their expiry height: both `expired` and still held; a payment without the option is refused until the margin's end, with it 0.23 had to spend a nullifier of the original; the original released is refused (expired); wallet 1 gained exactly 0.23; after the margin a payment goes without an option. *Found by the run*: the engine submits a transfer the node lost again, so the lost replacement came back into the mempool during the new payment's run, and by the nullifiers alone the new payment read as "replaced" by its own target: fixed by recording targets (6bc785b; in (b1) and (b2) the proxy keeps that resubmission from the node). With an honest engine a replacement never has an older anchor than its original, so (b2) meets the two inside the margin; the case of an original still minable after its replacement expired is unit tested. **Walk m3: PASS** (the scratch copy: the engine's `submitted` for a queued payment sent at the scheduled sync, the stand-alone wallet's seed on a descriptor; the queued payment's `{status, id, message}`, `z_sendmany` to short addresses, Yugen -> Sapling). Not run: the devnet tool's other walks; kogany as the backend; Linux; an injected reorganisation on a live node; the encrypted-wallet legs of the seventh round's end-to-end run (unit and signer tests cover the lock; nothing in this round touches it) |

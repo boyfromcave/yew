@@ -250,9 +250,10 @@ yewd-cli getbalance                                        # works
   Payments that wait for the mailbox hosts are refused there. Give `-yugenwrap`.
 - Open in every install (decision record §5.7, §5.9, §5.12): an engine that hides or
   withholds a signed payment cannot get two mined: while yewd's node does not show the
-  first, a new payment must replace it (`pay_while_undecided`: it spends the same note).
-  Left: `pay_again` used on a payment a lying node reported as sent, a reorganisation
-  deeper than 100 blocks, and the façade's node itself, whose word decides what was sent
+  first in its mempool or a block, a new payment must replace it (`pay_while_undecided`:
+  it spends a note of every such payment and of those they replaced; decision record
+  §5.13). Left: `pay_again` used on a payment a lying node reported as sent, a
+  reorganisation deeper than six blocks past an expiry or a conflict (100 for a mined one), and the façade's node itself, whose word decides what was sent
   or mined (a node that invents blocks or heights, alone or
   colluding with the engine is out of reach); under the macOS profile the engine can still
   tell whether a path exists (the error of a denied call) and use System V semaphores and
