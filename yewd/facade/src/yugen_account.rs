@@ -361,6 +361,12 @@ fn dir() -> Option<PathBuf> {
     crate::yugen::engine_dir()
 }
 
+/// The engine's summary of its state for the façade (`yewd-yugen` `store::SUMMARY_FILE`):
+/// notes, queued payments, submitted transfers, without the note tree's leaves.
+const SUMMARY_FILE: &str = "summary.json";
+/// The largest summary the façade reads (a few hundred bytes per note).
+const SUMMARY_MAX: u64 = 64 << 20;
+
 fn store_file() -> Option<PathBuf> {
     dir().map(|d| d.join("wallet.json"))
 }
@@ -493,9 +499,18 @@ async fn state(scan: bool) -> RpcResult<Value> {
         }
     }
     let p = store_file().ok_or((-4, "Yugen account: no engine directory".to_string()))?;
-    let b = crate::yugen::read_regular(&p, crate::yugen::ENGINE_FILE_MAX)
+    // fifth review round, H: the engine's summary (no note tree), else (an engine of before
+    // it) the state file itself
+    let summary = p.with_file_name(SUMMARY_FILE);
+    let b = match crate::yugen::read_regular(&summary, SUMMARY_MAX)
         .map_err(|e| (-4, format!("Yugen account: {e}")))?
-        .unwrap_or_default();
+    {
+        Some(b) => b,
+        None => crate::yugen::read_regular(&p, crate::yugen::ENGINE_FILE_MAX)
+            .map_err(|e| (-4, format!("Yugen account: {e}")))?
+            .unwrap_or_default(),
+    };
+    let p = if summary.exists() { summary } else { p };
     let text = if b.is_empty() {
         "{}".into()
     } else {

@@ -261,6 +261,11 @@ pub struct PendingSend {
     pub tries: u32,
 }
 
+/// The façade's view of the state (fifth review round, H): [`Store::save`] writes it beside
+/// `wallet.json`.
+pub const SUMMARY_FILE: &str = "summary.json";
+pub const SUMMARY_FORMAT: &str = "yewd-yugen-summary-1";
+
 impl Store {
     pub fn path(dir: &Path) -> PathBuf {
         dir.join("wallet.json")
@@ -272,7 +277,13 @@ impl Store {
     }
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         // a file with the old `seed` field is overwritten in place before it is replaced
-        write_private(dir, "wallet.json", &serde_json::to_vec_pretty(self)?, !self.legacy_seed.is_empty())
+        write_private(dir, "wallet.json", &serde_json::to_vec_pretty(self)?, !self.legacy_seed.is_empty())?;
+        // fifth review round, H: what yewd's façade reads for its balances, listings and
+        // queued payments, without the note tree's leaves (wallet.json passes 256 MiB at about
+        // 2.6 million leaves); written after the state, from the same values
+        let summary = serde_json::json!({"format": SUMMARY_FORMAT, "network": self.network, "scanned": self.scanned,
+            "host_synced": self.host_synced, "notes": self.notes, "pending_sends": self.pending_sends, "submitted": self.submitted});
+        write_private(dir, SUMMARY_FILE, &serde_json::to_vec(&summary)?, false)
     }
     pub fn leaf(&self, i: usize) -> B48 {
         h(&self.leaves[i])

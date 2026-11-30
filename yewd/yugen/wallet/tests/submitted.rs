@@ -132,6 +132,11 @@ fn a_transfer_never_mined_releases_its_notes_at_expiry_and_its_payment_says_so()
     assert_eq!(st.submitted[1].state, "mined");
     // mined at the spending block's height, not the scan's end (fifth round, G)
     assert_eq!(st.submitted[1].height, Some(125));
+    // fifth round, H: the façade's summary beside the state, without the note tree
+    let sum: Value = serde_json::from_slice(&std::fs::read(dir.join(yewd_yugen::store::SUMMARY_FILE)).unwrap()).unwrap();
+    assert_eq!(sum["submitted"][1]["state"], "mined");
+    assert_eq!(sum["notes"].as_array().unwrap().len(), 3);
+    assert!(sum.get("leaves").is_none());
     assert!(st.notes[0].pending.is_some());
     assert_eq!(st.pending_sends[0].state, "submitted");
     // the earlier engine's spend is unknown to the node: released
