@@ -122,16 +122,26 @@ pub(crate) fn real(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// The processes of this user whose executable is `engine` and that no live run owns: a run
-/// is owned when some process above it is this process or a yewd (a process whose
-/// executable is this process's own and is not the engine), so another yewd's engine, its
-/// provers and this yewd's own run are left alone. A process whose line of parents reaches
-/// the system's first process (or a reaper of orphans that is no yewd) is a stray.
+/// The processes of this user whose executable is `engine` and that were **orphaned**: above
+/// it, past the processes of the engine itself, is the system's first process or a reaper of
+/// orphans (a Linux user manager, `systemd`), never the program that started the run. A
+/// process of a live run has its engine's starter there (this yewd, another yewd, a node
+/// that runs the same binary as its prover, a launcher, a shell), and is left alone; one
+/// whose engine ended under it was adopted, and is a stray. (`my_exe` is not used to decide;
+/// a run of this process is found through `me`.)
 pub(crate) fn strays(all: &[Proc], engine: &Path, me: i32, my_exe: &Path) -> Vec<i32> {
+    let _ = my_exe;
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
     let by_pid: std::collections::HashMap<i32, &Proc> = all.iter().map(|p| (p.pid, p)).collect();
     let is_engine = |p: &Proc| p.exe.as_deref() == Some(engine);
+    let reaper = |q: &Proc| {
+        q.pid <= 1
+            || q.exe
+                .as_deref()
+                .and_then(Path::file_name)
+                .is_some_and(|n| n == "systemd" || n == "init" || n == "launchd")
+    };
     let owned = |p: &Proc| {
         let mut cur = p.ppid;
         for _ in 0..4096 {
@@ -144,8 +154,8 @@ pub(crate) fn strays(all: &[Proc], engine: &Path, me: i32, my_exe: &Path) -> Vec
             let Some(q) = by_pid.get(&cur) else {
                 return false; // its parent is gone: adopted next, a stray
             };
-            if !is_engine(q) && q.exe.as_deref() == Some(my_exe) {
-                return true;
+            if !is_engine(q) {
+                return !reaper(q);
             }
             cur = q.ppid;
         }
@@ -241,6 +251,9 @@ mod tests {
             p(401, 400, "/bin/yewd-yugen"),    // detached under it
             p(500, 1, "/bin/sh"),
             p(501, 500, "/bin/yewd-yugen"), // started by hand
+            p(600, 1, "/bin/ycashd"),
+            p(601, 600, "/bin/yewd-yugen"), // a node's prover of the same binary
+            p(602, 601, "/bin/yewd-yugen"), // and its child
         ];
         let got = strays(
             &all,
@@ -248,7 +261,7 @@ mod tests {
             100,
             Path::new("/bin/yewd"),
         );
-        assert_eq!(got, vec![300, 401, 501]);
+        assert_eq!(got, vec![300, 401]);
     }
 
     #[test]

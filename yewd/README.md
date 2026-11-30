@@ -681,7 +681,9 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
    before each run and after it, a run does not start while one is left, and the façade
    never waits for a pipe such a process holds (decision record §5.9, M1). Under a Linux
    launcher with a PID namespace (the bubblewrap example) the namespace ends with the run as
-   well. An engine started by hand (not by a yewd) is killed by the next run;
+   well. A process is a stray when it was orphaned (adopted by init or a user manager); one
+   whose starter is alive (another yewd, a node using the same binary as its prover, a
+   shell) is left alone;
 14. read what the system shows of other processes of its user: their arguments and
    environment (macOS `KERN_PROCARGS2` is allowed by the profile, §5.7 (c)). yewd erases a
    password given on its own command line at once and warns; **a node started with

@@ -733,9 +733,10 @@ no unprivileged one exists on macOS, and on Linux only through a launcher (the b
 example has its PID namespace, which now ends such a process with the run); (b) **chosen,
 on every platform**: before each run and after it yewd lists the machine's processes
 (`proc_listallpids` + `proc_pidpath`, `/proc/*/exe` with " (deleted)" removed) and kills
-every process of its user whose program is the engine's real path and that no live run
-owns (a process with this yewd, or another process running yewd's own program, among its
-ancestors; one adopted by init or by a reaper of orphans is a stray), stopped first, then
+every process of its user whose program is the engine's real path and that was orphaned
+(past the engine's own processes above it, the system's first process or a reaper of
+orphans, a Linux user manager; a process whose starter is alive, this yewd, another yewd, a
+node that runs the same binary as its prover, a shell, is left alone), stopped first, then
 killed; a run is refused while one is left; and the output readers are non-blocking and
 stop at most 2 s after the run is over, whatever still holds the pipe. Plus a bound for the
 run itself: `RLIMIT_NPROC` = the user's processes when the run starts + 256 (Linux: threads
@@ -749,7 +750,8 @@ the process is gone; fails before: it outlives the run), `strays.rs`
 those 256 process slots of its user (`RLIMIT_NPROC` is per user: machine-wide exhaustion is
 bounded, not removed); a process the engine started from another program is not found by
 path (the macOS profile allows no other program; on Linux the launcher's PID namespace is
-what ends it); an engine started by hand, outside any yewd, is killed by the next run.
+what ends it); a stray whose orphan was adopted by a reaper yewd does not know (only init,
+`systemd` and `launchd` are) lives until that reaper's session ends.
 
 **M2. RPC passwords in yewd's arguments (Medium, demonstrated).** Under the profile
 `KERN_PROCARGS2` (allowed by §5.7 (c), `sysctl-read`) returns the arguments and the
