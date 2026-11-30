@@ -40,6 +40,7 @@ fn open(d: &std::path::Path) -> SignerCore {
 fn plain(seed: &str) -> Request {
     Request::YugenAdoptSeed(YugenAdopt::Plain {
         seed: Secret::new(seed.to_string()),
+        passphrase: None,
     })
 }
 
@@ -235,7 +236,14 @@ fn the_adopted_seed_is_sealed_with_the_wallet() {
     drop(c);
     let c = SignerCore::open(Keystore::load(&d, Network::Regtest).unwrap(), &d).unwrap();
     assert!(matches!(unlock(&c, PASS), Response::WalletState(_)));
-    assert!(stored(ask(&c, plain(&other))));
+    // (a plain seed into an encrypted wallet: with the passphrase, from the operator)
+    assert!(stored(ask(
+        &c,
+        Request::YugenAdoptSeed(YugenAdopt::Plain {
+            seed: Secret::new(other.clone()),
+            passphrase: Some(Secret::new(PASS.to_string())),
+        })
+    )));
     assert!(
         !on_disk(&d).contains(&other),
         "the seed was written in the clear"
@@ -247,4 +255,99 @@ fn the_adopted_seed_is_sealed_with_the_wallet() {
     // a backup carries the file
     assert!(yewd_signer::walletio::BACKUP_FILES.contains(&"yugen-account.json"));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Second review round, item 3: which seed a wallet's account is, is the signer's decision.
+/// A process that can write the façade's directory can forge the façade's migration record
+/// and plant a seed of its own; the façade then asks for exactly this adoption. An encrypted
+/// wallet on its phrase's seed refuses it, unlocked or not: a plain seed is stored only with
+/// the wallet passphrase in the request (the operator's `yewd-signer adopt`), and a sealed
+/// seed only when it opens under this wallet's own phrase, which no engine of this version
+/// can arrange.
+#[test]
+fn a_planted_seed_is_not_adopted_into_an_encrypted_wallet() {
+    let planted = "66".repeat(32);
+    let d = dir("planted");
+    let c = open(&d);
+    let r = ask(
+        &c,
+        Request::Encrypt(EncryptRequest {
+            passphrase: PASS.to_string().into(),
+            pq: vec![],
+        }),
+    );
+    assert!(matches!(r, Response::WalletState(_)), "{r:?}");
+    let r = ask(
+        &c,
+        Request::Unlock(UnlockRequest {
+            passphrase: PASS.to_string().into(),
+            timeout: 600,
+        }),
+    );
+    assert!(matches!(r, Response::WalletState(_)), "{r:?}");
+    let (_, derived) = seeds(&c, Some(PASS));
+    let with = |pass: Option<&str>| {
+        Request::YugenAdoptSeed(YugenAdopt::Plain {
+            seed: Secret::new(planted.clone()),
+            passphrase: pass.map(|p| Secret::new(p.to_string())),
+        })
+    };
+    // the façade's move (no passphrase), unlocked: refused, with the operator's command
+    let (code, why) = refused(ask(&c, with(None)));
+    assert_eq!(code, refuse::BAD_PASSPHRASE);
+    assert!(
+        why.contains("yewd-signer") && why.contains("adopt"),
+        "{why}"
+    );
+    assert_eq!(
+        refused(ask(&c, with(Some("not it")))).0,
+        refuse::BAD_PASSPHRASE
+    );
+    // a sealed blob made without this wallet's phrase does not open
+    let forged = legacy_blob(&"77".repeat(32), &hex::decode(&planted).unwrap());
+    let r = ask(
+        &c,
+        Request::YugenAdoptSeed(YugenAdopt::Sealed { blob: forged }),
+    );
+    assert!(matches!(r, Response::Refused(_)), "{r:?}");
+    assert_eq!(seeds(&c, Some(PASS)).1, derived, "the account changed");
+    assert!(
+        !String::from_utf8_lossy(&std::fs::read(d.join("yugen-account.json")).unwrap())
+            .contains(&planted)
+    );
+    // the phrase's own seed is confirmed without a passphrase (nothing is stored)
+    assert!(!stored(ask(
+        &c,
+        Request::YugenAdoptSeed(YugenAdopt::Plain {
+            seed: Secret::new(derived.clone()),
+            passphrase: None
+        })
+    )));
+    // the operator, with the passphrase: stored
+    assert!(stored(ask(&c, with(Some(PASS)))));
+    assert_eq!(seeds(&c, Some(PASS)).1, planted);
+    // an earlier yewd's sealed seed of this very wallet needs no passphrase: only a holder
+    // of this wallet's seed can have made it
+    let d2 = dir("planted-sealed");
+    let c2 = open(&d2);
+    for r in [
+        Request::Encrypt(EncryptRequest {
+            passphrase: PASS.to_string().into(),
+            pq: vec![],
+        }),
+        Request::Unlock(UnlockRequest {
+            passphrase: PASS.to_string().into(),
+            timeout: 600,
+        }),
+    ] {
+        assert!(matches!(ask(&c2, r), Response::WalletState(_)));
+    }
+    let own = legacy_blob(&derived, &hex::decode("5d".repeat(32)).unwrap());
+    assert!(stored(ask(
+        &c2,
+        Request::YugenAdoptSeed(YugenAdopt::Sealed { blob: own })
+    )));
+    for x in [d, d2] {
+        let _ = std::fs::remove_dir_all(x);
+    }
 }

@@ -532,8 +532,14 @@ pub struct YugenSeedExport {
 #[serde(tag = "form", rename_all = "snake_case")]
 pub enum YugenAdopt {
     /// The seed itself, hex (64 to 128 characters): a dump's `yugenseed=` line, or the seed an
-    /// earlier yewd left in its Yugen state file.
-    Plain { seed: Secret },
+    /// earlier yewd left in its Yugen state file. Nothing vouches for such a seed, so an
+    /// encrypted wallet stores one only with its `passphrase` in the same request (second
+    /// review round, item 3): the operator's `yewd-signer adopt`, never the façade's own move.
+    Plain {
+        seed: Secret,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<Secret>,
+    },
     /// An earlier yewd's `legacy-seed.sealed` content (or a dump's `yugensealed=` line), hex:
     /// `nonce (12) || ChaCha20-Poly1305 ciphertext` under `BLAKE2b-256("Ycash_YugenWrap_",
     /// the phrase's Yugen seed)`. The signer opens it itself.

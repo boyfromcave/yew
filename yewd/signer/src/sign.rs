@@ -1387,7 +1387,7 @@ impl SignerCore {
         use yew_core::keys::SecretString;
         let derived = self.yugen_derived_seed()?;
         Ok(match a {
-            yewd_proto::YugenAdopt::Plain { seed } => {
+            yewd_proto::YugenAdopt::Plain { seed, .. } => {
                 crate::yugenacct::seed_from_hex(seed).map_err(|e| (refuse::MALFORMED, e))?
             }
             yewd_proto::YugenAdopt::Sealed { blob } => SecretString::new(hex::encode(
@@ -1397,6 +1397,21 @@ impl SignerCore {
     }
 
     /// [`Request::YugenAdoptSeed`]: the account seed moves into the signer's custody.
+    ///
+    /// Which seed, and whether, is decided here and not by a record of the façade's (second
+    /// review round, item 3: a process that could write the façade's directory forged the
+    /// migration record and had its own seed adopted at the next call, in an encrypted wallet
+    /// too). A seed is stored only when
+    /// - it is an earlier yewd's **sealed** seed: the blob opens under a key made from this
+    ///   wallet's own phrase, so only a yewd that held this wallet's seed can have written
+    ///   it (the engine of this version never holds that key); or
+    /// - it is a **plain** seed and the wallet is encrypted and the request carries the
+    ///   wallet passphrase (the operator's `yewd-signer adopt`, at the terminal); or
+    /// - it is a plain seed and the wallet is **not encrypted**: there is no secret to ask
+    ///   for, and whoever can forge the façade's record there reads the phrase itself.
+    ///
+    /// A wallet on the phrase's seed, with no sealed seed of an earlier yewd, therefore never
+    /// changes account without the passphrase.
     pub fn yugen_adopt(
         &self,
         a: &yewd_proto::YugenAdopt,
@@ -1404,7 +1419,7 @@ impl SignerCore {
         use yew_core::keys::SecretString;
         let derived = self.yugen_derived_seed()?;
         let given = match a {
-            yewd_proto::YugenAdopt::Plain { seed } => {
+            yewd_proto::YugenAdopt::Plain { seed, .. } => {
                 crate::yugenacct::seed_from_hex(seed).map_err(|e| (refuse::MALFORMED, e))?
             }
             yewd_proto::YugenAdopt::Sealed { blob } => SecretString::new(hex::encode(
@@ -1438,6 +1453,18 @@ impl SignerCore {
                 seed_fp,
             }),
             None => {
+                if let yewd_proto::YugenAdopt::Plain { passphrase, .. } = a {
+                    self.export_gate(passphrase.as_deref())
+                        .map_err(|(code, _)| {
+                            (
+                                code,
+                                "a plain Yugen seed is taken into an encrypted wallet only with the wallet \
+                                 passphrase, from the operator: run `yewd-signer -datadir=<dir> adopt \
+                                 -from=<file>` (or -socket=<socket>) and type the passphrase there"
+                                    .to_string(),
+                            )
+                        })?;
+                }
                 acct.adopt(given).map_err(|e| (refuse::FAILED, e))?;
                 Ok(yewd_proto::YugenAdopted {
                     stored: true,

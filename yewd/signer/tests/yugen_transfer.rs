@@ -646,6 +646,7 @@ fn the_engines_own_parts_are_rebuilt_to_the_engines_own_bytes() {
     let adopted = c.handle(&Envelope::new(Request::YugenAdoptSeed(
         yewd_proto::YugenAdopt::Plain {
             seed: yewd_proto::Secret::new(seed.to_string()),
+            passphrase: None,
         },
     )));
     assert!(matches!(adopted, Response::YugenAdopted(_)), "{adopted:?}");

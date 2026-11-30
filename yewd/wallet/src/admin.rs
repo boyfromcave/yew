@@ -724,6 +724,7 @@ impl Wallet {
                 if adopt {
                     self.yugen_adopt(yewd_proto::YugenAdopt::Plain {
                         seed: Secret::new(x.to_string()),
+                        passphrase: None,
                     })?;
                 }
             }

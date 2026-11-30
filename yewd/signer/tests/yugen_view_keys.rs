@@ -144,6 +144,7 @@ fn the_engines_keys_view_and_cannot_spend() {
         &c,
         Request::YugenAdoptSeed(YugenAdopt::Plain {
             seed: Secret::new(hex::encode(other)),
+            passphrase: None,
         }),
     );
     assert!(matches!(r, Response::YugenAdopted(_)), "{r:?}");

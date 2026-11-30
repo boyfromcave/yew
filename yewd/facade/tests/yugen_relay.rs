@@ -35,6 +35,7 @@ fn signer(dir: &std::path::Path, seed: &str) -> SignerCore {
     let c = SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), dir).unwrap();
     let r = c.handle(&Envelope::new(Request::YugenAdoptSeed(YugenAdopt::Plain {
         seed: Secret::new(seed.to_string()),
+        passphrase: None,
     })));
     assert!(matches!(r, Response::YugenAdopted(_)), "{r:?}");
     c
@@ -95,7 +96,7 @@ fn a_queued_payment_is_signed_at_the_sync_from_the_facades_record() {
     let record = dir.join("intents.json");
     // the user asked for the payment of case 1 (a short address); the engine queued it as 7
     intents_put(&record, 7, &intent(&cases[1])).unwrap();
-    let mut relay = Relay::new(Ctx::Queue, record.clone());
+    let mut relay = Relay::new(Ctx::Queue, record.clone()).confined(true);
     // the engine, at the sync, states another payment under that id: refused, and the record
     // is spent (the payment fails; nothing else is signed in its name)
     let a = relay.answer(&line(json!(7), &cases[0]), &ask);

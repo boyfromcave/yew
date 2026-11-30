@@ -453,6 +453,7 @@ fn a_same_user_connection_by_path_gets_no_key_and_no_signature() {
             Request::YugenSeed(yewd_proto::YugenSeedExport { passphrase: None }),
             Request::YugenAdoptSeed(yewd_proto::YugenAdopt::Plain {
                 seed: Secret::new("11".repeat(32)),
+                passphrase: None,
             }),
             Request::Backup(yewd_proto::BackupRequest {
                 path: d.join("b").display().to_string(),
@@ -568,6 +569,7 @@ fn adoption_is_the_operators_under_norpcpassphrase() {
     let plain = |h: &str| {
         Request::YugenAdoptSeed(YugenAdopt::Plain {
             seed: Secret::new(h.to_string()),
+            passphrase: None,
         })
     };
     // this user is the façade here: its adoption is refused by role, the account is unchanged

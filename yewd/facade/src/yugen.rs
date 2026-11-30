@@ -266,6 +266,8 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
     let (w1, w2, h1, h2) = (w.clone(), w.clone(), handle.clone(), handle.clone());
     let signer = move |r: Request| handle.block_on(w.yugen_relay(r));
     let (intents, marker) = (c.intents.clone(), c.migration.clone());
+    // queued payments are recorded and signed only for an engine that runs confined
+    let confined = !c.wrap.is_empty();
     let out = tokio::task::spawn_blocking(move || -> Result<EngineOutput, (i64, String)> {
         // Lock order (finding D): the engine lock first, the wallet's mutex inside it (the
         // relay, the migration and the key request below take it per signer request). Nothing
@@ -294,6 +296,7 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
             h3.block_on(crate::yugen_account::node(m, p))
         }));
         let wrap = CFG.get().map(|c| c.wrap.as_slice()).unwrap_or(&[]);
+        relay = relay.confined(confined);
         let (bin, args) = command_line(wrap, &bin, std::mem::take(&mut args));
         let limits = CFG.get().map(|c| c.limits).unwrap_or_default();
         // the run's own temporary directory, inside the engine's (all it may write under a
@@ -305,8 +308,13 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         })
         .map_err(|e| (-1, format!("cannot run the Yugen engine: {e}")))?;
         // still under the engine lock: the scheduled sync cannot run before the record exists
-        intents_after_run(&intents, asked.filter(|_| relay.unused()), &out.stdout)
-            .map_err(|e| (-1, e))?;
+        intents_after_run(
+            confined,
+            &intents,
+            asked.filter(|_| relay.unused()),
+            &out.stdout,
+        )
+        .map_err(|e| (-1, e))?;
         Ok(out)
     })
     .await
@@ -539,7 +547,15 @@ pub type EngineOutput = std::process::Output;
 ///   the call, **only when that intent is still unused**: a run that was given the call's
 ///   signature and also reports a queued payment gets no second payment out of one request.
 ///   An id that already has a record is refused, never overwritten.
+///
+/// **Only for a confined engine** (`confined`: the built-in sandbox or a launcher; second
+/// review round, item 3). The record is a file of the façade's user. An engine that runs
+/// unconfined is that user: it could write an entry and have it signed at the next sync, in
+/// an encrypted wallet too, and no key the façade or the signer could authenticate the file
+/// with stops it replaying an entry it has read. So without a sandbox a payment that would be
+/// queued is refused and told to the caller, and nothing queued is ever signed.
 fn intents_after_run(
+    confined: bool,
     p: &std::path::Path,
     asked: Option<YugenIntent>,
     stdout: &[u8],
@@ -559,6 +575,12 @@ fn intents_after_run(
         }
     }
     match (queued_id(stdout), asked) {
+        (Some(id), _) if !confined => Err(format!(
+            "Yugen: this payment waits for the mailbox hosts (queued payment {id}) and would be signed at a later \
+             scheduled sync from yewd's record of it; yewd keeps that record only when the engine runs confined \
+             (the built-in sandbox on macOS, -yugenwrap=<launcher> elsewhere: yewd/docs/isolation/README.md). \
+             It is NOT recorded and will NOT be sent. Pay the recipient's full address, or start yewd with a launcher"
+        )),
         (Some(id), Some(intent)) => intents_put(p, id, &intent).map_err(|e| {
             format!("Yugen: payment {id} was queued, but its record could not be written ({e}): it will not be sent")
         }),
@@ -655,6 +677,8 @@ fn intents_take(p: &std::path::Path, id: u32) -> Result<YugenIntent, String> {
 pub struct Relay {
     intent: Option<YugenIntent>,
     queue: bool,
+    /// The engine runs confined: only then is a queued payment signed from the record.
+    confined: bool,
     intents: PathBuf,
     /// Address identifiers asked for in this run so far.
     address_ids: usize,
@@ -752,10 +776,18 @@ impl Relay {
         Relay {
             intent,
             queue,
+            confined: false,
             intents,
             address_ids: 0,
             node: None,
         }
+    }
+
+    /// Says whether the engine of this run is confined (a sandbox or a launcher): a queued
+    /// payment is signed from the façade's record only then ([`intents_after_run`]).
+    pub fn confined(mut self, yes: bool) -> Relay {
+        self.confined = yes;
+        self
     }
 
     /// The node the façade reads the chain from, for `otag_report`.
@@ -898,6 +930,13 @@ impl Relay {
                             return Err(
                                 "a queued payment is signed at the scheduled sync only".into()
                             );
+                        }
+                        if !self.confined {
+                            return Err(format!(
+                                "queued payment {id} is not signed: yewd signs from its record of queued payments \
+                                 only when the engine runs confined (a sandbox or a -yugenwrap launcher), and this \
+                                 one does not"
+                            ));
                         }
                         intents_take(&self.intents, id)?
                     }
@@ -1426,6 +1465,7 @@ fn legacy_found(dir: &std::path::Path) -> Result<Option<(String, yewd_proto::Yug
                 digest,
                 YugenAdopt::Plain {
                     seed: Secret::new(seed.to_string()),
+                    passphrase: None,
                 },
             ))
         }
@@ -1527,10 +1567,14 @@ fn migrate_in(
         }
         Some((_, a)) => {
             adopt(a).map_err(|e| {
-                if e.contains("role") || e.contains("-norpcpassphrase") {
+                if e.contains("role") || e.contains("-norpcpassphrase") || e.contains("passphrase")
+                {
                     format!(
-                        "a Yugen seed of an earlier yewd waits in {} and this signer takes seeds from its operator only: \
-                         run `yewd-signer -socket=<socket> adopt -from={}/<legacy-seed.sealed or wallet.json>` as the operator ({e})",
+                        "a Yugen seed of an earlier yewd waits in {} and the signer takes it from its operator only \
+                         (always under -norpcpassphrase; a plain seed into an encrypted wallet in every install): \
+                         if this wallet was used with an earlier yewd, run `yewd-signer -datadir=<dir> adopt \
+                         -from={}/<legacy-seed.sealed or wallet.json>` (or -socket=<socket>) as the operator; \
+                         if it was not, remove that file: nothing put it there that you asked for ({e})",
                         dir.display(),
                         dir.display()
                     )
@@ -2460,6 +2504,78 @@ mod seed_tests {
         assert!(d(&["a:1", "a:2", "a:3", "a:4", "a:5"]).is_err());
     }
 
+    /// Second review round, item 3: without a sandbox the engine is the façade's user and
+    /// can write the record of queued payments, so nothing is signed from it and nothing is
+    /// added to it: a forged entry is refused at the sync, and a payment that would be
+    /// queued is an error the caller sees, not a promise.
+    #[test]
+    fn an_unconfined_engine_gets_no_queued_payment_signed() {
+        let dir = tmp("unconfined");
+        let file = dir.join("yugen-intents.json");
+        // what an engine with the user's files writes: a payment to itself
+        intents_put(&file, 7, &pay("ys1attacker", 5_000)).unwrap();
+        let (seen, signer) = recorder();
+        let mut r = Relay::new(Ctx::Queue, file.clone());
+        let ans = r.answer(&sign_line(json!(7), parts(json!({}))), &signer);
+        assert!(
+            ans["error"].as_str().unwrap().contains("runs confined"),
+            "{ans}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "the signer was asked");
+        // the same request of a confined engine's sync is the recorded payment's
+        let mut r = Relay::new(Ctx::Queue, file.clone()).confined(true);
+        let _ = r.answer(&sign_line(json!(7), parts(json!({}))), &signer);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // and a run that queues a payment without a sandbox is an error, with no record
+        let p = dir.join("none.json");
+        let queued = br#"{"status":"pending","id":3}"#;
+        let e = intents_after_run(false, &p, Some(pay("ys1friend", 1)), queued).unwrap_err();
+        assert!(e.contains("NOT be sent") && e.contains("-yugenwrap"), "{e}");
+        assert!(!p.exists());
+        intents_after_run(true, &p, Some(pay("ys1friend", 1)), queued).unwrap();
+        assert!(p.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Second review round, item 3: the façade's migration record can be forged by whoever
+    /// writes its directory; the signer then refuses the planted plain seed of an encrypted
+    /// wallet (it asks for the passphrase, `signer/tests/yugen_account.rs`). The façade
+    /// leaves the file and the record as they are and names the operator's command, and
+    /// says to remove a file nobody asked for.
+    #[test]
+    fn a_forged_migration_record_ends_at_the_signers_refusal() {
+        let dir = tmp("forged-move");
+        let (ydir, marker) = (dir.join("yugen"), dir.join("yugen-migration.json"));
+        std::fs::create_dir_all(&ydir).unwrap();
+        std::fs::write(
+            ydir.join("wallet.json"),
+            json!({"seed": "66".repeat(32)}).to_string(),
+        )
+        .unwrap();
+        let (digest, _) = legacy_found(&ydir).unwrap().unwrap();
+        std::fs::write(
+            &marker,
+            json!({"state": format!("pending:{digest}")}).to_string(),
+        )
+        .unwrap();
+        let e = migrate_in(&ydir, &marker, &|_| {
+            Err("yewd-signer refused (bad-passphrase): a plain Yugen seed is taken into an encrypted wallet only with the wallet passphrase".into())
+        })
+        .unwrap_err();
+        assert!(
+            e.contains("yewd-signer") && e.contains("adopt") && e.contains("remove that file"),
+            "{e}"
+        );
+        assert!(
+            legacy_found(&ydir).unwrap().is_some(),
+            "the file was removed"
+        );
+        assert!(migration_load(&ydir, &marker)
+            .unwrap()
+            .starts_with("pending:"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Second review round, item 2: the engine's node calls go through the relay and are an
     /// allow-list. A wallet call, a control call or a call that writes a file is refused
     /// before the node is asked, as is an allowed call with a parameter it does not take;
@@ -2637,7 +2753,7 @@ mod seed_tests {
             0o600
         );
         let (seen, signer) = recorder();
-        let mut r = Relay::new(Ctx::Queue, file.clone());
+        let mut r = Relay::new(Ctx::Queue, file.clone()).confined(true);
         // the sync has no intent of its own
         let a = r.answer(&sign_line(Value::Null, parts(json!({}))), &signer);
         assert!(a["error"].is_string(), "{a}");
@@ -2817,7 +2933,7 @@ mod seed_tests {
             migrate_in(&dir, &marker, &adopt).unwrap();
             match &asked.lock().unwrap()[..] {
                 [YugenAdopt::Sealed { blob }] if sealed => assert_eq!(*blob, "ab".repeat(60)),
-                [YugenAdopt::Plain { seed }] if !sealed => assert_eq!(**seed, *old),
+                [YugenAdopt::Plain { seed, .. }] if !sealed => assert_eq!(**seed, *old),
                 other => panic!("{other:?}"),
             }
             assert_eq!(migration_load(&dir, &marker).unwrap(), "done");
@@ -2935,25 +3051,25 @@ mod seed_tests {
                 .into_bytes()
         };
         // the call's signature was given (asked = None) and the engine still says "queued"
-        let e = intents_after_run(&p, None, &pending(0)).unwrap_err();
+        let e = intents_after_run(true, &p, None, &pending(0)).unwrap_err();
         assert!(e.contains("not recorded"), "{e}");
         assert!(intents_load(&p).unwrap().is_empty());
         // an unused intent: recorded
-        intents_after_run(&p, Some(send("first")), &pending(0)).unwrap();
+        intents_after_run(true, &p, Some(send("first")), &pending(0)).unwrap();
         // the same id again: the record stays what the user asked first
-        let e = intents_after_run(&p, Some(send("second")), &pending(0)).unwrap_err();
+        let e = intents_after_run(true, &p, Some(send("second")), &pending(0)).unwrap_err();
         assert!(e.contains("on record already"), "{e}");
         assert_eq!(intents_load(&p).unwrap()["0"], send("first"));
-        intents_after_run(&p, Some(send("third")), &pending(1)).unwrap();
-        intents_after_run(&p, Some(send("fourth")), &pending(2)).unwrap();
+        intents_after_run(true, &p, Some(send("third")), &pending(1)).unwrap();
+        intents_after_run(true, &p, Some(send("fourth")), &pending(2)).unwrap();
         // a sync's answer: 0 was sent, 1 was dropped as invalid, 2 still waits, 3 is unknown
         let sync = json!({"sent": 1, "pending_sends": [
             {"id": 0, "state": "sent"}, {"id": 1, "state": "invalid"}, {"id": 2, "state": "waiting"}]});
-        intents_after_run(&p, None, sync.to_string().as_bytes()).unwrap();
+        intents_after_run(true, &p, None, sync.to_string().as_bytes()).unwrap();
         let left = intents_load(&p).unwrap();
         assert_eq!(left.keys().collect::<Vec<_>>(), ["2"]);
         // an answer without the list (a read) removes nothing
-        intents_after_run(&p, None, br#"{"spendable":"1.0"}"#).unwrap();
+        intents_after_run(true, &p, None, br#"{"spendable":"1.0"}"#).unwrap();
         assert_eq!(intents_load(&p).unwrap().len(), 1);
         // the file is bounded
         let mut m = Intents::new();

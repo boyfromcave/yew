@@ -276,6 +276,14 @@ impl Access {
             Role::Facade => Ok(()),
             Role::Local => match r {
                 Request::Hello | Request::Lock | Request::Unlock(_) | Request::Encrypt(_) => Ok(()),
+                // the operator's `yewd-signer adopt` of a single-user install: it proves
+                // itself with the wallet passphrase, which the signer checks before it
+                // stores anything (and a wallet without one takes no seed this way:
+                // `serve_peer`)
+                Request::YugenAdoptSeed(yewd_proto::YugenAdopt::Plain {
+                    passphrase: Some(_),
+                    ..
+                }) => Ok(()),
                 _ => Err(NOT_THE_CHANNEL.into()),
             },
             Role::Waiting => match r {
@@ -397,7 +405,20 @@ fn serve_as(core: &Mutex<SignerCore>, s: UnixStream, access: &Access, mut role: 
                         match access.permits(role, &env.request) {
                             Ok(()) => {
                                 let c = core.lock().unwrap_or_else(|e| e.into_inner());
-                                c.handle(&env)
+                                // a connection by the path proves itself with the
+                                // passphrase or not at all
+                                if role == Role::Local
+                                    && matches!(env.request, Request::YugenAdoptSeed(_))
+                                    && !c.keystore().encrypted()
+                                {
+                                    Response::refused(
+                                        yewd_proto::REFUSE_ROLE,
+                                        "a wallet that is not encrypted takes a Yugen seed over its own yewd only \
+                                         (z_importwallet of a dump with its yugenseed line)",
+                                    )
+                                } else {
+                                    c.handle(&env)
+                                }
                             }
                             // the façade may confirm that a seed is the one already held
                             // (its migration's retry); it changes nothing
@@ -624,6 +645,7 @@ mod tests {
             Request::YugenSeed(YugenSeedExport { passphrase: None }),
             Request::YugenAdoptSeed(YugenAdopt::Plain {
                 seed: Secret::new("00".repeat(32)),
+                passphrase: None,
             }),
             Request::Public(Default::default()),
         ];

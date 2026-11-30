@@ -725,6 +725,7 @@ fn a_wallet_on_another_yugen_seed_is_checked_once_the_signer_holds_it() {
     let r = c.handle(&Envelope::new(Request::YugenAdoptSeed(
         yewd_proto::YugenAdopt::Plain {
             seed: hex::encode(legacy_seed).into(),
+            passphrase: None,
         },
     )));
     assert!(

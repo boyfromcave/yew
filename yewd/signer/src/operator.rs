@@ -170,6 +170,7 @@ pub fn adopt_request(b: &[u8]) -> Result<yewd_proto::YugenAdopt, String> {
     use yewd_proto::YugenAdopt;
     let plain = |h: &str| YugenAdopt::Plain {
         seed: Secret::new(h.trim().to_string()),
+        passphrase: None,
     };
     let Ok(text) = std::str::from_utf8(b) else {
         return Ok(YugenAdopt::Sealed {
@@ -210,6 +211,18 @@ pub fn adopt(
             let h = read_passphrase("Yugen account seed (hex): ")?;
             adopt_request(h.as_bytes())?
         }
+    };
+    // a plain seed: nothing vouches for it but the operator, who proves to be one with the
+    // wallet passphrase (an empty line for a wallet that is not encrypted)
+    let request = match request {
+        yewd_proto::YugenAdopt::Plain { seed, .. } => {
+            let pass = read_passphrase("Wallet passphrase: ")?;
+            yewd_proto::YugenAdopt::Plain {
+                seed,
+                passphrase: (!pass.is_empty()).then(|| Secret::new(pass.to_string())),
+            }
+        }
+        sealed => sealed,
     };
     let client = yewd_proto::client::SocketClient::new(socket);
     match client.call(Request::YugenAdoptSeed(request))? {
