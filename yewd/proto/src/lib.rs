@@ -752,6 +752,17 @@ pub struct YugenOtagReport {
     pub hits: Vec<YugenOtagEvidence>,
 }
 
+/// [`Response::YugenOtagState`]: the epoch's top (one past the highest counter the signer has
+/// signed or accepted from the chain) and whether the signer's record of the epoch is complete
+/// (seventh review round, B): every counter it signed in the epoch is on record, so a report
+/// was not followed and the pair to sign is `[top, top + 1]` whatever tags of the account the
+/// chain holds above it (a deposit someone else paid for can carry them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenOtagState {
+    pub top: u32,
+    pub complete: bool,
+}
+
 /// The most hits one [`Request::YugenOtagReport`] carries.
 pub const YUGEN_OTAG_REPORT_MAX: usize = 4096;
 
@@ -967,8 +978,10 @@ pub enum Request {
     /// (Y-W13 §5.1), answered with [`Response::YugenTransferSigned`]; refused while locked.
     SignYugenTransfer(YugenTransferRequest),
     /// The account's outgoing tags on chain (Y-W13 §5.3, finding G), answered with
-    /// [`Response::YugenOtagTop`]: one past the highest outgoing-tag counter of the epoch the
-    /// signer has signed or now accepts from the chain; refused while locked.
+    /// [`Response::YugenOtagState`]: one past the highest outgoing-tag counter of the epoch the
+    /// signer has signed or now accepts from the chain, and whether its record of the epoch is
+    /// complete (then the report is not followed: seventh review round, B); refused while
+    /// locked.
     YugenOtagReport(YugenOtagReport),
     /// Is this Yugen address text (with the full address of a short form, hex) one of this
     /// account's (fifth review round, I)? Static address 0 in full or short form, with an
@@ -1055,7 +1068,12 @@ pub enum Response {
     YugenViewKeys(YugenViewKeys),
     YugenAddressKeys(Vec<String>),
     YugenTransferSigned(YugenTransferSigned),
+    /// An earlier signer's answer to [`Request::YugenOtagReport`]: the top only (not
+    /// complete).
     YugenOtagTop(u32),
+    /// [`Request::YugenOtagReport`]: the epoch's top and whether the record of the epoch is
+    /// complete.
+    YugenOtagState(YugenOtagState),
     /// [`Request::YugenOwnAddress`]: true when the address is this account's.
     YugenOwnAddress(bool),
     /// [`Request::OpenChannel`] was granted.

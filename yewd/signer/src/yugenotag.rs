@@ -41,12 +41,31 @@
 //! whole record). It holds no secret. Losing it loses the record, which the next report
 //! rebuilds from the chain; a counter signed before the loss whose tag the report does not
 //! name (an engine that withholds it) is not known to be used then.
+//!
+//! **A complete epoch is not taken from the chain** (seventh review round, B). Whoever holds
+//! the account's outgoing viewing key can pay for deposits that carry the account's tags (two
+//! per deposit, steps just under the gap); followed, 103 of them use an epoch's 4,096
+//! counters up and the wallet cannot send until the next epoch. The record therefore keeps
+//! `born_epoch`, set once at the first signature it admits to the epoch of `anchor +
+//! YUGEN_ANCHOR_WINDOW - 1`: the façade passes an anchor only while `anchor <= tip < anchor +
+//! YUGEN_ANCHOR_WINDOW`, so the chain's tip was then in that epoch or an earlier one, and every
+//! counter signed before the record began (a lost record, a restore) is in an epoch at or
+//! below it. An epoch above `born_epoch` is **complete**: every counter this signer signed in
+//! it is on record, a report is not followed (its hits are not even read) and the next pair is
+//! the record's top and the one after, whatever tags of the account the chain holds. An epoch
+//! at or below it, or any epoch while there is none, follows verified reports as above. A
+//! report never sets `born_epoch`; a record of another account resets it; a file without it
+//! (written before it) gets it at its next signature, as a new record does.
+//!
+//! **A dropped epoch fails closed.** Only [`EPOCHS_KEPT`] epochs are kept; `pruned` is the
+//! highest epoch dropped with a non-zero top, and an epoch at or below it that is not on
+//! record is refused (its counters may have been signed), never read as empty.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use yewd_proto::{refuse, OTAG_GAP, OTAG_SIGN_BOUND};
+use yewd_proto::{refuse, OTAG_GAP, OTAG_SIGN_BOUND, YUGEN_ANCHOR_WINDOW, YUGEN_OTAG_EPOCH_BLOCKS};
 
 use crate::sign::Refused;
 
@@ -62,6 +81,21 @@ struct OnDisk {
     account: String,
     /// Epoch -> one past the highest counter signed or accepted from the chain.
     tops: BTreeMap<u32, u32>,
+    /// The epoch of `anchor + YUGEN_ANCHOR_WINDOW - 1` at the first signature this record
+    /// admitted (seventh review round, B): every epoch above it is complete. Set once, never
+    /// changed; none in a file written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    born_epoch: Option<u32>,
+    /// The highest epoch dropped from `tops` with a non-zero top: an epoch at or below it that
+    /// is not on record is refused, never read as empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pruned: Option<u32>,
+}
+
+/// The epoch whose counters a signature at `anchor` makes the record complete above: the
+/// epoch of the last tip at which the façade still passes that anchor.
+pub fn born_epoch(anchor: u32) -> u32 {
+    anchor.saturating_add(YUGEN_ANCHOR_WINDOW - 1) / YUGEN_OTAG_EPOCH_BLOCKS
 }
 
 /// The record, read from its file at first use.
@@ -148,18 +182,59 @@ impl OtagBook {
         let r = self.rec.as_mut().expect("loaded");
         if r.account != account {
             // another account's record (or none): this account starts from nothing
+            // (born_epoch and pruned reset with it)
             *r = OnDisk {
                 format: FORMAT.into(),
                 account: account.into(),
-                tops: BTreeMap::new(),
+                ..OnDisk::default()
             };
         }
         Ok(r)
     }
 
-    /// One past the highest counter of `epoch` on record for `account` (0: none).
+    /// One past the highest counter of `epoch` on record for `account` (0: none). An epoch
+    /// dropped from the record (at or below the highest dropped one, and not on record) is
+    /// refused: its counters may have been signed.
     pub fn top(&mut self, account: &str, epoch: u32) -> Result<u32, Refused> {
-        Ok(self.rec(account)?.tops.get(&epoch).copied().unwrap_or(0))
+        let r = self.rec(account)?;
+        if let Some(t) = r.tops.get(&epoch) {
+            return Ok(*t);
+        }
+        if r.pruned.is_some_and(|p| epoch <= p) {
+            return Err((
+                refuse::GATE,
+                format!(
+                    "outgoing-tag epoch {epoch} is no longer on this signer's record (epochs up \
+                     to {} were dropped): nothing is signed for it",
+                    r.pruned.unwrap_or(0)
+                ),
+            ));
+        }
+        Ok(0)
+    }
+
+    /// True when this record holds every counter this signer signed in `epoch` (an epoch
+    /// above `born_epoch`): a report for it is not followed.
+    pub fn complete(&mut self, account: &str, epoch: u32) -> Result<bool, Refused> {
+        Ok(self.rec(account)?.born_epoch.is_some_and(|b| epoch > b))
+    }
+
+    /// The epoch above which the record is complete (none before its first signature).
+    pub fn born(&mut self, account: &str) -> Result<Option<u32>, Refused> {
+        Ok(self.rec(account)?.born_epoch)
+    }
+
+    /// Records a signature at `anchor` that moved `epoch`'s top to `top`: as [`Self::set`],
+    /// and the record's first signature also sets `born_epoch` ([`born_epoch`]). Written before
+    /// answering.
+    pub fn signed(
+        &mut self,
+        account: &str,
+        epoch: u32,
+        anchor: u32,
+        top: u32,
+    ) -> Result<(), Refused> {
+        self.write(account, epoch, top, Some(born_epoch(anchor)))
     }
 
     /// Records `top` for `epoch` (never lowers it) and writes the file before answering.
@@ -172,22 +247,41 @@ impl OtagBook {
     /// own tag on the façade's chain moves), a signature's by the façade's node tip
     /// (the anchor height is at most the tip).
     pub fn set(&mut self, account: &str, epoch: u32, top: u32) -> Result<(), Refused> {
+        self.write(account, epoch, top, None)
+    }
+
+    fn write(
+        &mut self,
+        account: &str,
+        epoch: u32,
+        top: u32,
+        born: Option<u32>,
+    ) -> Result<(), Refused> {
         let r = self.rec(account)?;
-        if top <= r.tops.get(&epoch).copied().unwrap_or(0) {
+        let born = born.filter(|_| r.born_epoch.is_none());
+        if top <= r.tops.get(&epoch).copied().unwrap_or(0) && born.is_none() {
             return Ok(());
         }
         let before = r.clone();
-        r.tops.insert(epoch, top);
+        if born.is_some() {
+            r.born_epoch = born;
+        }
+        if top > r.tops.get(&epoch).copied().unwrap_or(0) {
+            r.tops.insert(epoch, top);
+        }
         while r.tops.len() > EPOCHS_KEPT {
             let victim = r
                 .tops
                 .iter()
                 .find(|(e, t)| **e != epoch && **t == 0)
                 .or_else(|| r.tops.iter().find(|(e, _)| **e != epoch))
-                .map(|(e, _)| *e);
+                .map(|(e, t)| (*e, *t));
             match victim {
-                Some(v) => {
+                Some((v, t)) => {
                     r.tops.remove(&v);
+                    if t > 0 {
+                        r.pruned = Some(r.pruned.map_or(v, |p| p.max(v)));
+                    }
                 }
                 None => break,
             }
@@ -291,8 +385,17 @@ mod tests {
             b.set("b", e, 1).unwrap();
         }
         let mut b = OtagBook::new(&d);
-        assert_eq!(b.top("b", 0).unwrap(), 0, "old epochs are dropped");
+        // seventh round, B: a dropped epoch is refused, never read as empty (before: top 0,
+        // its counters signed again)
+        assert!(b.top("b", 0).is_err(), "old epochs are dropped and refused");
+        assert!(b.top("b", 11).is_err());
+        assert_eq!(b.top("b", 12).unwrap(), 1);
         assert_eq!(b.top("b", 19).unwrap(), 1);
+        assert_eq!(
+            b.top("b", 20).unwrap(),
+            0,
+            "above the dropped ones: none yet"
+        );
         // fifth round, B: reports that change nothing for epochs far ahead insert nothing, so
         // the real epochs stay; and a zero entry left in a file goes before a real one
         let mut b = OtagBook::new(&d);
@@ -336,6 +439,65 @@ mod tests {
             OtagBook::new(&d).top("b", 19).is_err(),
             "a damaged record refuses"
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Seventh review round, B: `born_epoch` is set by the first signature only, to the epoch
+    /// of `anchor + 95`, never by a report, never changed after; it survives a reload, resets
+    /// with the account, and a file written before it gets it at its next signature.
+    #[test]
+    fn the_record_is_complete_above_its_first_signatures_epoch() {
+        let d = std::env::temp_dir().join(format!("yewd-otag-born-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let e = YUGEN_OTAG_EPOCH_BLOCKS;
+        assert_eq!(born_epoch(48), 0);
+        assert_eq!(born_epoch(e - 97), 0);
+        // an anchor in the last 95 blocks of an epoch: the tip may already be in the next
+        assert_eq!(born_epoch(e - 96 + 1), 1);
+        assert_eq!(born_epoch(e - 16), 1);
+        assert_eq!(born_epoch(e), 1);
+        let mut b = OtagBook::new(&d);
+        // a report alone sets nothing: nothing is complete
+        b.set("a", 3, 9).unwrap();
+        assert_eq!(b.born("a").unwrap(), None);
+        assert!(!b.complete("a", 4).unwrap());
+        // the first signature, in epoch 3 at an anchor near its end: born 4
+        b.signed("a", 3, 4 * e - 16, 11).unwrap();
+        assert_eq!(b.born("a").unwrap(), Some(4));
+        for (ep, want) in [(2, false), (3, false), (4, false), (5, true), (9, true)] {
+            assert_eq!(b.complete("a", ep).unwrap(), want, "epoch {ep}");
+        }
+        // later signatures and reports change nothing
+        b.signed("a", 5, 5 * e + 48, 2).unwrap();
+        b.signed("a", 3, 3 * e, 13).unwrap();
+        b.set("a", 6, 40).unwrap();
+        assert_eq!(b.born("a").unwrap(), Some(4));
+        let mut b = OtagBook::new(&d);
+        assert_eq!(b.born("a").unwrap(), Some(4), "read back");
+        assert_eq!(b.top("a", 3).unwrap(), 13);
+        // pruning drops tops, never born_epoch
+        for ep in 100..100 + EPOCHS_KEPT as u32 + 2 {
+            b.set("a", ep, 1).unwrap();
+        }
+        assert_eq!(OtagBook::new(&d).born("a").unwrap(), Some(4));
+        // another account: from nothing
+        assert_eq!(b.born("z").unwrap(), None);
+        assert!(!b.complete("z", 50).unwrap());
+        // a file written before born_epoch: it loads, nothing is complete until its next
+        // signature, which sets it as for a new record
+        std::fs::write(
+            d.join(FILE),
+            br#"{"format": "yewd-signer-yugen-otag-1", "account": "old", "tops": {"7": 5}}"#,
+        )
+        .unwrap();
+        let mut b = OtagBook::new(&d);
+        assert_eq!(b.top("old", 7).unwrap(), 5);
+        assert_eq!(b.born("old").unwrap(), None);
+        assert!(!b.complete("old", 8).unwrap());
+        b.signed("old", 7, 7 * e + 48, 7).unwrap();
+        assert_eq!(b.born("old").unwrap(), Some(7));
+        assert!(b.complete("old", 8).unwrap() && !b.complete("old", 7).unwrap());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

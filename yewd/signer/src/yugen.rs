@@ -776,7 +776,16 @@ impl SignerCore {
     /// account's `otag` for its counter in the epoch of its transfer's anchor; the record then
     /// follows them from its top as far as a chain with no step above the gap reaches
     /// ([`crate::yugenotag::extend`]). Answers the epoch's top.
-    pub fn yugen_otag_report(&self, r: &yewd_proto::YugenOtagReport) -> Result<u32, Refused> {
+    ///
+    /// Seventh review round, B: for an epoch the record holds completely (above its
+    /// `born_epoch`, [`crate::yugenotag`]) the report is not followed and its hits are not
+    /// read: tags of the account on chain above the top there are not this signer's (a
+    /// deposit someone who holds the outgoing viewing key paid for), and following them would
+    /// let such deposits use the epoch up. The answer says which case applied.
+    pub fn yugen_otag_report(
+        &self,
+        r: &yewd_proto::YugenOtagReport,
+    ) -> Result<yewd_proto::YugenOtagState, Refused> {
         if r.hits.len() > yewd_proto::YUGEN_OTAG_REPORT_MAX {
             return no(
                 refuse::MALFORMED,
@@ -787,6 +796,19 @@ impl SignerCore {
             );
         }
         let account = self.otag_account()?;
+        let complete = |book: &mut crate::yugenotag::OtagBook| -> Result<_, Refused> {
+            Ok(if book.complete(&account, r.epoch)? {
+                Some(yewd_proto::YugenOtagState {
+                    top: book.top(&account, r.epoch)?,
+                    complete: true,
+                })
+            } else {
+                None
+            })
+        };
+        if let Some(s) = complete(&mut self.otag.lock().unwrap_or_else(|e| e.into_inner()))? {
+            return Ok(s);
+        }
         let ovk = self.own_yugen_wallet()?.keys.ovk_view;
         let mut seen = Vec::with_capacity(r.hits.len());
         for (k, h) in r.hits.iter().enumerate() {
@@ -807,10 +829,17 @@ impl SignerCore {
             seen.push(h.c);
         }
         let mut book = self.otag.lock().unwrap_or_else(|e| e.into_inner());
+        // a signature between the two locks may have made the epoch complete
+        if let Some(s) = complete(&mut book)? {
+            return Ok(s);
+        }
         let top = book.top(&account, r.epoch)?;
         let new_top = crate::yugenotag::extend(top, &seen);
         book.set(&account, r.epoch, new_top)?;
-        Ok(new_top)
+        Ok(yewd_proto::YugenOtagState {
+            top: new_top,
+            complete: false,
+        })
     }
 
     /// Yugen account 0 of the account seed in the signer's custody (the adopted one, Y-W13
@@ -1370,7 +1399,7 @@ impl SignerCore {
             };
             sighashes.push(Some(hex::encode(digest)));
         }
-        book.set(&account, epoch, new_top)?;
+        book.signed(&account, epoch, ha, new_top)?;
         drop(book);
         Ok(Signed {
             tx: hex::encode(y.serialize()),

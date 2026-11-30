@@ -67,7 +67,7 @@ fn signer_top(c: &SignerCore) -> Option<u32> {
             hits: vec![],
         },
     ))) {
-        Response::YugenOtagTop(t) => Some(t),
+        Response::YugenOtagState(s) => Some(s.top),
         _ => None,
     }
 }
@@ -432,6 +432,25 @@ fn signs_a_deposit_over_p2pkh_and_post_quantum_coins() {
     let want =
         yew_core::pq::pqpkh_script_sig(&[pq.sign(&d1), vec![1]].concat(), pq.public_key()).unwrap();
     assert_eq!(y.vin[1].script_sig.len(), want.len());
+    // seventh review round, B: a deposit that is the record's first signature sets its
+    // born_epoch as a transfer does (the epoch of anchor + 95), and the epoch after is complete
+    let rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(d.join(yewd_signer::yugenotag::FILE)).unwrap())
+            .unwrap();
+    assert_eq!(
+        rec["born_epoch"],
+        serde_json::json!(transfer::otag_epoch(HA + 95))
+    );
+    match c.handle(&Envelope::new(Request::YugenOtagReport(
+        yewd_proto::YugenOtagReport {
+            epoch: transfer::otag_epoch(HA) + 1,
+            activation: 16,
+            hits: vec![],
+        },
+    ))) {
+        Response::YugenOtagState(s) => assert!(s.complete && s.top == 0, "{s:?}"),
+        other => panic!("{other:?}"),
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 

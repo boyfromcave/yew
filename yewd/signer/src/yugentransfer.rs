@@ -439,7 +439,7 @@ impl SignerCore {
         if sig.len() != FALCON_SIG_LEN {
             return no(refuse::FAILED, "the signature is not 666 bytes");
         }
-        book.set(&account, epoch, new_top)?;
+        book.signed(&account, epoch, r.anchor_height, new_top)?;
         drop(book);
         Ok(YugenTransferSigned {
             transfer: hex::encode(bytes),

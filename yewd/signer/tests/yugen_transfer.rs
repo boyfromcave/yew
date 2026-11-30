@@ -186,9 +186,17 @@ fn signer_top(c: &SignerCore) -> Option<u32> {
             hits: vec![],
         },
     ))) {
-        Response::YugenOtagTop(t) => Some(t),
+        Response::YugenOtagState(s) => Some(s.top),
         _ => None,
     }
+}
+
+/// The answer to a report the signer followed (an epoch its record does not hold completely).
+fn following(top: u32) -> Response {
+    Response::YugenOtagState(yewd_proto::YugenOtagState {
+        top,
+        complete: false,
+    })
 }
 
 /// `r` with [`NEXT_PAIR`] replaced by the signer's next two counters.
@@ -829,11 +837,11 @@ fn counters_follow_the_spec_gap_and_the_record_is_rebuilt_from_the_chain() {
         )))
     };
     // the tops only
-    assert_eq!(report(&r, vec![]), Response::YugenOtagTop(0));
+    assert_eq!(report(&r, vec![]), following(0));
     // a chain that does not start below the gap is not followed
     assert_eq!(
         report(&r, vec![hit(&t2, 1, 21), hit(&t3, 1, 22)]),
-        Response::YugenOtagTop(0)
+        following(0)
     );
     // a tag named with a counter it is not of (the engine holds ovk_view: it could compute
     // that counter's tag, but not put it in the node's transfer)
@@ -855,7 +863,7 @@ fn counters_follow_the_spec_gap_and_the_record_is_rebuilt_from_the_chain() {
                 hit(&t2, 1, 21)
             ]
         ),
-        Response::YugenOtagTop(23)
+        following(23)
     );
     assert!(matches!(at(&r, [23, 24]), Response::YugenTransferSigned(_)));
     // sixth review round, 7: every counter below the top a report moved counts as used (it may
@@ -907,7 +915,7 @@ fn a_chain_of_paid_deposits_moves_the_top_and_no_counter_below_it_is_signed_agai
         .take_while(|&k| k < OTAG_SIGN_BOUND)
         .collect();
     let report = |c: &SignerCore, ks: &[u32]| {
-        let mut top = Response::YugenOtagTop(0);
+        let mut top = following(0);
         for chunk in ks.chunks(yewd_proto::YUGEN_OTAG_REPORT_MAX) {
             top = c.handle(&Envelope::new(Request::YugenOtagReport(
                 yewd_proto::YugenOtagReport {
@@ -920,7 +928,7 @@ fn a_chain_of_paid_deposits_moves_the_top_and_no_counter_below_it_is_signed_agai
         top
     };
     let last = *stuffed.last().unwrap();
-    assert_eq!(report(&c, &stuffed), Response::YugenOtagTop(last + 1));
+    assert_eq!(report(&c, &stuffed), following(last + 1));
     // below the top, between the deposits: refused (sixth review round, 7)
     for k in [[2, 3], [4, 5], [last - 1, last]] {
         assert!(matches!(at(&c, k), Response::Refused(_)), "{k:?}");
@@ -953,8 +961,172 @@ fn a_chain_of_paid_deposits_moves_the_top_and_no_counter_below_it_is_signed_agai
     std::fs::remove_file(dir.join(yewd_signer::yugenotag::FILE)).unwrap();
     let c = SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), &dir).unwrap();
     assert!(matches!(at(&c, [100, 101]), Response::Refused(_)));
-    assert!(matches!(report(&c, &stuffed), Response::YugenOtagTop(t) if t == last + 1));
+    assert!(
+        matches!(report(&c, &stuffed), Response::YugenOtagState(s) if s.top == last + 1 && !s.complete)
+    );
     assert!(matches!(at(&c, [100, 101]), Response::Refused(_)));
+}
+
+/// Seventh review round, B: the record is complete above the epoch of its first signature's
+/// `anchor + 95` (`born_epoch`). There a report is not followed, so deposits that carry the
+/// account's tags (paid for by someone holding the outgoing viewing key) no longer use the
+/// epoch up: the top moves by the signer's own signatures only, each pair exactly the next.
+/// At or below it (and before any signature: a restore) a report is still followed. The
+/// record and `born_epoch` survive a restart.
+#[test]
+fn a_complete_epoch_ignores_reports_and_an_incomplete_one_follows_them() {
+    const E: u32 = yewd_proto::YUGEN_OTAG_EPOCH_BLOCKS;
+    let at = |c: &SignerCore, ha: u32, k: [u32; 2]| {
+        let mut r = payment();
+        r.anchor_height = ha;
+        r.otag_counters = k;
+        ask(c, &r)
+    };
+    let signed_at = |c: &SignerCore, ha: u32, k: [u32; 2]| match at(c, ha, k) {
+        Response::YugenTransferSigned(t) => t,
+        other => panic!("{ha} {k:?}: {other:?}"),
+    };
+    let report = |c: &SignerCore, ha: u32, hits: Vec<yewd_proto::YugenOtagEvidence>| {
+        c.handle(&Envelope::new(Request::YugenOtagReport(
+            yewd_proto::YugenOtagReport {
+                epoch: transfer::otag_epoch(ha),
+                activation: 16,
+                hits,
+            },
+        )))
+    };
+    let state = |top: u32, complete: bool| {
+        Response::YugenOtagState(yewd_proto::YugenOtagState { top, complete })
+    };
+    // a deposit at anchor `ha` with the account's own tag at counter `k` on output 1, as a
+    // holder of the outgoing viewing key can pay for (built from a signed transfer at `ha`)
+    let planted = |c: &SignerCore, t: &YugenTransferSigned, ha: u32, k: u32| {
+        let mut d = Transfer::decode(&hex::decode(&t.transfer).unwrap()).unwrap();
+        d.otag[0] = transfer::otag(&own(c).keys.ovk_view, transfer::otag_epoch(ha), k);
+        yewd_proto::YugenOtagEvidence {
+            height: ha + 2,
+            transfer: hex::encode(d.encode()),
+            j: 1,
+            c: k,
+        }
+    };
+    let (h0, h1, h2) = (HA, E + HA, 2 * E + HA);
+    let c = core("otag-born");
+    let dir =
+        std::env::temp_dir().join(format!("yewd-signer-ytr-otag-born-{}", std::process::id()));
+    let file = dir.join(yewd_signer::yugenotag::FILE);
+    // before any signature (a restore): followed
+    let t0 = signed_at(&c, h0, [0, 1]);
+    let born = |f: &std::path::Path| -> serde_json::Value {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(f).unwrap()).unwrap()
+            ["born_epoch"]
+            .clone()
+    };
+    assert_eq!(
+        born(&file),
+        serde_json::json!(0),
+        "the first signature's epoch of anchor + 95"
+    );
+    // epoch 0 is not complete: a report of real tags above the top is followed (2 -> 20)
+    assert_eq!(
+        report(&c, h0, vec![planted(&c, &t0, h0, 19)]),
+        state(20, false)
+    );
+    // epoch 1 is complete: the same kind of report is not followed, nor even read
+    let t1 = signed_at(&c, h1, [0, 1]);
+    assert_eq!(
+        report(&c, h1, vec![planted(&c, &t1, h1, 19)]),
+        state(2, true)
+    );
+    assert_eq!(
+        report(
+            &c,
+            h1,
+            vec![planted(&c, &t1, h1, 2), planted(&c, &t1, h1, 3)]
+        ),
+        state(2, true)
+    );
+    let mut junk = planted(&c, &t1, h1, 2);
+    junk.transfer = "zz".into();
+    assert_eq!(
+        report(&c, h1, vec![junk]),
+        state(2, true),
+        "hits are not read"
+    );
+    // the next signature is exactly the top and the one after, none skipped, none twice
+    for k in [[19, 20], [20, 21], [0, 1], [1, 2], [3, 4]] {
+        assert!(matches!(at(&c, h1, k), Response::Refused(_)), "{k:?}");
+    }
+    signed_at(&c, h1, [2, 3]);
+    // a planted chain all the way to the ceiling changes nothing: the wallet goes on
+    let chain: Vec<_> = (0..)
+        .map(|k| 23 + 20 * k)
+        .take_while(|&k| k < OTAG_SIGN_BOUND)
+        .map(|k| planted(&c, &t1, h1, k))
+        .collect();
+    assert_eq!(report(&c, h1, chain), state(4, true));
+    signed_at(&c, h1, [4, 5]);
+    // epoch 2 too, and born_epoch is never changed by later signatures or reports
+    signed_at(&c, h2, [0, 1]);
+    assert_eq!(born(&file), serde_json::json!(0));
+    // after a restart: the same
+    drop(c);
+    let c = SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), &dir).unwrap();
+    assert_eq!(
+        report(&c, h1, vec![planted(&c, &t1, h1, 6)]),
+        state(6, true)
+    );
+    assert_eq!(
+        report(&c, h0, vec![planted(&c, &t0, h0, 21)]),
+        state(22, false)
+    );
+    signed_at(&c, h1, [6, 7]);
+    // the first signature at an anchor in the last 95 blocks of epoch 0: the tip may be in
+    // epoch 1 already, so epoch 1 is not complete (reports there are followed); epoch 2 is
+    let n = core("otag-born-edge");
+    let late = E - 16;
+    let tl = signed_at(&n, late, [0, 1]);
+    let ndir = std::env::temp_dir().join(format!(
+        "yewd-signer-ytr-otag-born-edge-{}",
+        std::process::id()
+    ));
+    assert_eq!(
+        born(&ndir.join(yewd_signer::yugenotag::FILE)),
+        serde_json::json!(1)
+    );
+    let t1 = signed_at(&n, h1, [0, 1]);
+    assert_eq!(
+        report(&n, h1, vec![planted(&n, &t1, h1, 15)]),
+        state(16, false)
+    );
+    let t2 = signed_at(&n, h2, [0, 1]);
+    assert_eq!(
+        report(&n, h2, vec![planted(&n, &t2, h2, 15)]),
+        state(2, true)
+    );
+    let _ = tl;
+    // a record written before born_epoch (the tops only): followed until its next signature
+    let account = serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap())
+        .unwrap()["account"]
+        .clone();
+    drop(c);
+    std::fs::write(
+        &file,
+        serde_json::json!({"format": "yewd-signer-yugen-otag-1", "account": account, "tops": {"1": 8}}).to_string(),
+    )
+    .unwrap();
+    let c = SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), &dir).unwrap();
+    assert_eq!(
+        report(&c, h1, vec![planted(&c, &t1, h1, 9)]),
+        state(10, false)
+    );
+    signed_at(&c, h1, [10, 11]);
+    assert_eq!(born(&file), serde_json::json!(1));
+    let t2 = signed_at(&c, h2, [0, 1]);
+    assert_eq!(
+        report(&c, h2, vec![planted(&c, &t2, h2, 5)]),
+        state(2, true)
+    );
 }
 
 /// The two workspaces' constants are one (decision record Y-W13 §5.3): the engine's
