@@ -696,6 +696,14 @@ pub struct YugenTransferRequest {
     /// The outgoing-tag counters of outputs 1 and 2 within the anchor's epoch.
     pub otag_counters: [u32; 2],
     pub intent: YugenIntent,
+    /// Nullifiers (32 bytes each, hex; at most two) the transfer MUST spend as notes of this
+    /// account (seventh review round, A2). The façade sets it, from its own signature log,
+    /// when the payment replaces earlier signed transfers that are not decided: the signer
+    /// signs only if each named nullifier is the nullifier it computes itself for one of the
+    /// request's note spends, so consensus admits at most one of the replaced transfer and
+    /// this one. Empty: no such condition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub must_spend_nfs: Vec<String>,
 }
 
 /// [`Request::YugenOwnAddress`]: the address as text, and for a short form the full address
@@ -710,6 +718,15 @@ pub struct YugenOwnAddress {
     /// round, 5). `None` (an earlier façade): the candidate's hosts.
     #[serde(default)]
     pub hosts: Option<Vec<String>>,
+}
+
+/// [`Response::YugenRecipientKey`]: the short hash (hex) of the static address a typed Yugen
+/// address names, and whether the text carries a payment request (a one-time address).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenRecipient {
+    pub key: String,
+    #[serde(default)]
+    pub request: bool,
 }
 
 /// A transfer the signer built and signed.
@@ -989,6 +1006,13 @@ pub enum Request {
     /// refused while locked. The façade asks before it hands an address the engine made to the
     /// user, and before it trusts the engine-writable address file.
     YugenOwnAddress(YugenOwnAddress),
+    /// The canonical recipient of a typed Yugen address (seventh review round, A2): the
+    /// short hash (spec §12.2, 32 bytes, hex) of the static address the text names, whether it
+    /// is typed in full, as its short form or as hex, with or without a payment request and
+    /// in any letter case. Two texts with one answer pay the same recipient. No key is
+    /// used; answered with [`Response::YugenRecipientKey`], refused for text that is not a
+    /// Yugen address of this network.
+    YugenRecipientKey(String),
     /// The façade's channel (decision record Y-W13 §5.6): the connection that asks first after
     /// the signer's start becomes the one on which the signer signs, and is given a resume
     /// secret; a later connection is the channel only with that secret. Answered by the server
@@ -1076,6 +1100,8 @@ pub enum Response {
     YugenOtagState(YugenOtagState),
     /// [`Request::YugenOwnAddress`]: true when the address is this account's.
     YugenOwnAddress(bool),
+    /// [`Request::YugenRecipientKey`].
+    YugenRecipientKey(YugenRecipient),
     /// [`Request::OpenChannel`] was granted.
     Channel(ChannelOpened),
     Refused(Refusal),

@@ -406,6 +406,27 @@ impl SignerCore {
         if t.nf[0] == t.nf[1] {
             return gate("the two spends are one note");
         }
+        // seventh review round, A2: a replacement spends, as a note of this account, every
+        // nullifier the façade names (those of the signed transfers it replaces). The
+        // nullifier compared is the one computed above with this account's keys for a note
+        // spend (`nf[i]` is spend `i`'s); a dummy spend's nullifier, or bytes stated by the
+        // caller, never satisfy it.
+        if r.must_spend_nfs.len() > 2 {
+            return no(refuse::MALFORMED, "must_spend_nfs: at most two");
+        }
+        for m in &r.must_spend_nfs {
+            let want = hex_n::<32>("must_spend_nfs", m)?;
+            let spent_as_note = [s1, s2]
+                .into_iter()
+                .zip(t.nf.iter())
+                .any(|(s, nf)| matches!(s, YugenSpend::Note { .. }) && *nf == want);
+            if !spent_as_note {
+                return gate(format!(
+                    "the transfer does not spend the note with nullifier {m}, which the payment it \
+                     replaces spends: not signed (both could be mined)"
+                ));
+            }
+        }
         let bytes = t.encode();
         if Transfer::decode(&bytes).ok().as_ref() != Some(&t) {
             return no(

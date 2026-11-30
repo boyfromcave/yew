@@ -140,6 +140,7 @@ fn payment() -> YugenTransferRequest {
             amount_zat: AMOUNT,
             memo: "hi".into(),
         },
+        must_spend_nfs: Vec::new(),
     }
 }
 
@@ -1132,6 +1133,51 @@ fn a_complete_epoch_ignores_reports_and_an_incomplete_one_follows_them() {
 /// The two workspaces' constants are one (decision record Y-W13 §5.3): the engine's
 /// (`yewd/yugen/wallet/tests/otag_counters.rs`) are checked against the same file, and
 /// `OTAG_GAP` is also yugen-ref's own, which the signer builds with.
+/// Seventh review round, A2: a payment that replaces an earlier signed one names a nullifier
+/// of that one; the signer signs only when the transfer it rebuilds spends it as a note of
+/// this account. The nullifier compared is the signer's own for the note spend: the dummy
+/// spend's nullifier, another note's, or free bytes do not pass.
+#[test]
+fn a_replacement_is_signed_only_when_it_spends_the_named_note() {
+    let c = core("mustspend");
+    let first = signed(&c, &payment());
+    assert_eq!(first.nullifiers.len(), 2);
+    let (note_nf, dummy_nf) = (first.nullifiers[0].clone(), first.nullifiers[1].clone());
+    // the same note spent again (another amount): signed, and it carries the same nullifier
+    let mut again = payment();
+    again.must_spend_nfs = vec![note_nf.clone()];
+    let second = signed(&c, &again);
+    assert!(second.nullifiers.contains(&note_nf));
+    assert_ne!(
+        second.transfer, first.transfer,
+        "new counters: another transfer"
+    );
+    // the transfer's bytes carry the nullifier fields at bytes 4..36 and 36..68 (spec 7.1)
+    assert_eq!(&second.transfer[8..72], second.nullifiers[0]);
+    assert_eq!(&second.transfer[72..136], second.nullifiers[1]);
+    // another note of the account: not the named one
+    let mut other = payment();
+    other.spends[0] = YugenSpend::Note {
+        d: D,
+        v: NOTE_V,
+        rho: hex::encode([0x77; 48]),
+        rcm: hex::encode(RCM),
+    };
+    other.must_spend_nfs = vec![note_nf.clone()];
+    refused(&c, &other, refuse::GATE, "does not spend the note");
+    // the dummy spend's nullifier does not count as a note
+    let mut dummy = payment();
+    dummy.must_spend_nfs = vec![dummy_nf];
+    refused(&c, &dummy, refuse::GATE, "does not spend the note");
+    // not a nullifier, and more than two
+    let mut bad = payment();
+    bad.must_spend_nfs = vec!["zz".into()];
+    refused(&c, &bad, refuse::MALFORMED, "must_spend_nfs");
+    let mut many = payment();
+    many.must_spend_nfs = vec![note_nf.clone(), note_nf.clone(), note_nf];
+    refused(&c, &many, refuse::MALFORMED, "at most two");
+}
+
 #[test]
 fn the_counter_constants_are_the_engines() {
     let p = concat!(

@@ -1105,6 +1105,25 @@ impl SignerCore {
         })
     }
 
+    /// [`yewd_proto::Request::YugenRecipientKey`] (seventh review round, A2): the short hash
+    /// of the static address `typed` names, so that the façade compares recipients, not
+    /// texts: a full address, its short form, either with a payment request, upper or lower
+    /// case (bech32m reads both) and the hex form all give one key. No key of the account is
+    /// used (it answers while locked too).
+    pub fn yugen_recipient_key(&self, typed: &str) -> Result<yewd_proto::YugenRecipient, Refused> {
+        let net = yugen_network(self.network);
+        let (stat, req) = parse_typed_parts(typed, net)
+            .map_err(|e| (refuse::MALFORMED, format!("recipient: {e}")))?;
+        let key = match stat {
+            Typed::Full(a) => hex::encode(a.short()),
+            Typed::Short(_, sa) => hex::encode(sa),
+        };
+        Ok(yewd_proto::YugenRecipient {
+            key,
+            request: req.is_some(),
+        })
+    }
+
     /// [`yewd_proto::Request::YugenOwnAddress`] (fifth review round, I): true when `a.address`
     /// is static address 0 of the account in custody, in full form (the whole full address,
     /// its encapsulation key and hosts included, recomputed here with the hosts the façade is

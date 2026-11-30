@@ -296,6 +296,18 @@ impl Wallet {
         }
     }
 
+    /// The canonical recipient key of a typed Yugen address, by the signer
+    /// ([`Request::YugenRecipientKey`]); `None` when the signer does not read it as one.
+    pub fn yugen_recipient(&self, typed: &str) -> Option<yewd_proto::YugenRecipient> {
+        match self
+            .signer
+            .request(Request::YugenRecipientKey(typed.to_string()))
+        {
+            Ok(Response::YugenRecipientKey(k)) => Some(k),
+            _ => None,
+        }
+    }
+
     /// The three requests the façade's relay makes for a running Yugen engine (Y-W13 §5.1,
     /// §5.3): `rkh_d` of address identifiers, the signature of a transfer with the intent the
     /// façade states, and the account's tags on chain as the façade read them (the counter
