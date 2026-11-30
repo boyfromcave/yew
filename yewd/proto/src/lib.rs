@@ -569,6 +569,96 @@ pub struct YugenAddrId {
     pub b: u16,
 }
 
+/// One spend of a [`YugenTransferRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum YugenSpend {
+    /// A note of this account's address `d`: its value and `rho` (48 bytes) and `rcm` (32
+    /// bytes), hex. The signer computes the commitment and the nullifier with its own keys for
+    /// `d`, so a note of another account cannot be named.
+    Note {
+        d: YugenAddrId,
+        v: u64,
+        rho: String,
+        rcm: String,
+    },
+    /// A dummy spend with counter `c` (spec §5.6).
+    Dummy { c: u32 },
+}
+
+/// One output of a [`YugenTransferRequest`], as yugen-ref `wallet::Output`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum YugenOut {
+    /// To a static address (its full form, spec §12.1 bytes, hex) with the note package on
+    /// chain; `memo` is empty or 512 bytes, hex.
+    Static {
+        addr: String,
+        v: u64,
+        #[serde(default)]
+        memo: String,
+    },
+    /// To a payment request (spec §9.1, 122 bytes, hex).
+    Request { req: String, v: u64 },
+    /// To this account's internal (change) address `n`.
+    Change { n: u32, v: u64 },
+}
+
+/// What the user asked for, as the façade has it from the RPC call (or from its own record of
+/// a queued payment): the signer checks the transfer it rebuilds against it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum YugenIntent {
+    /// Pay `amount_zat` to the Yugen address `to` exactly as typed (its text form, or a full
+    /// address as hex), with `memo` (the text typed; empty for none).
+    Send {
+        to: String,
+        amount_zat: u64,
+        #[serde(default)]
+        memo: String,
+    },
+    /// Withdraw `amount_zat` to the transparent address `to` exactly as typed.
+    Withdraw { to: String, amount_zat: u64 },
+}
+
+/// A Yugen transfer that spends this account's notes (decision record Y-W13 §5.1; spec §7.7's
+/// signer rule): the signer rebuilds the whole transfer from these parts with its own keys,
+/// checks it against [`Self::intent`], signs the digest of its own bytes and answers them
+/// ([`YugenTransferSigned`]). No field is a digest or a commitment for the signer to trust.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenTransferRequest {
+    /// The consensus branch (the Yugen branch only).
+    pub branch_id: u32,
+    /// Exactly two; at least one a note.
+    pub spends: Vec<YugenSpend>,
+    /// Exactly two, in output order.
+    pub outputs: Vec<YugenOut>,
+    /// The anchor: its height (on the anchor grid), the note-tree root (48 bytes hex) and the
+    /// hash of that block (32 bytes hex, internal byte order).
+    pub anchor_height: u32,
+    pub anchor_root: String,
+    pub anchor_block_hash: String,
+    /// Positive for a withdrawal, zero for a payment inside the pool.
+    pub value_balance: i64,
+    /// The transaction's `vout` in its consensus serialisation (what the transfer hash binds,
+    /// spec §7.3), hex: `00` for none.
+    pub vout: String,
+    /// The outgoing-tag counters of outputs 1 and 2 within the anchor's epoch.
+    pub otag_counters: [u32; 2],
+    pub intent: YugenIntent,
+}
+
+/// A transfer the signer built and signed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenTransferSigned {
+    /// The transfer's bytes (spec §7.1), hex.
+    pub transfer: String,
+    /// The transfer hash (spec §7.3, 48 bytes), hex.
+    pub transfer_hash: String,
+    /// The Falcon-512 signature on the digest of that hash (spec §7.4, 666 bytes), hex.
+    pub sig: String,
+}
+
 /// The most address identifiers one [`Request::YugenAddressKeys`] names.
 pub const YUGEN_ADDRESS_KEYS_MAX: usize = 4096;
 
@@ -781,6 +871,10 @@ pub enum Request {
     /// since it comes from the recovery key. Answered with [`Response::YugenAddressKeys`];
     /// refused while locked.
     YugenAddressKeys(Vec<YugenAddrId>),
+    /// A transfer that spends this account's notes (a payment inside the pool or a
+    /// withdrawal), rebuilt, checked against the caller's intent and signed by the signer
+    /// (Y-W13 §5.1), answered with [`Response::YugenTransferSigned`]; refused while locked.
+    SignYugenTransfer(YugenTransferRequest),
 }
 
 /// A request with its protocol version.
@@ -838,6 +932,7 @@ pub enum Response {
     YugenAdopted(YugenAdopted),
     YugenViewKeys(YugenViewKeys),
     YugenAddressKeys(Vec<String>),
+    YugenTransferSigned(YugenTransferSigned),
     Refused(Refusal),
 }
 

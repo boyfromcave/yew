@@ -86,6 +86,7 @@ use yugen_ref::package::{associated_data, kem_coins, seal_with_coins, Plain};
 use yugen_ref::params::{
     ANCHOR_GRID, ANCHOR_WINDOW, ASSET_YEC, BRANCH_ID as YUGEN_BRANCH_ID, MEMO_LEN,
 };
+use yugen_ref::request::{PaymentRequest, REQUEST_LEN};
 use yugen_ref::transfer::{anchor_slot, orec_parse, orec_xor, otag, otag_epoch, Transfer};
 
 use crate::sign::{bind_inputs, no, owns_input, Derived, Refused, SignerCore, MAX_MONEY};
@@ -571,6 +572,16 @@ pub fn yaddr_hrp(network: u8, scheme2: bool) -> String {
 /// text form (form byte `0x01` full or `0x00` short, an optional payment request after it, which
 /// a deposit does not use) or a full address as hex (spec §12.1), on `network`.
 pub fn parse_typed(typed: &str, network: u8) -> Result<Typed, String> {
+    parse_typed_parts(typed, network).map(|(t, _)| t)
+}
+
+/// [`parse_typed`] with the payment-request part of the text form (form bit `0x02`: the 122
+/// bytes of spec §9.1 after the static part), as the engine's `yaddr.rs` reads it: the request
+/// is of this network and of the address's scheme, and nothing follows it.
+pub fn parse_typed_parts(
+    typed: &str,
+    network: u8,
+) -> Result<(Typed, Option<PaymentRequest>), String> {
     let t = typed.trim();
     if let Some((h, p)) = bech32m_decode(t) {
         let scheme2 = h.ends_with('k');
@@ -581,7 +592,7 @@ pub fn parse_typed(typed: &str, network: u8) -> Result<Typed, String> {
         if form & !0x03 != 0 {
             return Err("a Yugen address of an unknown form".into());
         }
-        return if form & 0x01 != 0 {
+        let (stat, rest) = if form & 0x01 != 0 {
             let n = q
                 .get(..2)
                 .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
@@ -591,7 +602,7 @@ pub fn parse_typed(typed: &str, network: u8) -> Result<Typed, String> {
             if a.network != network {
                 return Err("a Yugen address of another network".into());
             }
-            Ok(Typed::Full(a))
+            (Typed::Full(a), &q[2 + n..])
         } else {
             let b = q.get(..34).ok_or("Yugen address: length")?;
             if b[0] != yugen_ref::params::ADDR_VERSION
@@ -599,18 +610,32 @@ pub fn parse_typed(typed: &str, network: u8) -> Result<Typed, String> {
             {
                 return Err("Yugen address: short address refused".into());
             }
-            Ok(Typed::Short(b[1], b[2..].try_into().expect("32")))
+            (Typed::Short(b[1], b[2..].try_into().expect("32")), &q[34..])
         };
+        let (req, rest) = if form & 0x02 != 0 {
+            let b = rest.get(..REQUEST_LEN).ok_or("Yugen address: length")?;
+            let r = PaymentRequest::from_bytes(b).ok_or("Yugen address: request refused")?;
+            if r.network != network || (b[0] & yugen_ref::params::REQ_SCHEME2 != 0) != scheme2 {
+                return Err("Yugen address: request disagrees with the address".into());
+            }
+            (Some(r), &rest[REQUEST_LEN..])
+        } else {
+            (None, rest)
+        };
+        if !rest.is_empty() {
+            return Err("Yugen address: trailing bytes".into());
+        }
+        return Ok((stat, req));
     }
     let b = hex::decode(t).map_err(|_| "not a Yugen address".to_string())?;
     let a = FullAddress::from_bytes(&b).ok_or("full address refused (spec §12.1)")?;
     if a.network != network {
         return Err("a full address of another network".into());
     }
-    Ok(Typed::Full(a))
+    Ok((Typed::Full(a), None))
 }
 
-fn hex_n<const N: usize>(what: &str, s: &str) -> Result<[u8; N], Refused> {
+pub(crate) fn hex_n<const N: usize>(what: &str, s: &str) -> Result<[u8; N], Refused> {
     hex::decode(s)
         .ok()
         .and_then(|b| <[u8; N]>::try_from(b).ok())
@@ -720,7 +745,7 @@ pub fn open_legacy_sealed(
 impl SignerCore {
     /// Yugen account 0 of the account seed in the signer's custody (the adopted one, Y-W13
     /// §5.2, else the phrase's, decision N-A2), its Falcon key by yugen-falcon (spec §4, §5.1).
-    fn own_yugen_wallet(&self) -> Result<yugen_ref::wallet::Wallet, Refused> {
+    pub(crate) fn own_yugen_wallet(&self) -> Result<yugen_ref::wallet::Wallet, Refused> {
         let seed = self.yugen_seed()?;
         let mut bytes = zeroize::Zeroizing::new(
             hex::decode(&*seed).map_err(|_| (refuse::FAILED, "Yugen seed".to_string()))?,
@@ -775,6 +800,13 @@ impl SignerCore {
                     format!("output {j} is neither the recipient's nor this wallet's"),
                 )
             })?;
+            // the outgoing record's "not own" marker: a restore reads no change index from it
+            if n == yugen_ref::transfer::OREC_NOT_OWN {
+                return no(
+                    refuse::GATE,
+                    format!("output {j}: change index {n} is not one a restore reads"),
+                );
+            }
             let dd = AddrId::internal(n);
             let (auth, nkc) = (w.auth(dd), w.address_keys(dd).nkc_d);
             if (auth, nkc) != (x.auth, x.nkc) {

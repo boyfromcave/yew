@@ -446,6 +446,9 @@ impl SignerCore {
             Request::YugenAddressKeys(ids) => {
                 self.yugen_address_keys(ids).map(Response::YugenAddressKeys)
             }
+            Request::SignYugenTransfer(t) => self
+                .sign_yugen_transfer(t)
+                .map(Response::YugenTransferSigned),
         };
         r.unwrap_or_else(|(c, m)| Response::refused(c, m))
     }

@@ -826,6 +826,16 @@ fn own_change_is_recoverable_from_the_seed() {
         ..Tweak::default()
     });
     assert!(gate(&k).1.contains("outgoing tag"));
+    // the outgoing record's "not own" marker as the change index: a restore reads no index
+    let mut k = case(&c).with_x(
+        &w,
+        [Out::Change(u32::MAX, AMOUNT as u64), Out::Change(1, 0)],
+        vb_in,
+        Tweak::default(),
+    );
+    k.recipient = None;
+    k.recipient_full = None;
+    assert!(gate(&k).1.contains("change index"));
     // past OTAG_GAP (20) and up to the bound: signed (review finding C: more than ten
     // transfers an epoch)
     for n in [19, 20, 21, 500, bound - 1] {

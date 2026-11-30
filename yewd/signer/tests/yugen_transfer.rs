@@ -1,0 +1,629 @@
+// Copyright (c) 2026 The Ycash developers
+// Distributed under the MIT software license, see the accompanying
+// file LICENSE or https://www.opensource.org/licenses/mit-license.php .
+
+//! Decision record Y-W13 §5.1, `sign_yugen_transfer`: the signer rebuilds a transfer from its
+//! parts with the account keys in its own custody, checks it against the intent the façade
+//! states, and signs only its own bytes. A hostile engine (which chooses every part of the
+//! request except the intent) cannot change the recipient, the amount, the memo, the
+//! withdrawal script, the fee class or the flags, cannot spend as another address, cannot put
+//! own value where a restore does not look, and gets no signature for a deposit shape here.
+
+use yew_core::params::Network;
+use yewd_proto::{
+    refuse, Envelope, Request, Response, YugenAddrId, YugenIntent, YugenOut, YugenSpend,
+    YugenTransferRequest, YugenTransferSigned, OTAG_SIGN_BOUND, YUGEN_LEAF_FEE_ZAT,
+};
+use yewd_signer::sign::SignerCore;
+use yewd_signer::yugen::{bech32m_encode, yaddr_hrp};
+use yewd_signer::Keystore;
+use yugen_ref::address::FullAddress;
+use yugen_ref::falcon::{self, FalconSigner, FalconVerifier, Signer, YugenFalconVerifier};
+use yugen_ref::keys::{derive_account, AddrId};
+use yugen_ref::note::{self, Note};
+use yugen_ref::params::{ADDR_FLAG_ONCHAIN, ADDR_VERSION, ASSET_YEC, NET_REGTEST, TREE_DEPTH};
+use yugen_ref::registry::Registry;
+use yugen_ref::request::PaymentRequest;
+use yugen_ref::transfer::{self, Transfer, TxContext, FLAG_LEAFFEE};
+use yugen_ref::wallet::{BuildParams, Output, Spend, Wallet};
+
+const PHRASE: &str =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const BRANCH: u32 = 0x5947_4e30;
+const HA: u32 = 48;
+const FEE: u64 = YUGEN_LEAF_FEE_ZAT as u64;
+const NOTE_V: u64 = 5_000_000;
+const AMOUNT: u64 = 1_200_000;
+const RHO: [u8; 48] = [0x31; 48];
+const RCM: [u8; 32] = [0x32; 32];
+const ROOT: [u8; 48] = [0x41; 48];
+const ABH: [u8; 32] = [0x42; 32];
+
+fn core(name: &str) -> SignerCore {
+    let d = std::env::temp_dir().join(format!("yewd-signer-ytr-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), &d).unwrap()
+}
+
+fn account(seed: &[u8]) -> Wallet {
+    let k = derive_account(seed, NET_REGTEST, 0).unwrap();
+    let pk = Signer::from_seed(&k.falcon_seed).public_key();
+    Wallet::new(k, pk)
+}
+
+fn own(c: &SignerCore) -> Wallet {
+    account(&hex::decode(&*c.yugen_seed().unwrap()).unwrap())
+}
+
+/// Another wallet's static address 0, and one of its payment requests.
+fn payee() -> Wallet {
+    account(&[7u8; 32])
+}
+fn recipient() -> FullAddress {
+    payee().full_address(0, ADDR_FLAG_ONCHAIN, vec![])
+}
+fn request() -> PaymentRequest {
+    payee().request(0, 0)
+}
+
+/// The Yugen address text form (the engine's `yaddr.rs`): full or short, with or without a
+/// payment request.
+fn text(
+    full: Option<&FullAddress>,
+    short: Option<&FullAddress>,
+    req: Option<&PaymentRequest>,
+) -> String {
+    let mut p = vec![u8::from(full.is_some()) | if req.is_some() { 2 } else { 0 }];
+    if let Some(a) = full {
+        let b = a.to_bytes();
+        p.extend((b.len() as u16).to_le_bytes());
+        p.extend(b);
+    } else {
+        let a = short.unwrap();
+        p.extend([ADDR_VERSION, a.flags]);
+        p.extend(a.short());
+    }
+    if let Some(r) = req {
+        p.extend(r.to_bytes());
+    }
+    bech32m_encode(&yaddr_hrp(NET_REGTEST, false), &p)
+}
+
+fn memo512(m: &str) -> Vec<u8> {
+    let mut b = m.as_bytes().to_vec();
+    b.resize(512, 0);
+    b
+}
+
+const D: YugenAddrId = YugenAddrId {
+    kind: 2,
+    a: 3,
+    b: 0,
+};
+
+fn note_spend() -> YugenSpend {
+    YugenSpend::Note {
+        d: D,
+        v: NOTE_V,
+        rho: hex::encode(RHO),
+        rcm: hex::encode(RCM),
+    }
+}
+
+/// A payment of `AMOUNT` to the recipient's full address with the memo "hi", the change to
+/// internal address 4: what an honest engine asks for.
+fn payment() -> YugenTransferRequest {
+    let to = recipient();
+    YugenTransferRequest {
+        branch_id: BRANCH,
+        spends: vec![note_spend(), YugenSpend::Dummy { c: 0 }],
+        outputs: vec![
+            YugenOut::Static {
+                addr: hex::encode(to.to_bytes()),
+                v: AMOUNT,
+                memo: hex::encode(memo512("hi")),
+            },
+            YugenOut::Change {
+                n: 4,
+                v: NOTE_V - AMOUNT - FEE,
+            },
+        ],
+        anchor_height: HA,
+        anchor_root: hex::encode(ROOT),
+        anchor_block_hash: hex::encode(ABH),
+        value_balance: 0,
+        vout: "00".into(),
+        otag_counters: [7, 8],
+        intent: YugenIntent::Send {
+            to: text(Some(&to), None, None),
+            amount_zat: AMOUNT,
+            memo: "hi".into(),
+        },
+    }
+}
+
+/// A withdrawal of `AMOUNT` to a P2PKH address.
+fn withdrawal() -> (YugenTransferRequest, Vec<u8>) {
+    let h = [0x55u8; 20];
+    let script = yew_core::script::p2pkh_script(&h);
+    let mut vout = vec![1u8];
+    vout.extend(AMOUNT.to_le_bytes());
+    vout.push(script.len() as u8);
+    vout.extend(&script);
+    let r = YugenTransferRequest {
+        outputs: vec![
+            YugenOut::Change {
+                n: 4,
+                v: NOTE_V - AMOUNT - FEE,
+            },
+            YugenOut::Change { n: 5, v: 0 },
+        ],
+        value_balance: AMOUNT as i64,
+        vout: hex::encode(&vout),
+        intent: YugenIntent::Withdraw {
+            to: yew_core::keys::encode_p2pkh(Network::Regtest, &h),
+            amount_zat: AMOUNT,
+        },
+        ..payment()
+    };
+    (r, vout)
+}
+
+fn ask(c: &SignerCore, r: &YugenTransferRequest) -> Response {
+    c.handle(&Envelope::new(Request::SignYugenTransfer(r.clone())))
+}
+
+fn signed(c: &SignerCore, r: &YugenTransferRequest) -> YugenTransferSigned {
+    match ask(c, r) {
+        Response::YugenTransferSigned(s) => s,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[track_caller]
+fn refused(c: &SignerCore, r: &YugenTransferRequest, code: &str, what: &str) {
+    match ask(c, r) {
+        Response::Refused(x) => {
+            assert_eq!(x.code, code, "{}", x.reason);
+            assert!(x.reason.contains(what), "{} lacks {what:?}", x.reason);
+        }
+        other => panic!("signed: {other:?}"),
+    }
+}
+
+/// The same transfer built by the reference builder over the full account (what the engine
+/// computes with its viewing keys), with `FLAG_LEAFFEE`.
+fn reference(w: &Wallet, r: &YugenTransferRequest, outputs: [Output; 2]) -> (Transfer, TxContext) {
+    let d = AddrId::internal(D.a);
+    let spends = [
+        Spend::Note {
+            d,
+            note: Note {
+                asset: ASSET_YEC,
+                v: NOTE_V,
+                auth: w.auth(d),
+                nkc: w.address_keys(d).nkc_d,
+                rho: RHO,
+                rcm: RCM,
+            },
+            pos: 9,
+            path: Box::new([[[1u8; 48]; 3]; TREE_DEPTH]),
+        },
+        Spend::Dummy { c: 0 },
+    ];
+    let bp = BuildParams {
+        branch_id: BRANCH,
+        fee_class: 0,
+        anchor_height: HA,
+        anchor_root: ROOT,
+        anchor_block_hash: ABH,
+        value_balance: r.value_balance,
+        vout: hex::decode(&r.vout).unwrap(),
+        otag_counter: r.otag_counters,
+        auth_mode: 0,
+        registry: Registry::default(),
+    };
+    let mut s = Signer::from_seed(&[9u8; 32]);
+    let b = w.build(&mut s, &spends, &outputs, &bp);
+    let mut t = b.transfer;
+    t.aux_flags = FLAG_LEAFFEE;
+    (t, b.ctx)
+}
+
+/// The answer is the reference transfer with the leaf-fee flag, and its signature is the
+/// account key's over that transfer's digest (and over no other).
+fn check(c: &SignerCore, r: &YugenTransferRequest, outputs: [Output; 2]) -> Transfer {
+    let w = own(c);
+    let s = signed(c, r);
+    let (t, ctx) = reference(&w, r, outputs);
+    assert_eq!(
+        s.transfer,
+        hex::encode(t.encode()),
+        "not the reference transfer"
+    );
+    let got = Transfer::decode(&hex::decode(&s.transfer).unwrap()).unwrap();
+    assert_eq!((got.fee_class, got.fee()), (0, FEE));
+    assert_ne!(got.flags() & FLAG_LEAFFEE, 0);
+    let th = transfer::transfer_hash(&got, &ctx);
+    assert_eq!(s.transfer_hash, hex::encode(th));
+    let sig = hex::decode(&s.sig).unwrap();
+    assert_eq!(sig.len(), 666);
+    assert!(YugenFalconVerifier.verify(&w.pk, &falcon::sig_digest(&th), &sig));
+    // not a signature on the builder's transfer without the leaf-fee flag
+    let mut plain = got.clone();
+    plain.aux_flags = 0;
+    let other = falcon::sig_digest(&transfer::transfer_hash(&plain, &ctx));
+    assert!(!YugenFalconVerifier.verify(&w.pk, &other, &sig));
+    // the spend is of this account's address: its nullifier under this account's nk_d
+    let d = AddrId::internal(D.a);
+    let n = Note {
+        asset: ASSET_YEC,
+        v: NOTE_V,
+        auth: w.auth(d),
+        nkc: w.address_keys(d).nkc_d,
+        rho: RHO,
+        rcm: RCM,
+    };
+    assert_eq!(
+        got.nf[0],
+        note::nullifier(&w.address_keys(d).nk_d, &RHO, &n.cm())
+    );
+    got
+}
+
+#[test]
+fn a_payment_is_rebuilt_and_signed_by_the_account_key() {
+    let c = core("pay");
+    let r = payment();
+    let outs = [
+        Output::Static {
+            addr: recipient(),
+            v: AMOUNT,
+            memo: memo512("hi"),
+        },
+        Output::Change {
+            n: 4,
+            v: NOTE_V - AMOUNT - FEE,
+        },
+    ];
+    let t = check(&c, &r, outs);
+    // the recipient opens the package; the change is found from the seed at its counter
+    let (n, memo) = payee()
+        .recover_static(&t, 1, 0, BRANCH)
+        .expect("the recipient's note");
+    assert_eq!((n.v, memo), (AMOUNT, memo512("hi")));
+    let (idx, ch) = own(&c)
+        .recover_change(&t, 2, transfer::otag_epoch(HA), 8)
+        .expect("own change");
+    assert_eq!((idx, ch.v), (4, NOTE_V - AMOUNT - FEE));
+    // fields that are not the request's are not read: no fee class, no flags, no digest
+    let mut v = serde_json::to_value(Envelope::new(Request::SignYugenTransfer(r.clone()))).unwrap();
+    v["body"]["fee_class"] = 3.into();
+    v["body"]["flags"] = 0x20.into();
+    v["body"]["digest"] = "00".into();
+    let Response::YugenTransferSigned(s) = c.handle(&serde_json::from_value(v).unwrap()) else {
+        panic!()
+    };
+    assert_eq!(s, signed(&c, &r));
+}
+
+#[test]
+fn a_hostile_engine_cannot_redirect_or_resize_a_payment() {
+    let c = core("hostile");
+    let ok = payment();
+    signed(&c, &ok);
+    let other = account(&[8u8; 32]).full_address(0, ADDR_FLAG_ONCHAIN, vec![]);
+    let set1 = |o: YugenOut| {
+        let mut r = ok.clone();
+        r.outputs[0] = o;
+        r
+    };
+    let stat = |a: &FullAddress, v: u64, memo: &[u8]| YugenOut::Static {
+        addr: hex::encode(a.to_bytes()),
+        v,
+        memo: hex::encode(memo),
+    };
+    // another recipient
+    refused(
+        &c,
+        &set1(stat(&other, AMOUNT, &memo512("hi"))),
+        refuse::GATE,
+        "not to the address",
+    );
+    // the recipient's keys with another encapsulation key (a package only the engine opens)
+    let mut swapped = recipient();
+    swapped.ek = other.ek.clone();
+    refused(
+        &c,
+        &set1(stat(&swapped, AMOUNT, &memo512("hi"))),
+        refuse::GATE,
+        "not to the address",
+    );
+    // another amount, the difference moved to the change (the balance still holds)
+    let mut r = set1(stat(&recipient(), AMOUNT - 1, &memo512("hi")));
+    r.outputs[1] = YugenOut::Change {
+        n: 4,
+        v: NOTE_V - AMOUNT - FEE + 1,
+    };
+    refused(&c, &r, refuse::GATE, "the intent pays");
+    // another memo, no memo
+    refused(
+        &c,
+        &set1(stat(&recipient(), AMOUNT, &memo512("ho"))),
+        refuse::GATE,
+        "memo",
+    );
+    refused(
+        &c,
+        &set1(stat(&recipient(), AMOUNT, &[])),
+        refuse::GATE,
+        "memo",
+    );
+    // a payment request the typed address does not carry
+    let q = YugenOut::Request {
+        req: hex::encode(request().to_bytes()),
+        v: AMOUNT,
+    };
+    refused(&c, &set1(q), refuse::GATE, "does not carry");
+    // output 1 kept as own change, output 2 to someone else
+    let mut r = ok.clone();
+    r.outputs[1] = stat(&other, NOTE_V - AMOUNT - FEE, &[]);
+    refused(&c, &r, refuse::GATE, "output 2");
+    refused(
+        &c,
+        &set1(YugenOut::Change { n: 9, v: AMOUNT }),
+        refuse::GATE,
+        "names a recipient",
+    );
+    // value out of the pool beside a payment
+    let (w, _) = withdrawal();
+    let mut r = ok.clone();
+    r.value_balance = 1;
+    r.vout = w.vout.clone();
+    refused(&c, &r, refuse::GATE, "no value balance");
+    let mut r = ok.clone();
+    r.vout = w.vout;
+    refused(&c, &r, refuse::GATE, "no transparent output");
+    // value left to the fee, value made from nothing
+    let mut r = ok.clone();
+    r.outputs[1] = YugenOut::Change {
+        n: 4,
+        v: NOTE_V - AMOUNT - FEE - 1,
+    };
+    refused(&c, &r, refuse::GATE, "do not add up");
+    let mut r = ok.clone();
+    r.spends[0] = YugenSpend::Note {
+        d: D,
+        v: NOTE_V - 1,
+        rho: hex::encode(RHO),
+        rcm: hex::encode(RCM),
+    };
+    refused(&c, &r, refuse::GATE, "do not add up");
+    // own change where a restore does not look
+    let mut r = ok.clone();
+    r.otag_counters = [7, OTAG_SIGN_BOUND];
+    refused(&c, &r, refuse::GATE, "outgoing-tag counter");
+    r.otag_counters = [OTAG_SIGN_BOUND + 5, OTAG_SIGN_BOUND - 1];
+    signed(&c, &r); // the recipient's tag is not own value
+    let mut r = ok.clone();
+    r.outputs[1] = YugenOut::Change {
+        n: u32::MAX,
+        v: NOTE_V - AMOUNT - FEE,
+    };
+    refused(&c, &r, refuse::GATE, "change index");
+    // a deposit shape, a negative balance, another branch, an anchor off the grid, one note twice
+    let mut r = ok.clone();
+    r.spends = vec![YugenSpend::Dummy { c: 0 }, YugenSpend::Dummy { c: 1 }];
+    refused(&c, &r, refuse::GATE, "two dummy spends");
+    let mut r = ok.clone();
+    r.value_balance = -1;
+    refused(&c, &r, refuse::GATE, "deposit");
+    let mut r = ok.clone();
+    r.branch_id = 0x6d5b_7a31;
+    refused(&c, &r, refuse::GATE, "branch");
+    let mut r = ok.clone();
+    r.anchor_height = HA + 1;
+    refused(&c, &r, refuse::GATE, "anchor grid");
+    let mut r = ok.clone();
+    r.spends = vec![note_spend(), note_spend()];
+    r.outputs[1] = YugenOut::Change {
+        n: 4,
+        v: 2 * NOTE_V - AMOUNT - FEE,
+    };
+    refused(&c, &r, refuse::GATE, "one note");
+    // malformed parts
+    let mut r = ok.clone();
+    r.spends.pop();
+    refused(&c, &r, refuse::MALFORMED, "two spends");
+    let mut r = ok.clone();
+    r.spends[0] = YugenSpend::Note {
+        d: YugenAddrId {
+            kind: 3,
+            a: 0,
+            b: 0,
+        },
+        v: NOTE_V,
+        rho: hex::encode(RHO),
+        rcm: hex::encode(RCM),
+    };
+    refused(&c, &r, refuse::MALFORMED, "kind 3");
+    let mut r = ok.clone();
+    r.anchor_root = "41".into();
+    refused(&c, &r, refuse::MALFORMED, "anchor root");
+}
+
+#[test]
+fn a_short_address_is_paid_only_through_the_record_it_hashes_to() {
+    let c = core("short");
+    let to = payee().full_address(
+        0,
+        ADDR_FLAG_ONCHAIN,
+        vec![b"host-a:1".to_vec(), b"host-b:2".to_vec()],
+    );
+    let mut r = payment();
+    r.intent = YugenIntent::Send {
+        to: text(None, Some(&to), None),
+        amount_zat: AMOUNT,
+        memo: String::new(),
+    };
+    let stat = |a: &FullAddress| YugenOut::Static {
+        addr: hex::encode(a.to_bytes()),
+        v: AMOUNT,
+        memo: String::new(),
+    };
+    r.outputs[0] = stat(&to);
+    signed(&c, &r);
+    // a record that names other hosts, or other keys, is another short address
+    r.outputs[0] = stat(&recipient());
+    refused(&c, &r, refuse::GATE, "not to the address");
+    let mut forged = to.clone();
+    forged.auth = account(&[8u8; 32])
+        .full_address(0, ADDR_FLAG_ONCHAIN, vec![])
+        .auth;
+    r.outputs[0] = stat(&forged);
+    refused(&c, &r, refuse::GATE, "not to the address");
+}
+
+#[test]
+fn a_payment_request_is_paid_only_when_the_typed_address_carries_it() {
+    let c = core("req");
+    let to = recipient();
+    let q = request();
+    let mut r = payment();
+    r.intent = YugenIntent::Send {
+        to: text(Some(&to), None, Some(&q)),
+        amount_zat: AMOUNT,
+        memo: String::new(),
+    };
+    r.outputs[0] = YugenOut::Request {
+        req: hex::encode(q.to_bytes()),
+        v: AMOUNT,
+    };
+    let outs = [
+        Output::Request {
+            req: q.clone(),
+            v: AMOUNT,
+        },
+        Output::Change {
+            n: 4,
+            v: NOTE_V - AMOUNT - FEE,
+        },
+    ];
+    let t = check(&c, &r, outs);
+    assert_eq!(q.recover(&t, 1).expect("the request's note").v, AMOUNT);
+    // the static part of the same address is accepted too (the engine's choice, rule P-3)
+    let mut s = r.clone();
+    s.outputs[0] = YugenOut::Static {
+        addr: hex::encode(to.to_bytes()),
+        v: AMOUNT,
+        memo: String::new(),
+    };
+    signed(&c, &s);
+    // another request of the same recipient, another amount, a memo, an expired request
+    let mut x = r.clone();
+    x.outputs[0] = YugenOut::Request {
+        req: hex::encode(payee().request(0, 1).to_bytes()),
+        v: AMOUNT,
+    };
+    refused(&c, &x, refuse::GATE, "does not carry");
+    let mut x = r.clone();
+    x.outputs[0] = YugenOut::Request {
+        req: hex::encode(q.to_bytes()),
+        v: AMOUNT + 1,
+    };
+    x.outputs[1] = YugenOut::Change {
+        n: 4,
+        v: NOTE_V - AMOUNT - FEE - 1,
+    };
+    refused(&c, &x, refuse::GATE, "the intent pays");
+    let mut x = r.clone();
+    x.intent = YugenIntent::Send {
+        to: text(Some(&to), None, Some(&q)),
+        amount_zat: AMOUNT,
+        memo: "note".into(),
+    };
+    refused(&c, &x, refuse::GATE, "memo");
+    let mut x = r.clone();
+    x.anchor_height = 16 * 100_000;
+    refused(&c, &x, refuse::GATE, "not payable");
+}
+
+#[test]
+fn a_withdrawal_pays_only_the_typed_address_its_amount() {
+    let c = core("wd");
+    let (r, _) = withdrawal();
+    let outs = [
+        Output::Change {
+            n: 4,
+            v: NOTE_V - AMOUNT - FEE,
+        },
+        Output::Change { n: 5, v: 0 },
+    ];
+    let t = check(&c, &r, outs);
+    assert_eq!(t.value_balance, AMOUNT as i64);
+    let vout_of = |amount: u64, script: &[u8], n: u8| {
+        let mut o = vec![n];
+        for _ in 0..n {
+            o.extend(amount.to_le_bytes());
+            o.push(script.len() as u8);
+            o.extend(script);
+        }
+        hex::encode(o)
+    };
+    let mine = yew_core::script::p2pkh_script(&[0x55; 20]);
+    let theirs = yew_core::script::p2pkh_script(&[0x66; 20]);
+    // another script, a second output, another amount in the output
+    let mut x = r.clone();
+    x.vout = vout_of(AMOUNT, &theirs, 1);
+    refused(&c, &x, refuse::GATE, "transparent output");
+    let mut x = r.clone();
+    x.vout = vout_of(AMOUNT / 2, &mine, 2);
+    refused(&c, &x, refuse::GATE, "transparent output");
+    let mut x = r.clone();
+    x.vout = vout_of(AMOUNT - 1, &mine, 1);
+    refused(&c, &x, refuse::GATE, "transparent output");
+    // a larger withdrawal than the intent's
+    let mut x = r.clone();
+    x.value_balance = AMOUNT as i64 + 1;
+    x.vout = vout_of(AMOUNT + 1, &mine, 1);
+    x.outputs[0] = YugenOut::Change {
+        n: 4,
+        v: NOTE_V - AMOUNT - FEE - 1,
+    };
+    refused(&c, &x, refuse::GATE, "the intent withdraws");
+    // value to a Yugen address beside the withdrawal
+    let mut x = r.clone();
+    x.outputs[1] = YugenOut::Static {
+        addr: hex::encode(recipient().to_bytes()),
+        v: 0,
+        memo: String::new(),
+    };
+    refused(&c, &x, refuse::GATE, "both outputs");
+    // an address the signer does not read as transparent
+    let mut x = r.clone();
+    x.intent = YugenIntent::Withdraw {
+        to: "not-an-address".into(),
+        amount_zat: AMOUNT,
+    };
+    refused(&c, &x, refuse::GATE, "withdrawal address");
+}
+
+#[test]
+fn a_locked_wallet_signs_no_transfer() {
+    let d = std::env::temp_dir().join(format!("yewd-signer-ytr-locked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    yewd_signer::init(&d, Network::Regtest, Some(PHRASE), 0).unwrap();
+    let c = SignerCore::open(Keystore::load(&d, Network::Regtest).unwrap(), &d).unwrap();
+    signed(&c, &payment());
+    let st = c.handle(&Envelope::new(Request::Encrypt(
+        yewd_proto::EncryptRequest {
+            passphrase: yewd_proto::Secret::new("pass phrase".into()),
+            pq: vec![],
+        },
+    )));
+    assert!(matches!(st, Response::WalletState(_)), "{st:?}");
+    let _ = c.handle(&Envelope::new(Request::Lock));
+    refused(&c, &payment(), refuse::LOCKED, "");
+}
