@@ -60,6 +60,7 @@ fn mach_lookup(_: &str) -> String {
     "none".into()
 }
 
+#[cfg(target_os = "macos")]
 fn errno_word(r: i32) -> String {
     if r == 0 {
         "ok".into()
