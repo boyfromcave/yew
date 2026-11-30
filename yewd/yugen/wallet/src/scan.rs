@@ -114,6 +114,11 @@ pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u3
         st.leaves.push(hx(&yugen_ref::tree::canary_nullifier().1));
     }
     let w = &acct.wallet;
+    // a view account: rkh_d of static address 0 and of every issued request (one request to
+    // the signer, the first time; then the state file's table)
+    let mut ids = vec![AddrId::stat(0)];
+    ids.extend(st.requests.iter().map(|&(day, c)| AddrId::req(day, c)));
+    acct.ensure(&ids)?;
     let mut found = Vec::new();
     for (txid, t) in &b.transfers {
         for nf in &t.nf {
@@ -136,7 +141,7 @@ pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u3
             // hit; a hit also moves the wallet's next counter past it
             let top = st.otag_counters.get(&epoch).copied().unwrap_or(0);
             for c in st.otag_tables.candidates(&w.keys.ovk_view, epoch, top, &t.otag[i]) {
-                if let Some((n, nt)) = w.recover_change(t, j, epoch, c) {
+                if let Some((n, nt)) = acct.recover_change(t, j, epoch, c)? {
                     hit = Some((AddrId::internal(n), nt));
                     let next = st.otag_counters.entry(epoch).or_insert(0);
                     *next = (*next).max(c.saturating_add(1));
@@ -145,14 +150,14 @@ pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u3
             }
             if hit.is_none() {
                 for &(day, c) in &st.requests {
-                    if let Some(nt) = w.request(day, c).recover(t, j) {
+                    if let Some(nt) = acct.request(day, c).recover(t, j) {
                         hit = Some((AddrId::req(day, c), nt));
                         break;
                     }
                 }
             }
             if hit.is_none() && t.pkg[i].is_some() && !acct.by_hosts {
-                if let Some((nt, m)) = w.recover_static(t, j, 0, branch_id) {
+                if let Some((nt, m)) = acct.recover_static(t, j, 0, branch_id) {
                     hit = Some((AddrId::stat(0), nt));
                     memo = (!m.is_empty()).then(|| hx(&m));
                 }

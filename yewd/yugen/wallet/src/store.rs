@@ -133,6 +133,11 @@ pub struct Store {
     /// Short addresses already resolved (hex `flags || short` -> full address hex, §12.2/§12.3).
     #[serde(default)]
     pub resolved: BTreeMap<String, String>,
+    /// `rkh_d` by address identifier (7 bytes hex -> 32 bytes hex), as yewd's signer answered
+    /// them (decision record Y-W13 §5.1): public once an address is spent from (the witness
+    /// holds it), never a key.
+    #[serde(default)]
+    pub rkh: std::cell::RefCell<BTreeMap<String, String>>,
 }
 
 /// A payment to a short Yugen address queued until a scheduled sync resolves it.
@@ -302,3 +307,27 @@ pub fn read_seed_fd(fd: i32) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
     Ok(out)
 }
 
+
+/// Reads one line (to the newline, at most `max` bytes) from the inherited descriptor `fd` and
+/// closes it: the key bundle of `-keysfd` (decision record Y-W13 §5.1). The buffer is wiped
+/// when dropped.
+pub fn read_line_fd(fd: i32, max: usize) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    use std::os::fd::FromRawFd;
+    if fd < 3 {
+        return Err("-keysfd: a descriptor above 2".into());
+    }
+    // SAFETY: the descriptor is inherited for this purpose and owned (and closed) here alone.
+    let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(max));
+    let mut b = zeroize::Zeroizing::new([0u8; 1]);
+    loop {
+        match std::io::Read::read(&mut f, &mut b[..]) {
+            Ok(0) => return Err("-keysfd: the key bundle must end with a newline".into()),
+            Ok(_) if b[0] == b'\n' => return Ok(buf),
+            Ok(_) if buf.len() < max => buf.push(b[0]),
+            Ok(_) => return Err("-keysfd: the key bundle is too long".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("-keysfd: {e}")),
+        }
+    }
+}

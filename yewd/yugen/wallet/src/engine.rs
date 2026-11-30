@@ -22,7 +22,6 @@ use zeroize::Zeroizing;
 
 use crate::account::Account;
 use crate::coins;
-use crate::build::BuildExt;
 use crate::node::Rpc;
 use crate::scan::{apply_block, BlockData};
 use crate::store::{h, NoteRec, PendingSend, Store};
@@ -49,8 +48,12 @@ pub struct Engine {
     pub node: Rpc,
     pub st: Store,
     pub acct: Account,
-    /// The account seed of this call (never stored; wiped on drop).
-    seed: Zeroizing<Vec<u8>>,
+    /// A seed-opened engine's seed ([`Engine::open`]: tests and an earlier yewd's façade). The
+    /// engine yewd runs has none: it is opened on viewing keys ([`Engine::open_view`]).
+    seed: Option<Zeroizing<Vec<u8>>>,
+    /// The queued payment (its id) this run is sending, named to the façade with the signing
+    /// request so that it states the intent from its own record.
+    pub queued: Option<u32>,
     /// The prover binary (this executable), run as `prove a|b`.
     pub prover: PathBuf,
     /// The mailbox host pair (M3), from `-yugenhosts`.
@@ -92,10 +95,47 @@ impl Engine {
         }
         let migrate = !st.legacy_seed.is_empty() || !Store::path(dir).exists();
         let acct = Account::from_seed(&seed, st.network).ok_or("seed refused (spec §4)")?;
-        let mut e = Engine { dir: dir.into(), node, st, acct, seed, prover: std::env::current_exe().map_err(err)?, hosts: None };
+        let mut e = Engine { dir: dir.into(), node, st, acct, seed: Some(seed), queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None };
         if migrate {
             e.save()?;
             e.st.legacy_seed.clear();
+        }
+        Ok(e)
+    }
+    /// Opens `dir` on the account's viewing keys (decision record Y-W13 §5.1): the engine can
+    /// scan and build, and signs no spend. `relay` is its line to the signer through the façade
+    /// (`rkh_d` of new addresses, the signature of a transfer). The state keeps the account
+    /// seed's fingerprint as before, so a bundle of another account is refused. A state file that
+    /// still holds a seed (an earlier yewd) is refused here: the façade moves that seed into the
+    /// signer first.
+    pub fn open_view(dir: &Path, node: Rpc, network: u8, view: &crate::account::ViewKeys, relay: Option<crate::account::Relay>) -> Result<Self, String> {
+        if view.network != network {
+            return Err("the key bundle is of another network".into());
+        }
+        let mut st = match Store::load(dir) {
+            Some(s) => s,
+            None => Store { network, ..Default::default() },
+        };
+        if !st.legacy_seed.is_empty() {
+            return Err("the wallet state still holds a seed of an earlier yewd: it moves into the signer first".into());
+        }
+        if st.seed_fp.is_empty() {
+            st.seed_fp = view.seed_fp.clone();
+        } else if st.seed_fp != view.seed_fp {
+            return Err("the key bundle is not this Yugen account's".into());
+        }
+        let mut table = std::collections::BTreeMap::new();
+        for (d, r) in st.rkh.borrow().iter() {
+            if let (Some(d), Some(r)) = (hex::decode(d).ok().and_then(|b| <[u8; 7]>::try_from(b).ok()), hex::decode(r).ok().and_then(|b| <[u8; 32]>::try_from(b).ok())) {
+                table.insert(d, r);
+            }
+        }
+        let fresh = !Store::path(dir).exists();
+        let acct = Account::from_view(view, table, relay);
+        acct.ensure(&[AddrId::stat(0)])?;
+        let e = Engine { dir: dir.into(), node, st, acct, seed: None, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None };
+        if fresh {
+            e.save()?;
         }
         Ok(e)
     }
@@ -122,6 +162,9 @@ impl Engine {
         self.cached(flags, sa).ok_or_else(|| "this Yugen address is resolved at the next scheduled sync (spec §17.8): send it with yugen_send, which queues it".into())
     }
     pub fn save(&self) -> Result<(), String> {
+        if self.acct.is_view() {
+            *self.st.rkh.borrow_mut() = self.acct.rkh_table().iter().map(|(d, r)| (hex::encode(d), hex::encode(r))).collect();
+        }
         self.st.save(&self.dir).map_err(err)
     }
 
@@ -229,7 +272,9 @@ impl Engine {
             .collect();
         let mut sent = Vec::new();
         for ps in ready {
+            self.queued = Some(ps.id);
             let r = self.send(&ps.to, ps.amount, ps.memo.as_deref());
+            self.queued = None;
             let e = self.st.pending_sends.iter_mut().find(|x| x.id == ps.id).expect("queued");
             match r {
                 Ok(v) => {
@@ -292,13 +337,19 @@ impl Engine {
         let tip = self.node.call("getblockcount", json!([])).map_err(err)?.as_u64().unwrap_or(0) as u32;
         let day = issue_day(tip);
         let c = self.st.requests.iter().filter(|(d, _)| *d == day).count() as u16;
+        self.acct.ensure(&[AddrId::req(day, c)])?;
         self.st.requests.push((day, c));
         self.save()?;
         Ok(self.acct.request(day, c).to_string())
     }
 
-    pub fn deposit_address(&self) -> String {
-        tx::taddr(&tx::deposit_key(&self.seed), self.st.network)
+    /// The seed of a seed-opened engine; the engine yewd runs has none (Y-W4's deposit key is
+    /// retired there: a deposit is `depositbuild` over the caller's coins, YW-1).
+    fn seed(&self) -> Result<&[u8], String> {
+        self.seed.as_deref().map(|s| s.as_slice()).ok_or_else(|| "retired: this engine holds no seed and no deposit key; deposit with depositbuild (yewd: z_sendmany to a Yugen address)".to_string())
+    }
+    pub fn deposit_address(&self) -> Result<String, String> {
+        Ok(tx::taddr(&tx::deposit_key(self.seed()?), self.st.network))
     }
 
     pub fn balance(&self) -> f64 {
@@ -389,13 +440,57 @@ impl Engine {
             registry: Registry::default(),
         };
         check_leaf_balance(vb, &vin, &vout)?;
-        let built = self.acct.wallet.build_flags(&mut self.acct.signer, &spends, &outputs, &bp, FLAG_LEAFFEE);
+        // rkh_d of every address this transfer touches (a view account: the signer's table)
+        let mut ids = Vec::new();
+        for sp in &spends {
+            if let Spend::Note { d, .. } = sp {
+                ids.push(*d);
+            }
+        }
+        for o in &outputs {
+            if let Output::Change { n, .. } = o {
+                ids.push(AddrId::internal(*n));
+            }
+        }
+        self.acct.ensure(&ids)?;
+        let view = self.acct.is_view();
+        let real = spends.iter().any(|sp| matches!(sp, Spend::Note { .. }));
+        // The builder's signer. A view account has no account key: a throw-away key of this
+        // call signs here. For a transfer with two dummy spends (a deposit) that is the
+        // signature ("signed by any key", spec §11.5; its value is authorized by the transparent
+        // inputs, which yewd's signer signs). For a spend it is replaced below by the signer's.
+        let mut signer = if view {
+            let mut r = Zeroizing::new([0u8; 32]);
+            getrandom::getrandom(&mut r[..]).map_err(err)?;
+            yugen_ref::falcon::Signer::from_seed(&r)
+        } else {
+            yugen_ref::falcon::Signer::from_seed(&self.acct.wallet.keys.falcon_seed)
+        };
+        let acct = &self.acct;
+        let mut built = crate::build::Keyed { w: &acct.wallet, rkh: &|d| acct.rkh(d) }.build_flags(&mut signer, &spends, &outputs, &bp, FLAG_LEAFFEE);
+        if view && real {
+            // decision record Y-W13 §5.1: the signer rebuilds this transfer from its parts with
+            // its own keys, checks it against the user's intent (which the façade adds) and
+            // signs its own bytes; they must be the bytes built here
+            let ans = acct.relay(&json!({"op": "sign_transfer", "queued": self.queued, "body": transfer_parts(&spends, &outputs, &bp)}))?;
+            if ans["transfer"].as_str() != Some(hex::encode(built.transfer.encode()).as_str()) || ans["transfer_hash"].as_str() != Some(hex::encode(built.transfer_hash).as_str()) {
+                return Err("the signer's transfer is not the one built here".into());
+            }
+            let sig = ans["sig"].as_str().and_then(|s| hex::decode(s).ok()).ok_or("the signer's answer has no signature")?;
+            if !yugen_ref::falcon::FalconVerifier::verify(&yugen_ref::falcon::YugenFalconVerifier, &acct.wallet.pk, &built.public.sig_digest, &sig) {
+                return Err("the signer's signature does not verify under the account key".into());
+            }
+            built.witness.sig = yugen_ref::falcon::sig_decode(&sig).ok_or("the signer's signature does not decode")?;
+        } else if view {
+            use yugen_ref::falcon::FalconSigner;
+            built.witness.pk_h = yugen_ref::falcon::pk_decode_raw(&signer.public_key()).ok_or("throw-away key")?;
+        }
         yugen_ref::statement::check_statement(&built.public, &built.witness).map_err(|v| format!("statement refused: {v:?}"))?;
         let stmt = json!({"public": public_json(&built.public), "witness": witness_json(&built.witness)});
         let (pa, pb) = prove_both(&self.prover, &stmt)?;
         let mut t = YugenTx { vin, vout, expiry: transfer::expiry_height(ha), transfer: built.transfer.encode(), proof_a: pa, proof_b: pb };
         if sign_deposit && !t.vin.is_empty() {
-            t.sign_all(&tx::deposit_key(&self.seed), i.branch_id);
+            t.sign_all(&tx::deposit_key(self.seed()?), i.branch_id);
         }
         Ok((built, t))
     }
@@ -419,10 +514,10 @@ impl Engine {
     /// to this wallet's change. The note goes straight to the recipient's static address in the
     /// deposit transfer (shape: dummy + dummy, negative value balance).
     pub fn shield_to(&mut self, fund_txid: &str, to: Option<&str>, memo: Option<&str>) -> Result<Value, String> {
+        let key = tx::deposit_key(self.seed()?);
         let dest = self.deposit_dest(to, memo)?;
         self.chain_scan()?;
         let i = self.info()?;
-        let key = tx::deposit_key(&self.seed);
         let script = tx::p2pkh_script(&key);
         let raw = self.node.call("getrawtransaction", json!([fund_txid, 1])).map_err(err)?;
         let mut prev: [u8; 32] = h(fund_txid);
@@ -532,7 +627,7 @@ impl Engine {
                     }
                     Output::Change { n, v } => {
                         let d = AddrId::internal(*n);
-                        let (auth, nkc) = (w.auth(d), w.address_keys(d).nkc_d);
+                        let (auth, nkc) = (self.acct.auth(d), w.address_keys(d).nkc_d);
                         let rseed = note::rseed(&w.keys.rsk, &nf1, j, *v, &note::rid(&auth, &nkc), &note::memo_hash(&[]));
                         json!({"v": v, "rseed": hex::encode(rseed), "auth": hex::encode(auth), "nkc": hex::encode(nkc), "change": n})
                     }
@@ -628,7 +723,7 @@ impl Engine {
             // M3 (ruling 11): the short form, its record published at both hosts
             Some(p) => {
                 let a = self.my_static();
-                p.publish(&a, &crate::hosts::Pair::del_token(&self.seed))?;
+                p.publish(&a, &self.acct.del_token)?;
                 Static::Short(a.flags, a.short())
             }
             None => Static::Full(self.my_static()),
@@ -639,6 +734,7 @@ impl Engine {
             let tip = self.node.call("getblockcount", json!([])).map_err(err)?.as_u64().unwrap_or(0) as u32;
             let day = issue_day(tip);
             let c = self.st.requests.iter().filter(|(d, _)| *d == day).count() as u16;
+            self.acct.ensure(&[AddrId::req(day, c)])?;
             self.st.requests.push((day, c));
             self.save()?;
             Some(self.acct.request(day, c))
@@ -784,6 +880,30 @@ impl Engine {
         self.save()?;
         Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "script": hex::encode(&t.vout[0].script)}))
     }
+}
+
+/// The parts of a transfer as yewd's signer takes them (`yewd_proto::YugenTransferRequest`
+/// without its intent, which the façade adds): the signer rebuilds the transfer from these.
+pub fn transfer_parts(spends: &[Spend; 2], outputs: &[Output; 2], bp: &BuildParams) -> Value {
+    let sp: Vec<Value> = spends
+        .iter()
+        .map(|s| match s {
+            Spend::Dummy { c } => json!({"kind": "dummy", "c": c}),
+            Spend::Note { d, note, .. } => json!({"kind": "note", "d": {"kind": d.kind, "a": d.a, "b": d.b}, "v": note.v,
+                                                    "rho": hex::encode(note.rho), "rcm": hex::encode(note.rcm)}),
+        })
+        .collect();
+    let out: Vec<Value> = outputs
+        .iter()
+        .map(|o| match o {
+            Output::Static { addr, v, memo } => json!({"kind": "static", "addr": hex::encode(addr.to_bytes()), "v": v, "memo": hex::encode(memo)}),
+            Output::Request { req, v } => json!({"kind": "request", "req": hex::encode(req.to_bytes()), "v": v}),
+            Output::Change { n, v } => json!({"kind": "change", "n": n, "v": v}),
+        })
+        .collect();
+    json!({"branch_id": bp.branch_id, "spends": sp, "outputs": out, "anchor_height": bp.anchor_height,
+           "anchor_root": hex::encode(bp.anchor_root), "anchor_block_hash": hex::encode(bp.anchor_block_hash),
+           "value_balance": bp.value_balance, "vout": hex::encode(&bp.vout), "otag_counters": bp.otag_counter})
 }
 
 /// The deposit address's outputs of a funding transaction, from the node's verbose

@@ -5,7 +5,7 @@
 //! `yewd-yugen`: the Yugen wallet engine yewd runs for its `yugen_*` RPCs.
 //!
 //!   yewd-yugen [-datadir=D] [-node=host:port] [-rpcuser=U -rpcpassword=P | -rpccookiefile=F]
-//!              [-network=regtest|testnet|main] [-seedfd=N] [-yugenhosts=h1:port,h2:port] <method> [json params array]
+//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M] | -seedfd=N] [-yugenhosts=h1:port,h2:port] <method> [json params array]
 //!   yewd-yugen prove a|b      statement JSON {public, witness} on stdin; proof hex on stdout
 //!   yewd-yugen verify a|b     {public, proof} JSON on stdin; exit 0 iff the proof verifies
 //!
@@ -20,6 +20,7 @@
 //! writes it (hex, one line) into a pipe whose read end this process inherits as fd N
 //! (`-seedfd=N`). Without it every wallet method is refused (the caller's wallet is locked).
 
+#[cfg(feature = "provers")]
 use std::io::Read;
 
 use serde_json::{json, Value};
@@ -27,6 +28,7 @@ use yewd_yugen::engine::Engine;
 use yewd_yugen::node::Rpc;
 use yewd_yugen::parse_amount;
 
+#[cfg(feature = "provers")]
 fn stdin_json() -> Value {
     let mut s = String::new();
     std::io::stdin().read_to_string(&mut s).unwrap();
@@ -96,6 +98,16 @@ fn main() {
     }
 }
 
+/// Overwrites every string of a parsed key bundle before it is dropped.
+fn wipe_json(v: &mut Value) {
+    match v {
+        Value::String(s) => zeroize::Zeroize::zeroize(s),
+        Value::Array(a) => a.iter_mut().for_each(wipe_json),
+        Value::Object(o) => o.values_mut().for_each(wipe_json),
+        _ => {}
+    }
+}
+
 fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) -> Result<Value, String> {
     let node_addr = o.get("node").cloned().unwrap_or_else(|| "127.0.0.1:18232".into());
     let node = match o.get("rpccookiefile") {
@@ -115,7 +127,25 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
         Some(n) => Some(yewd_yugen::store::read_seed_fd(n.parse().map_err(|_| "-seedfd: a descriptor number")?)?),
         None => None,
     };
-    let mut e = Engine::open(&dir, node, network, seed)?;
+    // decision record Y-W13 §5.1: the viewing keys on -keysfd, the line to the signer (through
+    // the façade) on -relayfd; the engine then holds no seed
+    let mut e = match o.get("keysfd") {
+        Some(n) => {
+            if seed.is_some() {
+                return Err("-keysfd and -seedfd exclude each other".into());
+            }
+            let line = yewd_yugen::store::read_line_fd(n.parse().map_err(|_| "-keysfd: a descriptor number")?, 1 << 14)?;
+            let mut v: Value = serde_json::from_slice(&line).map_err(|_| "-keysfd: not a key bundle".to_string())?;
+            let view = yewd_yugen::account::ViewKeys::from_json(&v);
+            wipe_json(&mut v);
+            let relay = match o.get("relayfd") {
+                Some(n) => Some(yewd_yugen::account::Relay::from_fd(n.parse().map_err(|_| "-relayfd: a descriptor number")?)?),
+                None => None,
+            };
+            Engine::open_view(&dir, node, network, &view?, relay)?
+        }
+        None => Engine::open(&dir, node, network, seed)?,
+    };
     if let Some(hs) = o.get("yugenhosts").filter(|s| !s.is_empty()) {
         e.set_hosts(yewd_yugen::hosts::Pair::new(hs)?);
     }
@@ -130,7 +160,7 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
         "newaddress" => e.get_address(true),
         // internal/debug forms, never shown to users (addendum ruling 9(a))
         "newrequest" => e.new_request().map(Value::from),
-        "depositaddress" => Ok(e.deposit_address().into()),
+        "depositaddress" => e.deposit_address().map(Value::from),
         // the scheduled sync (§17.8): run by yewd's scheduler, a session at most once per boundary
         "sync" => e.sync(),
         // what a user's "sync" gets: the chain scan and the schedule, never a host session
