@@ -6,7 +6,8 @@ applied by default: a plain `yewd` runs the signer as its child, as the same use
 single-user install). One part of this directory is applied by default **on macOS**: yewd runs
 the Yugen engine under `sandbox-exec` with `yewd-yugen.sb` itself (decision record §5.6, C6;
 `-yugensandbox=0` turns it off, a `-yugenwrap` launcher replaces it). On Linux nothing is
-applied by default. What each install protects is in `yewd/README.md`, "The signer's trust model".
+applied by default: proving inside the bubblewrap launcher is not proven yet (the decision
+record's C6 row lists what that check needs), so there the sandbox is opt-in. What each install protects is in `yewd/README.md`, "The signer's trust model".
 
 The steps create OS users and system units, so they are the operator's to run; the commands
 are examples for Linux with systemd. What ships in yewd is the mechanism (the options below)
