@@ -124,6 +124,12 @@ the project's tests**; "What was exercised" at the end says what was.
    yewd-signer -socket=/run/yewd-signer/signer.sock lock
    ```
 
+   With `-socket` alone the tool takes the signer's user to be the owner of the socket's
+   directory (`/run/yewd-signer`, the signer user's, which no other user can write) and says
+   so on standard error; `-signeruid=$(id -u yewd-signer)` names it explicitly, and
+   `-datadir=/var/lib/yewd-signer` (the owner of that directory) does too. It then checks the
+   directories, the socket and the connected process's user before it asks for anything.
+
    The passphrase is read from the terminal with the echo off, or as one line of standard
    input when that is not a terminal (`systemd-ask-password | yewd-signer ... unlock`). It is
    never an argument or an environment variable. Encrypt a wallet before it has post-quantum
@@ -146,11 +152,22 @@ the project's tests**; "What was exercised" at the end says what was.
      read-write, `/usr` and five files of `/etc` read-only, the network, and nothing else of
      the machine: not the façade's other files, not `/run/yewd-signer`, not the node's
      directory. Set `DATADIR` in it (on mainnet `/var/lib/yewd/yugen`: the network part of
-     the path is empty there). **It shares the host's network namespace** (the mailbox hosts
-     are reached over it, so `--unshare-net` is not possible): the engine can connect to
-     every TCP port of the machine and to every *abstract* Unix socket (a name that is not a
-     file, which a mount namespace does not hide). Closing that takes a network namespace
-     of its own with a route to the two hosts only, which is the operator's to build.
+     the path is empty there). Its PID namespace (`--unshare-all`) ends every process of the
+     run with it, a detached one included. **It shares the host's network namespace**
+     (`--share-net`: the mailbox hosts are reached over it, so `--unshare-net` is not
+     possible): the engine can connect to every TCP port of the machine and to every
+     *abstract* Unix socket (a name that is not a file, which a mount namespace does not
+     hide). On a desktop session of the same user that is an escape: an X server listening
+     on an abstract socket (`@/tmp/.X11-unix/X0`) that admits the user's local connections
+     takes synthetic key presses (input into any window, a terminal included), and a
+     session D-Bus on an abstract address reaches the user's systemd manager, whose
+     `StartTransientUnit` (what `systemd-run --user` calls) runs any command outside the
+     sandbox. **So run the engine headless under the service user** (the isolated install's
+     `yewd` user: no graphical session, no session bus, no `systemd --user`; check that
+     `loginctl show-user yewd` shows no session and `Linger=no`), never in the single-user
+     install inside a desktop login on Linux. Closing the network side as well takes a
+     network namespace of its own with a route to the two hosts only, which is the
+     operator's to build.
    - macOS: the built-in sandbox applies `yewd-yugen.sb` (`sandbox-exec`), an **allow-list**
      (decision record §5.7): the system's libraries, the engine's own binary, its own
      directory, TCP to the mailbox hosts' ports, and for a host given by name the system
@@ -220,16 +237,20 @@ yewd-cli getbalance                                        # works
   `yewd-signer unlock` connects and take the passphrase typed there (open); it can lock
   the wallet, or encrypt one that is not encrypted with a passphrase of its own (denial).
   Payments that wait for the mailbox hosts are refused there. Give `-yugenwrap`.
-- Open in every install (decision record §5.7): a holder of the account's outgoing viewing
-  key can stall its Yugen payments for an epoch with about 110 paid deposits; a chain
-  catch-up longer than `-yugentimeout` never completes; an engine that hides a successful
-  payment turns the user's retry into a second one.
+- Open in every install (decision record §5.7, §5.9): an engine that hides a successful
+  payment turns the user's retry into a second one; a running engine can read what the
+  system shows of its user's other processes (their arguments and environment: give no
+  password on any command line); during a run it can take up to 256 more processes of the
+  user (2,048 threads on Linux). The counter stall by paid deposits (§5.8 item 1) and the
+  catch-up that never completed (§5.8 item 2) are closed; an engine process left after a
+  run is killed (§5.9 M1).
 - Every dump of the wallet carries a `yugenseed=` line (the account seed in the signer's
   custody, the phrase's own too): treat a dump as the keys.
 - The signer's channel goes to the first asker after its start. An engine process that
   outlived its façade could be that asker; the units' control group and the launcher
-  (`--die-with-parent`, no socket in its namespace) are what prevent it. Run by hand without
-  them, that race exists.
+  (`--die-with-parent`, its PID namespace, no socket in its namespace) are what prevent it,
+  and yewd kills an engine process no run owns before each run. Run by hand without them,
+  that race exists between a façade's end and its restart.
 
 ## What was exercised
 
@@ -254,7 +275,13 @@ yewd-cli getbalance                                        # works
   and a signal to yewd; a name resolves only when a host was given by name; a data
   directory with a space, behind a symbolic link or named through
   `/System/Volumes/Data` is found by its kernel path. Also there: the session, the
-  environment allow-list, and a detached child ending with the run.
+  environment allow-list, and a detached child ending with the run, a double fork with a
+  session of its own included (killed by its program's path; the run does not wait for the
+  output pipe it holds). Elsewhere (fourth round, §5.9): the operator's tool taking the
+  signer's user from the socket's directory (`signer/src/operator.rs`), a password erased
+  from yewd's own arguments as `KERN_PROCARGS2` shows them (`facade/src/argv.rs`), the
+  façade refusing a FIFO, a link and an oversized file in the engine's directory, and a
+  second caller not ending a restarted signer (`facade/tests/isolation.rs`).
 - Proving inside the macOS profile (decision record §10, follow-up rows): a regtest run with
   real proofs (deposit, payments, withdrawals, an encrypted wallet, façade restarts) with
   both wallets' engines under the profile; the row for the allow-list profile of the second

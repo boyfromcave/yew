@@ -259,10 +259,11 @@ encrypted wallet. M3 stays as the façade's bookkeeping of the one-time move.
   which yewd's restore finds and a restore by the spec's gap of 20 does not. Now the signer
   keeps, per epoch, `top` = one past the highest counter it has signed
   (`<signer dir>/yugen-otag.json`, 0600, the account seed's fingerprint and the tops of the
-  eight most recent epochs; `signer/src/yugenotag.rs`), and signs a transfer or a deposit only
+  eight most recent epochs; `signer/src/yugenotag.rs`), and signs a transfer (not a deposit: its change counter is checked against the ceiling only,
+  §5.9) only
   when **each output's** counter `c` (the recipient's too: a spec restore matches every tag on
   chain, so a counter far up on any output would let the record jump) satisfies
-  `c < top + OTAG_GAP` and `c < OTAG_SIGN_BOUND`, with `top` moved past output 1's before
+  `c < top + OTAG_GAP` (since §5.9: `c <= top`, no counter skipped) and `c < OTAG_SIGN_BOUND`, with `top` moved past output 1's before
   output 2's is checked. The new top is written before the signature leaves. So the counters
   the signer has signed form a chain from below `OTAG_GAP` with no step above the gap, which
   a spec restore walks as long as the transfers were mined.
@@ -529,10 +530,14 @@ Residuals of the profile, each allowed because it could not be narrowed: (a) TCP
 are by port, so the engine reaches the mailbox hosts' port numbers on **any** address, this
 machine's included when a host is local; (b) with a host given by name it can talk to the
 system resolver (a channel to any DNS server; it has TCP anyway); (c) `sysctl-read` is
-whole (hardware and kernel facts); (d) it can tell whether a path exists (`access`
+whole (hardware and kernel facts, and through `KERN_PROCARGS2` the arguments and
+environment of every process of the user: yewd erases a password from its own arguments
+since §5.9 M2; another process's, a node started with `-rpcpassword=`, stays readable); (d) it can tell whether a path exists (`access`
 answers "not permitted" or "no such file"), never read or list it; (e) `process-fork` is
-unlimited within the run's time and memory; (f) a child that makes a session of its own
-escapes the group kill (it stays sandboxed and has nothing but the engine's directory);
+unlimited by the profile (since §5.9 M1 the run has `RLIMIT_NPROC`, the user's processes
+plus 256); (f) a child that makes a session of its own escapes the group kill (it stays
+sandboxed and has nothing but the engine's directory; since §5.9 M1 it is killed by its
+program's path after the run, and the façade no longer waits for a pipe it holds);
 (g) the profile language is not a published interface: a system update can change it, and
 then the tests of `facade/src/yugen/sandbox_tests.rs` fail or the engine does not start,
 never the reverse silently, since everything is denied by default; (h) not run on another
@@ -640,10 +645,11 @@ on that one connection only (`SocketClient::connected`, never reopened): every d
 from the socket's up to `/` is the signer's user's or root's and writable by no other user
 (a sticky directory above the first excepted); the socket file is a socket of that user; the
 kernel's peer user of the connection is that user (`getpeereid` / `SO_PEERCRED`); and where
-the system names the peer's executable (macOS `LOCAL_PEERPID` and `proc_pidpath`, Linux
-`/proc/<pid>/exe`, both readable for one's own processes) it is the same program as the tool
-or a file with the same bytes. The signer's user is `-signeruid=<uid>`, else the owner of
-`-datadir`, else the tool's own user. The fallback socket of a signer directory whose path
+the system names the peer's executable (macOS `LOCAL_PEERPID` and `proc_pidpath`; **not
+Linux in practice**, corrected in §5.9: the signer is not dumpable, so `/proc/<pid>/exe` is
+unreadable and the check is skipped) it is the same program as the tool or a file with the
+same bytes. The signer's user is `-signeruid=<uid>`, else the owner of `-datadir`, else the
+tool's own user (since §5.9 M3: else the owner of a socket directory no other user writes). The fallback socket of a signer directory whose path
 is too long is no longer under the world-writable `/tmp` where the system gives the user a
 private directory: macOS `DARWIN_USER_TEMP_DIR/yewd-signer`, Linux `/run/user/<uid>/
 yewd-signer` (mode 0700, the user's), else `/tmp/yewd-<uid>` as before.
@@ -712,6 +718,174 @@ engine. On any other network the variable is ignored with a warning; the product
 is unchanged. Test: `facade/src/yugen.rs`
 `the_engine_stays_in_yewds_group_on_regtest_only_and_only_when_asked` (the group the engine
 runs in, both ways).
+
+### 5.9 Fourth review round: the third round's adversarial findings
+
+Each with a test that fails before the change and passes after (a test that does not
+compile against the earlier code counts: its subject did not exist).
+
+**M1. An engine process left after its run (Medium, demonstrated).** A sandboxed engine
+could fork, `setsid()`, fork again: the grandchild was in neither the engine's tree nor its
+process group, so `kill_tree`/`kill_group_of` missed it; it kept the engine's directory, its
+TCP and the run's standard output, and the façade's reader waited for that pipe for ever
+under the engine lock. Options: (a) a cgroup or PID namespace per run: the strongest, but
+no unprivileged one exists on macOS, and on Linux only through a launcher (the bubblewrap
+example has its PID namespace, which now ends such a process with the run); (b) **chosen,
+on every platform**: before each run and after it yewd lists the machine's processes
+(`proc_listallpids` + `proc_pidpath`, `/proc/*/exe` with " (deleted)" removed) and kills
+every process of its user whose program is the engine's real path and that no live run
+owns (a process with this yewd, or another process running yewd's own program, among its
+ancestors; one adopted by init or by a reaper of orphans is a stray), stopped first, then
+killed; a run is refused while one is left; and the output readers are non-blocking and
+stop at most 2 s after the run is over, whatever still holds the pipe. Plus a bound for the
+run itself: `RLIMIT_NPROC` = the user's processes when the run starts + 256 (Linux: threads
++ 2,048, the limit counts threads), `RLIMIT_FSIZE` = 8 GiB; no memory limit (`RLIMIT_AS`
+is not enforced on macOS and would break proving elsewhere). Code: `facade/src/yugen/
+strays.rs`, `run_engine_limited`. Tests: `facade/src/yugen/sandbox_tests.rs`
+`a_detached_child_of_the_engine_ends_with_the_run` (now also a double fork with `setsid`
+holding standard output, at a normal end and at the time limit: the run returns at once and
+the process is gone; fails before: it outlives the run), `strays.rs`
+`a_stray_is_an_engine_no_yewd_owns`. **Residual**: during a run the engine can still take
+those 256 process slots of its user (`RLIMIT_NPROC` is per user: machine-wide exhaustion is
+bounded, not removed); a process the engine started from another program is not found by
+path (the macOS profile allows no other program; on Linux the launcher's PID namespace is
+what ends it); an engine started by hand, outside any yewd, is killed by the next run.
+
+**M2. RPC passwords in yewd's arguments (Medium, demonstrated).** Under the profile
+`KERN_PROCARGS2` (allowed by §5.7 (c), `sysctl-read`) returns the arguments and the
+environment of every process of the user, so `-rpcpassword=` / `-backendrpcpassword=` on
+yewd's command line reached the engine, which could send them out through a mailbox port.
+Options: (a) refuse them on the command line: breaks every harness that starts yewd so (the
+developers' devnet does), for a hole (b) closes; (b) **chosen**: yewd overwrites the value
+in its own argument area as soon as it has parsed it (macOS `_NSGetArgv`, Linux the
+`argv` that `.init_array` receives, which `/proc/<pid>/cmdline` reads) and warns loudly
+that the password was exposed until then and belongs in `yewd.conf` (0600) or a cookie;
+(c) re-exec with the secret on a descriptor: same effect as (b) with a second process start,
+not needed. Code: `facade/src/argv.rs`, `main.rs`. Test: `argv.rs`
+`a_password_on_the_command_line_is_erased_from_what_other_processes_read` (a child with both
+options after `--` erases them; `KERN_PROCARGS2` / `/proc/<pid>/cmdline` then show the option
+names and not the value; fails before: the value is there). **Residual** (§5.7 (c) amended):
+the engine still reads the arguments and environment of the user's *other* processes; a
+node started with `-rpcpassword=` exposes it (give it in the node's configuration file, or
+use the cookie); the window between yewd's start and the erasure is open to the user's
+other processes (the engine does not run yet).
+
+**M3. The operator's commands in the isolated guide (Medium).** `yewd-signer
+-socket=/run/yewd-signer/signer.sock unlock` (no `-signeruid`, no `-datadir`) expected the
+tool's own user and `check_dirs` refused the signer user's directory. Fixed in the tool, not
+only in the guide: with `-socket` alone the expected user is the owner of the socket's
+directory when that is a directory no other user can write (the isolated install's
+`/run/yewd-signer`, mode 0750), said on standard error; `-signeruid` stays the explicit form,
+and the guide says both. Test: `signer/src/operator.rs`
+`the_signers_user_is_the_owner_of_a_closed_socket_directory` (a root-owned 0755 directory
+names root; a sticky world-writable `/tmp` and this user's own directory name this user;
+`-signeruid` and `-datadir` come first).
+
+**M4. Spends of a transfer that is never mined (Medium).** `pending` notes were never
+released, a queued payment was `sent` once `submittransfer` accepted it, a transient signer
+refusal marked it `failed` for good, and a record left in `signing` by a crash stayed for
+ever. Now: the engine keeps each submitted transfer (`wallet.json` `submitted`: txid, both
+nullifiers, expiry, queued id; its bytes in `pending-tx/<txid>.hex` until it is over) and
+after every scan marks it `mined` when a scanned block spends one of its notes, `unmined`
+once its expiry height is scanned without that (its notes' `pending` cleared), and while it
+is open asks the node `gettransferstatus` and submits the same bytes again when the node no
+longer knows it and it can still be mined (expiry more than 3 blocks away). A spend of an
+earlier engine's file (no expiry kept) is released once the node no longer knows its
+nullifier. A queued payment is `submitted`, then `mined` or `unmined` (with the reason),
+mirrored in the façade's record with its txid; a signer refusal that can pass (the signer
+out of reach, the wallet locked) puts the façade's record back to `waiting`, three times at
+most, and the engine tries again at the next session (three times at most, at once failed
+when yewd has no record to sign from); a record still `signing` after a run is
+`interrupted`: whether the signature was given is unknown, so it is never signed again (an
+automatic retry could pay twice: the first transfer may be mined). The scheduler's queued
+message names the overdue boundary when one is due. Options for the unmined payment
+itself: (i) re-queue it automatically after `unmined`: rejected for now, a second signature
+of the same intent, and with the cause below it would have paid twice where the first was
+only late; (ii) **chosen**: report it, the user sends again. Tests: engine
+`tests/submitted.rs` `a_transfer_never_mined_releases_its_notes_at_expiry_and_its_payment_says_so`;
+façade `yugen.rs` `a_queued_payment_follows_its_transfer_and_a_passing_refusal_is_tried_again`.
+Not covered by a test of its own: the engine's three tries of a queued payment (the sync
+path needs mailbox hosts; the façade side, which decides whether a signature is asked
+again, is tested).
+
+**The payment reported sent and never mined (open bug of §10).** Read from the two failing
+reruns' node logs (no new run was needed): the transfer **was** accepted into node A's
+mempool and **was** in the template of the next block; the walk mined one block (161) from
+a mining job built before the transfer arrived, then stopped and shut the nodes down.
+Causes, all outside yewd and the node's validity rules: ycash6 `getblocktemplate` reuses
+its cached template until the tip changes or the mempool changed **and** more than 5 s have
+passed (`src/rpc/mining.cpp:697`; block 161 came 4.8 s and 5.7 s after the template of
+160); the pool hands out new work only when its change key (height, target, root, flags)
+moves, which a new transaction does not; and the scheduler had fired the overdue boundary
+144's session at tip 150 (`schedule::due(128, 150) = 144`), so proving overlapped the
+walk's mining of 150 to 160 and the submission landed just after 160, where the walk no
+longer waited for it. In the passing run the transfer reached the mempool inside the walk's
+wait. Nothing in yewd was wrong; M4 makes it robust anyway (submitted until mined, a lost
+transfer submitted again, unmined reported after expiry). What the walk needs: wait for
+the transfer in node A's mempool and then mine until `gettransferstatus` says `mined`
+(three blocks or so), never move on after one block.
+
+**Reorganisations (Medium, pre-existing, the other reviewer).** The scan compared only
+`tree_size_before`, so a reorganisation of the same tree size was never seen, and one that
+changed it stopped every scan with an error that only deleting files cured. Now
+`wallet.json` keeps the hashes of the last 100 scanned blocks (`REORG_WINDOW`, above
+ycash6's `MAX_REORG_LENGTH` of 99; the node's `hash` of `yugen_getblockdata`, else
+`getblockhash`); each scan checks the last one, and on a mismatch walks down the window to
+the highest block whose hash still matches and rewinds to it: the note tree to that
+block's size, the notes found above it removed, notes spent above it unspent (each spend
+now records its height; a spend of an earlier file without one is kept), the tag hits above
+it, mined transfers above it back to `submitted`, a host session past it moved back to the
+boundary at or below it. No match in the window: the scan starts again from activation.
+`yugen_rescan` and yewd's `-rescan` (passed to the engine at the first Yugen call) do that
+on request. Options: per-block undo records (rejected: the tree's sizes per block and the
+notes' heights already are the undo); rescan from a checkpoint below the window (rejected:
+the state keeps no checkpoint copy, and a rescan from activation is the same code path).
+Tests: engine `tests/reorg.rs` `a_reorg_of_the_same_tree_size_is_found_by_hash_and_rewound`
+(and one deeper than the window: from activation),
+`a_reorg_that_changes_the_tree_size_is_rewound_and_rescan_starts_again`.
+
+**Low items.** (1) The façade reads every file the engine can write with `O_NOFOLLOW |
+O_NONBLOCK`, a regular file only, at most a bound (`read_regular`; 256 MiB for the state
+file, 16 MiB for the address list), and appends to the address list the same way: a planted
+link to `/dev/zero`, to another file, or a FIFO is an error at once (`yugen.rs`
+`the_facade_reads_no_link_fifo_or_endless_file_the_engine_plants`; before, a FIFO hung the
+façade); `open_to_scrub` also opens without waiting. Residual: the content is still the
+engine's (parsed as JSON, bounded). (2) `RLIMIT_NPROC` and `RLIMIT_FSIZE`: M1. (3) The
+operator tool's executable check: Linux skips it (corrected above in §5.8, README and the
+guide say macOS only), and a program file that is gone since the signer started (" (deleted)"
+removed, the path no longer there: an upgrade) is not compared instead of refused
+(`operator.rs` `a_replaced_program_still_names_its_path`). (4) `restart` of the signer
+starts a new one only when the client that failed is still the current one: two callers
+that met the same loss no longer end the signer the first one started
+(`facade/tests/isolation.rs` `a_lost_signer_is_started_again`, extended). (5) The
+`Withdraw` branch of `intents_list` is gone: only a payment to a short address is queued.
+
+**Item 5 of the README's residuals, and a tighter counter rule.** The README said a spec
+gap-20 restore finds every signed counter "as long as fewer than 20 consecutive signed
+counters went unmined"; that was wrong under the old `admit` (`c < top + 20`): one unmined
+transfer signed at `top + 18, top + 19` and a retry at `top + 38, top + 39` leave a step of
+39 on chain. Options: (a) correct the wording only; (b) **chosen**: the signer skips no
+counter (`admit`: each counter at most the top, the top moved past the first), and the
+engine takes its pair at the signer's top (`otag_choice`; below it only near the ceiling,
+as before). Sound because an honest engine never needs a skip: it asks the signer's top
+before each transfer, a build that failed before its signature used no counter the signer
+counted, and the chain's own tags still move the top by the gap (`extend`, the restore
+report). With it a spec restore misses a signed counter only after 20 consecutive signed
+counters (ten transfers in a row) went unmined. Cost: none for an honest engine; a retry
+after an unmined transfer reuses a counter below the top only near the ceiling. Tests:
+`signer/src/yugenotag.rs` `a_counter_is_admitted_at_the_top_or_below_only`,
+`signer/tests/yugen_transfer.rs` `counters_follow_the_spec_gap_and_the_record_is_rebuilt_from_the_chain`
+(the edge-and-retry pairs refused), engine `tests/otag_counters.rs`. Not changed: a
+deposit's change counter is checked against the ceiling only (4,096), not the record
+(README item 12).
+
+**Documents.** README, this record and `docs/isolation/README.md` carry the residuals as
+they stand after these changes (M1, M2, the file reads, fork exhaustion by the per-user
+limit, item 5); the bubblewrap example's `--share-net` consequence (abstract sockets: an X
+server's synthetic input, a session D-Bus to `systemd-run --user`) and the hardening that
+is possible (run the engine headless under the service user; a network namespace with a
+route to the hosts only is the operator's to build); the two stale "open" items of the
+guide (the counter stall, the catch-up) removed.
 
 ## 6. What each install protects
 
