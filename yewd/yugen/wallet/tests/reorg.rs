@@ -105,15 +105,16 @@ fn a_reorg_of_the_same_tree_size_is_found_by_hash_and_rewound() {
     let (mut e, asked) = engine(&dir, &seed, &chain, "");
     e.chain_scan().unwrap();
     assert_eq!(Store::load(&dir).unwrap().hashes.get(&130), Some(&chain.lock().unwrap().hash(130)));
-    // blocks 121.. replaced by another branch of empty blocks, shorter: the size is the same
-    *chain.lock().unwrap() = Chain { tip: 128, fork: 120, branch: 'b', with_transfer: vec![] };
+    // blocks 121.. replaced by another branch of empty blocks: the size is the same
+    *chain.lock().unwrap() = Chain { tip: 132, fork: 120, branch: 'b', with_transfer: vec![] };
     asked.lock().unwrap().clear();
     e.chain_scan().unwrap();
     assert_eq!(asked.lock().unwrap().first(), Some(&121), "the scan went back to the fork point");
     let st = Store::load(&dir).unwrap();
-    assert_eq!(st.scanned, Some(128));
+    assert_eq!(st.scanned, Some(132));
     assert_eq!(st.hashes.get(&125), Some(&chain.lock().unwrap().hash(125)));
-    assert!(st.hashes.keys().all(|h| *h <= 128));
+    assert!(st.hashes.keys().all(|h| *h <= 132));
+    *chain.lock().unwrap() = Chain { tip: 128, fork: 120, branch: 'b', with_transfer: vec![] };
     // a reorg deeper than the kept window: the scan starts again from activation
     let mut st = Store::load(&dir).unwrap();
     for x in st.hashes.values_mut() {
@@ -121,10 +122,11 @@ fn a_reorg_of_the_same_tree_size_is_found_by_hash_and_rewound() {
     }
     drop(e);
     st.save(&dir).unwrap();
+    *chain.lock().unwrap() = Chain { tip: 132, fork: 120, branch: 'b', with_transfer: vec![] };
     let (mut e, asked) = engine(&dir, &seed, &chain, "");
     e.chain_scan().unwrap();
     assert_eq!(asked.lock().unwrap().first(), Some(&ACTIVATION));
-    assert_eq!(Store::load(&dir).unwrap().scanned, Some(128));
+    assert_eq!(Store::load(&dir).unwrap().scanned, Some(132));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -154,5 +156,38 @@ fn a_reorg_that_changes_the_tree_size_is_rewound_and_rescan_starts_again() {
     e.chain_scan().unwrap();
     assert_eq!(asked.lock().unwrap().first(), Some(&ACTIVATION));
     assert_eq!(Store::load(&dir).unwrap().leaves.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fifth review round, G (and J): a node whose tip is below what the wallet has scanned is
+/// behind: the scan says so and changes nothing (no rewind on its word); when it has caught
+/// up on the same chain the scan goes on. A last scanned block whose hash is not kept is
+/// checked by the highest kept one, never rewound one block per scan.
+#[test]
+fn a_node_behind_the_wallet_changes_nothing_and_a_missing_last_hash_rewinds_nothing() {
+    let dir = std::env::temp_dir().join(format!("yewd-yugen-reorg-behind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seed = [5u8; 32];
+    let chain = Arc::new(Mutex::new(Chain { tip: 130, fork: 130, branch: 'a', with_transfer: vec![] }));
+    let (mut e, asked) = engine(&dir, &seed, &chain, "");
+    e.chain_scan().unwrap();
+    let before = std::fs::read(Store::path(&dir)).unwrap();
+    chain.lock().unwrap().tip = 110;
+    asked.lock().unwrap().clear();
+    let err = e.chain_scan().err().expect("an error");
+    assert!(err.contains("behind"), "{err}");
+    assert!(asked.lock().unwrap().is_empty(), "no block read");
+    assert_eq!(std::fs::read(Store::path(&dir)).unwrap(), before, "nothing changed");
+    assert_eq!(e.st.scanned, Some(130));
+    chain.lock().unwrap().tip = 133;
+    e.chain_scan().unwrap();
+    assert_eq!(asked.lock().unwrap().first(), Some(&131), "caught up: on from where it was");
+    // the last block's hash is not kept (a node that named none): no rewind
+    e.st.hashes.remove(&133);
+    e.save().unwrap();
+    chain.lock().unwrap().tip = 134;
+    asked.lock().unwrap().clear();
+    e.chain_scan().unwrap();
+    assert_eq!(asked.lock().unwrap().first(), Some(&134), "not one block back");
     let _ = std::fs::remove_dir_all(&dir);
 }

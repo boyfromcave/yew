@@ -222,3 +222,32 @@ fn a_rewind_reopens_transfers_decided_above_the_fork_with_their_notes() {
     assert_eq!(e.st.notes[0].pending.as_deref(), Some(gone.as_str()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Fifth review round, G (L8): a rescan keeps the spends this wallet submitted and has not
+/// seen mined, an earlier engine's too (no submitted record names them): when the scan finds
+/// the note again it is pending on its transfer, not spendable.
+#[test]
+fn a_rescan_keeps_pending_spends_until_their_notes_are_found_again() {
+    let dir = std::env::temp_dir().join(format!("yewd-yugen-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seed = [7u8; 32];
+    let keys = ViewKeys::from_json(&common::bundle(&seed)).unwrap();
+    let tip = Arc::new(AtomicU32::new(130));
+    let (r, _subs) = relay(&seed, tip.clone());
+    let node = Rpc::relayed(r.another().unwrap(), true);
+    let mut e = Engine::open_view(&dir, node, 2, &keys, Some(r)).unwrap();
+    let t = "cc".repeat(32);
+    e.st.notes = vec![note("n9", Some(&t), Some(200)), note("n8", None, None)];
+    e.rescan();
+    assert!(e.st.notes.is_empty());
+    // the scan finds both notes again
+    e.st.notes = vec![note("n9", None, None), note("n8", None, None)];
+    e.st.scanned = Some(130);
+    e.follow_submitted(130);
+    assert_eq!(e.st.notes[0].pending.as_deref(), Some(t.as_str()), "held through the rescan");
+    assert_eq!(e.st.notes[0].pending_expiry, Some(200));
+    assert!(e.st.notes[1].pending.is_none());
+    assert!(e.st.held_pending.is_empty(), "applied once");
+    assert_eq!(e.st.balance(), 5);
+    let _ = std::fs::remove_dir_all(&dir);
+}

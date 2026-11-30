@@ -193,6 +193,10 @@ pub struct Store {
     /// review round, M4); the most recent finished ones are kept for the listing.
     #[serde(default)]
     pub submitted: Vec<Submitted>,
+    /// Pending spends kept through a rescan (nullifier, the spending txid, its expiry when
+    /// known) until the scan finds their notes again (fifth review round, G).
+    #[serde(default)]
+    pub held_pending: Vec<(String, String, Option<u32>)>,
     /// Short addresses already resolved (hex `flags || short` -> full address hex, §12.2/§12.3).
     #[serde(default)]
     pub resolved: BTreeMap<String, String>,

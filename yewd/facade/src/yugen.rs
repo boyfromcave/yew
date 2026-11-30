@@ -317,6 +317,11 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
     let (intents, marker) = (c.intents.clone(), c.migration.clone());
     // queued payments are recorded and signed only for an engine that runs confined
     let confined = !c.wrap.is_empty();
+    // set once the engine has been started (with -rescan it then rescans at once): a failure
+    // after that does not ask for the rescan again (fifth review round, G: a rescan that ran
+    // past the time limit would otherwise start from activation at every call)
+    let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawned_in = spawned.clone();
     let out = tokio::task::spawn_blocking(
         move || -> Result<(EngineOutput, Option<String>), (i64, String)> {
             // Lock order (finding D): the engine lock first, the wallet's mutex inside it (the
@@ -369,6 +374,7 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
             let tmp = RunTmp::new(&dir)
                 .map_err(|e| (-1, format!("the engine's temporary directory: {e}")))?;
             let real = strays::real(&engine_bin);
+            spawned_in.store(true, std::sync::atomic::Ordering::SeqCst);
             let out =
                 run_engine_limited(&bin, &args, &line, limits, Some(&tmp.0), Some(&real), |l| {
                     relay.answer(l, &signer)
@@ -397,7 +403,7 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
     .and_then(|r| r)
     .inspect_err(|_| {
         // a run that did not get as far as the engine keeps the rescan for the next one
-        if rescan {
+        if rescan_rearm(rescan, spawned.load(std::sync::atomic::Ordering::SeqCst)) {
             RESCAN_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     })?;
@@ -413,6 +419,12 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
             Ok(v)
         }
     }
+}
+
+/// Whether a failed run asks for `-rescan` again: only when it was asked for and the engine
+/// was never started (once started it has rescanned; fifth review round, G).
+fn rescan_rearm(rescan: bool, spawned: bool) -> bool {
+    rescan && !spawned
 }
 
 /// The sandbox profile yewd applies itself (decision record Y-W13 §5.6, C6): the file the
@@ -2940,6 +2952,16 @@ where
 #[cfg(test)]
 mod amount_tests {
     use super::*;
+
+    /// Fifth review round, G: a failed run re-arms `-rescan` only when the engine was never
+    /// started; one that started has rescanned already (a time limit hit during the rescan
+    /// would otherwise rescan from activation at every call).
+    #[test]
+    fn a_rescan_is_asked_again_only_when_the_engine_never_started() {
+        assert!(rescan_rearm(true, false));
+        assert!(!rescan_rearm(true, true));
+        assert!(!rescan_rearm(false, false));
+    }
 
     #[test]
     fn the_engine_stays_in_yewds_group_on_regtest_only_and_only_when_asked() {

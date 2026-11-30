@@ -212,11 +212,16 @@ impl Engine {
         if self.st.hashes.is_empty() {
             return Ok(());
         }
-        if s <= i.tip {
-            if let Some(kept) = self.st.hashes.get(&s) {
-                if self.block_hash(s)? == *kept {
-                    return Ok(());
-                }
+        // fifth review round, G: a node whose tip is below what this wallet has scanned is
+        // behind (still syncing, or another node): nothing is rewound on its word
+        if i.tip < s {
+            return Err(format!("the node is behind this wallet: its tip {} is below the last scanned block {s}; nothing was changed (wait for the node to catch up)", i.tip));
+        }
+        // the last scanned block's hash, else (a block the node named no hash for) the highest
+        // one kept: a match means no reorganisation, never a rewind of one block per scan
+        if let Some((h, kept)) = self.st.hashes.range(..=s).next_back().map(|(h, x)| (*h, x.clone())) {
+            if self.block_hash(h)? == kept {
+                return Ok(());
             }
         }
         let mut fork = None;
@@ -249,6 +254,12 @@ impl Engine {
     /// hits above it, and a host session past it (the next one fetches from there).
     pub fn rewind(&mut self, f: u32, activation: u32) {
         let size = self.st.size_at(f) as usize;
+        // pending spends of notes found above the fork are held until those notes are found again
+        for n in self.st.notes.iter().filter(|n| !(n.height <= f && (n.pos as usize) < size) && n.pending.is_some() && n.spent_in.is_none()) {
+            if !self.st.held_pending.iter().any(|x| x.0 == n.nf) {
+                self.st.held_pending.push((n.nf.clone(), n.pending.clone().unwrap_or_default(), n.pending_expiry));
+            }
+        }
         self.st.leaves.truncate(size);
         self.st.sizes.retain(|h, _| *h <= f);
         self.st.hashes.retain(|h, _| *h <= f);
@@ -273,6 +284,14 @@ impl Engine {
     /// sizes and hashes, the tag hits and the host sessions. What the wallet issued or chose
     /// (requests, counters, queued payments, resolved addresses) stays.
     pub fn rescan(&mut self) {
+        // fifth review round, G (L8): the spends this wallet has submitted and not seen mined
+        // stay pending through the rescan (an earlier engine's ones too, which no submitted
+        // record names): the notes are found again and put back on them
+        for n in self.st.notes.iter().filter(|n| n.pending.is_some() && n.spent_in.is_none()) {
+            if !self.st.held_pending.iter().any(|x| x.0 == n.nf) {
+                self.st.held_pending.push((n.nf.clone(), n.pending.clone().unwrap_or_default(), n.pending_expiry));
+            }
+        }
         self.st.leaves.clear();
         self.st.sizes.clear();
         self.st.hashes.clear();
@@ -307,6 +326,25 @@ impl Engine {
     /// (no expiry kept) is released once the node no longer knows its nullifier.
     pub fn follow_submitted(&mut self, tip: u32) {
         let Some(scanned) = self.st.scanned else { return };
+        // spends held through a rescan go back on their notes once the scan finds them again;
+        // one whose expiry has passed with the margin is dropped
+        let mut held = std::mem::take(&mut self.st.held_pending);
+        held.retain(|(nf, txid, exp)| {
+            if exp.is_some_and(|e| scanned >= e.saturating_add(REORG_WINDOW)) {
+                return false;
+            }
+            match self.st.notes.iter_mut().find(|n| &n.nf == nf) {
+                Some(n) => {
+                    if n.spent_in.is_none() && n.pending.is_none() {
+                        n.pending = Some(txid.clone());
+                        n.pending_expiry = *exp;
+                    }
+                    false
+                }
+                None => true,
+            }
+        });
+        self.st.held_pending = held;
         // a note an open transfer spends is pending on it (again, after a rewind or a rescan)
         for s in self.st.submitted.iter().filter(|s| s.state == "submitted") {
             for n in self.st.notes.iter_mut().filter(|n| n.spent_in.is_none() && n.pending.is_none() && s.nfs.contains(&n.nf)) {
