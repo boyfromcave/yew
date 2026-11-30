@@ -836,7 +836,9 @@ impl Relay {
             let j = u8::try_from(n32("j")?).map_err(|_| "relay: otag_report: j".to_string())?;
             let txid = h["txid"].as_str().ok_or("relay: otag_report: txid")?;
             if let std::collections::btree_map::Entry::Vacant(e) = blocks.entry(height) {
-                e.insert(node("yugen_getblockdata", json!([height]))?);
+                // a height the node does not have (above its tip after a reorganisation, or
+                // an engine naming one) is a hit the chain does not hold, not a failed report
+                e.insert(node("yugen_getblockdata", json!([height])).unwrap_or(Value::Null));
             }
             // a hit the node's chain does not hold (a block reorganised away, or an engine
             // naming what is not there) is left out: the signer takes the chain's word only
@@ -2386,7 +2388,9 @@ mod seed_tests {
         let line = json!({"op": "otag_report", "epoch": 0, "hits": [
             {"height": 50, "txid": "aa", "j": 1, "c": 0, "transfer": "engine-bytes"},
             {"height": 50, "txid": "bb", "j": 2, "c": 1},
-            {"height": 51, "txid": "aa", "j": 1, "c": 2}]})
+            {"height": 51, "txid": "aa", "j": 1, "c": 2},
+            // a height above the node's tip: left out, the report is still made
+            {"height": 9999, "txid": "cc", "j": 1, "c": 3}]})
         .to_string();
         let mut r = Relay::new(Ctx::Read, dir.join("i.json"));
         let a = r.answer(&line, &signer);
@@ -2400,7 +2404,11 @@ mod seed_tests {
                 "yugen_getblockdata" if p == json!([50]) => {
                     json!({"height": 50, "transfers": [{"txid": "aa", "transfer": "0a0b"}]})
                 }
-                "yugen_getblockdata" => json!({"height": 51, "transfers": []}),
+                "yugen_getblockdata" if p == json!([51]) => {
+                    json!({"height": 51, "transfers": []})
+                }
+                // above the tip: the node's own error
+                "yugen_getblockdata" => return Err((-8, "Block height out of range".into())),
                 _ => return Err((-1, "no".into())),
             })
         }));
