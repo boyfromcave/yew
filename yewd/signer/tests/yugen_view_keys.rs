@@ -307,5 +307,33 @@ fn the_signer_confirms_the_accounts_own_addresses_only() {
         None,
         Some(Vec::new())
     ));
+    // seventh review round, C: the flags are the account's static address's, not the
+    // candidate's (before: the account's keys under any flags were confirmed), in full and
+    // short form, with or without a request; and the text's prefix follows those flags
+    let unflagged = w.full_address(0, 0, hosts.clone());
+    let ub = unflagged.to_bytes();
+    assert!(!is(yaddr(Some(&ub), None, None), None));
+    let ushort = Some((0, unflagged.short()));
+    assert!(!is(yaddr(None, ushort, None), Some(ub.clone())));
+    assert!(!is(
+        yaddr(None, ushort, Some(w.request(3, 2).to_bytes())),
+        Some(ub.clone())
+    ));
+    // the account's short form naming its own full address but under other flags
+    assert!(!is(
+        yaddr(None, Some((0, mine.short())), None),
+        Some(mb.clone())
+    ));
+    let mut p = vec![0x01u8];
+    p.extend((mb.len() as u16).to_le_bytes());
+    p.extend(&mb);
+    let other_prefix =
+        yewd_signer::yugen::bech32m_encode(&yewd_signer::yugen::yaddr_hrp(NET_REGTEST, true), &p);
+    assert!(!is(other_prefix, None));
+    // an earlier façade's request without its hosts: not the account's (before: the
+    // candidate's own hosts were taken)
+    assert!(!is_with(yaddr(Some(&mb), None, None), None, None));
+    assert!(!is_with(view(&c).first_address, None, None));
+    assert!(!is_with(yaddr(None, short, None), Some(mb.clone()), None));
     let _ = std::fs::remove_dir_all(&d);
 }

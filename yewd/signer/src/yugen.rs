@@ -694,6 +694,11 @@ pub const OWN_INDEX_BOUND: u32 = 100_000;
 /// the engine counts requests per day from 0.
 pub const OWN_REQUEST_C_MAX: u16 = 1024;
 
+/// The flags of the account's static address 0 (the engine's `Account::full_address` for its
+/// own address, and the first address [`SignerCore::yugen_view_keys`] answers): on-chain
+/// packages, the default signature scheme (seventh review round, C).
+pub const OWN_ADDRESS_FLAGS: u8 = yugen_ref::params::ADDR_FLAG_ONCHAIN;
+
 /// The Yugen engine's seed fingerprint (`yewd-yugen` `store.rs` `seed_fingerprint`, ycashd
 /// `FingerprintHex`): `BLAKE2b-256(personal "Ycash_YugenSd_FP", seed)`, hex.
 pub fn yugen_seed_fp(seed: &[u8]) -> String {
@@ -1088,7 +1093,7 @@ impl SignerCore {
             seed_fp: yugen_seed_fp(&bytes),
             host_del_token: Secret::new(hex::encode(del.as_bytes())),
             first_address: {
-                let flags = yugen_ref::params::ADDR_FLAG_ONCHAIN;
+                let flags = OWN_ADDRESS_FLAGS;
                 let b = w.full_address(0, flags, Vec::new()).to_bytes();
                 // the engine's text form (`yaddr.rs`): form byte 0x01 (full), length, bytes
                 let mut p = vec![0x01u8];
@@ -1107,30 +1112,47 @@ impl SignerCore {
     /// `a.full`, the full address it names, recomputed the same way), and its payment request,
     /// if any, is one of the account's (`day` from the request, counter below
     /// [`OWN_REQUEST_C_MAX`]). Anything that does not parse is not the account's.
+    ///
+    /// Seventh review round, C: the address flags (and the text's prefix, which follows them)
+    /// are the ones the account's static address is derived with ([`OWN_ADDRESS_FLAGS`], as
+    /// [`Self::yugen_view_keys`]' first address and the engine's), never the candidate's own: the
+    /// account's keys under other flags (no on-chain package, say) are not its address. A
+    /// request without the façade's hosts (`hosts: None`, an earlier façade) is answered "not
+    /// the account's".
     pub fn yugen_own_address(&self, a: &yewd_proto::YugenOwnAddress) -> Result<bool, Refused> {
         let net = yugen_network(self.network);
         let w = self.own_yugen_wallet()?;
+        // sixth review round, 5: the hosts are the façade's configured ones; an address naming
+        // other hosts (where a sender's mailbox traffic would go) is not the account's
+        let Some(given) = a.hosts.as_ref() else {
+            return Ok(false);
+        };
+        let hrp = yaddr_hrp(
+            net,
+            OWN_ADDRESS_FLAGS & yugen_ref::params::ADDR_FLAG_SCHEME2 != 0,
+        );
+        if bech32m_decode(a.address.trim()).map(|(h, _)| h) != Some(hrp) {
+            return Ok(false);
+        }
         let Ok((stat, req)) = parse_typed_parts(&a.address, net) else {
             return Ok(false);
         };
-        // sixth review round, 5: the hosts are the façade's configured ones; an address naming
-        // other hosts (where a sender's mailbox traffic would go) is not the account's
-        let given: Option<Vec<Vec<u8>>> = a
-            .hosts
-            .as_ref()
-            .map(|h| h.iter().map(|x| x.as_bytes().to_vec()).collect());
-        let mine = |f: &FullAddress| {
-            let hosts = given.clone().unwrap_or_else(|| f.hosts.clone());
-            f.network == net && *f == w.full_address(0, f.flags, hosts)
-        };
+        let own = w.full_address(
+            0,
+            OWN_ADDRESS_FLAGS,
+            given.iter().map(|x| x.as_bytes().to_vec()).collect(),
+        );
+        let mine = |f: &FullAddress| f.network == net && *f == own;
         let stat_ok = match stat {
             Typed::Full(f) => mine(&f),
-            Typed::Short(flags, sa) => a
-                .full
-                .as_deref()
-                .and_then(|h| hex::decode(h).ok())
-                .and_then(|b| FullAddress::from_bytes(&b))
-                .is_some_and(|f| f.flags == flags && f.short() == sa && mine(&f)),
+            Typed::Short(flags, sa) => {
+                flags == OWN_ADDRESS_FLAGS
+                    && a.full
+                        .as_deref()
+                        .and_then(|h| hex::decode(h).ok())
+                        .and_then(|b| FullAddress::from_bytes(&b))
+                        .is_some_and(|f| f.flags == flags && f.short() == sa && mine(&f))
+            }
         };
         if !stat_ok {
             return Ok(false);
