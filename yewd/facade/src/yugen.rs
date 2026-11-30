@@ -36,6 +36,11 @@ pub struct YugenCfg {
     pub intents: PathBuf,
     /// What bounds one engine run (`-yugentimeout`).
     pub limits: EngineLimits,
+    /// The mailbox host names (`-yugenhosts`): the signer confirms an own address with these.
+    pub hosts: Vec<String>,
+    /// The façade's list of the account's addresses (`<netdir>/yugen-addresses.json`), outside
+    /// the engine's directory: only addresses the signer confirmed (sixth review round, 5).
+    pub addresses: PathBuf,
 }
 
 static CFG: OnceLock<YugenCfg> = OnceLock::new();
@@ -139,6 +144,11 @@ pub fn init(cfg: &Config) {
             .join(cfg.network.subdir())
             .join("yugen-migration.json"),
         dir: ydir,
+        hosts: tcp.clone(),
+        addresses: cfg
+            .datadir
+            .join(cfg.network.subdir())
+            .join("yugen-addresses.json"),
         limits: EngineLimits {
             timeout: std::time::Duration::from_secs(cfg.yugen_timeout),
             own_session: {
@@ -3024,54 +3034,188 @@ where
     });
 }
 
-/// Addresses the signer confirmed as the account's in this process (fifth review round, I).
-static OWN_CONFIRMED: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-/// True when `address` was confirmed as the account's in this process.
-pub fn own_confirmed(address: &str) -> bool {
-    OWN_CONFIRMED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(address)
+/// The façade's list of the account's addresses (sixth review round, 5), in
+/// `<netdir>/yugen-addresses.json` beside the queued payments' record, outside the engine's
+/// directory: written only after the signer confirmed an address, for the account seed
+/// `seed_fp`. Listings, rows and balance lookups use it alone; nothing the engine writes is
+/// shown or trusted.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct OwnList {
+    #[serde(default)]
+    seed_fp: String,
+    #[serde(default)]
+    addresses: Vec<String>,
+    /// The engine-directory list of an earlier yewd was checked (its confirmed entries moved
+    /// here) and is never read again.
+    #[serde(default)]
+    migrated: bool,
 }
 
-/// Fifth review round, I: an address the engine made is handed to the user (or trusted as the
-/// account's) only once the signer confirms from its own keys that it is the account's, its
-/// encapsulation key, hosts and payment request included: an engine cannot have the user
-/// publish an address whose payments go elsewhere. A short form is checked with the full
-/// address it names (the engine's `staticaddress`; the signer recomputes it). Refused while
-/// the wallet is locked.
-pub async fn confirm_own(address: &str) -> Result<(), (i64, String)> {
-    if own_confirmed(address) {
-        return Ok(());
+/// The most addresses on the list.
+const OWN_LIST_MAX: usize = 4096;
+
+/// The account's addresses confirmed in this process, with the seed fingerprint they were
+/// confirmed for (cleared when the account's seed changes).
+static OWN_CONFIRMED: std::sync::Mutex<(String, std::collections::BTreeSet<String>)> =
+    std::sync::Mutex::new((String::new(), std::collections::BTreeSet::new()));
+
+fn own_list_load(p: &std::path::Path) -> OwnList {
+    read_regular(p, 1 << 20)
+        .ok()
+        .flatten()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn own_list_save(p: &std::path::Path, l: &OwnList) -> Result<(), (i64, String)> {
+    let text = serde_json::to_vec(l).map_err(|e| (-1, e.to_string()))?;
+    let mut r = [0u8; 8];
+    getrandom::getrandom(&mut r).map_err(|e| (-1, e.to_string()))?;
+    let tmp = p.with_extension(format!("json.tmp-{}", hex::encode(r)));
+    let done = save_new(&tmp, &text).and_then(|_| std::fs::rename(&tmp, p));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+    done.map_err(|e| (-4, format!("Yugen: the address list {}: {e}", p.display())))
+}
+
+/// The account's seed fingerprint, from the signer (refused with -13 while locked).
+async fn account_fp() -> Result<String, (i64, String)> {
     let w = WALLET
         .get()
         .ok_or((-1, "yugen engine: no wallet".to_string()))?
         .clone();
-    let full = engine("staticaddress", json!([]))
-        .await?
-        .get("address")
-        .and_then(Value::as_str)
-        .map(String::from);
-    match w.yugen_own_address(address, full).await {
-        Ok(true) => {
-            OWN_CONFIRMED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(address.to_string());
-            Ok(())
-        }
-        Ok(false) => Err((
-            -4,
-            "Yugen: the address the engine made is not this wallet's Yugen account's (the signer does not \
-             confirm it): it is not handed out"
-                .into(),
-        )),
-        Err(e) => Err((e.code, e.message)),
-    }
+    w.yugen_view_keys()
+        .await
+        .map(|k| k.seed_fp.clone())
+        .map_err(|e| (e.code, e.message))
 }
+
+/// The account's addresses on the façade's list (sixth review round, 5). While the wallet is
+/// unlocked the list is first brought to the account's seed: a list of another seed is
+/// emptied, and an earlier yewd's list in the engine's directory is migrated once, each
+/// entry confirmed by the signer (an entry the signer does not confirm is dropped). While
+/// locked: the list as it stands (the façade's own file, written only after confirmation).
+pub async fn own_addresses() -> Vec<String> {
+    let Some(c) = CFG.get() else {
+        return Vec::new();
+    };
+    if let Ok(fp) = account_fp().await {
+        let mut l = own_list_load(&c.addresses);
+        let mut changed = false;
+        if l.seed_fp != fp {
+            l = OwnList {
+                seed_fp: fp.clone(),
+                addresses: Vec::new(),
+                migrated: l.migrated,
+            };
+            changed = true;
+        }
+        if !l.migrated {
+            l.migrated = true;
+            changed = true;
+            let old = read_regular(&c.dir.join(crate::yugen_account::OLD_ADDR_FILE), 1 << 20)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let old: Vec<String> = String::from_utf8_lossy(&old)
+                .lines()
+                .filter(|a| crate::yugen_account::address_text_ok(a))
+                .take(64)
+                .map(String::from)
+                .collect();
+            let _ = own_list_save(&c.addresses, &l);
+            for a in old {
+                if confirm_own(&a).await.is_err() {
+                    eprintln!("yewd: an address of the earlier list is not the account's: dropped");
+                }
+            }
+            l = own_list_load(&c.addresses);
+        }
+        if changed {
+            let _ = own_list_save(&c.addresses, &l);
+        }
+    }
+    own_list_load(&c.addresses).addresses
+}
+
+/// Fifth review round, I; sixth, 5: an address the engine made is handed to the user (or
+/// trusted as the account's) only once the signer confirms from its own keys that it is the
+/// account's static address 0 with the façade's configured mailbox hosts (encapsulation key
+/// included; a short form with the full address it names, the engine's `staticaddress`), with
+/// a payment request of the account's if any; it is then added to the façade's list. Refused
+/// while the wallet is locked. The confirmed cache and the list are cleared when the
+/// account's seed changes.
+pub async fn confirm_own(address: &str) -> Result<(), (i64, String)> {
+    let c = CFG
+        .get()
+        .ok_or((-1, "yugen engine not configured".to_string()))?;
+    let w = WALLET
+        .get()
+        .ok_or((-1, "yugen engine: no wallet".to_string()))?
+        .clone();
+    let fp = account_fp().await?;
+    let cached = {
+        let mut g = OWN_CONFIRMED.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 != fp {
+            *g = (fp.clone(), Default::default());
+        }
+        g.1.contains(address)
+    };
+    if !cached {
+        let full = engine("staticaddress", json!([]))
+            .await?
+            .get("address")
+            .and_then(Value::as_str)
+            .map(String::from);
+        match w.yugen_own_address(address, full, c.hosts.clone()).await {
+            Ok(true) => {
+                OWN_CONFIRMED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .1
+                    .insert(address.to_string());
+            }
+            Ok(false) => {
+                return Err((
+                    -4,
+                    "Yugen: the address the engine made is not this wallet's Yugen account's (the signer does not \
+                     confirm it with this wallet's keys and mailbox hosts): it is not handed out"
+                        .into(),
+                ))
+            }
+            Err(e) => return Err((e.code, e.message)),
+        }
+    }
+    own_list_add(&c.addresses, &fp, address)
+}
+
+/// Adds `address`, confirmed for the seed `fp`, to the list at `p` (a list of another seed
+/// is emptied first).
+fn own_list_add(p: &std::path::Path, fp: &str, address: &str) -> Result<(), (i64, String)> {
+    let _g = OWN_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut l = own_list_load(p);
+    if l.seed_fp != fp {
+        l = OwnList {
+            seed_fp: fp.to_string(),
+            addresses: Vec::new(),
+            migrated: l.migrated,
+        };
+    }
+    if l.addresses.iter().any(|x| x == address) {
+        return Ok(());
+    }
+    if l.addresses.len() >= OWN_LIST_MAX {
+        return Err((
+            -4,
+            format!("Yugen: {OWN_LIST_MAX} addresses are listed already"),
+        ));
+    }
+    l.addresses.push(address.to_string());
+    own_list_save(p, &l)
+}
+
+static OWN_LIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// An engine answer that is an address, confirmed as the account's before it is returned.
 async fn confirmed_address(v: Value) -> Result<Value, (i64, String)> {
@@ -3119,9 +3263,6 @@ where
             None => Err((-1, "Yugen is not configured".to_string())),
         },
         "yugen_status" => engine("status", json!(params)).await,
-        // Internal/debug only: never in a user interface (ruling 9(a)).
-        "yugen_debug_getstaticaddress" => engine("staticaddress", json!([])).await,
-        "yugen_debug_getpaymentrequest" => engine("newrequest", json!([])).await,
         "yugen_send" => {
             // [to, amount, {"route": "leaf", "memo": text}] or [to, amount, memo text]
             let opt = params.get(2);
@@ -4845,6 +4986,33 @@ mod seed_tests {
             "{e}"
         );
         undecided_check(&log, &file, &pay("yr1r", 5), 60, &|_| None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sixth review round, 5: the account's addresses are the façade's own list, outside the
+    /// engine's directory, written only for a confirmed address and emptied when the
+    /// account's seed changes; what the engine writes in its own directory is not on it.
+    #[test]
+    fn the_accounts_addresses_are_the_facades_confirmed_list_only() {
+        let dir = tmp("ownlist");
+        let p = dir.join("yugen-addresses.json");
+        std::fs::create_dir_all(dir.join("yugen")).unwrap();
+        std::fs::write(dir.join("yugen").join("yewd-addresses.txt"), "yqrthief\n").unwrap();
+        assert!(own_list_load(&p).addresses.is_empty());
+        own_list_add(&p, "fp1", "yqrmine").unwrap();
+        own_list_add(&p, "fp1", "yqrmine").unwrap();
+        own_list_add(&p, "fp1", "yqrmine2").unwrap();
+        assert_eq!(own_list_load(&p).addresses, ["yqrmine", "yqrmine2"]);
+        // another seed: the earlier seed's addresses are gone
+        own_list_add(&p, "fp2", "yqrnew").unwrap();
+        let l = own_list_load(&p);
+        assert_eq!(
+            (l.seed_fp.as_str(), l.addresses.clone()),
+            ("fp2", vec!["yqrnew".to_string()])
+        );
+        // a damaged list reads as empty (the façade's own file: nothing is trusted from it then)
+        std::fs::write(&p, "{").unwrap();
+        assert!(own_list_load(&p).addresses.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

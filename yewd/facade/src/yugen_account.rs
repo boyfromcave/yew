@@ -38,8 +38,10 @@ use crate::backend::Backend;
 /// BASE_FEE + LEAF_PROOF_FEE (spec 0.5.2 §2, §16.1): ycashd `YUGEN_LEAF_TRANSFER_FEE`.
 pub const LEAF_FEE: i64 = 100_000 + 155_600;
 
-/// The account's handed-out addresses, beside the engine's `wallet.json`.
-const ADDR_FILE: &str = "yewd-addresses.txt";
+/// An earlier yewd's list of the account's addresses, in the engine's directory (which the
+/// engine can write): read once, at the first unlocked call, its entries confirmed by the
+/// signer before they join the façade's list (sixth review round, 5), never read again.
+pub(crate) const OLD_ADDR_FILE: &str = "yewd-addresses.txt";
 
 type RpcResult<T> = Result<T, (i64, String)>;
 
@@ -371,91 +373,23 @@ fn store_file() -> Option<PathBuf> {
     dir().map(|d| d.join("wallet.json"))
 }
 
-/// The addresses handed out by `z_getnewaddress "yugen"` (default first).
-pub fn addresses() -> Vec<String> {
-    let Some(p) = dir().map(|d| d.join(ADDR_FILE)) else {
-        return Vec::new();
-    };
-    // a file the engine can write: no link followed, a regular file only, bounded
-    let b = crate::yugen::read_regular(&p, 16 << 20)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    String::from_utf8_lossy(&b)
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect()
+/// The account's addresses (default first): the façade's own list, outside the engine's
+/// directory, of addresses the signer confirmed (sixth review round, 5; [`crate::yugen::own_addresses`]).
+pub async fn addresses() -> Vec<String> {
+    crate::yugen::own_addresses().await
 }
 
-/// An address of this wallet's Yugen account: on the façade's list (a file in the engine's
-/// directory, which the engine can write) **and** confirmed by the signer (fifth review round,
-/// I). While the wallet is locked the signer cannot be asked: a read (`strict` false) then
-/// takes the list's word, which only decides what the account's own balance is shown for; a
-/// send (`strict`) is refused.
-async fn is_own(a: &str, strict: bool) -> bool {
-    if !addresses().iter().any(|x| x == a) {
-        return false;
-    }
-    if crate::yugen::own_confirmed(a) {
-        return true;
-    }
-    if !strict && !crate::yugen::unlocked().await {
-        return true;
-    }
-    crate::yugen::confirm_own(a).await.is_ok()
+/// An address of this wallet's Yugen account: on the façade's list, which holds only
+/// addresses the signer confirmed for the account's seed (sixth review round, 5). Nothing
+/// the engine writes decides it, locked or unlocked.
+async fn is_own(a: &str) -> bool {
+    addresses().await.iter().any(|x| x == a)
 }
 
-/// What may be written to the address file: one address of the Yugen text form, no line break
-/// or other character the engine could slip in (fifth review round, J).
-fn address_text_ok(a: &str) -> bool {
+/// The text of an address on an earlier yewd's list: one address of the Yugen text form, no
+/// line break or other character the engine could slip in (fifth review round, J).
+pub(crate) fn address_text_ok(a: &str) -> bool {
     !a.is_empty() && a.len() <= 8192 && a.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
-static ADDR_LOCK: Mutex<()> = Mutex::new(());
-
-fn record_address(a: &str) -> RpcResult<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    if !address_text_ok(a) {
-        return Err((
-            -4,
-            "Yugen account: the engine answered no address".to_string(),
-        ));
-    }
-    let _g = ADDR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if addresses().iter().any(|x| x == a) {
-        return Ok(());
-    }
-    let d = dir().ok_or((-4, "Yugen account: no engine directory".to_string()))?;
-    let _ = std::fs::create_dir_all(&d);
-    // the engine's directory: a link it planted is not followed, a FIFO does not block
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(d.join(ADDR_FILE))
-        .map_err(|_| {
-            (
-                -4,
-                "Yugen account: cannot write the address file".to_string(),
-            )
-        })?;
-    if !f.metadata().is_ok_and(|m| m.file_type().is_file()) {
-        return Err((
-            -4,
-            "Yugen account: the address file is not a regular file".to_string(),
-        ));
-    }
-    f.write_all(format!("{a}\n").as_bytes())
-        .and_then(|_| f.sync_all())
-        .map_err(|_| {
-            (
-                -4,
-                "Yugen account: cannot write the address file".to_string(),
-            )
-        })
 }
 
 pub(crate) async fn node(method: &str, params: Value) -> RpcResult<Value> {
@@ -568,8 +502,8 @@ async fn state(scan: bool) -> RpcResult<Value> {
     serde_json::from_str(&text).map_err(|e| (-4, format!("Yugen account: {}: {e}", p.display())))
 }
 
-fn default_addr() -> String {
-    addresses().into_iter().next().unwrap_or_default()
+async fn default_addr() -> String {
+    addresses().await.into_iter().next().unwrap_or_default()
 }
 
 async fn get_balances() -> RpcResult<Balances> {
@@ -789,7 +723,7 @@ const QUEUED_OP_POLLS: u32 = 48_000;
 /// ycashd `YugenAccountSendMany` (N-A3).
 async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
     let from = p[0].as_str().unwrap_or("");
-    if !exists().await || !is_own(from, true).await {
+    if !exists().await || !is_own(from).await {
         return Err((
             -5,
             "Invalid from address: not a Yugen address of this wallet's Yugen account".into(),
@@ -1233,13 +1167,13 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                     "Yugen account: getaddress returned no address".into(),
                 )));
             };
-            if let Err(e) = crate::yugen::confirm_own(a).await {
-                return Some(Err(e));
-            }
-            record_address(a).map(|_| J::Str(a.to_string()).text())
+            // confirmed by the signer, then on the façade's list
+            crate::yugen::confirm_own(a)
+                .await
+                .map(|_| J::Str(a.to_string()).text())
         }
         "z_getbalance" if yugen_arg => {
-            if !exists().await || !is_own(s0.as_deref().unwrap_or(""), false).await {
+            if !exists().await || !is_own(s0.as_deref().unwrap_or("")).await {
                 return Some(Err((
                     -5,
                     "From address does not belong to this node, Yugen address not found.".into(),
@@ -1258,7 +1192,7 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
             run.await
         }
         "z_listreceivedbyaddress" if yugen_arg => {
-            if !exists().await || !is_own(s0.as_deref().unwrap_or(""), false).await {
+            if !exists().await || !is_own(s0.as_deref().unwrap_or("")).await {
                 return Some(Err((
                     -5,
                     "From address does not belong to this node, Yugen address not found.".into(),
@@ -1270,7 +1204,7 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                 Ok(J::Arr(note_rows(
                     &st,
                     tip().await,
-                    &default_addr(),
+                    &default_addr().await,
                     false,
                     minconf,
                     true,
@@ -1350,7 +1284,7 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                 Ok(t) => t,
                 Err(e) => return Some(Err(e)),
             };
-            let ys = addresses();
+            let ys = addresses().await;
             if ys.is_empty() {
                 return Some(Ok(w));
             }
@@ -1417,7 +1351,7 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
             if any_yugen {
                 for a in filter.into_iter().flatten() {
                     let y = a.as_str().is_some_and(looks_like_yugen);
-                    if y && !is_own(a.as_str().unwrap_or(""), false).await {
+                    if y && !is_own(a.as_str().unwrap_or("")).await {
                         return Some(Err((
                             -8,
                             format!(
@@ -1444,7 +1378,7 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                     let maxconf = p.get(1).and_then(Value::as_i64).unwrap_or(9_999_999);
                     let st = state(true).await?;
                     let t = tip().await;
-                    let addr = default_addr();
+                    let addr = default_addr().await;
                     Ok::<_, (i64, String)>(
                         note_rows(&st, t, &addr, true, minconf, true)
                             .into_iter()
@@ -1497,7 +1431,7 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),
             };
-            let rows = tx_rows(&st, tip().await, &default_addr());
+            let rows = tx_rows(&st, tip().await, &default_addr().await);
             // every wallet row, newest first, then the merge and the paging
             let mut wp = p.clone();
             wp.resize(3, Value::Null);
@@ -1531,7 +1465,7 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                 return None;
             }
             let detail = match state(true).await {
-                Ok(st) => tx_detail(tx_rows(&st, tip().await, &default_addr()), &txid),
+                Ok(st) => tx_detail(tx_rows(&st, tip().await, &default_addr().await), &txid),
                 Err(e) => return Some(Err(e)),
             };
             let detail = detail?;

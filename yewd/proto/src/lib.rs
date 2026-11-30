@@ -705,6 +705,11 @@ pub struct YugenOwnAddress {
     pub address: String,
     #[serde(default)]
     pub full: Option<String>,
+    /// The mailbox hosts the façade is configured with (`-yugenhosts`; empty: none). The
+    /// signer recomputes the address with these, never with the candidate's own (sixth review
+    /// round, 5). `None` (an earlier façade): the candidate's hosts.
+    #[serde(default)]
+    pub hosts: Option<Vec<String>>,
 }
 
 /// A transfer the signer built and signed.

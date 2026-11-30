@@ -244,11 +244,24 @@ fn the_signer_confirms_the_accounts_own_addresses_only() {
         other_full.clone(),
         Signer::from_seed(&other_full.falcon_seed).public_key(),
     );
+    let configured = Some(vec!["a.example".to_string(), "b.example".to_string()]);
+    let is_with = |address: String, full: Option<Vec<u8>>, hosts: Option<Vec<String>>| match ask(
+        &c,
+        Request::YugenOwnAddress(YugenOwnAddress {
+            address,
+            full: full.map(hex::encode),
+            hosts,
+        }),
+    ) {
+        Response::YugenOwnAddress(b) => b,
+        other => panic!("{other:?}"),
+    };
     let is = |address: String, full: Option<Vec<u8>>| match ask(
         &c,
         Request::YugenOwnAddress(YugenOwnAddress {
             address,
             full: full.map(hex::encode),
+            hosts: configured.clone(),
         }),
     ) {
         Response::YugenOwnAddress(b) => b,
@@ -260,7 +273,7 @@ fn the_signer_confirms_the_accounts_own_addresses_only() {
     let theirs = other.full_address(0, flags, hosts.clone());
     let mb = mine.to_bytes();
     assert!(is(yaddr(Some(&mb), None, None), None));
-    assert!(is(view(&c).first_address, None));
+    assert!(is_with(view(&c).first_address, None, Some(Vec::new())));
     assert!(!is(yaddr(Some(&theirs.to_bytes()), None, None), None));
     // the account's auth and nkc with another encapsulation key: not the account's
     let mut forged = mine.clone();
@@ -280,5 +293,19 @@ fn the_signer_confirms_the_accounts_own_addresses_only() {
     let their_req = other.request(3, 2).to_bytes();
     assert!(!is(yaddr(None, short, Some(their_req)), Some(mb.clone())));
     assert!(!is("yqrf1notanaddress".into(), None));
+    // sixth review round, 5: the account's keys with hosts the façade is not configured with
+    // (a sender's mailbox traffic would go to them) are not the account's address
+    let elsewhere = w.full_address(0, flags, vec![b"evil.example".to_vec()]);
+    assert!(!is(yaddr(Some(&elsewhere.to_bytes()), None, None), None));
+    assert!(is_with(
+        yaddr(Some(&elsewhere.to_bytes()), None, None),
+        None,
+        Some(vec!["evil.example".into()])
+    ));
+    assert!(!is_with(
+        yaddr(Some(&mb), None, None),
+        None,
+        Some(Vec::new())
+    ));
     let _ = std::fs::remove_dir_all(&d);
 }

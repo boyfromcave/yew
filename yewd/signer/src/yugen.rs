@@ -1073,7 +1073,8 @@ impl SignerCore {
 
     /// [`yewd_proto::Request::YugenOwnAddress`] (fifth review round, I): true when `a.address`
     /// is static address 0 of the account in custody, in full form (the whole full address,
-    /// its encapsulation key and hosts included, recomputed here) or in short form (with
+    /// its encapsulation key and hosts included, recomputed here with the hosts the façade is
+    /// configured with, `a.hosts`) or in short form (with
     /// `a.full`, the full address it names, recomputed the same way), and its payment request,
     /// if any, is one of the account's (`day` from the request, counter below
     /// [`OWN_REQUEST_C_MAX`]). Anything that does not parse is not the account's.
@@ -1083,8 +1084,16 @@ impl SignerCore {
         let Ok((stat, req)) = parse_typed_parts(&a.address, net) else {
             return Ok(false);
         };
-        let mine =
-            |f: &FullAddress| f.network == net && *f == w.full_address(0, f.flags, f.hosts.clone());
+        // sixth review round, 5: the hosts are the façade's configured ones; an address naming
+        // other hosts (where a sender's mailbox traffic would go) is not the account's
+        let given: Option<Vec<Vec<u8>>> = a
+            .hosts
+            .as_ref()
+            .map(|h| h.iter().map(|x| x.as_bytes().to_vec()).collect());
+        let mine = |f: &FullAddress| {
+            let hosts = given.clone().unwrap_or_else(|| f.hosts.clone());
+            f.network == net && *f == w.full_address(0, f.flags, hosts)
+        };
         let stat_ok = match stat {
             Typed::Full(f) => mine(&f),
             Typed::Short(flags, sa) => a

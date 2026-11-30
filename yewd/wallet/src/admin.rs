@@ -277,13 +277,19 @@ impl Wallet {
 
     /// Is `address` (with the full address `full` of a short form, hex) one of the Yugen
     /// account's? The signer answers from its own keys (fifth review round, I).
-    pub fn yugen_own_address(&self, address: &str, full: Option<String>) -> Result<bool, RpcError> {
+    pub fn yugen_own_address(
+        &self,
+        address: &str,
+        full: Option<String>,
+        hosts: Vec<String>,
+    ) -> Result<bool, RpcError> {
         self.ensure_unlocked()?;
         match self
             .signer
             .request(Request::YugenOwnAddress(yewd_proto::YugenOwnAddress {
                 address: address.to_string(),
                 full,
+                hosts: Some(hosts),
             })) {
             Ok(Response::YugenOwnAddress(b)) => Ok(b),
             other => Err(signer_error(other)),

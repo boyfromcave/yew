@@ -545,12 +545,13 @@ impl WalletService {
         &self,
         address: &str,
         full: Option<String>,
+        hosts: Vec<String>,
     ) -> Result<bool, RpcError> {
         let mut slot = self.wallet.lock().await;
         self.ensure_open(&mut slot).await?;
         slot.as_ref()
             .expect("opened")
-            .yugen_own_address(address, full)
+            .yugen_own_address(address, full, hosts)
     }
 
     /// True when the signer answers Yugen requests now (the wallet is unlocked, or not
