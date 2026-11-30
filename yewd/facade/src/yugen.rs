@@ -53,11 +53,11 @@ pub fn set_wallet(w: std::sync::Arc<crate::wallet::WalletService>) {
     let _ = WALLET.set(w);
 }
 
-/// Records how to run the engine (called once at start).
 /// Set by `-rescan` (the wallet's rescan covers Yugen): the next engine run scans the chain
 /// again from activation first, once.
 static RESCAN_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Records how to run the engine (called once at start).
 pub fn init(cfg: &Config) {
     if cfg.wallet_args.rescan {
         RESCAN_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2584,29 +2584,52 @@ fn read_or_absent(p: &std::path::Path) -> Result<Option<zeroize::Zeroizing<Vec<u
     read_regular(p, ENGINE_FILE_MAX)
 }
 
-/// The largest engine state file whose leading fields the façade still reads by streaming
-/// (fifth review round, H): far above any chain this decade; the leaves are skipped, never
-/// held in memory.
-const WALLET_HEAD_MAX: u64 = 64 << 30;
+/// How much of the engine's state file the façade reads for its leading fields (sixth review
+/// round, 10): the engine writes `seed_fp` (an earlier version's `seed`) before the note
+/// tree's `leaves`, a few hundred bytes in. A file whose fields are not found before `leaves`
+/// within this prefix is refused as damaged; no string in it can be longer than the prefix.
+const WALLET_HEAD_MAX: u64 = 1 << 20;
 
 /// The two fields of the engine's `wallet.json` the façade reads (fifth review round, H): an
-/// earlier yewd's plain `seed` and the account's `seed_fp`, parsed by streaming with every
-/// other field skipped (the note tree's leaves make the file larger than [`ENGINE_FILE_MAX`]
-/// at about 2.6 million leaves). Opened as [`read_regular`] opens: no link followed, no FIFO
-/// waited on, a regular file only. `None`: no file.
-#[derive(Default, serde::Deserialize)]
+/// earlier yewd's plain `seed` and the account's `seed_fp`. Opened as [`read_regular`] opens:
+/// no link followed, no FIFO waited on, a regular file only. `None`: no file.
+#[derive(Default)]
 pub(crate) struct WalletHead {
-    #[serde(default, deserialize_with = "secret_opt")]
     pub seed: Option<yew_core::keys::SecretString>,
-    #[serde(default)]
     pub seed_fp: Option<String>,
 }
 
-fn secret_opt<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<yew_core::keys::SecretString>, D::Error> {
-    let s: Option<String> = serde::Deserialize::deserialize(d)?;
-    Ok(s.map(yew_core::keys::SecretString::new))
+/// Reads the top-level fields of the state file up to `leaves` (the note tree, which comes
+/// after the fields the façade needs) and keeps `seed` and `seed_fp`.
+struct HeadVisitor<'a>(&'a mut WalletHead, &'a mut bool);
+
+impl<'de> serde::de::Visitor<'de> for HeadVisitor<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the engine's state")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+        while let Some(k) = m.next_key::<String>()? {
+            match k.as_str() {
+                "seed" => {
+                    self.0.seed = m
+                        .next_value::<Option<String>>()?
+                        .map(yew_core::keys::SecretString::new)
+                }
+                "seed_fp" => self.0.seed_fp = m.next_value()?,
+                // everything the façade needs comes before the note tree
+                "leaves" => {
+                    *self.1 = true;
+                    return Ok(());
+                }
+                _ => {
+                    m.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        *self.1 = true;
+        Ok(())
+    }
 }
 
 pub(crate) fn wallet_head(p: &std::path::Path) -> Result<Option<WalletHead>, String> {
@@ -2630,10 +2653,18 @@ pub(crate) fn wallet_head(p: &std::path::Path) -> Result<Option<WalletHead>, Str
     if !m.file_type().is_file() {
         return Err(format!("{}: not a regular file", p.display()));
     }
-    let r = std::io::BufReader::new(f.take(WALLET_HEAD_MAX));
-    serde_json::from_reader(r)
-        .map(Some)
-        .map_err(|_| format!("{}: damaged (not JSON)", p.display()))
+    let mut head = WalletHead::default();
+    let mut done = false;
+    let mut de = serde_json::Deserializer::from_reader(f.take(WALLET_HEAD_MAX));
+    // stopping at `leaves` leaves the rest unread: the parser's own error then is expected
+    let _ = serde::Deserializer::deserialize_map(&mut de, HeadVisitor(&mut head, &mut done));
+    if !done {
+        return Err(format!(
+            "{}: damaged (its leading fields are not where the engine writes them)",
+            p.display()
+        ));
+    }
+    Ok(Some(head))
 }
 
 /// Reads the file `p` as the façade reads every file the engine can write (third review
@@ -2686,7 +2717,8 @@ pub fn read_regular(
 /// fingerprint. Any read error other than "not found" is an error, never "nothing there".
 fn legacy_found(dir: &std::path::Path) -> Result<Option<(String, yewd_proto::YugenAdopt)>, String> {
     use yewd_proto::{Secret, YugenAdopt};
-    if let Some(b) = read_or_absent(&dir.join("legacy-seed.sealed"))? {
+    // a sealed seed is a few hundred bytes
+    if let Some(b) = read_regular(&dir.join("legacy-seed.sealed"), 64 << 10)? {
         let digest = format!("sealed:{}", hex::encode(yew_core::keys::sha256(&b)));
         return Ok(Some((
             digest,
@@ -2876,7 +2908,9 @@ fn legacy_remove(dir: &std::path::Path) -> Result<(), String> {
     if wallet_head(&p)?.is_none_or(|h| h.seed.is_none()) {
         return Ok(());
     }
-    let Some(b) = read_regular(&p, WALLET_HEAD_MAX)? else {
+    // an earlier version's file (a plain seed predates the summary and large chains): read
+    // whole up to the façade's cap, never more (sixth review round, 10)
+    let Some(b) = read_regular(&p, ENGINE_FILE_MAX)? else {
         return Ok(());
     };
     let mut v = serde_json::from_slice::<Value>(&b)
@@ -4072,8 +4106,6 @@ mod seed_tests {
         }
     }
 
-    /// The profile's TCP rules: this machine by name, any other host by port; a name needs
-    /// the resolver; more destinations than the profile has rules for are refused.
     /// Fifth review round, J: a mailbox host on yewd's RPC port or the node's is refused.
     #[test]
     fn a_mailbox_host_on_yewds_or_the_nodes_port_is_refused() {
@@ -4085,6 +4117,8 @@ mod seed_tests {
         );
     }
 
+    /// The profile's TCP rules: this machine by name, any other host by port; a name needs
+    /// the resolver; more destinations than the profile has rules for are refused.
     #[test]
     fn the_sandbox_names_tcp_destinations_by_port() {
         let d = |v: &[&str]| sandbox_tcp(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
@@ -4288,9 +4322,6 @@ mod seed_tests {
         assert!(backend_wallet_warning(&Err((-28, "loading".into()))).is_none());
     }
 
-    /// Y-W13 §5.1: the intent of a signing request is the façade's. A read call gets no
-    /// signature; a call with an intent gets one, for that intent, whatever the engine wrote
-    /// in its own `intent` field; a queued payment is signed at the scheduled sync only.
     /// Fifth review round, B: an engine cannot make the signer keep a counter record for an
     /// epoch the façade's chain has not reached (or an anchor that can no longer be mined):
     /// a signature's anchor is bounded by the node's tip, a report's epoch too.
@@ -4324,6 +4355,9 @@ mod seed_tests {
         assert_eq!(seen.lock().unwrap().len(), 1, "the signer was not asked");
     }
 
+    /// Y-W13 §5.1: the intent of a signing request is the façade's. A read call gets no
+    /// signature; a call with an intent gets one, for that intent, whatever the engine wrote
+    /// in its own `intent` field; a queued payment is signed at the scheduled sync only.
     #[test]
     fn the_relay_states_the_intent_and_the_engine_cannot() {
         let dir = tmp("relay");
@@ -5206,11 +5240,9 @@ mod seed_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A dump's `yugenseed=` line on import: whether the signer has to adopt the dump's seed;
-    /// a wallet whose Yugen state was made with another seed is refused (ycashd's text).
     /// Fifth review round, H: the engine's state file past ENGINE_FILE_MAX (its leaves at
     /// about 2.6 million) still gives the façade its two fields: the import check and the
-    /// migration read it by streaming, without holding the leaves.
+    /// migration read them from its leading part, without holding the leaves.
     #[test]
     fn a_state_file_past_the_read_cap_is_still_read_for_its_seed_fields() {
         use std::io::Write;
@@ -5240,9 +5272,22 @@ mod seed_tests {
         // another seed than the state's: refused, not an error about the size
         let e = import_check_in(&dir, "11", &"22".repeat(32)).unwrap_err();
         assert!(e.contains("another seed"), "{e}");
+        // sixth review round, 10: a string longer than the prefix before the note tree (an
+        // engine making the façade allocate) is refused as damaged, never read whole
+        {
+            let mut f = std::io::BufWriter::new(std::fs::File::create(&p).unwrap());
+            write!(f, r#"{{"seed_fp":""#).unwrap();
+            for _ in 0..(2 * WALLET_HEAD_MAX / 4096) {
+                f.write_all(&[b'a'; 4096]).unwrap();
+            }
+            write!(f, r#"","leaves":[]}}"#).unwrap();
+        }
+        assert!(wallet_head(&p).err().unwrap().contains("damaged"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A dump's `yugenseed=` line on import: whether the signer has to adopt the dump's seed;
+    /// a wallet whose Yugen state was made with another seed is refused (ycashd's text).
     #[test]
     fn a_yugenseed_lines_import_is_checked() {
         const N_A2: &str = "3a3287aac7b77e6a5e1a1fd4931a267e6ee3f1b874f60513a5ba4fe0eafd538c";

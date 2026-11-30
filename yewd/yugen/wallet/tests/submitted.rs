@@ -270,3 +270,12 @@ fn only_the_nodes_refusal_codes_release_a_submission() {
         assert!(!node_refused(c), "{c}");
     }
 }
+
+/// Sixth review round, 10: a held pending spend always has an expiry, an earlier engine's
+/// spend (none kept) the last scanned block plus the anchor window, so the hold ends.
+#[test]
+fn a_held_pending_spend_always_expires() {
+    use yewd_yugen::engine::held_expiry;
+    assert_eq!(held_expiry(Some(700), 500), 700);
+    assert_eq!(held_expiry(None, 500), 500 + yugen_ref::params::ANCHOR_WINDOW);
+}

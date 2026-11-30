@@ -214,12 +214,19 @@ impl Engine {
         }
         // fifth review round, G: a node whose tip is below what this wallet has scanned is
         // behind (still syncing, or another node): nothing is rewound on its word
+        // Sixth review round, 10: unless its chain differs from the one scanned at a kept
+        // height at or below its tip (a reorganisation to a shorter, heavier chain), which is
+        // rewound as any other.
         if i.tip < s {
-            return Err(format!("the node is behind this wallet: its tip {} is below the last scanned block {s}; nothing was changed (wait for the node to catch up)", i.tip));
-        }
-        // the last scanned block's hash, else (a block the node named no hash for) the highest
-        // one kept: a match means no reorganisation, never a rewind of one block per scan
-        if let Some((h, kept)) = self.st.hashes.range(..=s).next_back().map(|(h, x)| (*h, x.clone())) {
+            let below = self.st.hashes.range(..=i.tip).next_back().map(|(h, x)| (*h, x.clone()));
+            match below {
+                Some((h, kept)) if self.block_hash(h)? != kept => {}
+                _ => return Err(format!("the node is behind this wallet: its tip {} is below the last scanned block {s}; nothing was changed (wait for the node to catch up)", i.tip)),
+            }
+        } else if let Some((h, kept)) = self.st.hashes.range(..=s).next_back().map(|(h, x)| (*h, x.clone())) {
+            // the last scanned block's hash, else (a block the node named no hash for) the
+            // highest one kept: a match means no reorganisation, never a rewind of one block
+            // per scan
             if self.block_hash(h)? == kept {
                 return Ok(());
             }
@@ -254,10 +261,11 @@ impl Engine {
     /// hits above it, and a host session past it (the next one fetches from there).
     pub fn rewind(&mut self, f: u32, activation: u32) {
         let size = self.st.size_at(f) as usize;
+        let last = self.st.scanned.unwrap_or(f);
         // pending spends of notes found above the fork are held until those notes are found again
         for n in self.st.notes.iter().filter(|n| !(n.height <= f && (n.pos as usize) < size) && n.pending.is_some() && n.spent_in.is_none()) {
             if !self.st.held_pending.iter().any(|x| x.0 == n.nf) {
-                self.st.held_pending.push((n.nf.clone(), n.pending.clone().unwrap_or_default(), n.pending_expiry));
+                self.st.held_pending.push((n.nf.clone(), n.pending.clone().unwrap_or_default(), Some(held_expiry(n.pending_expiry, last))));
             }
         }
         self.st.leaves.truncate(size);
@@ -284,12 +292,13 @@ impl Engine {
     /// sizes and hashes, the tag hits and the host sessions. What the wallet issued or chose
     /// (requests, counters, queued payments, resolved addresses) stays.
     pub fn rescan(&mut self) {
+        let last = self.st.scanned.unwrap_or(0);
         // fifth review round, G (L8): the spends this wallet has submitted and not seen mined
         // stay pending through the rescan (an earlier engine's ones too, which no submitted
         // record names): the notes are found again and put back on them
         for n in self.st.notes.iter().filter(|n| n.pending.is_some() && n.spent_in.is_none()) {
             if !self.st.held_pending.iter().any(|x| x.0 == n.nf) {
-                self.st.held_pending.push((n.nf.clone(), n.pending.clone().unwrap_or_default(), n.pending_expiry));
+                self.st.held_pending.push((n.nf.clone(), n.pending.clone().unwrap_or_default(), Some(held_expiry(n.pending_expiry, last))));
             }
         }
         self.st.leaves.clear();
@@ -1322,6 +1331,14 @@ fn random_dummy_start() -> u32 {
     let mut b = [0u8; 4];
     getrandom::getrandom(&mut b).expect("the system random source");
     (1u32 << 31) + u32::from_le_bytes(b) % ((1u32 << 31) - (1u32 << 20))
+}
+
+/// The expiry a held pending spend keeps (sixth review round, 10): its transfer's, else (an
+/// earlier engine's spend, no expiry kept) the latest any transfer built by then can have,
+/// the last scanned block plus the anchor window. Every held entry is dropped once the scan
+/// passes it with the reorganisation margin.
+pub fn held_expiry(pending_expiry: Option<u32>, last_scanned: u32) -> u32 {
+    pending_expiry.unwrap_or_else(|| last_scanned.saturating_add(ANCHOR_WINDOW))
 }
 
 /// The node's codes that state a transfer was not taken (sixth review round, 2):

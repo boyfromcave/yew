@@ -483,23 +483,40 @@ async fn state(scan: bool) -> RpcResult<Value> {
     }
     let p = store_file().ok_or((-4, "Yugen account: no engine directory".to_string()))?;
     // fifth review round, H: the engine's summary (no note tree), else (an engine of before
-    // it) the state file itself
+    // it) the state file itself. Sixth, 10: the file is chosen before it is read, and a
+    // summary older than the state file (an engine that stopped between the two writes) is
+    // not taken
     let summary = p.with_file_name(SUMMARY_FILE);
-    let b = match crate::yugen::read_regular(&summary, SUMMARY_MAX)
-        .map_err(|e| (-4, format!("Yugen account: {e}")))?
-    {
-        Some(b) => b,
-        None => crate::yugen::read_regular(&p, crate::yugen::ENGINE_FILE_MAX)
-            .map_err(|e| (-4, format!("Yugen account: {e}")))?
-            .unwrap_or_default(),
+    let p = if summary_current(&summary, &p) {
+        summary
+    } else {
+        p
     };
-    let p = if summary.exists() { summary } else { p };
+    let max = if p.ends_with(SUMMARY_FILE) {
+        SUMMARY_MAX
+    } else {
+        crate::yugen::ENGINE_FILE_MAX
+    };
+    let b = crate::yugen::read_regular(&p, max)
+        .map_err(|e| (-4, format!("Yugen account: {e}")))?
+        .unwrap_or_default();
     let text = if b.is_empty() {
         "{}".into()
     } else {
         String::from_utf8_lossy(&b).into_owned()
     };
     serde_json::from_str(&text).map_err(|e| (-4, format!("Yugen account: {}: {e}", p.display())))
+}
+
+/// True when the engine's summary exists and is not older than its state file (or there is
+/// no state file): the summary is then the one the engine wrote with that state.
+fn summary_current(summary: &std::path::Path, state: &std::path::Path) -> bool {
+    let mtime = |p: &std::path::Path| std::fs::symlink_metadata(p).and_then(|m| m.modified());
+    match (mtime(summary), mtime(state)) {
+        (Ok(s), Ok(w)) => s >= w,
+        (Ok(_), Err(_)) => true,
+        _ => false,
+    }
 }
 
 async fn default_addr() -> String {

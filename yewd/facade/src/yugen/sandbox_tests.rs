@@ -315,7 +315,10 @@ fn probe(name: &str, arg: &str) -> String {
             }
             let at = libc::shmat(id, std::ptr::null(), 0);
             let r = if at as isize == -1 {
-                format!("created,attach:{}", io_word::<()>(Err(std::io::Error::last_os_error())))
+                format!(
+                    "created,attach:{}",
+                    io_word::<()>(Err(std::io::Error::last_os_error()))
+                )
             } else {
                 libc::shmdt(at);
                 "ok".into()
@@ -801,7 +804,10 @@ mod macos {
         // a segment cannot be attached (no shared memory with another process)
         assert_eq!(got["shm="], "created,attach:denied", "{got:?}");
         // a residual the profile cannot close (decision record §5.11, the guide)
-        assert_eq!(got["sem="], "ok", "macOS now mediates semget: update the residual");
+        assert_eq!(
+            got["sem="], "ok",
+            "macOS now mediates semget: update the residual"
+        );
         let _ = std::fs::remove_dir_all(&b);
     }
 

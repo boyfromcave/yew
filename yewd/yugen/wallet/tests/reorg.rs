@@ -191,3 +191,25 @@ fn a_node_behind_the_wallet_changes_nothing_and_a_missing_last_hash_rewinds_noth
     assert_eq!(asked.lock().unwrap().first(), Some(&134), "not one block back");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sixth review round, 10: a node whose tip is below the last scanned block but whose chain
+/// differs at a kept height at or below that tip has reorganised to a shorter, heavier chain:
+/// the wallet rewinds to the fork and goes on there, instead of waiting for a height the node
+/// may never reach on its branch. (Fails before: "the node is behind" at every scan.)
+#[test]
+fn a_reorg_to_a_shorter_chain_is_rewound_not_taken_for_a_node_behind() {
+    let dir = std::env::temp_dir().join(format!("yewd-yugen-reorg-shorter-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seed = [6u8; 32];
+    let chain = Arc::new(Mutex::new(Chain { tip: 130, fork: 130, branch: 'a', with_transfer: vec![] }));
+    let (mut e, asked) = engine(&dir, &seed, &chain, "");
+    e.chain_scan().unwrap();
+    assert_eq!(e.st.scanned, Some(130));
+    *chain.lock().unwrap() = Chain { tip: 120, fork: 115, branch: 'b', with_transfer: vec![] };
+    asked.lock().unwrap().clear();
+    e.chain_scan().unwrap();
+    assert_eq!(e.st.scanned, Some(120));
+    assert_eq!(asked.lock().unwrap().first(), Some(&116), "from the fork");
+    assert_eq!(e.st.hashes.get(&120).map(String::as_str), Some(chain.lock().unwrap().hash(120).as_str()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

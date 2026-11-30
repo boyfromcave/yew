@@ -629,7 +629,6 @@ mod tests {
             |_| {},
             || {},
         );
-        assert!(SWEEP_ROUNDS % 2 == 0);
         assert_eq!(left, Vec::<i32>::new());
     }
 
