@@ -283,11 +283,14 @@ impl Engine {
         self.st.scanned = None;
     }
 
-    /// Transfers seen mined above `f` (all with `None`) are open again.
+    /// Transfers seen mined above `f`, and those found unmined by a scan above `f` (all with
+    /// `None`), are open again: a later scan decides them again (fifth review round, C).
     fn unmine(&mut self, f: Option<u32>) {
-        for s in self.st.submitted.iter_mut().filter(|s| s.state == "mined" && f.is_none_or(|f| s.height.is_some_and(|h| h > f))) {
+        let above = |h: Option<u32>| f.is_none_or(|f| h.is_some_and(|h| h > f));
+        for s in self.st.submitted.iter_mut().filter(|s| (s.state == "mined" && above(s.height)) || (s.state == "unmined" && above(s.decided))) {
             s.state = "submitted".into();
             s.height = None;
+            s.decided = None;
             for p in self.st.pending_sends.iter_mut().filter(|p| p.txid.as_deref() == Some(s.txid.as_str())) {
                 p.state = "submitted".into();
             }
@@ -317,13 +320,17 @@ impl Engine {
             if s.state != "submitted" {
                 continue;
             }
-            let mined = self.st.notes.iter().any(|n| n.spent_in.as_deref() == Some(s.txid.as_str()));
+            // mined at the height of the block that spent its notes (not the scan's end)
+            let mined = self.st.notes.iter().filter(|n| n.spent_in.as_deref() == Some(s.txid.as_str())).map(|n| n.spent_height.unwrap_or(scanned)).min();
             let e = &mut self.st.submitted[k];
-            if mined {
+            if let Some(h) = mined {
                 e.state = "mined".into();
-                e.height = Some(scanned);
-            } else if scanned >= s.expiry {
+                e.height = Some(h);
+            } else if scanned >= s.expiry.saturating_add(REORG_WINDOW) {
+                // fifth review round, C: not at the expiry height itself, where a reorganisation
+                // of a block or two could still mine it after its notes were released
                 e.state = "unmined".into();
+                e.decided = Some(scanned);
             } else {
                 let st = s.nfs.first().and_then(|nf| self.node.call("gettransferstatus", json!([nf])).ok());
                 let ns = st.as_ref().and_then(|v| v["state"].as_str()).map(String::from);
@@ -351,7 +358,7 @@ impl Engine {
             for p in self.st.pending_sends.iter_mut().filter(|p| p.txid.as_deref() == Some(s.txid.as_str())) {
                 p.state = s.state.clone();
                 if s.state == "unmined" {
-                    p.error = Some(format!("its transfer {} was not mined by its expiry height {}: it was not paid, and its notes are spendable again; send it again", s.txid, s.expiry));
+                    p.error = Some(format!("its transfer {} was not mined by its expiry height {} ({} blocks later it is still not on chain): it was not paid, and its notes are spendable again; send it again", s.txid, s.expiry, REORG_WINDOW));
                 }
             }
         }
@@ -359,7 +366,7 @@ impl Engine {
         let mut legacy = Vec::new();
         for n in self.st.notes.iter_mut().filter(|n| n.pending.is_some() && n.spent_in.is_none()) {
             match n.pending_expiry {
-                Some(e) if scanned >= e => {
+                Some(e) if scanned >= e.saturating_add(REORG_WINDOW) => {
                     n.pending = None;
                     n.pending_expiry = None;
                 }
@@ -409,6 +416,7 @@ impl Engine {
             queued: self.queued,
             node_state: None,
             resubmitted: 0,
+            decided: None,
         });
     }
 
@@ -511,6 +519,8 @@ impl Engine {
             self.queued = Some(ps.id);
             let r = self.send(&ps.to, ps.amount, ps.memo.as_deref());
             self.queued = None;
+            // a transfer recorded before its submission whose answer was lost: it is followed
+            let followed = self.st.submitted.iter().find(|s| s.queued == Some(ps.id) && s.state == "submitted").map(|s| (s.txid.clone(), s.expiry));
             let e = self.st.pending_sends.iter_mut().find(|x| x.id == ps.id).expect("queued");
             match r {
                 Ok(v) => {
@@ -521,6 +531,13 @@ impl Engine {
                     e.expiry = v["expiry"].as_u64().map(|x| x as u32);
                     e.error = None;
                     sent.push(v);
+                }
+                Err(m) if followed.is_some() => {
+                    let (t, x) = followed.expect("some");
+                    e.state = "submitted".into();
+                    e.txid = Some(t);
+                    e.expiry = Some(x);
+                    e.error = Some(m);
                 }
                 Err(m) => {
                     // a refusal that can pass (a locked wallet, the signer or the node out of
@@ -764,12 +781,44 @@ impl Engine {
         Ok(pair)
     }
 
-    fn submit(&self, t: &YugenTx) -> Result<String, String> {
+    /// Records the signed transfer (its notes pending, its bytes kept, the state written)
+    /// **before** it is submitted (fifth review round, C), then submits it: a submission the
+    /// node took but whose answer was lost is then followed (resubmitted while it can be mined,
+    /// unmined after its expiry and the reorganisation window) instead of forgotten with its
+    /// notes free. A refusal the node states (its own error code) releases the record: the
+    /// transfer is not in its mempool. Answers the transfer's txid.
+    fn submit_tracked(&mut self, t: &YugenTx, built: &Built, picked: &[NoteRec]) -> Result<String, String> {
+        let txid = t.txid();
+        self.mark_pending(picked, &txid, t.expiry);
+        self.track(t, &txid, built);
+        self.save()?;
+        match self.submit(t) {
+            Ok(_) => Ok(txid),
+            Err((code, m)) if code != -1 => {
+                // stated by the node: not taken
+                for n in self.st.notes.iter_mut().filter(|n| n.pending.as_deref() == Some(txid.as_str()) && n.spent_in.is_none()) {
+                    n.pending = None;
+                    n.pending_expiry = None;
+                }
+                if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
+                    s.state = "failed".into();
+                }
+                let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{txid}.hex")));
+                self.save()?;
+                Err(m)
+            }
+            // the answer was lost (the relay or the connection): followed as submitted
+            Err((_, m)) => Err(format!("{m}: the transfer {txid} may have reached the node; it is followed until it is mined or expires")),
+        }
+    }
+
+    fn submit(&self, t: &YugenTx) -> Result<String, (i64, String)> {
         let hexs = hex::encode(t.serialize());
+        let e2 = |e: crate::node::RpcError| (e.code, err(&e));
         match self.node.call("submittransfer", json!([{"tx": hexs, "route": "leaf"}])) {
             Ok(v) => Ok(v["txid"].as_str().map(String::from).unwrap_or_else(|| t.txid())),
-            Err(e) if e.code == -32601 => self.node.call("sendrawtransaction", json!([hexs])).map(|v| v.as_str().unwrap_or("").to_string()).map_err(err),
-            Err(e) => Err(err(e)),
+            Err(e) if e.code == -32601 => self.node.call("sendrawtransaction", json!([hexs])).map(|v| v.as_str().unwrap_or("").to_string()).map_err(e2),
+            Err(e) => Err(e2(e)),
         }
     }
 
@@ -1035,9 +1084,7 @@ impl Engine {
         };
         let outputs = [first, Output::Change { n: n0, v: sum - amount - fee }];
         let (built, t) = self.make(&i, spends, outputs, ha, abh, 0, vec![], vec![])?;
-        let txid = self.submit(&t)?;
-        self.mark_pending(&picked, &txid, t.expiry);
-        self.track(&t, &txid, &built);
+        let txid = self.submit_tracked(&t, &built, &picked)?;
         if let Some(k) = paid_k {
             self.st.paid_requests.push(k);
         }
@@ -1111,9 +1158,7 @@ impl Engine {
         let outputs = [Output::Change { n: n0, v: sum - amount - fee }, Output::Change { n: n0 + 1, v: 0 }];
         let vout = vec![TxOut { value: amount, script }];
         let (built, t) = self.make(&i, spends, outputs, ha, abh, amount as i64, vout, vec![])?;
-        let txid = self.submit(&t)?;
-        self.mark_pending(&picked, &txid, t.expiry);
-        self.track(&t, &txid, &built);
+        let txid = self.submit_tracked(&t, &built, &picked)?;
         self.save()?;
         Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "script": hex::encode(&t.vout[0].script), "expiry": t.expiry}))
     }

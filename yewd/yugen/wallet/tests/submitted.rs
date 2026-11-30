@@ -86,7 +86,7 @@ fn note(nf: &str, pending: Option<&str>, expiry: Option<u32>) -> NoteRec {
 }
 
 fn sub(txid: &str, expiry: u32, queued: Option<u32>) -> Submitted {
-    Submitted { txid: txid.into(), nfs: vec!["11".repeat(32)], expiry, state: "submitted".into(), height: None, queued, node_state: None, resubmitted: 0 }
+    Submitted { txid: txid.into(), nfs: vec!["11".repeat(32)], expiry, state: "submitted".into(), height: None, queued, node_state: None, resubmitted: 0, decided: None }
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn a_transfer_never_mined_releases_its_notes_at_expiry_and_its_payment_says_so()
     e.st.notes = vec![
         note("n1", Some(&lost), Some(140)),
         // spent by a block the scan has read: the transfer is mined
-        NoteRec { spent_in: Some(mined.clone()), ..note("n2", Some(&mined), Some(140)) },
+        NoteRec { spent_in: Some(mined.clone()), spent_height: Some(125), ..note("n2", Some(&mined), Some(140)) },
         // an earlier engine's spend: no expiry kept
         note("n3", Some(&"cc".repeat(32)), None),
     ];
@@ -130,12 +130,24 @@ fn a_transfer_never_mined_releases_its_notes_at_expiry_and_its_payment_says_so()
     assert_eq!(st.submitted[0].resubmitted, 1);
     assert_eq!(st.submitted[0].node_state.as_deref(), Some("unknown"));
     assert_eq!(st.submitted[1].state, "mined");
+    // mined at the spending block's height, not the scan's end (fifth round, G)
+    assert_eq!(st.submitted[1].height, Some(125));
     assert!(st.notes[0].pending.is_some());
     assert_eq!(st.pending_sends[0].state, "submitted");
     // the earlier engine's spend is unknown to the node: released
     assert!(st.notes[2].pending.is_none());
-    // its expiry height scanned without it: unmined, the note spendable again
+    // fifth review round, C: its expiry height scanned without it is not enough (a
+    // reorganisation of a block could still mine it): still followed, the note still pending
     tip.store(140, Ordering::SeqCst);
+    e.chain_scan().unwrap();
+    let st = Store::load(&dir).unwrap();
+    assert_eq!(st.submitted[0].state, "submitted");
+    assert!(st.notes[0].pending.is_some());
+    tip.store(140 + yewd_yugen::engine::REORG_WINDOW - 1, Ordering::SeqCst);
+    e.chain_scan().unwrap();
+    assert_eq!(Store::load(&dir).unwrap().submitted[0].state, "submitted");
+    // past the reorganisation window too: unmined, the note spendable again
+    tip.store(140 + yewd_yugen::engine::REORG_WINDOW, Ordering::SeqCst);
     e.chain_scan().unwrap();
     let st = Store::load(&dir).unwrap();
     assert_eq!(st.submitted[0].state, "unmined");
@@ -145,5 +157,68 @@ fn a_transfer_never_mined_releases_its_notes_at_expiry_and_its_payment_says_so()
     assert!(!dir.join(PENDING_TX_DIR).join(format!("{lost}.hex")).exists());
     assert_eq!(subs.lock().unwrap().len(), 1, "never submitted past its expiry");
     assert_eq!(e.st.balance(), 10, "n1 and n3 are spendable again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fifth review round, C (and J: a reorganisation with spent notes): a rewind below the
+/// height where a transfer was found mined, or found unmined, opens it again, its notes
+/// pending on it once more and its queued payment following it; a later scan decides again.
+#[test]
+fn a_rewind_reopens_transfers_decided_above_the_fork_with_their_notes() {
+    let dir = std::env::temp_dir().join(format!("yewd-yugen-unmine-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seed = [7u8; 32];
+    let keys = ViewKeys::from_json(&common::bundle(&seed)).unwrap();
+    let tip = Arc::new(AtomicU32::new(130));
+    let (r, _subs) = relay(&seed, tip.clone());
+    let node = Rpc::relayed(r.another().unwrap(), true);
+    let mut e = Engine::open_view(&dir, node, 2, &keys, Some(r)).unwrap();
+    let (gone, mined, kept) = ("aa".repeat(32), "bb".repeat(32), "dd".repeat(32));
+    e.st.notes = vec![
+        // its transfer was found unmined by the scan at 250
+        note("n1", None, None),
+        // spent by a block at 205, above the fork
+        NoteRec { spent_in: Some(mined.clone()), spent_height: Some(205), ..note("n2", None, None) },
+        // spent by a block at 150, below it
+        NoteRec { spent_in: Some(kept.clone()), spent_height: Some(150), ..note("n3", None, None) },
+    ];
+    let mut s1 = sub(&gone, 140, Some(0));
+    s1.nfs = vec!["n1".into()];
+    s1.state = "unmined".into();
+    s1.decided = Some(250);
+    let mut s2 = sub(&mined, 290, None);
+    s2.state = "mined".into();
+    s2.height = Some(205);
+    let mut s3 = sub(&kept, 240, None);
+    s3.state = "mined".into();
+    s3.height = Some(150);
+    e.st.submitted = vec![s1, s2, s3];
+    e.st.pending_sends = vec![PendingSend {
+        id: 0,
+        to: "yr1x".into(),
+        amount: 1,
+        memo: None,
+        queued: 120,
+        state: "unmined".into(),
+        txid: Some(gone.clone()),
+        error: Some("not mined".into()),
+        expiry: Some(140),
+        tries: 0,
+    }];
+    e.st.scanned = Some(260);
+    e.st.sizes.insert(ACTIVATION, 3);
+    e.rewind(200, ACTIVATION);
+    let st = &e.st;
+    assert_eq!(st.submitted[0].state, "submitted", "unmined above the fork: open again");
+    assert_eq!(st.submitted[0].decided, None);
+    assert_eq!(st.submitted[1].state, "submitted", "mined above the fork: open again");
+    assert_eq!(st.submitted[2].state, "mined", "mined below the fork: kept");
+    assert_eq!(st.pending_sends[0].state, "submitted");
+    assert!(st.notes[1].spent_in.is_none(), "the spend above the fork is undone");
+    assert!(st.notes[2].spent_in.is_some(), "the spend below it stays");
+    // the next pass over the submitted transfers puts the reopened notes back on them
+    tip.store(200, Ordering::SeqCst);
+    e.follow_submitted(200);
+    assert_eq!(e.st.notes[0].pending.as_deref(), Some(gone.as_str()));
     let _ = std::fs::remove_dir_all(&dir);
 }

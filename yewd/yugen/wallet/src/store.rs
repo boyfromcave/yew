@@ -206,8 +206,10 @@ pub struct Store {
 }
 
 /// A transfer this wallet submitted (third review round, M4): `submitted` until a scanned
-/// block spends one of its notes (`mined`), or `unmined` once its expiry height is scanned
-/// without that (its notes are spendable again).
+/// block spends one of its notes (`mined`), or `unmined` once its expiry height plus the
+/// reorganisation window is scanned without that (its notes are spendable again; fifth review
+/// round, C: at the expiry height itself a one-block reorganisation could still mine it). It
+/// is recorded before it is submitted, so a submission whose answer is lost is followed too.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Submitted {
     pub txid: String,
@@ -228,6 +230,9 @@ pub struct Submitted {
     /// How often it was submitted again after the node had lost it.
     #[serde(default)]
     pub resubmitted: u32,
+    /// The scanned height at which it was found `unmined` (a rewind below it opens it again).
+    #[serde(default)]
+    pub decided: Option<u32>,
 }
 
 /// A payment to a short Yugen address queued until a scheduled sync resolves it.

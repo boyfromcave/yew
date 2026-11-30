@@ -781,41 +781,48 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
                     let qid = r["id"].as_i64().unwrap_or(-1);
                     let msg = r["message"].as_str().unwrap_or("").to_string();
                     with_op(&id, |o| o.pending = Some(msg));
+                    // fifth review round, C: the outcome is the façade's own record of the
+                    // payment (signed once from it, followed on its own node), never the
+                    // engine's state file
+                    let Ok(qid) = u32::try_from(qid) else {
+                        return Err((-4, "Yugen: the engine named no queued payment".into()));
+                    };
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                        let st = state(false).await?;
-                        let mut found = false;
-                        for q in st["pending_sends"]
-                            .as_array()
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[])
-                        {
-                            if q["id"].as_i64() != Some(qid) {
-                                continue;
-                            }
-                            let s = q["state"].as_str().unwrap_or("");
-                            // submitted (an earlier engine: sent) or already mined
-                            if matches!(s, "sent" | "submitted" | "mined") {
-                                return Ok(json!({
-                                    "txid": q["txid"],
-                                    "route": "static",
-                                    "fee": Value::Number(serde_json::Number::from_f64(LEAF_FEE as f64 / 1e8).expect("finite")),
-                                    "queued_at": q["queued"],
-                                }));
-                            }
-                            if s != "waiting" {
-                                return Err((
-                                    -4,
-                                    format!("Yugen: {}", q["error"].as_str().unwrap_or("")),
-                                ));
-                            }
-                            found = true;
-                        }
-                        if !found {
+                        let Some(q) = crate::yugen::intent_record(qid) else {
                             return Err((
                                 -4,
-                                format!("Yugen: queued payment {qid} is no longer in the account"),
+                                format!("Yugen: queued payment {qid} is not on yewd's record"),
                             ));
+                        };
+                        match q.state.as_str() {
+                            "submitted" | "mined" if q.txid.is_some() => {
+                                return Ok(json!({
+                                    "txid": q.txid,
+                                    "route": "static",
+                                    "fee": Value::Number(serde_json::Number::from_f64(LEAF_FEE as f64 / 1e8).expect("finite")),
+                                    "queued_at": q.queued,
+                                }));
+                            }
+                            // still to be sent, signed and followed, or seen without its txid yet
+                            "waiting" | "signing" | "signed" | "submitted" | "mined" => {}
+                            "interrupted" => {
+                                return Err((
+                                    -4,
+                                    format!(
+                                        "Yugen: queued payment {qid} was interrupted while it was signed; it may have been sent (yugen_listqueued follows it)"
+                                    ),
+                                ))
+                            }
+                            s => {
+                                return Err((
+                                    -4,
+                                    format!(
+                                        "Yugen: queued payment {qid} {s}: {}",
+                                        q.error.as_deref().unwrap_or("")
+                                    ),
+                                ))
+                            }
                         }
                     }
                 }

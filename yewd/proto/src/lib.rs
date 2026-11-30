@@ -703,6 +703,10 @@ pub struct YugenTransferSigned {
     pub transfer_hash: String,
     /// The Falcon-512 signature on the digest of that hash (spec §7.4, 666 bytes), hex.
     pub sig: String,
+    /// The transfer's two nullifiers (spec §7.1), hex: the façade follows the signed transfer
+    /// on its own node by them (fifth review round, C). Empty from an earlier signer.
+    #[serde(default)]
+    pub nullifiers: Vec<String>,
 }
 
 /// One outgoing tag of this account found on chain, as the façade read it from the node

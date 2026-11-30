@@ -443,6 +443,7 @@ impl SignerCore {
             transfer: hex::encode(bytes),
             transfer_hash: hex::encode(th),
             sig: hex::encode(sig),
+            nullifiers: t.nf.iter().map(hex::encode).collect(),
         })
     }
 }
