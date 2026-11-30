@@ -36,8 +36,10 @@ pub use yew_core::sapling_part::{SaplingOut, SaplingPart, SaplingSpend};
 /// child-process `init`/`public` commands, which every version keeps). Version 2 (decision
 /// record Y-W13): `yugen_engine_seed` is gone, so no request hands the Yugen account seed or a
 /// Yugen signing key out without the export passphrase; the Yugen engine works with
-/// `yugen_view_keys`, `yugen_address_keys` and `sign_yugen_transfer`.
-pub const PROTO_VERSION: u32 = 2;
+/// `yugen_view_keys`, `yugen_address_keys` and `sign_yugen_transfer`. Version 3 (Y-W13 §5.6):
+/// the signer signs on the façade's channel only (`open_channel`, or the inherited descriptor
+/// of a signer the façade started); a façade of version 2 would be refused request by request.
+pub const PROTO_VERSION: u32 = 3;
 
 /// The refusal code of a request the peer's role may not make (decision record Y-W13 §5.4:
 /// a signer started with `-allowuid`/`-adminuid` gives each peer a role by its user).
@@ -877,6 +879,27 @@ pub enum Request {
     /// withdrawal), rebuilt, checked against the caller's intent and signed by the signer
     /// (Y-W13 §5.1), answered with [`Response::YugenTransferSigned`]; refused while locked.
     SignYugenTransfer(YugenTransferRequest),
+    /// The façade's channel (decision record Y-W13 §5.6): the connection that asks first after
+    /// the signer's start becomes the one on which the signer signs, and is given a resume
+    /// secret; a later connection is the channel only with that secret. Answered by the server
+    /// (not the signing core) with [`Response::Channel`]. A signer started with an inherited
+    /// channel (`-channelfd`) refuses it on every socket connection.
+    OpenChannel(OpenChannel),
+}
+
+/// [`Request::OpenChannel`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenChannel {
+    /// The secret an earlier [`Response::Channel`] of this signer run gave (a reconnection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Secret>,
+}
+
+/// [`Response::Channel`]: this connection is the façade's channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelOpened {
+    /// To be kept in memory only, and presented when the connection has to be reopened.
+    pub resume: Secret,
 }
 
 /// A request with its protocol version.
@@ -935,6 +958,8 @@ pub enum Response {
     YugenViewKeys(YugenViewKeys),
     YugenAddressKeys(Vec<String>),
     YugenTransferSigned(YugenTransferSigned),
+    /// [`Request::OpenChannel`] was granted.
+    Channel(ChannelOpened),
     Refused(Refusal),
 }
 
@@ -1023,13 +1048,13 @@ mod tests {
     fn envelope_carries_the_version() {
         let e = Envelope::new(Request::Hello);
         let s = serde_json::to_string(&e).unwrap();
-        assert_eq!(s, r#"{"version":2,"op":"hello"}"#);
+        assert_eq!(s, r#"{"version":3,"op":"hello"}"#);
         assert_eq!(serde_json::from_str::<Envelope>(&s).unwrap(), e);
         let e = Envelope::new(Request::Public(PublicRequest {
             pq: vec![(1, 0, 20)],
         }));
         let s = serde_json::to_string(&e).unwrap();
-        assert_eq!(s, r#"{"version":2,"op":"public","body":{"pq":[[1,0,20]]}}"#);
+        assert_eq!(s, r#"{"version":3,"op":"public","body":{"pq":[[1,0,20]]}}"#);
         assert_eq!(serde_json::from_str::<Envelope>(&s).unwrap(), e);
     }
 

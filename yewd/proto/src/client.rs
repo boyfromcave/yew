@@ -36,20 +36,60 @@ pub fn socket_path(dir: &std::path::Path, uid: u32) -> PathBuf {
     PathBuf::from(format!("/tmp/yewd-{uid}")).join(format!("{}.sock", hex::encode(&h[..8])))
 }
 
+/// How a [`SocketClient`] stands towards the signer (decision record Y-W13 §5.6).
+enum Mode {
+    /// A plain connection by path: the operator's commands. It never asks for the channel.
+    Plain,
+    /// The façade's connection by path to a signer someone else started: every (re)connection
+    /// opens the channel first, with the resume secret of the earlier one.
+    Channel,
+    /// The façade's end of the socket pair its own signer inherited: the channel itself. It
+    /// cannot be reopened.
+    Inherited,
+}
+
 pub struct SocketClient {
     pub path: PathBuf,
     conn: Mutex<Option<BufReader<UnixStream>>>,
+    mode: Mode,
+    /// The channel's resume secret: in this process's memory only.
+    resume: Mutex<Option<crate::Secret>>,
 }
 
 impl SocketClient {
+    /// A plain client of the socket at `path` (the operator's commands).
     pub fn new(path: PathBuf) -> SocketClient {
         SocketClient {
             path,
             conn: Mutex::new(None),
+            mode: Mode::Plain,
+            resume: Mutex::new(None),
+        }
+    }
+
+    /// The façade's client of a signer someone else started: it opens the channel.
+    pub fn channel(path: PathBuf) -> SocketClient {
+        SocketClient {
+            mode: Mode::Channel,
+            ..SocketClient::new(path)
+        }
+    }
+
+    /// The façade's end `s` of the socket pair its own signer inherited; `path` is for messages.
+    pub fn inherited(s: UnixStream, path: PathBuf) -> SocketClient {
+        s.set_read_timeout(Some(Duration::from_secs(120))).ok();
+        SocketClient {
+            path,
+            conn: Mutex::new(Some(BufReader::new(s))),
+            mode: Mode::Inherited,
+            resume: Mutex::new(None),
         }
     }
 
     fn connect(&self) -> Result<BufReader<UnixStream>, String> {
+        if matches!(self.mode, Mode::Inherited) {
+            return Err("the signer this yewd started closed its channel: restart yewd".into());
+        }
         let s = UnixStream::connect(&self.path).map_err(|e| {
             format!(
                 "the signer at {} is not reachable: {e}",
@@ -58,7 +98,39 @@ impl SocketClient {
         })?;
         // an SLH-DSA owner spend takes a fraction of a second; a stuck signer is an error
         s.set_read_timeout(Some(Duration::from_secs(120))).ok();
-        Ok(BufReader::new(s))
+        let mut c = BufReader::new(s);
+        if matches!(self.mode, Mode::Channel) {
+            let mut held = self.resume.lock().unwrap_or_else(|e| e.into_inner());
+            let mut line = zeroize::Zeroizing::new(
+                serde_json::to_string(&Envelope::new(Request::OpenChannel(crate::OpenChannel {
+                    resume: held.clone(),
+                })))
+                .map_err(|e| e.to_string())?,
+            );
+            line.push('\n');
+            let out = zeroize::Zeroizing::new(
+                Self::once(&mut c, &line)
+                    .map_err(|e| format!("the signer at {}: {e}", self.path.display()))?,
+            );
+            match serde_json::from_str(out.trim_end()) {
+                Ok(Response::Channel(o)) => *held = Some(o.resume),
+                Ok(Response::Refused(r)) => {
+                    return Err(format!(
+                        "the signer at {} did not give this yewd its channel ({}): {}",
+                        self.path.display(),
+                        r.code,
+                        r.reason
+                    ))
+                }
+                _ => {
+                    return Err(format!(
+                        "the signer at {}: unexpected answer to open_channel",
+                        self.path.display()
+                    ))
+                }
+            }
+        }
+        Ok(c)
     }
 
     fn once(c: &mut BufReader<UnixStream>, line: &str) -> std::io::Result<String> {
@@ -73,9 +145,12 @@ impl SocketClient {
         Ok(out)
     }
 
-    /// Send one request and read its answer.
+    /// Send one request and read its answer. The request line (it can hold a passphrase or a
+    /// key) and the answer's text (a dumped key, the viewing keys) are wiped when done.
     pub fn call(&self, request: Request) -> Result<Response, String> {
-        let mut line = serde_json::to_string(&Envelope::new(request)).map_err(|e| e.to_string())?;
+        let mut line = zeroize::Zeroizing::new(
+            serde_json::to_string(&Envelope::new(request)).map_err(|e| e.to_string())?,
+        );
         line.push('\n');
         let mut slot = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
@@ -85,8 +160,9 @@ impl SocketClient {
             let c = slot.as_mut().expect("connected");
             match Self::once(c, &line) {
                 Ok(out) => {
+                    let out = zeroize::Zeroizing::new(out);
                     return serde_json::from_str(out.trim_end())
-                        .map_err(|e| format!("the signer's answer does not parse: {e}"))
+                        .map_err(|e| format!("the signer's answer does not parse: {e}"));
                 }
                 Err(e) => {
                     *slot = None;

@@ -493,6 +493,10 @@ impl SignerCore {
                 .and_then(|_| self.yugen_seed())
                 .map(|h| Response::Dumped(yewd_proto::Secret::new(h.to_string()))),
             Request::YugenAdoptSeed(a) => self.yugen_adopt(a).map(Response::YugenAdopted),
+            Request::OpenChannel(_) => no(
+                refuse::MALFORMED,
+                "open_channel is answered by the signer's socket server",
+            ),
             Request::YugenViewKeys => self.yugen_view_keys().map(Response::YugenViewKeys),
             Request::YugenAddressKeys(ids) => {
                 self.yugen_address_keys(ids).map(Response::YugenAddressKeys)
@@ -1347,6 +1351,44 @@ impl SignerCore {
         Ok(match acct.seed() {
             Some(s) => yew_core::keys::SecretString::new(s.to_string()),
             None => derived,
+        })
+    }
+
+    /// Whether the seed `a` names is the account seed this signer holds already (the adopted
+    /// one, or the phrase's when none was adopted): the answer [`Self::yugen_adopt`] would
+    /// give without storing anything. `None`: it is another seed, or the wallet is locked.
+    pub fn yugen_holds(&self, a: &yewd_proto::YugenAdopt) -> Option<yewd_proto::YugenAdopted> {
+        let given = self.yugen_adopt_given(a).ok()?;
+        let held = self.yugen_seed().ok()?;
+        let same = held.len() == given.len()
+            && held
+                .bytes()
+                .zip(given.bytes())
+                .fold(0u8, |d, (p, q)| d | (p ^ q))
+                == 0;
+        same.then(|| {
+            let b = zeroize::Zeroizing::new(hex::decode(&given[..]).unwrap_or_default());
+            yewd_proto::YugenAdopted {
+                stored: false,
+                seed_fp: crate::yugen::yugen_seed_fp(&b),
+            }
+        })
+    }
+
+    /// The seed (hex) a [`yewd_proto::YugenAdopt`] names.
+    fn yugen_adopt_given(
+        &self,
+        a: &yewd_proto::YugenAdopt,
+    ) -> Result<yew_core::keys::SecretString, Refused> {
+        use yew_core::keys::SecretString;
+        let derived = self.yugen_derived_seed()?;
+        Ok(match a {
+            yewd_proto::YugenAdopt::Plain { seed } => {
+                crate::yugenacct::seed_from_hex(seed).map_err(|e| (refuse::MALFORMED, e))?
+            }
+            yewd_proto::YugenAdopt::Sealed { blob } => SecretString::new(hex::encode(
+                &crate::yugen::open_legacy_sealed(&derived, blob)?[..],
+            )),
         })
     }
 

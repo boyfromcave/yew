@@ -36,7 +36,24 @@ Usage: yewd [options]
 
 Other options are reported and ignored (ycashd wallet options are accepted for the harness).";
 
+/// As `yewd-signer`'s: no attach or memory read by another process of this user, as far as
+/// the platform lets a process arrange that for itself (decision record Y-W13 §5.6). This
+/// process holds the signer's channel and, with the RPC passphrase forms, sees passphrases.
+fn harden_process() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl with integer arguments only.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: ptrace(PT_DENY_ATTACH) takes no pointer it reads.
+    unsafe {
+        libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0);
+    }
+}
+
 fn main() {
+    harden_process();
     let cli = match Args::from_cli(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {

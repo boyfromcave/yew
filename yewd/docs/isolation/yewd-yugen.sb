@@ -1,14 +1,18 @@
 ;; Example sandbox-exec profile for the Yugen engine (yewd/docs/isolation/README.md).
 ;; Parameters: DATADIR (the engine's directory, <datadir>/<net>/yugen), HOME.
 ;; Both must be real paths: with a symbolic link in one (such as /tmp on macOS, which is
-;; /private/tmp) the rules match nothing and the profile denies nothing.
+;; /private/tmp) the file rules match nothing.
 ;; The engine may read the system and its own binary, write only inside DATADIR, and use the
-;; network (the node's RPC, the mailbox hosts). It may not read or write anything else under
-;; HOME: the wallet's other files, the signer's directory, keys of other programs.
+;; network over TCP (the node's RPC, the mailbox hosts). It may not read or write anything
+;; else under HOME (the wallet's other files, the signer's directory, keys of other
+;; programs), and it may not connect to any Unix socket, wherever it is: not the signer's,
+;; not another program's agent. Its lines to yewd are the inherited descriptors 3 and 4, which
+;; need no connect. The one Unix socket allowed is the system resolver's, for host names.
 ;;
-;; Checked on macOS only this far: under this profile a shell can write inside DATADIR, cannot
-;; write or read elsewhere under HOME, and still reads an inherited descriptor 3. Proving
-;; inside it was not run: send a test-network payment through it before relying on it.
+;; Checked by yewd's tests on macOS (facade/tests/isolation.rs): under this profile a process
+;; writes inside DATADIR, cannot read or write elsewhere under HOME, cannot connect to a Unix
+;; socket inside or outside HOME (DATADIR included), and still reads an inherited descriptor.
+;; Proving inside it: see "What was exercised" in the guide.
 (version 1)
 (allow default)
 (deny file-write* (subpath (param "HOME")))
@@ -16,3 +20,9 @@
 (allow file-read* file-write* (subpath (param "DATADIR")))
 ;; the path components above DATADIR must be traversable
 (allow file-read-metadata (subpath (param "HOME")))
+;; no connection to a Unix socket (the rule above would still let one inside DATADIR through)
+(deny network-outbound (remote unix-socket))
+(deny network-outbound (remote unix-socket (subpath (param "DATADIR"))))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+;; ... and none served: nothing has a reason to connect to the engine
+(deny network-bind (local unix-socket))

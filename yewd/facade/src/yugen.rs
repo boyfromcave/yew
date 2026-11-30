@@ -22,6 +22,9 @@ pub struct YugenCfg {
     pub userpass: Option<yew_core::keys::SecretString>,
     /// `-yugenwrap`: the command the engine is run under (empty: run directly).
     pub wrap: Vec<String>,
+    /// `-signer=<socket>`: the signer is someone else's. The engine is then run only under a
+    /// `-yugenwrap` launcher (decision record Y-W13 §5.6).
+    pub external_signer: bool,
     /// The engine's data directory (`<netdir>/yugen`).
     pub dir: PathBuf,
     /// The façade's record of queued payments' intents (`<netdir>/yugen-intents.json`):
@@ -93,6 +96,7 @@ pub fn init(cfg: &Config) {
         args,
         userpass,
         wrap: cfg.yugen_wrap.clone(),
+        external_signer: cfg.signer.is_some(),
         intents: cfg
             .datadir
             .join(cfg.network.subdir())
@@ -203,6 +207,7 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         .get()
         .ok_or((-1, "yugen engine: no wallet".to_string()))?
         .clone();
+    unconfined_refusal(c.external_signer, &c.wrap)?;
     let keys = match w.yugen_view_keys().await {
         Ok(k) => k,
         Err(e) => {
@@ -273,6 +278,23 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         Some(Value::String(e)) if !out.status.success() => Err((-4, e.clone())),
         _ => Ok(v),
     }
+}
+
+/// With `-signer=<socket>` (the isolated install) the engine runs under a `-yugenwrap`
+/// launcher or not at all (decision record Y-W13 §5.6): the engine runs as this process's
+/// user, and only a launcher that confines it keeps it from that user's files (the façade's
+/// records among them) and from waiting for a restart to ask the signer for the channel
+/// first. yewd cannot check what the launcher does; it refuses to run without one.
+fn unconfined_refusal(external_signer: bool, wrap: &[String]) -> Result<(), (i64, String)> {
+    if external_signer && wrap.is_empty() {
+        return Err((
+            -1,
+            "Yugen is off: with -signer=<socket> the Yugen engine runs only under a sandbox launcher; \
+             start yewd with -yugenwrap=<launcher> (yewd/docs/isolation/README.md, step 6)"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The engine's command line under `-yugenwrap=<command>` (decision record Y-W13 §5.4): the
@@ -532,6 +554,19 @@ fn high_cloexec(fd: i32) -> std::io::Result<std::os::fd::OwnedFd> {
     }
     // SAFETY: a fresh descriptor owned here alone.
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(up) })
+}
+
+/// A Unix socket pair whose two ends are close-on-exec and numbered 10 or above: no child of
+/// this process inherits either unless its `pre_exec` copies one onto a low descriptor.
+pub fn socket_pair_cloexec() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    let _g = SPAWN_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let mut sp = [0i32; 2];
+    // SAFETY: `sp` has room for the two descriptors socketpair() writes.
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sp.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let (a, b) = (high_cloexec(sp[0]), high_cloexec(sp[1]));
+    Ok((a?, b?))
 }
 
 /// Runs the engine with the key bundle `keys` (one line, ended by a newline) on a pipe the
@@ -1296,6 +1331,21 @@ mod seed_tests {
             ["keys", "{\"ok\":\"ping\"}"],
             "{s}"
         );
+    }
+
+    /// Finding A, the isolated install: with a signer someone else runs, the engine is run
+    /// under a launcher or not at all.
+    #[test]
+    fn with_a_signer_someone_else_runs_the_engine_needs_a_launcher() {
+        let e = unconfined_refusal(true, &[]).unwrap_err();
+        assert!(
+            e.1.contains("-yugenwrap") && e.1.contains("-signer"),
+            "{}",
+            e.1
+        );
+        assert!(unconfined_refusal(true, &["/usr/local/libexec/box".to_string()]).is_ok());
+        // the single-user default (yewd starts its signer): the launcher stays a choice
+        assert!(unconfined_refusal(false, &[]).is_ok());
     }
 
     /// A child that never reads its relay, or exits with a request unanswered, does not hang

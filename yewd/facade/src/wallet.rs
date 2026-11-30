@@ -8,9 +8,14 @@
 //! fallback the plan requires anyway; ycash6 has no indexer streams).
 //!
 //! **The signer process.** Unless `-signer=<socket>` names a signer someone else runs, the façade
-//! starts `yewd-signer serve -socket=<datadir>/<net>/signer/signer.sock -watchstdin` as its child
-//! (after `init`), keeps the child's standard input open, and so stops it by exiting: the signer
-//! exits when that pipe closes. Every signature is requested over the socket ([`SocketSigner`]).
+//! starts `yewd-signer serve -socket=<datadir>/<net>/signer/signer.sock -watchstdin -channelfd=3`
+//! as its child (after `init`), keeps the child's standard input open, and so stops it by
+//! exiting: the signer exits when that pipe closes. Every request goes over **the channel**
+//! (decision record Y-W13 §5.6, [`SocketSigner`]): one end of a socket pair the child inherits as
+//! descriptor 3, the other held here, close-on-exec, so the Yugen engine (which runs as this
+//! user and could open the socket by its path) never holds it. A signer named with
+//! `-signer=<socket>` gives its channel to the first connection that asks after its start,
+//! which is this process's when it opens the wallet, before any engine has run.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -107,9 +112,11 @@ pub struct SocketSigner {
 }
 
 impl SocketSigner {
+    /// A signer someone else runs, at `path`: this process opens its channel (at the first
+    /// request, which opening the wallet makes).
     pub fn connect(path: PathBuf) -> SocketSigner {
         SocketSigner {
-            client: yewd_proto::client::SocketClient::new(path),
+            client: yewd_proto::client::SocketClient::channel(path),
             _child: None,
         }
     }
@@ -127,11 +134,27 @@ impl SocketSigner {
         cmd.arg("serve")
             .arg(format!("-socket={}", sock.display()))
             .arg("-watchstdin")
+            .arg("-channelfd=3")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        let mut child = crate::yugen::spawn_guarded(&mut cmd)
-            .map_err(|e| format!("cannot run the signer {}: {e}", bin.display()))?;
+        // the channel: a socket pair, both ends close-on-exec here; the child's copy on 3 is not
+        let (ours, theirs) = crate::yugen::socket_pair_cloexec()
+            .map_err(|e| format!("the signer's channel: {e}"))?;
+        let tfd = std::os::fd::AsRawFd::as_raw_fd(&theirs);
+        // SAFETY: dup2 is async-signal-safe; this runs in the child between fork and exec.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+                if libc::dup2(tfd, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = crate::yugen::spawn_guarded(&mut cmd);
+        drop(theirs);
+        let mut child =
+            child.map_err(|e| format!("cannot run the signer {}: {e}", bin.display()))?;
         let out = child.stdout.take().ok_or("the signer has no stdout")?;
         let mut line = String::new();
         std::io::BufReader::new(out)
@@ -142,7 +165,10 @@ impl SocketSigner {
             return Err(format!("the signer did not start: {}", line.trim()));
         }
         Ok(SocketSigner {
-            client: yewd_proto::client::SocketClient::new(sock),
+            client: yewd_proto::client::SocketClient::inherited(
+                std::os::unix::net::UnixStream::from(ours),
+                sock,
+            ),
             _child: Some(std::sync::Mutex::new(child)),
         })
     }

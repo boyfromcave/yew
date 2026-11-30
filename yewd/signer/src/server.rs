@@ -5,17 +5,29 @@
 //! The signer's Unix-socket server (K-24 (a)): one JSON [`yewd_proto::Envelope`] per line in, one
 //! [`yewd_proto::Response`] per line out. Requests are answered one at a time.
 //!
-//! **Who may connect** (decision record Y-W13 §5.4, [`Access`]). The user of every connection's
-//! peer is read from the kernel (`SO_PEERCRED` on Linux, `getpeereid` on macOS and the BSDs):
+//! **Who may connect, and what a connection may ask** (decision record Y-W13 §5.4, §5.6,
+//! [`Access`]). The user of every connection's peer is read from the kernel (`SO_PEERCRED` on
+//! Linux, `getpeereid` on macOS and the BSDs). The user alone does not make a connection the
+//! façade's: the Yugen engine runs as the façade's user. The signer signs on **the façade's
+//! channel** only:
 //!
-//! - the single-user default: the peer must run as this process's own user, and may ask
-//!   anything. The socket is mode 0600 in the signer's mode-0700 directory;
-//! - an isolated signer (`-allowuid=<uid>`, `-adminuid=<uid>`): only the listed users connect.
-//!   An `-adminuid` peer is the **operator** and may ask anything; an `-allowuid` peer is the
-//!   **façade**: every request that signs, reads public material or locks, and, unless the
-//!   signer runs with `-norpcpassphrase`, also the administrative ones ([`administrative`]:
-//!   those that carry a passphrase, import a key or export one). The socket is then mode
-//!   0666: the allow-list is the gate, and the socket's directory decides who can reach it.
+//! - a signer the façade started inherits one end of a socket pair (`-channelfd`): that
+//!   connection is the channel, and no connection to the socket by its path ever is;
+//! - a signer someone else started gives the channel to the connection that asks first after
+//!   its start (`open_channel`), with a resume secret; a later connection is the channel only
+//!   with that secret. The façade asks when it opens the wallet, before it has run an engine.
+//!
+//! A connection by path that is not the channel is, in the single-user default (the peer
+//! must run as this process's own user; the socket is mode 0600 in the signer's mode-0700
+//! directory), [`Role::Local`]: `hello`, `lock`, `unlock`, `encrypt`, the operator's commands
+//! that prove themselves with the passphrase or change nothing a holder of this user's files
+//! could not; nothing is signed and no key is answered. With `-allowuid`/`-adminuid` (an
+//! isolated signer; the socket is then mode 0666, the allow-list is the gate, and the
+//! socket's directory decides who can reach it) an `-adminuid` peer is the **operator** and
+//! may ask anything; an `-allowuid` peer is [`Role::Waiting`] (`hello`, `lock`) until it holds
+//! the channel, then the **façade**: every request that signs, reads public material or
+//! locks, and, unless the signer runs with `-norpcpassphrase`, also the administrative ones
+//! ([`administrative`]).
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -77,23 +89,62 @@ pub fn peer_uid(s: &UnixStream) -> std::io::Result<u32> {
     Ok(cred.uid)
 }
 
+/// Closes this process to inspection by other processes of its own user, as far as the
+/// platform lets a process do that for itself (decision record Y-W13 §5.6): on Linux it is
+/// made non-dumpable (`PR_SET_DUMPABLE` 0: no `ptrace` attach by an unprivileged process, its
+/// `/proc/<pid>` files owned by root, no core dump); on macOS `PT_DENY_ATTACH` refuses a
+/// debugger's attach. Best effort: a failure is not an error, and neither stops root.
+pub fn harden_process() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl with integer arguments only.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: ptrace(PT_DENY_ATTACH) takes no pointer it reads.
+    unsafe {
+        libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0);
+    }
+}
+
 /// This process's effective UID.
 pub fn my_uid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
 }
 
-/// The part a peer plays (decision record Y-W13 §5.4).
+/// The part a connection plays (decision record Y-W13 §5.4, §5.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     /// Every request.
     Operator,
-    /// The wallet façade: no administrative request when the signer runs `-norpcpassphrase`.
+    /// The wallet façade on its channel: no administrative request when the signer runs
+    /// `-norpcpassphrase`.
     Facade,
+    /// A connection by path of the signer's own user, single-user default, not the channel:
+    /// `hello`, `lock`, `unlock`, `encrypt`.
+    Local,
+    /// A connection of an `-allowuid` user that does not hold the channel: `hello`, `lock`.
+    Waiting,
+}
+
+/// The façade's channel of this signer run (decision record Y-W13 §5.6).
+#[derive(Default)]
+pub struct ChannelGate {
+    /// The channel is an inherited descriptor (`-channelfd`): no socket connection gets it.
+    inherited: std::sync::atomic::AtomicBool,
+    /// The resume secret, once a connection opened the channel.
+    resume: Mutex<Option<zeroize::Zeroizing<String>>>,
+}
+
+impl std::fmt::Debug for ChannelGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelGate(<redacted>)")
+    }
 }
 
 /// Who may connect and what they may ask.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Access {
     /// `-allowuid`: users in the façade role.
     pub allow: Vec<u32>,
@@ -102,11 +153,14 @@ pub struct Access {
     /// `-norpcpassphrase`: the façade role makes no administrative request, so no passphrase
     /// and no key crosses the façade.
     pub no_rpc_passphrase: bool,
+    /// The façade's channel (shared by every clone).
+    pub gate: Arc<ChannelGate>,
 }
 
-/// A request that carries a passphrase, takes a key in or gives one out: `encrypt`, `unlock`,
-/// the imports (`import_key`, `import_pq`, `import_dump`, `yugen_adopt_seed`) and the exports
-/// (`dump_key`, `dump`, `backup`, `yugen_seed`).
+/// A request that carries a passphrase, takes a key in or gives one out, or changes what the
+/// signer will sign again: `encrypt`, `unlock`, the imports (`import_key`, `import_pq`,
+/// `import_dump`, `yugen_adopt_seed`), the exports (`dump_key`, `dump`, `backup`,
+/// `yugen_seed`), and the sign-once record's `acknowledge_restore` and `import_signed`.
 pub fn administrative(r: &Request) -> bool {
     matches!(
         r,
@@ -120,40 +174,115 @@ pub fn administrative(r: &Request) -> bool {
             | Request::Dump(_)
             | Request::Backup(_)
             | Request::YugenSeed(_)
+            | Request::AcknowledgeRestore
+            | Request::ImportSigned(_)
     )
 }
 
+const NOT_THE_CHANNEL: &str =
+    "this connection is not the wallet's channel to its signer: the signer signs and answers keys on \
+     the channel of the yewd it serves only (a connection by the socket's path takes `yewd-signer unlock|lock|encrypt`)";
+
 impl Access {
-    /// True when the signer admits listed users (not "its own user, every role").
+    /// True when the signer admits listed users (not "its own user").
     pub fn isolated(&self) -> bool {
         !self.allow.is_empty() || !self.admin.is_empty()
     }
 
-    /// The role of a peer running as user `peer`, when this process runs as `own`; `None`:
-    /// the connection is refused.
+    /// The channel of this signer is the descriptor it inherited: `open_channel` is refused.
+    pub fn set_inherited(&self) {
+        self.gate
+            .inherited
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The role of a connection by the socket's path from a peer running as user `peer`, when
+    /// this process runs as `own`; `None`: the connection is refused.
     pub fn role_of(&self, peer: u32, own: u32) -> Option<Role> {
         if !self.isolated() {
-            return (peer == own).then_some(Role::Operator);
+            return (peer == own).then_some(Role::Local);
         }
         if self.admin.contains(&peer) {
             Some(Role::Operator)
         } else if self.allow.contains(&peer) {
-            Some(Role::Facade)
+            Some(Role::Waiting)
         } else {
             None
         }
     }
 
-    /// Whether `role` may make request `r`; the refusal's reason otherwise.
-    pub fn permits(&self, role: Role, r: &Request) -> Result<(), String> {
-        if role == Role::Facade && self.no_rpc_passphrase && administrative(r) {
+    /// The role of the connection that holds the channel.
+    pub fn channel_role(&self) -> Role {
+        if self.isolated() {
+            Role::Facade
+        } else {
+            Role::Operator
+        }
+    }
+
+    /// `open_channel` from a connection in `role`: its new role and the resume secret, or the
+    /// refusal's reason. The first asker of this signer run gets the channel; afterwards only
+    /// a connection that presents the secret does.
+    pub fn open_channel(&self, role: Role, resume: Option<&str>) -> Result<(Role, String), String> {
+        if role == Role::Operator && self.isolated() {
+            return Err("the operator's connection asks everything already".into());
+        }
+        if self
+            .gate
+            .inherited
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Err(
-                "this signer takes passphrases, imports and exports from its operator only (-norpcpassphrase): \
-                 unlock, lock or encrypt with `yewd-signer -socket=<socket> unlock|lock|encrypt`"
+                "this signer was started by its yewd and serves that yewd's inherited channel only"
                     .into(),
             );
         }
-        Ok(())
+        let mut held = self.gate.resume.lock().unwrap_or_else(|e| e.into_inner());
+        match (held.as_ref(), resume) {
+            (None, _) => {
+                let mut r = zeroize::Zeroizing::new([0u8; 32]);
+                getrandom::getrandom(&mut r[..]).map_err(|e| e.to_string())?;
+                let t = zeroize::Zeroizing::new(hex::encode(&r[..]));
+                let out = t.to_string();
+                *held = Some(t);
+                Ok((self.channel_role(), out))
+            }
+            (Some(t), Some(given))
+                if t.len() == given.len()
+                    && t.bytes()
+                        .zip(given.bytes())
+                        .fold(0u8, |d, (x, y)| d | (x ^ y))
+                        == 0 =>
+            {
+                Ok((self.channel_role(), t.to_string()))
+            }
+            _ => Err(
+                "this signer's channel was opened by another connection since its start: \
+                 restart the signer and the yewd it serves together"
+                    .into(),
+            ),
+        }
+    }
+
+    /// Whether `role` may make request `r`; the refusal's reason otherwise.
+    pub fn permits(&self, role: Role, r: &Request) -> Result<(), String> {
+        match role {
+            Role::Operator => Ok(()),
+            Role::Facade if self.no_rpc_passphrase && administrative(r) => Err(
+                "this signer takes passphrases, imports and exports from its operator only (-norpcpassphrase): \
+                 unlock, lock or encrypt with `yewd-signer -socket=<socket> unlock|lock|encrypt`"
+                    .into(),
+            ),
+            Role::Facade => Ok(()),
+            Role::Local => match r {
+                Request::Hello | Request::Lock | Request::Unlock(_) | Request::Encrypt(_) => Ok(()),
+                _ => Err(NOT_THE_CHANNEL.into()),
+            },
+            Role::Waiting => match r {
+                Request::Hello | Request::Lock => Ok(()),
+                _ => Err(NOT_THE_CHANNEL.into()),
+            },
+        }
     }
 }
 
@@ -204,8 +333,8 @@ pub fn bind(path: &Path, mode: u32) -> Result<UnixListener, String> {
     Ok(l)
 }
 
-/// Answer one connection until it closes: the peer's user is read from the kernel and given
-/// its role, or refused.
+/// Answer one connection by the socket's path until it closes: the peer's user is read from
+/// the kernel and given its role, or refused.
 pub fn serve_connection(core: &Mutex<SignerCore>, s: UnixStream, access: &Access) {
     match peer_uid(&s) {
         Ok(uid) => serve_peer(core, s, access, uid),
@@ -219,6 +348,16 @@ pub fn serve_peer(core: &Mutex<SignerCore>, s: UnixStream, access: &Access, peer
         eprintln!("yewd-signer: refused a connection from user {peer}");
         return;
     };
+    serve_as(core, s, access, role)
+}
+
+/// Answer the inherited channel (`-channelfd`): the connection of the yewd that started this
+/// signer.
+pub fn serve_channel(core: &Mutex<SignerCore>, s: UnixStream, access: &Access) {
+    serve_as(core, s, access, access.channel_role())
+}
+
+fn serve_as(core: &Mutex<SignerCore>, s: UnixStream, access: &Access, mut role: Role) {
     let mut w = match s.try_clone() {
         Ok(w) => w,
         Err(_) => return,
@@ -240,12 +379,39 @@ pub fn serve_peer(core: &Mutex<SignerCore>, s: UnixStream, access: &Access, peer
             match serde_json::from_str::<Envelope>(line.trim_end()) {
                 Ok(env) => {
                     secret = carries_secret(&env.request);
-                    match access.permits(role, &env.request) {
-                        Ok(()) => {
-                            let c = core.lock().unwrap_or_else(|e| e.into_inner());
-                            c.handle(&env)
+                    if let Request::OpenChannel(o) = &env.request {
+                        if env.version != yewd_proto::PROTO_VERSION {
+                            core.lock().unwrap_or_else(|e| e.into_inner()).handle(&env)
+                        } else {
+                            match access.open_channel(role, o.resume.as_deref()) {
+                                Ok((now, resume)) => {
+                                    role = now;
+                                    Response::Channel(yewd_proto::ChannelOpened {
+                                        resume: yewd_proto::Secret::new(resume),
+                                    })
+                                }
+                                Err(why) => Response::refused(yewd_proto::REFUSE_ROLE, why),
+                            }
                         }
-                        Err(why) => Response::refused(yewd_proto::REFUSE_ROLE, why),
+                    } else {
+                        match access.permits(role, &env.request) {
+                            Ok(()) => {
+                                let c = core.lock().unwrap_or_else(|e| e.into_inner());
+                                c.handle(&env)
+                            }
+                            // the façade may confirm that a seed is the one already held
+                            // (its migration's retry); it changes nothing
+                            Err(why) => match &env.request {
+                                Request::YugenAdoptSeed(a) if role == Role::Facade => {
+                                    let c = core.lock().unwrap_or_else(|e| e.into_inner());
+                                    match c.yugen_holds(a) {
+                                        Some(held) => Response::YugenAdopted(held),
+                                        None => Response::refused(yewd_proto::REFUSE_ROLE, why),
+                                    }
+                                }
+                                _ => Response::refused(yewd_proto::REFUSE_ROLE, why),
+                            },
+                        }
                     }
                 }
                 Err(e) => {
@@ -270,10 +436,13 @@ pub fn serve_peer(core: &Mutex<SignerCore>, s: UnixStream, access: &Access, peer
         let mut out = serde_json::to_string(&resp).expect("serializable");
         out.push('\n');
         let sent = w.write_all(out.as_bytes());
-        // an answer can hold a secret too (a dumped key, the engine's seed, its viewing keys)
+        // an answer can hold a secret too (a dumped key, the viewing keys, the resume secret)
         scrub(
             &mut out,
-            matches!(resp, Response::Dumped(_) | Response::YugenViewKeys(_)),
+            matches!(
+                resp,
+                Response::Dumped(_) | Response::YugenViewKeys(_) | Response::Channel(_)
+            ),
         );
         if sent.is_err() {
             return;
@@ -288,7 +457,8 @@ pub fn carries_secret(r: &Request) -> bool {
         | Request::Unlock(_)
         | Request::ImportKey(_)
         | Request::ImportPq(_)
-        | Request::YugenAdoptSeed(_) => true,
+        | Request::YugenAdoptSeed(_)
+        | Request::OpenChannel(_) => true,
         Request::DumpKey(x) => x.passphrase.is_some(),
         Request::Dump(x) => x.passphrase.is_some(),
         Request::Backup(x) => x.passphrase.is_some(),
@@ -306,17 +476,24 @@ pub fn scrub(s: &mut String, secret: bool) {
     }
 }
 
-/// Serve `core` on `path` until the process exits. With `watch_stdin`, the server exits (and
+/// Serve `core` on `path` until the process exits; `channel` is the inherited end of the
+/// façade's socket pair (`-channelfd`), served as the channel. With `watch_stdin`, the server exits (and
 /// removes the socket) when its standard input closes: the façade that started it is gone.
 pub fn serve(
     core: SignerCore,
     path: PathBuf,
     watch_stdin: bool,
     access: Access,
+    channel: Option<UnixStream>,
 ) -> Result<(), String> {
     let l = bind(&path, if access.isolated() { 0o666 } else { 0o600 })?;
     let access = Arc::new(access);
     let core = Arc::new(Mutex::new(core));
+    if let Some(s) = channel {
+        access.set_inherited();
+        let (c, a) = (core.clone(), access.clone());
+        std::thread::spawn(move || serve_channel(&c, s, &a));
+    }
     if watch_stdin {
         let p = path.clone();
         std::thread::spawn(move || {
@@ -399,43 +576,108 @@ mod tests {
         assert!(e.contains("no room for its temporary name"), "{e}");
     }
 
-    /// Y-W13 §5.4: the role of a peer is decided by its user alone. Without lists, this
-    /// process's own user is the operator and nobody else connects; with lists, only the
-    /// listed users connect (this process's own user included: it is not special).
+    /// The role of a connection by the socket's path follows the peer's user, and is never
+    /// the signing role by the user alone: without lists this process's own user is `Local`
+    /// and nobody else connects; with lists only the listed users connect, an `-allowuid` user
+    /// as `Waiting` (this process's own user is not special).
     #[test]
     fn a_peers_role_follows_its_user() {
         let (own, facade, operator, other) = (501, 601, 602, 603);
         let single = Access::default();
         assert!(!single.isolated());
-        assert_eq!(single.role_of(own, own), Some(Role::Operator));
+        assert_eq!(single.role_of(own, own), Some(Role::Local));
         for uid in [facade, operator, other, 0] {
             assert_eq!(single.role_of(uid, own), None, "{uid}");
         }
         let isolated = Access {
             allow: vec![facade],
             admin: vec![operator],
-            no_rpc_passphrase: false,
+            ..Access::default()
         };
         assert!(isolated.isolated());
-        assert_eq!(isolated.role_of(facade, own), Some(Role::Facade));
+        assert_eq!(isolated.role_of(facade, own), Some(Role::Waiting));
         assert_eq!(isolated.role_of(operator, own), Some(Role::Operator));
         for uid in [own, other, 0] {
             assert_eq!(isolated.role_of(uid, own), None, "{uid}");
         }
-        // listed in both: the operator
-        let both = Access {
-            allow: vec![facade],
-            admin: vec![facade],
-            no_rpc_passphrase: true,
-        };
-        assert_eq!(both.role_of(facade, own), Some(Role::Operator));
         // an allow-list alone: nobody is the operator over the socket
         let only = Access {
             allow: vec![facade],
             ..Access::default()
         };
-        assert_eq!(only.role_of(facade, own), Some(Role::Facade));
+        assert_eq!(only.role_of(facade, own), Some(Role::Waiting));
         assert_eq!(only.role_of(own, own), None);
+    }
+
+    /// Decision record Y-W13 §5.6: the channel goes to the first connection that asks in a
+    /// signer run, later only to one that presents its resume secret; never when the signer
+    /// inherited its channel; and a connection that is not the channel is refused everything
+    /// that signs, answers a key or changes custody.
+    #[test]
+    fn the_channel_is_the_first_askers_and_resumes_by_its_secret_only() {
+        use yewd_proto::{Secret, UnlockRequest, YugenAdopt, YugenSeedExport};
+        let signing = [
+            Request::YugenViewKeys,
+            Request::YugenAddressKeys(vec![]),
+            Request::ListSigned,
+            Request::AcknowledgeRestore,
+            Request::YugenSeed(YugenSeedExport { passphrase: None }),
+            Request::YugenAdoptSeed(YugenAdopt::Plain {
+                seed: Secret::new("00".repeat(32)),
+            }),
+            Request::Public(Default::default()),
+        ];
+        let unlock = Request::Unlock(UnlockRequest {
+            passphrase: Secret::new("p".into()),
+            timeout: 1,
+        });
+        for (acc, start, held) in [
+            (Access::default(), Role::Local, Role::Operator),
+            (
+                Access {
+                    allow: vec![601],
+                    admin: vec![602],
+                    ..Access::default()
+                },
+                Role::Waiting,
+                Role::Facade,
+            ),
+        ] {
+            for r in &signing {
+                let e = acc.permits(start, r).unwrap_err();
+                assert!(e.contains("not the wallet's channel"), "{r:?}: {e}");
+            }
+            assert!(acc.permits(start, &Request::Hello).is_ok());
+            assert!(acc.permits(start, &Request::Lock).is_ok());
+            assert_eq!(acc.permits(start, &unlock).is_ok(), start == Role::Local);
+            // the first asker holds the channel
+            let (role, secret) = acc.open_channel(start, None).unwrap();
+            assert_eq!(role, held);
+            assert_eq!(secret.len(), 64);
+            for r in &signing {
+                assert!(acc.permits(role, r).is_ok(), "{r:?}");
+            }
+            // a second asker (the engine, as the same user) does not, with no or a wrong secret
+            for wrong in [None, Some("00".repeat(32)), Some(String::new())] {
+                let e = acc.open_channel(start, wrong.as_deref()).unwrap_err();
+                assert!(e.contains("another connection"), "{e}");
+            }
+            // the holder's reconnection does, and the secret stays the same
+            assert_eq!(
+                acc.open_channel(start, Some(&secret)).unwrap(),
+                (held, secret.clone())
+            );
+            // a clone shares the gate (one per signer run)
+            assert!(acc.clone().open_channel(start, None).is_err());
+        }
+        // a signer its yewd started: the channel is the inherited descriptor, never a connection
+        let child = Access::default();
+        child.set_inherited();
+        assert!(child
+            .open_channel(Role::Local, None)
+            .unwrap_err()
+            .contains("inherited"));
+        assert_eq!(child.channel_role(), Role::Operator);
     }
 
     /// `-norpcpassphrase`: the façade role makes no request that carries a passphrase, takes a
@@ -455,8 +697,12 @@ mod tests {
             allow: vec![601],
             admin: vec![602],
             no_rpc_passphrase: true,
+            ..Access::default()
         };
-        for r in [&unlock, &export] {
+        // the sign-once record is the operator's too (it decides what is signed again)
+        assert!(administrative(&Request::AcknowledgeRestore));
+        assert!(administrative(&Request::ImportSigned(vec![])));
+        for r in [&unlock, &export, &Request::AcknowledgeRestore] {
             assert!(strict
                 .permits(Role::Facade, r)
                 .unwrap_err()

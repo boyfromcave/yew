@@ -3,6 +3,11 @@
 [Unit]
 Description=yewd signer (keys, isolated from the wallet facade)
 Before=yewd.service
+# The signer gives its channel to the first connection that asks after its start (the façade's)
+# and to no other in that run: a restart of yewd restarts the signer with it (the wallet is
+# locked again), and starting the signer starts yewd.
+PartOf=yewd.service
+Wants=yewd.service
 
 [Service]
 User=yewd-signer

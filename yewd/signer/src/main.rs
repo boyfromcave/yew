@@ -9,7 +9,7 @@
 //! ```text
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] init [-mnemonic="<words>" | -mnemonicfile=<file>] [-birthday=<h>]
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] public [-pq=<scheme>:<from>:<count>]...
-//! yewd-signer -datadir=<dir> [-regtest|-testnet] serve [-socket=<path>] [-watchstdin]
+//! yewd-signer -datadir=<dir> [-regtest|-testnet] serve [-socket=<path>] [-watchstdin] [-channelfd=<n>]
 //!             [-allowuid=<uid>]... [-adminuid=<uid>]... [-norpcpassphrase] [-exchangedir=<dir>]
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] restore -from=<backup> [-salvage]
 //! yewd-signer (-datadir=<dir> | -socket=<path>) unlock [-timeout=<seconds>]
@@ -70,6 +70,7 @@ fn main() {
     let mut access = yewd_signer::server::Access::default();
     let mut exchange: Option<PathBuf> = None;
     let mut timeout: Option<i64> = None;
+    let mut channel_fd: Option<i32> = None;
     for arg in std::env::args().skip(1) {
         let body = arg
             .strip_prefix("--")
@@ -100,6 +101,7 @@ fn main() {
             }
             "socket" => socket = Some(PathBuf::from(value)),
             "watchstdin" => watch_stdin = true,
+            "channelfd" => channel_fd = Some(value.parse().unwrap_or_else(|_| usage())),
             "from" => from = Some(PathBuf::from(value)),
             "salvage" => salvage = true,
             "allowuid" => access.allow.push(value.parse().unwrap_or_else(|_| usage())),
@@ -166,6 +168,9 @@ fn main() {
             let ks = Keystore::load(&dir, network).unwrap_or_else(|e| fail(e));
             let mut core =
                 yewd_signer::sign::SignerCore::open(ks, &dir).unwrap_or_else(|e| fail(e));
+            if let Some(u) = access.admin.iter().find(|u| access.allow.contains(u)) {
+                fail(format!("yewd-signer: user {u} is named by both -allowuid and -adminuid: the façade's user (which the Yugen engine runs as) must not be the operator"));
+            }
             if access.no_rpc_passphrase && access.allow.is_empty() {
                 fail("yewd-signer: -norpcpassphrase needs -allowuid=<the façade's uid>: without roles every peer is the operator");
             }
@@ -184,7 +189,24 @@ fn main() {
             let path = socket.unwrap_or_else(|| {
                 yewd_proto::client::socket_path(&dir, yewd_signer::server::my_uid())
             });
-            if let Err(e) = yewd_signer::server::serve(core, path, watch_stdin, access) {
+            // the yewd that started this signer left its channel on an inherited descriptor
+            let channel = channel_fd.map(|fd| {
+                use std::os::fd::FromRawFd;
+                if access.isolated() {
+                    fail("yewd-signer: -channelfd is for a signer its yewd starts; with -allowuid/-adminuid the façade opens its channel on the socket");
+                }
+                // SAFETY: fcntl only reads the descriptor's flags.
+                if fd < 3 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                    fail(format!("yewd-signer: -channelfd={fd}: not an open descriptor"));
+                }
+                // SAFETY: the descriptor was inherited for this purpose and is used nowhere else.
+                unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    std::os::unix::net::UnixStream::from_raw_fd(fd)
+                }
+            });
+            yewd_signer::server::harden_process();
+            if let Err(e) = yewd_signer::server::serve(core, path, watch_stdin, access, channel) {
                 fail(e)
             }
         }

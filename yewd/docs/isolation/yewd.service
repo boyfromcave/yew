@@ -3,6 +3,9 @@
 [Unit]
 Description=yewd wallet facade
 Requires=yewd-signer.service
+# yewd stops when the signer stops: the unit's control group then ends every process of this
+# unit, a running Yugen engine included, before the signer serves again.
+BindsTo=yewd-signer.service
 After=yewd-signer.service
 
 [Service]

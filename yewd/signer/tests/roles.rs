@@ -80,32 +80,67 @@ fn unlock() -> Request {
     })
 }
 
+fn open() -> Request {
+    Request::OpenChannel(yewd_proto::OpenChannel { resume: None })
+}
+
 #[test]
 fn only_listed_users_connect_and_each_in_its_role() {
     let d = dir("roles");
     let core = Arc::new(Mutex::new(core(&d)));
     let ask = [Request::Hello, unlock(), Request::YugenViewKeys];
-    // the single-user default: this process's own user, every request; nobody else
+    let with_channel = [open(), Request::Hello, unlock(), Request::YugenViewKeys];
+    // the single-user default: this process's own user and nobody else. Without the channel
+    // it may unlock and lock (an unlock of a wallet that is not encrypted is answered by the
+    // signer's own refusal) and is given no key
     let single = Access::default();
     let own = talk(&core, &single, my_uid(), &ask);
-    // (an unlock of a wallet that is not encrypted is answered by the signer's own refusal)
     assert_eq!(
         own.iter().map(code).collect::<Vec<_>>(),
-        ["answered", refuse::WRONG_ENC_STATE, "answered"]
+        ["answered", refuse::WRONG_ENC_STATE, REFUSE_ROLE]
     );
     assert_eq!(code(&talk(&core, &single, STRANGER, &ask)[0]), "closed");
-    // isolated, RPC passphrases allowed: both roles ask everything; a stranger, and this
-    // process's own user, are not admitted
+    // ... with the channel (the first asker of this signer run), every request
+    let own = talk(&core, &single, my_uid(), &with_channel);
+    assert_eq!(
+        own.iter().map(code).collect::<Vec<_>>(),
+        ["answered", "answered", refuse::WRONG_ENC_STATE, "answered"]
+    );
+    // ... and a second connection of the same user (the Yugen engine runs as that user) does
+    // not get it: nothing is signed, no key is answered
+    let second = talk(&core, &single, my_uid(), &with_channel);
+    assert_eq!(
+        second.iter().map(code).collect::<Vec<_>>(),
+        [
+            REFUSE_ROLE,
+            "answered",
+            refuse::WRONG_ENC_STATE,
+            REFUSE_ROLE
+        ]
+    );
+    // isolated, RPC passphrases allowed: the operator asks everything; the façade's user asks
+    // nothing but hello until it holds the channel; a stranger, and this process's own user,
+    // are not admitted
     let compat = Access {
         allow: vec![FACADE],
         admin: vec![OPERATOR],
-        no_rpc_passphrase: false,
+        ..Access::default()
     };
-    for peer in [FACADE, OPERATOR] {
-        let got = talk(&core, &compat, peer, &ask);
-        assert_eq!(code(&got[1]), refuse::WRONG_ENC_STATE, "{peer}");
-        assert_eq!(code(&got[2]), "answered", "{peer}");
-    }
+    let got = talk(&core, &compat, OPERATOR, &ask);
+    assert_eq!(code(&got[1]), refuse::WRONG_ENC_STATE);
+    assert_eq!(code(&got[2]), "answered");
+    let got = talk(&core, &compat, FACADE, &ask);
+    assert_eq!(
+        got.iter().map(code).collect::<Vec<_>>(),
+        ["answered", REFUSE_ROLE, REFUSE_ROLE]
+    );
+    let got = talk(&core, &compat, FACADE, &with_channel);
+    assert_eq!(code(&got[2]), refuse::WRONG_ENC_STATE);
+    assert_eq!(code(&got[3]), "answered");
+    assert_eq!(
+        code(&talk(&core, &compat, FACADE, &with_channel)[0]),
+        REFUSE_ROLE
+    );
     for peer in [STRANGER, my_uid(), 0] {
         assert_eq!(
             code(&talk(&core, &compat, peer, &ask)[0]),
@@ -116,15 +151,17 @@ fn only_listed_users_connect_and_each_in_its_role() {
     // -norpcpassphrase: the façade's unlock is refused by role before the signer reads it;
     // its signing and reading requests are served; the operator is unaffected
     let strict = Access {
+        allow: vec![FACADE],
+        admin: vec![OPERATOR],
         no_rpc_passphrase: true,
-        ..compat
+        ..Access::default()
     };
-    let got = talk(&core, &strict, FACADE, &ask);
+    let got = talk(&core, &strict, FACADE, &with_channel);
     assert_eq!(
         got.iter().map(code).collect::<Vec<_>>(),
-        ["answered", REFUSE_ROLE, "answered"]
+        ["answered", "answered", REFUSE_ROLE, "answered"]
     );
-    let Some(Response::Refused(why)) = &got[1] else {
+    let Some(Response::Refused(why)) = &got[2] else {
         panic!()
     };
     assert!(why.reason.contains("yewd-signer") && why.reason.contains("unlock"));
@@ -349,5 +386,127 @@ fn the_operators_commands_reach_the_signer_directly() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("-allowuid"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Decision record Y-W13 §5.6, finding A: the Yugen engine runs as the façade's user and can
+/// open the signer's socket by its path. A signer its yewd started (`-channelfd`) signs and
+/// answers keys on the inherited descriptor only; a signer someone else started gives its
+/// channel to the first asker and to nobody after. Run against the real binary, where every
+/// peer is this user: exactly the engine's position.
+#[test]
+fn a_same_user_connection_by_path_gets_no_key_and_no_signature() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use yewd_proto::client::SocketClient;
+    let d = dir("chan");
+    let sock = d.join("s.sock");
+    let dd = format!("-datadir={}", d.display());
+    let init = signer(&[&dd, "-regtest", "init", &format!("-mnemonic={PHRASE}")])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let asks = || {
+        vec![
+            Request::YugenViewKeys,
+            Request::YugenAddressKeys(vec![]),
+            Request::Public(Default::default()),
+            Request::ListSigned,
+            Request::YugenSeed(yewd_proto::YugenSeedExport { passphrase: None }),
+            Request::YugenAdoptSeed(yewd_proto::YugenAdopt::Plain {
+                seed: Secret::new("11".repeat(32)),
+            }),
+            Request::Backup(yewd_proto::BackupRequest {
+                path: d.join("b").display().to_string(),
+                facade: String::new(),
+                passphrase: None,
+            }),
+        ]
+    };
+    let role_refused = |c: &SocketClient| {
+        for q in asks() {
+            match c.call(q.clone()).unwrap() {
+                Response::Refused(r) => assert_eq!(r.code, REFUSE_ROLE, "{q:?}"),
+                other => panic!("{q:?} was answered on a plain connection: {other:?}"),
+            }
+        }
+    };
+
+    // (1) the signer of a yewd that started it: descriptor 3 is the channel
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let tfd = theirs.as_raw_fd();
+    let mut c = signer(&[
+        &dd,
+        "-regtest",
+        "serve",
+        &format!("-socket={}", sock.display()),
+        "-channelfd=3",
+    ]);
+    c.stdin(Stdio::null()).stdout(Stdio::piped());
+    // SAFETY: dup2 is async-signal-safe; this runs in the child between fork and exec.
+    unsafe {
+        c.pre_exec(move || {
+            if libc::dup2(tfd, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = c.spawn().unwrap();
+    drop(theirs);
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("listening"), "{line}");
+    let by_path = SocketClient::new(sock.clone());
+    assert!(matches!(
+        by_path.call(Request::Hello).unwrap(),
+        Response::Hello(_)
+    ));
+    role_refused(&by_path);
+    // asking for the channel by path is refused too: it is the inherited descriptor
+    let e = SocketClient::channel(sock.clone())
+        .call(Request::Hello)
+        .unwrap_err();
+    assert!(e.contains("inherited"), "{e}");
+    role_refused(&by_path);
+    // the channel itself is served everything
+    let channel = SocketClient::inherited(ours, sock.clone());
+    assert!(matches!(
+        channel.call(Request::YugenViewKeys).unwrap(),
+        Response::YugenViewKeys(_)
+    ));
+    assert!(matches!(
+        channel.call(Request::ListSigned).unwrap(),
+        Response::Records(_)
+    ));
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    // (2) a signer someone else started: the first asker holds the channel (the façade, when it
+    // opens the wallet); a later connection of the same user does not, with or without asking
+    for extra in [vec![], vec![format!("-allowuid={}", my_uid())]] {
+        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let mut s = serve(&d, &sock, &extra);
+        let facade = SocketClient::channel(sock.clone());
+        assert!(matches!(
+            facade.call(Request::YugenViewKeys).unwrap(),
+            Response::YugenViewKeys(_)
+        ));
+        let engine = SocketClient::new(sock.clone());
+        role_refused(&engine);
+        let e = SocketClient::channel(sock.clone())
+            .call(Request::YugenViewKeys)
+            .unwrap_err();
+        assert!(e.contains("another connection"), "{e}");
+        // the façade's channel still works
+        assert!(matches!(
+            facade.call(Request::YugenAddressKeys(vec![])).unwrap(),
+            Response::YugenAddressKeys(_)
+        ));
+        s.kill().unwrap();
+        s.wait().unwrap();
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -260,6 +260,83 @@ from standard input when it is not a terminal) and sends the existing `unlock` /
 passphrase stay on the RPC for ycashd-compatible clients; there the passphrase crosses the
 façade, which is the documented weaker guarantee, and `-norpcpassphrase` turns that form off.
 
+### 5.6 The façade's channel: the engine cannot ask the signer (review finding A)
+
+**Finding** (two independent reviews of §5.1 to §5.5, 2026-11-29): the engine runs as the
+façade's user, so "the engine never holds the signer's socket" did not hold. It could open the
+socket by its path and be given the operator role (single-user default) or the façade role
+(isolated install), and ask for `sign_yugen_transfer` with an intent of its own. A peer's user
+cannot tell the façade from the engine.
+
+**Requirement** (lead architect): a compromised engine obtains no signature in any install
+without relying on an optional sandbox.
+
+| | Option | Engine as the façade's user | Cost | Verdict |
+|---|---|---|---|---|
+| C1 | Peer user alone (before) | is the façade to the signer | none | rejected: the finding |
+| C2 | A token file the façade reads | reads the file too | small | rejected: same user, same files |
+| C3 | The engine under a third OS user | cannot connect (allow-list) | the façade needs a privilege to change user (`CAP_SETUID`, a setuid helper): a compromised façade could then become the signer's user | rejected as the mechanism; an operator may still do it with a launcher of their own |
+| C4 | Peer process identity (`SO_PEERCRED` pid, `/proc/<pid>/exe`) | a race on pid reuse, Linux only, defeated by `exec` of the same binary | medium | rejected |
+| **C5** | **A channel bound at start**: the signer signs on one connection only. A signer the façade starts inherits one end of a socket pair; a signer someone else starts gives the channel to the first connection that asks after its start and returns a resume secret kept in the façade's memory | has no descriptor of the pair (both ends close-on-exec in the façade; the engine is given descriptors 3 and 4 only) and no secret (never in argv, the environment, a file or a descriptor the engine inherits) | small: one request, one flag | **chosen** |
+| C6 | C5 plus a sandbox applied by yewd itself by default | also loses the user's files | a profile per platform that must not break proving; no unprivileged built-in one on Linux without a helper | not chosen as a default now: the macOS profile ships as an example and is tested; reverses when a default profile is proven on both platforms |
+
+**Chosen (C5; Original, the Ycash developers 2026, on the descriptor-passing practice of
+privilege-separated daemons, Provos et al. 2003).**
+
+- `yewd` starts its signer with `-channelfd=3`: descriptor 3 is one end of a socket pair made
+  before the spawn, both ends close-on-exec in the façade. That connection has every role
+  the single-user façade had. **No connection by the socket's path is ever the channel** of
+  such a signer: a path connection of the same user is `Local` (`hello`, `lock`, `unlock`,
+  `encrypt`: the operator's commands, which prove themselves with the passphrase or change
+  nothing a holder of that user's files could not); it is given no key, no public material,
+  no signature, no export, no import, no adoption.
+- A signer someone else starts (`-signer=<socket>`; with or without `-allowuid`): new request
+  `open_channel {resume?}`. The first connection that asks in a signer run becomes the channel
+  and is answered a 256-bit resume secret; afterwards only a connection that presents the
+  secret is the channel (the façade's reconnection). An `-allowuid` user's connection without
+  the channel is `Waiting` (`hello`, `lock`). An `-adminuid` user is the operator as before;
+  a user named by both lists is refused at start (the façade's user must not be the operator).
+  The façade opens the channel when it opens the wallet, which is before its first engine run.
+- The secret and the pair exist in the memory of the façade and the signer only. Both
+  processes close themselves to inspection by their own user as far as a process can: Linux
+  `PR_SET_DUMPABLE` 0 (no `ptrace` attach by an unprivileged process, `/proc/<pid>/mem` and
+  `/proc/<pid>/environ` owned by root, no core file), macOS `PT_DENY_ATTACH`.
+- With `-signer=<socket>` the façade **refuses to run the engine without `-yugenwrap`**
+  (`Yugen is off: ...`): see the second residual below. yewd cannot check what a launcher
+  does; the guide's launchers are the reference.
+- `PROTO_VERSION` 3: a façade that does not open the channel would be refused request by
+  request, so the versions are told apart at once.
+
+**What each install guarantees against a compromised engine, and what it does not.**
+
+| Install | The engine cannot | The engine still can |
+|---|---|---|
+| Single-user default (yewd starts the signer; no sandbox) | get a signature, a key or an export from the signer: neither over the relay (the façade states the intent, §5.1) nor by connecting to the socket (not the channel) | everything the user's files allow, because it is the user: read `seed.json` (the seed itself when the wallet is **not encrypted**; sealed when it is), write the façade's own files (its record of queued payments, `yugen-intents.json`: a forged entry is signed at the next scheduled sync while the wallet is unlocked; the migration marker of §5.2), replace a binary the user can write. `lock`, and `encrypt` of a wallet that is not encrypted, by path: denial. **So the requirement is met for the signer's interfaces and not for the user's files**; only the next row closes those |
+| Single-user with the engine in a sandbox (`-yugenwrap`; macOS profile tested, Linux launcher an example) | the above, and: read or write any file outside its own directory, connect to any Unix socket | view the account (it holds the viewing keys), deny service, use its network path |
+| Isolated (`-signer=<socket>`, signer under its own user, launcher required) | the above; the signer's files are another user's whatever the launcher does | as the row above. If the operator's launcher confines nothing: the façade user's files (the records again), and the restart race below |
+
+**Residuals, stated plainly.**
+
+1. *Same-user files in the single-user default without a sandbox* (the table's first row). Not
+   closable by a protocol: the engine is the user. Closed by the sandbox, or by C6 when built.
+2. *The restart race of a signer someone else starts.* The channel goes to the first asker of a
+   signer run. An engine process that outlives its façade (it must have escaped its launcher
+   and its service's control group) could ask before a restarted façade does. Under systemd the
+   unit's control group ends every process of the façade's unit with it, and `BindsTo=` in the
+   example units stops the façade when the signer stops; the launcher (bubblewrap
+   `--die-with-parent`, a private mount namespace without the socket's directory) closes it
+   independently. Run by hand without either, the race exists. The façade that loses it fails
+   loudly (`did not give this yewd its channel`), and the operator restarts both.
+3. *Process inspection by the same user.* Linux: with `kernel.yama.ptrace_scope` 0 a process
+   may attach to any process of its user that is dumpable; the two processes are not
+   (`PR_SET_DUMPABLE` 0), and with scope 1 (the default of the common distributions) only an
+   ancestor may attach, which the engine is not. macOS: reading another process's memory
+   needs its task port, which the system gives to root or to a debugger the user authorised;
+   `PT_DENY_ATTACH` refuses the debugger's attach. Neither call was exercised by a test here
+   (attaching a debugger is not something the project's tests do); root is out of scope (§2).
+4. *The launcher is the operator's.* `-yugenwrap=/usr/bin/env` satisfies the check and
+   confines nothing.
+
 ## 6. What each install protects
 
 | | Single-user default (desktop) | Isolated (operator-activated) |
