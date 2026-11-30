@@ -1435,6 +1435,12 @@ pub struct SignedRec {
     /// The nullifiers this transfer had to spend (it replaced the transfers that hold them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaces: Vec<String>,
+    /// The entries this transfer was signed to replace, by id ([`replacement`]'s targets):
+    /// only these count as replaced by it ([`replaced_by`]). Transfers of one chain share a
+    /// note, so the nullifiers alone would make an earlier replacement look like the
+    /// replacement of a later one. Empty in an entry of the seventh round.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
 }
 
 fn signed_state() -> String {
@@ -1687,11 +1693,15 @@ fn undecided(r: &SignedRec, tip: u32) -> bool {
     holds(r, tip) && !live_sent(r, tip)
 }
 
-/// True when `e` was signed as a replacement of `r`: it had to spend, as a note, one of
-/// `r`'s note nullifiers (the relay recorded `replaces` and withheld the signature unless
-/// the transfer spends them), so consensus admits at most one of the two.
+/// True when `e` was signed as a replacement of `r`: `r` is one of its recorded targets
+/// (an entry of the seventh round, which recorded none: every entry it shares a named
+/// nullifier with), and it had to spend, as a note, one of `r`'s note nullifiers (the
+/// relay recorded `replaces` and withheld the signature unless the transfer spends them),
+/// so consensus admits at most one of the two.
 fn replaced_by(r: &SignedRec, e: &SignedRec) -> bool {
-    e.id != r.id && e.replaces.iter().any(|n| r.note_nfs.contains(n))
+    e.id != r.id
+        && (e.targets.is_empty() || e.targets.contains(&r.id))
+        && e.replaces.iter().any(|n| r.note_nfs.contains(n))
 }
 
 /// True **while** a replacement of `r` is mined, or sent ([`live_sent`]): at most one of the
@@ -2315,6 +2325,8 @@ impl PayOpts {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PayPlan {
     pub must_spend: Vec<String>,
+    /// The log entries the transfer replaces (their ids), recorded with it.
+    pub targets: Vec<String>,
     pub key: String,
     pub warning: Option<String>,
 }
@@ -2455,6 +2467,7 @@ pub fn pay_check(
     }
     let mut warning = None;
     let mut must_spend = Vec::new();
+    let mut target_ids = Vec::new();
     if !open.is_empty() || !extra.is_empty() {
         let (targets, must) = replacement(&entries, tip, &extra).map_err(|last| {
             format!(
@@ -2464,6 +2477,7 @@ pub fn pay_check(
             )
         })?;
         must_spend = must;
+        target_ids = targets.iter().map(|r| r.id.clone()).collect();
         warning = Some(format!(
             "{PAY_WHILE_UNDECIDED}: this payment replaces {} earlier payment(s) ({}): it spends a note of \
              each, so at most one of them and this one can be mined; which one is the miners' choice",
@@ -2492,6 +2506,7 @@ pub fn pay_check(
     }
     Ok(PayPlan {
         must_spend,
+        targets: target_ids,
         key,
         warning,
     })
@@ -3032,6 +3047,7 @@ impl Relay {
                     height: None,
                     key,
                     replaces: plan.must_spend.clone(),
+                    targets: plan.targets.clone(),
                 };
                 // which spends are notes: their nullifiers are the ones a replacement spends
                 let is_note: Vec<bool> = req
@@ -6471,6 +6487,7 @@ mod seed_tests {
             height: None,
             key: key.into(),
             replaces: replaces.iter().map(|n| n.to_string()).collect(),
+            targets: Vec::new(),
         };
         signed_log_update(log, |l| {
             l.push(r);
@@ -6861,6 +6878,30 @@ mod seed_tests {
             .map(|r| r["state"].as_str().unwrap())
             .collect();
         assert_eq!(states, ["sent", "replaced", "replaced"]);
+        // R1 comes back into the mempool in R2's place (an engine submits a lost transfer
+        // again). R2 spends the note R1 was told to spend, but R1 was not signed to replace
+        // R2: only a recorded target is replaced (as found in the exercise with real proofs:
+        // by the nullifiers alone R2 read as "replaced" by its own target)
+        signed_log_update(&log, |l| {
+            l[1].targets = vec!["01".repeat(16)];
+            l[2].targets = vec!["01".repeat(16), "02".repeat(16)];
+            Ok(((), true))
+        })
+        .unwrap();
+        node.mempool(&[(&"91".repeat(32), &r1)]);
+        let l = signed_list(&log, Some(61), &n).unwrap();
+        let states: Vec<&str> = l
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(states, ["undecided", "sent", "replaced"]);
+        assert!(
+            chk(&pay("yr1q", 1), &PayOpts::default(), 61).is_err(),
+            "R2 is open"
+        );
+        node.mempool(&[(&"92".repeat(32), &r2)]);
         // R2 is evicted: all three are open, and one nullifier (b) still hits them all
         node.mempool(&[]);
         assert!(chk(&pay("yr1q", 1), &PayOpts::default(), 62).is_err());
@@ -7670,6 +7711,7 @@ mod seed_tests {
                 height: None,
                 key: "k".into(),
                 replaces: Vec::new(),
+                targets: Vec::new(),
             },
             60,
         )
