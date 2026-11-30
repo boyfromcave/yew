@@ -1889,12 +1889,55 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
+/// The largest file the façade reads from the engine's directory (the engine's state file,
+/// which holds the note tree's leaves, is the largest).
+pub const ENGINE_FILE_MAX: u64 = 256 << 20;
+
 fn read_or_absent(p: &std::path::Path) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
-    match std::fs::read(p) {
-        Ok(b) => Ok(Some(zeroize::Zeroizing::new(b))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", p.display())),
+    read_regular(p, ENGINE_FILE_MAX)
+}
+
+/// Reads the file `p` as the façade reads every file the engine can write (third review
+/// round, low items): a symbolic link is not followed (`O_NOFOLLOW`), the open never waits
+/// (`O_NONBLOCK`: a FIFO the engine planted does not hang the façade), only a regular file is
+/// read, and at most `max` bytes (a link to `/dev/zero` or a growing file does not exhaust
+/// it). `None`: no such file; anything else that is not a regular file of at most `max`
+/// bytes is an error, never "nothing there".
+pub fn read_regular(
+    p: &std::path::Path,
+    max: u64,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(p)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "{}: {e} (a symbolic link is not followed)",
+                p.display()
+            ))
+        }
+    };
+    let m = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?;
+    if !m.file_type().is_file() {
+        return Err(format!("{}: not a regular file", p.display()));
     }
+    if m.len() > max {
+        return Err(format!("{}: larger than {max} bytes", p.display()));
+    }
+    let mut b = zeroize::Zeroizing::new(Vec::with_capacity(m.len() as usize));
+    f.take(max + 1)
+        .read_to_end(&mut b)
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    if b.len() as u64 > max {
+        return Err(format!("{}: larger than {max} bytes", p.display()));
+    }
+    Ok(Some(b))
 }
 
 /// A Yugen seed an earlier yewd left in the engine's directory (decision record Y-W13 §5.2):
@@ -2055,7 +2098,7 @@ fn open_to_scrub(p: &std::path::Path) -> Option<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let f = std::fs::OpenOptions::new()
         .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(p)
         .ok()?;
     f.metadata()
@@ -3718,6 +3761,45 @@ mod seed_tests {
             .unwrap()
             .iter()
             .any(|x| x["id"] == 6 && x["txid"] == "ab"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Third review round, low item: what the engine plants in its directory does not hang,
+    /// exhaust or redirect the façade: a FIFO, a link to `/dev/zero`, a link to another file
+    /// and a file past the bound are errors at once, never followed or read without end.
+    #[test]
+    fn the_facade_reads_no_link_fifo_or_endless_file_the_engine_plants() {
+        let dir = tmp("plant");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("legacy-seed.sealed");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-ended path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let t = std::time::Instant::now();
+        assert!(read_or_absent(&fifo)
+            .unwrap_err()
+            .contains("not a regular file"));
+        assert!(
+            legacy_found(&dir).is_err(),
+            "a FIFO is an error, not nothing to move"
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        std::fs::remove_file(&fifo).unwrap();
+        let zero = dir.join("wallet.json");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        assert!(read_or_absent(&zero).unwrap_err().contains("symbolic link"));
+        std::fs::remove_file(&zero).unwrap();
+        let other = dir.join("other");
+        std::fs::write(&other, b"{}").unwrap();
+        std::os::unix::fs::symlink(&other, &zero).unwrap();
+        assert!(read_or_absent(&zero).is_err());
+        std::fs::remove_file(&zero).unwrap();
+        std::fs::write(&zero, vec![b' '; 2000]).unwrap();
+        assert!(read_regular(&zero, 1000)
+            .unwrap_err()
+            .contains("larger than"));
+        assert_eq!(read_regular(&zero, 4000).unwrap().unwrap().len(), 2000);
+        assert!(read_regular(&dir.join("absent"), 10).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

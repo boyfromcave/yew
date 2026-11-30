@@ -147,6 +147,19 @@ fn a_lost_signer_is_started_again() {
     assert!(e.contains("started the signer again"), "{e}");
     assert_ne!(s.child_pid(), Some(first));
     assert!(matches!(s.request(Request::Hello), Ok(Response::Hello(_))));
+    // two callers whose requests failed on the same lost signer: the second does not end the
+    // signer the first one started (third review round, low item)
+    let old = s.client_now();
+    let second = s.child_pid().unwrap();
+    // SAFETY: a signal to the child this test's façade started.
+    unsafe { libc::kill(second as i32, libc::SIGKILL) };
+    assert!(s.request(Request::Hello).is_err());
+    let third = s.child_pid().unwrap();
+    assert_ne!(third, second);
+    let e = s.restart_after(&old, "lost");
+    assert!(e.contains("for another request"), "{e}");
+    assert_eq!(s.child_pid(), Some(third), "the new signer was ended");
+    assert!(matches!(s.request(Request::Hello), Ok(Response::Hello(_))));
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }

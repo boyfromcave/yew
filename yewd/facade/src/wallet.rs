@@ -201,15 +201,43 @@ impl SocketSigner {
         ))
     }
 
+    /// The client requests go through now (for the tests of [`SocketSigner::restart_after`]).
+    #[doc(hidden)]
+    pub fn client_now(&self) -> std::sync::Arc<yewd_proto::client::SocketClient> {
+        self.client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// The channel to the signer this façade started is lost (the signer ended): the old
     /// process is ended and reaped and a new one started (third review round, item 4). Its
     /// wallet is locked until the operator unlocks it again; the request that met the loss is
     /// not sent again (it may have been acted on).
-    fn restart(&self, why: &str) -> String {
+    ///
+    /// `failed` is the client the caller's request failed on: when another caller has already
+    /// started the signer again (the current client is not that one), nothing is killed or
+    /// started (third review round, low item: two callers that fail at once must not end the
+    /// signer the first one has just started).
+    #[doc(hidden)]
+    pub fn restart_after(
+        &self,
+        failed: &std::sync::Arc<yewd_proto::client::SocketClient>,
+        why: &str,
+    ) -> String {
         let Some((bin, dir, network)) = &self.respawn else {
             return why.to_string();
         };
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if !std::sync::Arc::ptr_eq(
+            failed,
+            &self.client.lock().unwrap_or_else(|e| e.into_inner()),
+        ) {
+            return format!(
+                "{why}; yewd has started the signer again for another request: the wallet is \
+                 locked until it is unlocked again, and this request was not sent again"
+            );
+        }
         if let Some(mut c) = child.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -256,7 +284,7 @@ impl Signer for SocketSigner {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         match c.call(r) {
-            Err(e) if self.respawn.is_some() && c.lost() => Err(self.restart(&e)),
+            Err(e) if self.respawn.is_some() && c.lost() => Err(self.restart_after(&c, &e)),
             other => other,
         }
     }

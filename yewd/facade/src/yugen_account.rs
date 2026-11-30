@@ -370,8 +370,12 @@ pub fn addresses() -> Vec<String> {
     let Some(p) = dir().map(|d| d.join(ADDR_FILE)) else {
         return Vec::new();
     };
-    std::fs::read_to_string(p)
-        .unwrap_or_default()
+    // a file the engine can write: no link followed, a regular file only, bounded
+    let b = crate::yugen::read_regular(&p, 16 << 20)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    String::from_utf8_lossy(&b)
         .lines()
         .filter(|l| !l.is_empty())
         .map(String::from)
@@ -393,10 +397,12 @@ fn record_address(a: &str) -> RpcResult<()> {
     }
     let d = dir().ok_or((-4, "Yugen account: no engine directory".to_string()))?;
     let _ = std::fs::create_dir_all(&d);
+    // the engine's directory: a link it planted is not followed, a FIFO does not block
     let mut f = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(d.join(ADDR_FILE))
         .map_err(|_| {
             (
@@ -404,6 +410,12 @@ fn record_address(a: &str) -> RpcResult<()> {
                 "Yugen account: cannot write the address file".to_string(),
             )
         })?;
+    if !f.metadata().is_ok_and(|m| m.file_type().is_file()) {
+        return Err((
+            -4,
+            "Yugen account: the address file is not a regular file".to_string(),
+        ));
+    }
     f.write_all(format!("{a}\n").as_bytes())
         .and_then(|_| f.sync_all())
         .map_err(|_| {
@@ -481,7 +493,14 @@ async fn state(scan: bool) -> RpcResult<Value> {
         }
     }
     let p = store_file().ok_or((-4, "Yugen account: no engine directory".to_string()))?;
-    let text = std::fs::read_to_string(&p).unwrap_or_else(|_| "{}".into());
+    let b = crate::yugen::read_regular(&p, crate::yugen::ENGINE_FILE_MAX)
+        .map_err(|e| (-4, format!("Yugen account: {e}")))?
+        .unwrap_or_default();
+    let text = if b.is_empty() {
+        "{}".into()
+    } else {
+        String::from_utf8_lossy(&b).into_owned()
+    };
     serde_json::from_str(&text).map_err(|e| (-4, format!("Yugen account: {}: {e}", p.display())))
 }
 
