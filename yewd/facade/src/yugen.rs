@@ -2586,7 +2586,7 @@ fn legacy_remove(dir: &std::path::Path) -> Result<(), String> {
     // fingerprint (the engine's identity check) when the file predates that field
     let p = dir.join("wallet.json");
     // only a file that holds a seed is rewritten (read whole then, as large as it is)
-    if !wallet_head(&p)?.is_some_and(|h| h.seed.is_some()) {
+    if wallet_head(&p)?.is_none_or(|h| h.seed.is_none()) {
         return Ok(());
     }
     let Some(b) = read_regular(&p, WALLET_HEAD_MAX)? else {
