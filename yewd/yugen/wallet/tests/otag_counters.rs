@@ -144,67 +144,74 @@ fn a_restored_signer_is_brought_up_to_the_chain_by_the_scans_hits() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The signer's admission rule (yewd `signer/src/yugenotag.rs` `admit`), restated: each
-/// counter below the ceiling and at most the top (no skip), the top moved past each one.
+/// The signer's admission rule (yewd `signer/src/yugenotag.rs` `admit`, sixth review round,
+/// 7), restated: each counter exactly the epoch's next (none skipped, none repeated) and
+/// below the ceiling.
 fn admitted(top: u32, cs: [u32; 2]) -> Option<u32> {
     let mut t = top;
     for c in cs {
-        if c >= yewd_yugen::scan::OTAG_SIGN_BOUND || c > t {
+        if c >= yewd_yugen::scan::OTAG_SIGN_BOUND || c != t {
             return None;
         }
-        t = t.max(c + 1);
+        t = c + 1;
     }
     Some(t)
 }
 
-/// Decision record Y-W13 §5.3, the counter stall (second review round, item 4): someone who
-/// holds the account's viewing keys pays for deposits that carry the account's own tags at
-/// counters 18, 37, 56, ... up to the ceiling. The honest engine reports them, the signer's
-/// top follows the chain to the ceiling, and the wallet must still send: every pair the
-/// engine asks for is one the signer admits, none is on chain, none repeats.
+/// Decision record Y-W13 §5.3, the counter stall (second review round, item 4, reopened by
+/// the sixth round, 7): someone who holds the account's viewing keys pays for deposits that
+/// carry the account's own tags at counters 18, 37, 56, ... up to the ceiling. The honest
+/// engine reports them, the signer's top follows the chain, and the wallet sends at the
+/// counters left above it; past the ceiling it is refused until the next epoch, and it never
+/// repeats a counter (which would link its transfers).
 #[test]
-fn a_chain_of_paid_deposits_at_the_accounts_tags_never_stalls_the_wallet() {
+fn a_chain_of_paid_deposits_at_the_accounts_tags_is_refused_not_linked() {
     let (mut e, _, dir, shared) = engine_top("stuffed", 0);
     let stuffed: Vec<u32> = (0..).map(|k| 18 + 19 * k).take_while(|&c| c < yewd_yugen::scan::OTAG_SIGN_BOUND).collect();
     assert!(stuffed.len() > 200 && *stuffed.last().unwrap() > 4070);
     for &c in &stuffed {
         e.st.otag_hit(7, hit(c));
     }
-    // the scan moved the engine's next counter past the last of them
     e.st.otag_counters.insert(7, stuffed.last().unwrap() + 1);
     let mut used = std::collections::BTreeSet::new();
-    let mut top = 0;
-    for n in 0..300 {
-        let pair = e.otag_pair(7).unwrap_or_else(|m| panic!("transfer {n}: {m}"));
-        top = admitted(top.max(*stuffed.last().unwrap() + 1), pair).unwrap_or_else(|| panic!("transfer {n}: {pair:?} refused at top {top}"));
-        // the signer's record after the signature
-        *shared.lock().unwrap() = top;
-        for c in pair {
-            assert!(!stuffed.contains(&c), "transfer {n}: {c} is a deposit's");
-            assert!(used.insert(c), "transfer {n}: {c} again");
+    let mut top = *stuffed.last().unwrap() + 1;
+    *shared.lock().unwrap() = top;
+    let mut sent = 0;
+    loop {
+        match e.otag_pair(7) {
+            Ok(pair) => {
+                top = admitted(top, pair).unwrap_or_else(|| panic!("{pair:?} refused at top {top}"));
+                *shared.lock().unwrap() = top;
+                for c in pair {
+                    assert!(!stuffed.contains(&c), "{c} is a deposit's");
+                    assert!(used.insert(c), "{c} again");
+                }
+                sent += 1;
+            }
+            Err(m) => {
+                assert!(m.contains("used up"), "{m}");
+                break;
+            }
         }
+        assert!(sent < 100);
     }
+    assert!(sent < 10, "{sent}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Every counter of the epoch used (more than 2,000 transfers or deposits): the wallet reuses
-/// one, never a counter the signer refuses.
+/// The pair is always the signer's top and the next; one the chain holds already (a report
+/// the signer did not accept) or one past the ceiling is refused, never replaced by a counter
+/// below the top.
 #[test]
-fn an_epoch_with_every_counter_used_still_gives_an_admitted_pair() {
+fn the_pair_is_the_signers_next_two_or_none() {
     use std::collections::BTreeSet;
     use yewd_yugen::engine::otag_choice;
     let all: BTreeSet<u32> = (0..yewd_yugen::scan::OTAG_SIGN_BOUND).collect();
-    for (top, own) in [(4096, 4096), (4090, 4096), (0, 4096), (30, 31)] {
-        let p = otag_choice(top, own, &all, &BTreeSet::new());
-        assert!(admitted(top, p).is_some() && p[0] != p[1], "{top} {own} {p:?}");
-        let p = otag_choice(top, own, &all, &all);
-        assert!(admitted(top, p).is_some() && p[0] != p[1], "{top} {own} {p:?}");
+    for top in [0, 30, 4094] {
+        assert_eq!(otag_choice(top, 4096, &all, &all), [top, top + 1]);
+        assert!(admitted(top, otag_choice(top, 0, &BTreeSet::new(), &BTreeSet::new())).is_some());
     }
-    // near the ceiling with nothing on chain: the pair below the top, not 4095 and 4096
-    let mine: BTreeSet<u32> = (0..4095).collect();
-    assert_eq!(otag_choice(4095, 4095, &BTreeSet::new(), &mine), [4095, 4094]);
-    assert_eq!(otag_choice(4094, 4094, &BTreeSet::new(), &BTreeSet::new()), [4094, 4095]);
-    assert_eq!(otag_choice(4095, 4095, &BTreeSet::new(), &BTreeSet::new()), [0, 1]);
+    assert!(admitted(4095, otag_choice(4095, 4095, &BTreeSet::new(), &BTreeSet::new())).is_none());
 }
 
 /// The two workspaces' constants are one: yewd-proto's (signer, façade) are checked against

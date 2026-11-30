@@ -812,6 +812,12 @@ impl Engine {
         let assigned = self.st.otag_assigned.get(&epoch).cloned().unwrap_or_default();
         let own = self.st.otag_counters.get(&epoch).copied().unwrap_or(0);
         let pair = otag_choice(top, own, &on_chain, &assigned);
+        if pair[1] >= crate::scan::OTAG_SIGN_BOUND {
+            return Err(format!("outgoing-tag counters of epoch {epoch} are used up ({top} signed): nothing is sent until the next epoch"));
+        }
+        if pair.iter().any(|c| on_chain.contains(c)) {
+            return Err(format!("the signer's counter record for epoch {epoch} ({top}) is behind this account's tags on chain and did not accept them: not sent (a repeated tag would link the transfers)"));
+        }
         if pair[0] >= top {
             self.st.otag_counters.insert(epoch, pair[1] + 1);
         }
@@ -1317,47 +1323,20 @@ fn random_dummy_start() -> u32 {
     (1u32 << 31) + u32::from_le_bytes(b) % ((1u32 << 31) - (1u32 << 20))
 }
 
-/// The counter pair for a transfer, given the signer's `top` for the epoch, the engine's own
-/// next counter `own`, the counters the scan found on chain and those this engine put in
-/// earlier builds (decision record Y-W13 §5.3, the counter stall). Every pair it answers is one
-/// the signer admits at `top` (no counter skipped: each at most the top, the top moved past
-/// the first; below `OTAG_SIGN_BOUND`), so a chain of deposits at the account's tags can
-/// never bring the wallet to a refusal:
-///
-/// - normally the top and the one after it (counters at or above the top were never signed,
-///   so only the chain can hold one there; `own` is not used since the third review round);
-/// - when that pair would reach the ceiling or the chain holds it (deposits at the account's
-///   tags), the lowest counters at or below the top that neither the chain nor an earlier
-///   build holds (`admit` takes a counter below the top; it moves nothing);
-/// - when fewer than two such counters are left (more than 4,000 counters of the epoch used),
-///   counters already used: first ones only the chain holds, then any, from the limit down. Two
-///   outputs then share a tag, which links them publicly (spec §7.5: "loses nothing"); the
-///   wallet still sends.
+/// The counter pair for a transfer, given the signer's `top` for the epoch (decision record
+/// Y-W13 §5.3): the top and the one after it, the only pair the signer signs (sixth review
+/// round, 7: each counter exactly the epoch's next, never one it signed before). `own`,
+/// `on_chain` and `assigned` are no longer used; [`Engine::otag_pair`] refuses a pair past the
+/// ceiling or one the chain already holds (a report the signer did not accept) instead of
+/// reusing a counter: two outputs with one tag would be linked publicly. A chain of deposits
+/// at the account's tags can therefore use the epoch up: the wallet then waits for the next.
 pub fn otag_choice(top: u32, own: u32, on_chain: &std::collections::BTreeSet<u32>, assigned: &std::collections::BTreeSet<u32>) -> [u32; 2] {
-    // the signer admits no skipped counter (third review round): the pair starts at its top,
-    // whatever this engine's own next counter says (a build that failed before its signature
-    // assigned counters nobody signed)
-    let _ = own;
-    let start = top;
-    if start.saturating_add(1) < crate::scan::OTAG_SIGN_BOUND && !on_chain.contains(&start) && !on_chain.contains(&(start + 1)) {
-        return [start, start + 1];
-    }
-    // otherwise counters at or below the top only
-    let limit = top.saturating_add(1).min(crate::scan::OTAG_SIGN_BOUND);
-    let mut pick: Vec<u32> = (0..limit).filter(|c| !on_chain.contains(c) && !assigned.contains(c)).take(2).collect();
-    for c in (0..limit).rev().filter(|c| !assigned.contains(c)).chain((0..limit).rev()) {
-        if pick.len() == 2 {
-            break;
-        }
-        if !pick.contains(&c) {
-            pick.push(c);
-        }
-    }
-    if pick.len() < 2 {
-        // a top of 0: the only admitted pair, whatever the chain holds
-        return [0, 1];
-    }
-    [pick[0], pick[1]]
+    // the signer signs each counter once, exactly the epoch's next (sixth review round, 7):
+    // the pair is its top and the one after, whatever this engine's own next counter, the
+    // chain or the earlier assignments say; [`Engine::otag_pair`] refuses a pair the chain
+    // already holds or one past the ceiling rather than ask for a counter that would repeat
+    let _ = (own, on_chain, assigned);
+    [top, top.saturating_add(1)]
 }
 
 

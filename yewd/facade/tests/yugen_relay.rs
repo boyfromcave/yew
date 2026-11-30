@@ -79,9 +79,14 @@ fn the_engines_lines_reach_the_signer_with_the_facades_intent() {
     let cases = f["cases"].as_array().unwrap();
     for case in cases {
         let name = case["name"].as_str().unwrap();
+        // every case takes counters 6 and 7, and the signer signs a counter once (sixth review
+        // round, 7): a signer of its own for each
+        let cdir = scratch(&format!("line-{name}"));
+        let ccore = signer(&cdir, f["seed"].as_str().unwrap());
+        let cask = |r: Request| -> Result<Response, String> { Ok(ccore.handle(&Envelope::new(r))) };
         let mut relay =
-            Relay::new(Ctx::Intent(intent(case)), dir.join("intents.json")).with_node(tip(60));
-        let a = relay.answer(&line(Value::Null, case), &ask);
+            Relay::new(Ctx::Intent(intent(case)), cdir.join("intents.json")).with_node(tip(60));
+        let a = relay.answer(&line(Value::Null, case), &cask);
         assert_eq!(a["ok"]["transfer"], case["transfer"], "{name}: {a}");
         assert_eq!(a["ok"]["transfer_hash"], case["transfer_hash"], "{name}");
         assert_eq!(a["ok"]["sig"].as_str().unwrap().len(), 2 * 666, "{name}");
