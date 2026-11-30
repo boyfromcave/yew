@@ -325,11 +325,17 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         })
         .map_err(|e| (-1, format!("cannot run the Yugen engine: {e}")))?;
         // still under the engine lock: the scheduled sync cannot run before the record exists
+        let tip = h2
+            .block_on(crate::yugen_account::node("getblockcount", json!([])))
+            .ok()
+            .and_then(|h| h.as_u64())
+            .and_then(|h| u32::try_from(h).ok());
         intents_after_run(
             confined,
             &intents,
             asked.filter(|_| relay.unused()),
             &out.stdout,
+            tip,
         )
         .map_err(|e| (-1, e))?;
         Ok(out)
@@ -576,18 +582,61 @@ fn intents_after_run(
     p: &std::path::Path,
     asked: Option<YugenIntent>,
     stdout: &[u8],
+    tip: Option<u32>,
 ) -> Result<(), String> {
     let v: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
-    if let Some(list) = v.get("pending_sends").and_then(Value::as_array) {
-        let waiting: std::collections::BTreeSet<String> = list
-            .iter()
-            .filter(|x| x["state"].as_str() == Some("waiting"))
-            .filter_map(|x| x["id"].as_u64().map(|i| i.to_string()))
-            .collect();
+    let list = v.get("pending_sends").and_then(Value::as_array);
+    if list.is_some() || tip.is_some() {
         let mut m = intents_load(p)?;
-        let before = m.len();
-        m.retain(|id, _| waiting.contains(id));
-        if m.len() != before {
+        let before = serde_json::to_string(&m).unwrap_or_default();
+        let engine: std::collections::BTreeMap<String, &Value> = list
+            .map(|l| {
+                l.iter()
+                    .filter_map(|x| Some((x["id"].as_u64()?.to_string(), x)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (id, r) in m.iter_mut().filter(|(_, r)| r.state == "waiting") {
+            if let Some(t) = tip {
+                if r.queued == 0 {
+                    r.queued = t;
+                } else if t >= r.queued.saturating_add(INTENT_EXPIRY_BLOCKS) {
+                    r.state = "expired".into();
+                    r.error = Some(format!(
+                        "not sent within {INTENT_EXPIRY_BLOCKS} blocks of {}: dropped, it will not be sent",
+                        r.queued
+                    ));
+                    eprintln!(
+                        "yewd: queued Yugen payment {id} expired: {}",
+                        r.error.as_deref().unwrap_or("")
+                    );
+                    continue;
+                }
+            }
+            if list.is_none() {
+                continue;
+            }
+            match engine.get(id).map(|x| x["state"].as_str().unwrap_or("")) {
+                Some("waiting") => {}
+                Some("failed" | "invalid-record") => {
+                    r.state = "failed".into();
+                    r.error = engine[id]["error"].as_str().map(String::from);
+                    eprintln!(
+                        "yewd: queued Yugen payment {id} failed: {}",
+                        r.error.as_deref().unwrap_or("")
+                    );
+                }
+                Some("sent") => r.state = "signed".into(),
+                _ => {
+                    r.state = "dropped".into();
+                    r.error =
+                        Some("the engine no longer lists this payment: it will not be sent".into());
+                    eprintln!("yewd: queued Yugen payment {id} dropped by the engine");
+                }
+            }
+        }
+        intents_prune(&mut m);
+        if serde_json::to_string(&m).unwrap_or_default() != before {
             intents_save(p, &m)?;
         }
     }
@@ -598,7 +647,7 @@ fn intents_after_run(
              (the built-in sandbox on macOS, -yugenwrap=<launcher> elsewhere: yewd/docs/isolation/README.md). \
              It is NOT recorded and will NOT be sent. Pay the recipient's full address, or start yewd with a launcher"
         )),
-        (Some(id), Some(intent)) => intents_put(p, id, &intent).map_err(|e| {
+        (Some(id), Some(intent)) => intents_put(p, id, &intent, tip.unwrap_or(0)).map_err(|e| {
             format!("Yugen: payment {id} was queued, but its record could not be written ({e}): it will not be sent")
         }),
         (Some(id), None) => Err(format!(
@@ -624,13 +673,109 @@ fn queued_id(stdout: &[u8]) -> Option<u32> {
 /// directory** (`<netdir>/yugen-intents.json`, 0600), so an engine confined to its own
 /// directory cannot write an intent; the scheduled sync's signing request for payment `id` is
 /// answered from this record only.
-type Intents = std::collections::BTreeMap<String, YugenIntent>;
+///
+/// Each record keeps the tip height when it was queued and its state (third review round,
+/// item 5): `waiting`, `signing` (taken out for its one signature), then `signed`, `failed`
+/// (the signer refused it, or the engine reports it failed), `expired` (not sent within
+/// [`INTENT_EXPIRY_BLOCKS`]) or `dropped` (the engine no longer lists it). A finished record
+/// stays for `yugen_listqueued` (the most recent [`INTENTS_DONE_KEPT`]); it is never signed.
+type Intents = std::collections::BTreeMap<String, IntentRec>;
+
+/// One queued payment on the façade's record.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct IntentRec {
+    pub intent: YugenIntent,
+    /// The tip height when it was queued (0: an earlier yewd's record, dated at the next run).
+    #[serde(default)]
+    pub queued: u32,
+    #[serde(default = "waiting_state")]
+    pub state: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn waiting_state() -> String {
+    "waiting".into()
+}
+
+/// A queued payment not sent within this many blocks (about a day at 75 s) is dropped and
+/// reported, never signed after that.
+pub const INTENT_EXPIRY_BLOCKS: u32 = 1152;
+
+/// Finished records kept for the listing.
+const INTENTS_DONE_KEPT: usize = 64;
+
+/// The file's records: this version's, or an earlier yewd's bare intents.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum IntentOnDisk {
+    Rec(IntentRec),
+    Bare(YugenIntent),
+}
 
 fn intents_load(p: &std::path::Path) -> Result<Intents, String> {
     match read_or_absent(p)? {
         None => Ok(Intents::new()),
-        Some(b) => serde_json::from_slice(&b).map_err(|_| format!("{}: damaged", p.display())),
+        Some(b) => {
+            let m: std::collections::BTreeMap<String, IntentOnDisk> =
+                serde_json::from_slice(&b).map_err(|_| format!("{}: damaged", p.display()))?;
+            Ok(m.into_iter()
+                .map(|(k, v)| {
+                    let r = match v {
+                        IntentOnDisk::Rec(r) => r,
+                        IntentOnDisk::Bare(intent) => IntentRec {
+                            intent,
+                            queued: 0,
+                            state: waiting_state(),
+                            error: None,
+                        },
+                    };
+                    (k, r)
+                })
+                .collect())
+        }
     }
+}
+
+/// Records still to be sent (`waiting`, or `signing` while its signature is asked for).
+fn open_state(r: &IntentRec) -> bool {
+    r.state == "waiting" || r.state == "signing"
+}
+
+/// Keeps the most recent finished records only (by id).
+fn intents_prune(m: &mut Intents) {
+    let mut done: Vec<u32> = m
+        .iter()
+        .filter(|(_, r)| !open_state(r))
+        .filter_map(|(k, _)| k.parse().ok())
+        .collect();
+    done.sort_unstable();
+    while done.len() > INTENTS_DONE_KEPT {
+        m.remove(&done.remove(0).to_string());
+    }
+}
+
+/// `yugen_listqueued`: the façade's own record of queued payments, newest first.
+pub fn intents_list(p: &std::path::Path) -> Result<Value, String> {
+    let m = intents_load(p)?;
+    let mut v: Vec<(u32, Value)> = m
+        .iter()
+        .filter_map(|(k, r)| {
+            let id: u32 = k.parse().ok()?;
+            let (kind, to, amount_zat, memo) = match &r.intent {
+                YugenIntent::Send { to, amount_zat, memo } => ("send", to, amount_zat, memo.as_str()),
+                YugenIntent::Withdraw { to, amount_zat } => ("withdraw", to, amount_zat, ""),
+            };
+            Some((
+                id,
+                json!({"id": id, "kind": kind, "to": to, "amount": coins_str(*amount_zat), "memo": memo,
+                       "queued": r.queued, "expires": r.queued.saturating_add(INTENT_EXPIRY_BLOCKS),
+                       "state": r.state, "error": r.error}),
+            ))
+        })
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(json!(v.into_iter().map(|(_, x)| x).collect::<Vec<_>>()))
 }
 
 fn intents_save(p: &std::path::Path, m: &Intents) -> Result<(), String> {
@@ -654,31 +799,79 @@ fn intents_save(p: &std::path::Path, m: &Intents) -> Result<(), String> {
     done.map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// Records the intent of queued payment `id`. An id that has a record keeps it (the record is
-/// what the user asked for and has not been signed yet); the file holds at most
-/// [`INTENTS_MAX`] records.
-pub fn intents_put(p: &std::path::Path, id: u32, intent: &YugenIntent) -> Result<(), String> {
+/// Records the intent of queued payment `id`, queued at tip `tip`. An id that has a record
+/// keeps it (the record is what the user asked for and has not been signed yet); the file holds
+/// at most [`INTENTS_MAX`] records still to be sent.
+pub fn intents_put(
+    p: &std::path::Path,
+    id: u32,
+    intent: &YugenIntent,
+    tip: u32,
+) -> Result<(), String> {
     let mut m = intents_load(p)?;
     if m.contains_key(&id.to_string()) {
         return Err(format!("a queued payment {id} is on record already"));
     }
-    if m.len() >= INTENTS_MAX {
+    if m.values().filter(|r| open_state(r)).count() >= INTENTS_MAX {
         return Err(format!(
             "{INTENTS_MAX} queued payments are on record already"
         ));
     }
-    m.insert(id.to_string(), intent.clone());
+    m.insert(
+        id.to_string(),
+        IntentRec {
+            intent: intent.clone(),
+            queued: tip,
+            state: waiting_state(),
+            error: None,
+        },
+    );
+    intents_prune(&mut m);
     intents_save(p, &m)
 }
 
-/// Takes the intent of queued payment `id` out of the record: it is used once.
-fn intents_take(p: &std::path::Path, id: u32) -> Result<YugenIntent, String> {
+/// Takes the intent of queued payment `id` for its one signature (the record says `signing`
+/// before the signer is asked, so it is signed at most once). A record past its expiry at tip
+/// `tip` is marked `expired` and refused.
+fn intents_take(p: &std::path::Path, id: u32, tip: Option<u32>) -> Result<YugenIntent, String> {
     let mut m = intents_load(p)?;
-    let i = m
-        .remove(&id.to_string())
+    let r = m
+        .get_mut(&id.to_string())
+        .filter(|r| r.state == "waiting")
         .ok_or_else(|| format!("no intent is recorded for queued payment {id}: not signed"))?;
+    if let Some(t) = tip.filter(|_| r.queued > 0) {
+        if t >= r.queued.saturating_add(INTENT_EXPIRY_BLOCKS) {
+            r.state = "expired".into();
+            r.error = Some(format!(
+                "not sent within {INTENT_EXPIRY_BLOCKS} blocks of {}: dropped, it will not be sent",
+                r.queued
+            ));
+            let e = r.error.clone().unwrap_or_default();
+            intents_save(p, &m)?;
+            return Err(format!("queued payment {id}: {e}"));
+        }
+    }
+    r.state = "signing".into();
+    let i = r.intent.clone();
     intents_save(p, &m)?;
     Ok(i)
+}
+
+/// The outcome of queued payment `id`'s signature: `signed`, or `failed` with the reason (it
+/// is reported in `yugen_listqueued` and is not signed again).
+fn intents_outcome(p: &std::path::Path, id: u32, outcome: &Result<(), String>) {
+    let Ok(mut m) = intents_load(p) else { return };
+    if let Some(r) = m.get_mut(&id.to_string()) {
+        match outcome {
+            Ok(()) => r.state = "signed".into(),
+            Err(e) => {
+                r.state = "failed".into();
+                r.error = Some(e.clone());
+                eprintln!("yewd: queued Yugen payment {id}: its signature failed: {e}");
+            }
+        }
+        let _ = intents_save(p, &m);
+    }
 }
 
 /// The façade's end of the engine's line to the signer (decision record Y-W13 §5.1): one JSON
@@ -699,6 +892,8 @@ pub struct Relay {
     intents: PathBuf,
     /// Address identifiers asked for in this run so far.
     address_ids: usize,
+    /// `otag_report` calls in this run so far ([`RELAY_OTAG_REPORTS_MAX`]).
+    otag_reports: usize,
     /// The node, for the chain reads an `otag_report` is checked against (none: refused).
     node: Option<NodeRead>,
 }
@@ -779,6 +974,10 @@ const NODE_TX_HEX_MAX: usize = 4_200_000;
 /// cannot keep the signer deriving keys for as long as its run lasts.
 pub const RELAY_ADDRESS_IDS_MAX: usize = 16 * 4096;
 
+/// The most `otag_report` calls one engine run may make (third review round, item 5): two per
+/// transfer it builds, and a scheduled sync sends at most [`INTENTS_MAX`] queued payments.
+pub const RELAY_OTAG_REPORTS_MAX: usize = 2 * INTENTS_MAX + 16;
+
 /// The longest request line the relay reads (4,096 address identifiers are about 160 kB; a
 /// transaction handed to the node is at most [`NODE_TX_HEX_MAX`]).
 const RELAY_LINE_MAX: u64 = 5 << 20;
@@ -796,6 +995,7 @@ impl Relay {
             confined: false,
             intents,
             address_ids: 0,
+            otag_reports: 0,
             node: None,
         }
     }
@@ -823,6 +1023,12 @@ impl Relay {
         v: &Value,
         signer: &dyn Fn(Request) -> Result<Response, String>,
     ) -> Result<u32, String> {
+        self.otag_reports = self.otag_reports.saturating_add(1);
+        if self.otag_reports > RELAY_OTAG_REPORTS_MAX {
+            return Err(format!(
+                "relay: more than {RELAY_OTAG_REPORTS_MAX} otag_report calls in one run"
+            ));
+        }
         let epoch = v["epoch"]
             .as_u64()
             .and_then(|e| u32::try_from(e).ok())
@@ -932,6 +1138,7 @@ impl Relay {
                 }
             }
             Some("sign_transfer") => {
+                let mut queued_id: Option<u32> = None;
                 let mut body = v["body"].clone();
                 let parts = body
                     .as_object_mut()
@@ -957,7 +1164,14 @@ impl Relay {
                                  one does not"
                             ));
                         }
-                        intents_take(&self.intents, id)?
+                        let tip = self
+                            .node
+                            .as_ref()
+                            .and_then(|n| n("getblockcount", json!([])).ok())
+                            .and_then(|h| h.as_u64())
+                            .and_then(|h| u32::try_from(h).ok());
+                        queued_id = Some(id);
+                        intents_take(&self.intents, id, tip)?
                     }
                 };
                 // whatever the engine put there, the intent is the façade's
@@ -965,14 +1179,22 @@ impl Relay {
                     "intent".into(),
                     serde_json::to_value(&intent).map_err(|e| e.to_string())?,
                 );
-                let req: YugenTransferRequest = serde_json::from_value(body)
-                    .map_err(|e| format!("relay: sign_transfer: {e}"))?;
-                match signer(Request::SignYugenTransfer(req)) {
-                    Ok(Response::YugenTransferSigned(s)) => {
-                        serde_json::to_value(s).map_err(|e| e.to_string())
-                    }
-                    other => Err(refused(other)),
+                let answer = serde_json::from_value::<YugenTransferRequest>(body)
+                    .map_err(|e| format!("relay: sign_transfer: {e}"))
+                    .and_then(|req| match signer(Request::SignYugenTransfer(req)) {
+                        Ok(Response::YugenTransferSigned(s)) => {
+                            serde_json::to_value(s).map_err(|e| e.to_string())
+                        }
+                        other => Err(refused(other)),
+                    });
+                if let Some(id) = queued_id {
+                    intents_outcome(
+                        &self.intents,
+                        id,
+                        &answer.as_ref().map(|_| ()).map_err(Clone::clone),
+                    );
                 }
+                answer
             }
             Some("otag_report") => self.otag_report(&v, signer).map(|t| json!(t)),
             Some("node") => {
@@ -1860,6 +2082,11 @@ where
         "yugen_listreceived" | "yugen_listnotes" => engine("listreceived", json!([])).await,
         // never a host session on demand (ruling 16): the chain scan and the schedule's state
         "yugen_sync" => engine("syncstatus", json!([])).await,
+        // the façade's own record of queued payments: waiting, signed, failed, expired
+        "yugen_listqueued" => match CFG.get() {
+            Some(c) => intents_list(&c.intents).map_err(|e| (-4, e)),
+            None => Err((-1, "Yugen is not configured".to_string())),
+        },
         "yugen_status" => engine("status", json!(params)).await,
         // Internal/debug only: never in a user interface (ruling 9(a)).
         "yugen_debug_getstaticaddress" => engine("staticaddress", json!([])).await,
@@ -2603,7 +2830,7 @@ mod seed_tests {
         let dir = tmp("unconfined");
         let file = dir.join("yugen-intents.json");
         // what an engine with the user's files writes: a payment to itself
-        intents_put(&file, 7, &pay("ys1attacker", 5_000)).unwrap();
+        intents_put(&file, 7, &pay("ys1attacker", 5_000), 100).unwrap();
         let (seen, signer) = recorder();
         let mut r = Relay::new(Ctx::Queue, file.clone());
         let ans = r.answer(&sign_line(json!(7), parts(json!({}))), &signer);
@@ -2619,10 +2846,10 @@ mod seed_tests {
         // and a run that queues a payment without a sandbox is an error, with no record
         let p = dir.join("none.json");
         let queued = br#"{"status":"pending","id":3}"#;
-        let e = intents_after_run(false, &p, Some(pay("ys1friend", 1)), queued).unwrap_err();
+        let e = intents_after_run(false, &p, Some(pay("ys1friend", 1)), queued, None).unwrap_err();
         assert!(e.contains("NOT be sent") && e.contains("-yugenwrap"), "{e}");
         assert!(!p.exists());
-        intents_after_run(true, &p, Some(pay("ys1friend", 1)), queued).unwrap();
+        intents_after_run(true, &p, Some(pay("ys1friend", 1)), queued, None).unwrap();
         assert!(p.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2801,7 +3028,7 @@ mod seed_tests {
             "{a}"
         );
         // a queued payment's record is not reachable from a user's call
-        intents_put(&dir.join("i.json"), 3, &pay("yr1queued", 9)).unwrap();
+        intents_put(&dir.join("i.json"), 3, &pay("yr1queued", 9), 100).unwrap();
         let mut r = Relay::new(Ctx::Intent(mine), dir.join("i.json"));
         let a = r.answer(&sign_line(json!(3), parts(json!({}))), &signer);
         assert!(
@@ -2836,8 +3063,8 @@ mod seed_tests {
         assert_eq!(queued_id(br#"{"txid":"ab","id":4}"#), None);
         assert_eq!(queued_id(br#"{"error":"x"}"#), None);
         let asked = pay("yr1short", 77);
-        intents_put(&file, 4, &asked).unwrap();
-        intents_put(&file, 5, &pay("yr1other", 1)).unwrap();
+        intents_put(&file, 4, &asked, 100).unwrap();
+        intents_put(&file, 5, &pay("yr1other", 1), 100).unwrap();
         assert_eq!(
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o600
@@ -3141,33 +3368,50 @@ mod seed_tests {
                 .into_bytes()
         };
         // the call's signature was given (asked = None) and the engine still says "queued"
-        let e = intents_after_run(true, &p, None, &pending(0)).unwrap_err();
+        let e = intents_after_run(true, &p, None, &pending(0), None).unwrap_err();
         assert!(e.contains("not recorded"), "{e}");
         assert!(intents_load(&p).unwrap().is_empty());
         // an unused intent: recorded
-        intents_after_run(true, &p, Some(send("first")), &pending(0)).unwrap();
+        intents_after_run(true, &p, Some(send("first")), &pending(0), None).unwrap();
         // the same id again: the record stays what the user asked first
-        let e = intents_after_run(true, &p, Some(send("second")), &pending(0)).unwrap_err();
+        let e = intents_after_run(true, &p, Some(send("second")), &pending(0), None).unwrap_err();
         assert!(e.contains("on record already"), "{e}");
-        assert_eq!(intents_load(&p).unwrap()["0"], send("first"));
-        intents_after_run(true, &p, Some(send("third")), &pending(1)).unwrap();
-        intents_after_run(true, &p, Some(send("fourth")), &pending(2)).unwrap();
+        assert_eq!(intents_load(&p).unwrap()["0"].intent, send("first"));
+        intents_after_run(true, &p, Some(send("third")), &pending(1), None).unwrap();
+        intents_after_run(true, &p, Some(send("fourth")), &pending(2), None).unwrap();
         // a sync's answer: 0 was sent, 1 was dropped as invalid, 2 still waits, 3 is unknown
         let sync = json!({"sent": 1, "pending_sends": [
             {"id": 0, "state": "sent"}, {"id": 1, "state": "invalid"}, {"id": 2, "state": "waiting"}]});
-        intents_after_run(true, &p, None, sync.to_string().as_bytes()).unwrap();
+        intents_after_run(true, &p, None, sync.to_string().as_bytes(), None).unwrap();
+        // third review round, item 5: the finished ones stay on record with their outcome
+        // (listed, never signed again); only 2 is still to be sent
         let left = intents_load(&p).unwrap();
-        assert_eq!(left.keys().collect::<Vec<_>>(), ["2"]);
+        let states: Vec<(&str, &str)> = left
+            .iter()
+            .map(|(k, r)| (k.as_str(), r.state.as_str()))
+            .collect();
+        assert_eq!(
+            states,
+            [("0", "signed"), ("1", "dropped"), ("2", "waiting")]
+        );
         // an answer without the list (a read) removes nothing
-        intents_after_run(true, &p, None, br#"{"spendable":"1.0"}"#).unwrap();
-        assert_eq!(intents_load(&p).unwrap().len(), 1);
+        intents_after_run(true, &p, None, br#"{"spendable":"1.0"}"#, None).unwrap();
+        assert_eq!(intents_load(&p).unwrap().len(), 3);
         // the file is bounded
         let mut m = Intents::new();
         for i in 0..INTENTS_MAX {
-            m.insert((i + 10).to_string(), send("x"));
+            m.insert(
+                (i + 10).to_string(),
+                IntentRec {
+                    intent: send("x"),
+                    queued: 1,
+                    state: "waiting".into(),
+                    error: None,
+                },
+            );
         }
         intents_save(&p, &m).unwrap();
-        assert!(intents_put(&p, 5, &send("y"))
+        assert!(intents_put(&p, 5, &send("y"), 100)
             .unwrap_err()
             .contains("on record already"));
         let _ = std::fs::remove_dir_all(&dir);

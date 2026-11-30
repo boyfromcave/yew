@@ -11,7 +11,9 @@
 
 use serde_json::{json, Value};
 use yew_core::params::Network;
-use yewd_facade::yugen::{intents_put, Ctx, Relay};
+use yewd_facade::yugen::{
+    intents_list, intents_put, Ctx, Relay, INTENT_EXPIRY_BLOCKS, RELAY_OTAG_REPORTS_MAX,
+};
 use yewd_proto::{Envelope, Request, Response, Secret, YugenAdopt, YugenIntent};
 use yewd_signer::sign::SignerCore;
 use yewd_signer::Keystore;
@@ -95,7 +97,7 @@ fn a_queued_payment_is_signed_at_the_sync_from_the_facades_record() {
     let cases = f["cases"].as_array().unwrap();
     let record = dir.join("intents.json");
     // the user asked for the payment of case 1 (a short address); the engine queued it as 7
-    intents_put(&record, 7, &intent(&cases[1])).unwrap();
+    intents_put(&record, 7, &intent(&cases[1]), 100).unwrap();
     let mut relay = Relay::new(Ctx::Queue, record.clone()).confined(true);
     // the engine, at the sync, states another payment under that id: refused, and the record
     // is spent (the payment fails; nothing else is signed in its name)
@@ -113,11 +115,105 @@ fn a_queued_payment_is_signed_at_the_sync_from_the_facades_record() {
         "{a}"
     );
     // the honest run
-    intents_put(&record, 8, &intent(&cases[1])).unwrap();
+    intents_put(&record, 8, &intent(&cases[1]), 100).unwrap();
     let a = relay.answer(&line(json!(8), &cases[1]), &ask);
     assert_eq!(a["ok"]["transfer"], cases[1]["transfer"], "{a}");
     let a = relay.answer(&line(json!(8), &cases[1]), &ask);
     assert!(a["error"].is_string(), "signed twice: {a}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Third review round, item 5: a queued payment whose signature fails is reported on the
+/// façade's record (not left "waiting" while it can never be sent), one past its expiry is
+/// refused and reported, and `yugen_listqueued` lists them with their states.
+#[test]
+fn a_queued_payment_that_fails_or_expires_is_reported_and_listed() {
+    let f = fixture();
+    let dir = scratch("queue-report");
+    let core = signer(&dir, f["seed"].as_str().unwrap());
+    let ask = |r: Request| -> Result<Response, String> { Ok(core.handle(&Envelope::new(r))) };
+    let cases = f["cases"].as_array().unwrap();
+    let record = dir.join("intents.json");
+    let at = |tip: u32| -> Relay {
+        Relay::new(Ctx::Queue, record.clone())
+            .confined(true)
+            .with_node(Box::new(move |m, _| match m {
+                "getblockcount" => Ok(json!(tip)),
+                _ => Err((-1, "no".into())),
+            }))
+    };
+    let state = |id: u64| -> (String, String) {
+        let l = intents_list(&record).unwrap();
+        let r = l
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == id)
+            .unwrap()
+            .clone();
+        (
+            r["state"].as_str().unwrap().to_string(),
+            r["error"].as_str().unwrap_or("").to_string(),
+        )
+    };
+    // a signature the signer refuses: failed, with the reason
+    intents_put(&record, 7, &intent(&cases[1]), 100).unwrap();
+    let a = at(110).answer(&line(json!(7), &cases[0]), &ask);
+    assert!(a["error"].is_string(), "{a}");
+    let (st, why) = state(7);
+    assert_eq!(st, "failed");
+    assert!(why.contains("yewd-signer refused"), "{why}");
+    // past the expiry: refused and reported, never signed
+    intents_put(&record, 9, &intent(&cases[1]), 100).unwrap();
+    let a = at(100 + INTENT_EXPIRY_BLOCKS).answer(&line(json!(9), &cases[1]), &ask);
+    assert!(
+        a["error"].as_str().unwrap().contains("not sent within"),
+        "{a}"
+    );
+    assert_eq!(state(9).0, "expired");
+    // one block before it: signed
+    intents_put(&record, 10, &intent(&cases[1]), 100).unwrap();
+    let a = at(100 + INTENT_EXPIRY_BLOCKS - 1).answer(&line(json!(10), &cases[1]), &ask);
+    assert_eq!(a["ok"]["transfer"], cases[1]["transfer"], "{a}");
+    assert_eq!(state(10).0, "signed");
+    // the listing: newest first, with what was asked
+    let l = intents_list(&record).unwrap();
+    let ids: Vec<u64> = l
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, [10, 9, 7]);
+    assert_eq!(l[0]["expires"], 100 + INTENT_EXPIRY_BLOCKS);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Third review round, item 5: `otag_report` calls are counted per run; past the cap each is
+/// refused before the node or the signer is asked.
+#[test]
+fn otag_reports_are_capped_per_run() {
+    let dir = scratch("otag-cap");
+    let asked = std::cell::Cell::new(0usize);
+    let ask = |_r: Request| -> Result<Response, String> {
+        asked.set(asked.get() + 1);
+        Ok(Response::YugenOtagTop(0))
+    };
+    let mut relay =
+        Relay::new(Ctx::Read, dir.join("intents.json")).with_node(Box::new(|m, _| match m {
+            "yugen_getinfo" => Ok(json!({"activation_height": 1})),
+            _ => Err((-1, "no".into())),
+        }));
+    let line = r#"{"op":"otag_report","epoch":0,"hits":[]}"#;
+    for _ in 0..RELAY_OTAG_REPORTS_MAX {
+        assert_eq!(relay.answer(line, &ask)["ok"], json!(0));
+    }
+    let a = relay.answer(line, &ask);
+    assert!(
+        a["error"].as_str().unwrap().contains("otag_report calls"),
+        "{a}"
+    );
+    assert_eq!(asked.get(), RELAY_OTAG_REPORTS_MAX);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
