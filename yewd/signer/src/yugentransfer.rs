@@ -412,8 +412,9 @@ impl SignerCore {
                 "the built transfer does not decode to itself",
             );
         }
-        // rule 5, the counter record: both counters within the gap of the epoch's top; the
-        // record is held until the new top is written, which is before the signature leaves
+        // rule 5, the counter record: no counter skipped (each at most the epoch's top, moved
+        // past the first); the record is held until the new top is written, which is before
+        // the signature leaves
         let epoch = transfer::otag_epoch(r.anchor_height);
         let account = self.otag_account()?;
         let mut book = self.otag.lock().unwrap_or_else(|e| e.into_inner());
@@ -423,8 +424,9 @@ impl SignerCore {
                 refuse::GATE,
                 format!(
                     "outgoing-tag counter {c} in epoch {epoch}: this signer has reached {top}; it signs \
-                     counters below {} only (the spec's restore gap {OTAG_GAP}, decision record Y-W13 §5.3)",
-                    top.saturating_add(OTAG_GAP).min(OTAG_SIGN_BOUND)
+                     counters up to {} only, none skipped (so a restore by the spec's gap {OTAG_GAP} \
+                     finds them; decision record Y-W13 §5.3)",
+                    top.min(OTAG_SIGN_BOUND - 1)
                 ),
             )
         })?;

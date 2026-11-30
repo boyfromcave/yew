@@ -731,8 +731,8 @@ impl Engine {
     }
 
     /// The outgoing-tag counters of a transfer's two outputs in `epoch` (spec §7.5; output 1
-    /// first). yewd's signer signs a counter only within `OTAG_GAP` of the highest it has signed
-    /// or been shown on chain in the epoch, and below `OTAG_SIGN_BOUND` (decision record Y-W13
+    /// first). yewd's signer signs a counter only at or below one past the highest it has
+    /// signed or been shown on chain in the epoch (no skip, third review round), and below `OTAG_SIGN_BOUND` (decision record Y-W13
     /// §5.3, finding G): the engine asks it for that top first, reports the account's tags its
     /// scan found above it (a restored signer's record is behind the chain), and picks the pair
     /// with [`otag_choice`]. A report the signer refuses (a hit the façade could not confirm)
@@ -1237,26 +1237,30 @@ fn random_dummy_start() -> u32 {
 /// The counter pair for a transfer, given the signer's `top` for the epoch, the engine's own
 /// next counter `own`, the counters the scan found on chain and those this engine put in
 /// earlier builds (decision record Y-W13 §5.3, the counter stall). Every pair it answers is one
-/// the signer admits at `top` (each counter below `min(top + OTAG_GAP, OTAG_SIGN_BOUND)`, which
-/// a restore that walks the chain by the spec's gap reaches, since the top was reached that
-/// way), so a chain of deposits at the account's tags can never bring the wallet to a refusal:
+/// the signer admits at `top` (no counter skipped: each at most the top, the top moved past
+/// the first; below `OTAG_SIGN_BOUND`), so a chain of deposits at the account's tags can
+/// never bring the wallet to a refusal:
 ///
-/// - normally the engine's own next counter when it is within the gap of the top, else the top
-///   (counters at or above the top were never signed, so only the chain can hold one there);
-/// - when that pair would reach the limit (the ceiling, or a chain of other deposits brought
-///   the top there), the lowest counters below the limit that neither the chain nor an earlier
+/// - normally the top and the one after it (counters at or above the top were never signed,
+///   so only the chain can hold one there; `own` is not used since the third review round);
+/// - when that pair would reach the ceiling or the chain holds it (deposits at the account's
+///   tags), the lowest counters at or below the top that neither the chain nor an earlier
 ///   build holds (`admit` takes a counter below the top; it moves nothing);
 /// - when fewer than two such counters are left (more than 4,000 counters of the epoch used),
 ///   counters already used: first ones only the chain holds, then any, from the limit down. Two
 ///   outputs then share a tag, which links them publicly (spec §7.5: "loses nothing"); the
 ///   wallet still sends.
 pub fn otag_choice(top: u32, own: u32, on_chain: &std::collections::BTreeSet<u32>, assigned: &std::collections::BTreeSet<u32>) -> [u32; 2] {
-    let limit = top.saturating_add(OTAG_GAP).min(crate::scan::OTAG_SIGN_BOUND);
-    let next = own.max(top);
-    let start = if next < top.saturating_add(OTAG_GAP) { next } else { top };
-    if start.saturating_add(1) < limit && !on_chain.contains(&start) && !on_chain.contains(&(start + 1)) {
+    // the signer admits no skipped counter (third review round): the pair starts at its top,
+    // whatever this engine's own next counter says (a build that failed before its signature
+    // assigned counters nobody signed)
+    let _ = own;
+    let start = top;
+    if start.saturating_add(1) < crate::scan::OTAG_SIGN_BOUND && !on_chain.contains(&start) && !on_chain.contains(&(start + 1)) {
         return [start, start + 1];
     }
+    // otherwise counters at or below the top only
+    let limit = top.saturating_add(1).min(crate::scan::OTAG_SIGN_BOUND);
     let mut pick: Vec<u32> = (0..limit).filter(|c| !on_chain.contains(c) && !assigned.contains(c)).take(2).collect();
     for c in (0..limit).rev().filter(|c| !assigned.contains(c)).chain((0..limit).rev()) {
         if pick.len() == 2 {
@@ -1265,6 +1269,10 @@ pub fn otag_choice(top: u32, own: u32, on_chain: &std::collections::BTreeSet<u32
         if !pick.contains(&c) {
             pick.push(c);
         }
+    }
+    if pick.len() < 2 {
+        // a top of 0: the only admitted pair, whatever the chain holds
+        return [0, 1];
     }
     [pick[0], pick[1]]
 }

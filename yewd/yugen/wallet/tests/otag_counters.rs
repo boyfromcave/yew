@@ -19,15 +19,15 @@ use yewd_yugen::node::Rpc;
 use yewd_yugen::store::OtagHit;
 use yugen_ref::keys::AddrId;
 
-/// A relay whose signer record stands at `top`; it moves the top along the hits reported as
-/// the signer does (a chain with no step above the gap) and keeps every report.
-fn relay(seed: &[u8], top: u32) -> (Relay, Arc<Mutex<Vec<Vec<u32>>>>) {
+/// A relay whose signer record stands at `top` (shared: a test moves it as a signature
+/// would); it moves the top along the hits reported as the signer does (a chain with no step
+/// above the gap) and keeps every report.
+fn relay(seed: &[u8], top: Arc<Mutex<u32>>) -> (Relay, Arc<Mutex<Vec<Vec<u32>>>>) {
     let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
     let full = Account::from_seed(seed, 2).unwrap();
     let reports = Arc::new(Mutex::new(Vec::new()));
     let seen = reports.clone();
     std::thread::spawn(move || {
-        let mut top = top;
         let mut w = b.try_clone().unwrap();
         for line in BufReader::new(b).lines() {
             let Ok(line) = line else { return };
@@ -47,12 +47,13 @@ fn relay(seed: &[u8], top: u32) -> (Relay, Arc<Mutex<Vec<Vec<u32>>>>) {
                     let mut cs: Vec<u32> = v["hits"].as_array().unwrap().iter().map(|h| h["c"].as_u64().unwrap() as u32).collect();
                     seen.lock().unwrap().push(cs.clone());
                     cs.sort_unstable();
+                    let mut top = top.lock().unwrap();
                     for c in cs {
-                        if c >= top && c < top + yugen_ref::params::OTAG_GAP {
-                            top = c + 1;
+                        if c >= *top && c < *top + yugen_ref::params::OTAG_GAP {
+                            *top = c + 1;
                         }
                     }
-                    json!({ "ok": top })
+                    json!({ "ok": *top })
                 }
                 _ => json!({"error": "refused"}),
             };
@@ -63,12 +64,18 @@ fn relay(seed: &[u8], top: u32) -> (Relay, Arc<Mutex<Vec<Vec<u32>>>>) {
 }
 
 fn engine(name: &str, top: u32) -> (Engine, Arc<Mutex<Vec<Vec<u32>>>>, std::path::PathBuf) {
+    let (e, r, d, _) = engine_top(name, top);
+    (e, r, d)
+}
+
+fn engine_top(name: &str, top: u32) -> (Engine, Arc<Mutex<Vec<Vec<u32>>>>, std::path::PathBuf, Arc<Mutex<u32>>) {
+    let top = Arc::new(Mutex::new(top));
     let dir = std::env::temp_dir().join(format!("yewd-yugen-otag-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let seed = [9u8; 32];
     let keys = ViewKeys::from_json(&common::bundle(&seed)).unwrap();
-    let (r, reports) = relay(&seed, top);
-    (Engine::open_view(&dir, Rpc::new("127.0.0.1:1", "", ""), 2, &keys, Some(r)).unwrap(), reports, dir)
+    let (r, reports) = relay(&seed, top.clone());
+    (Engine::open_view(&dir, Rpc::new("127.0.0.1:1", "", ""), 2, &keys, Some(r)).unwrap(), reports, dir, top)
 }
 
 fn hit(c: u32) -> OtagHit {
@@ -78,19 +85,24 @@ fn hit(c: u32) -> OtagHit {
 #[test]
 fn counters_follow_the_signers_record() {
     // a fresh wallet: 0, 1, then 2, 3
-    let (mut e, reports, dir) = engine("fresh", 0);
+    let (mut e, reports, dir, top) = engine_top("fresh", 0);
     assert_eq!(e.otag_pair(7).unwrap(), [0, 1]);
+    *top.lock().unwrap() = 2; // signed
     assert_eq!(e.otag_pair(7).unwrap(), [2, 3]);
+    // a build whose signature never came: the signer's top stands, the same pair again
+    assert_eq!(e.otag_pair(7).unwrap(), [2, 3]);
+    *top.lock().unwrap() = 0;
     assert!(reports.lock().unwrap().iter().all(|r| r.is_empty()), "nothing to report");
     // an engine counter far above the record (runs that failed before signing, or a hostile
     // state file): the signer's top, never a counter it would refuse
     e.st.otag_counters.insert(7, 100);
     assert_eq!(e.otag_pair(7).unwrap(), [0, 1]);
     let _ = std::fs::remove_dir_all(&dir);
-    // within the gap of the record: the engine's own next counter
+    // within the old gap of the record: still the record's top, no counter skipped (third
+    // review round: a skip after an unmined transfer breaks a spec restore's walk)
     let (mut e, _, dir) = engine("within", 30);
     e.st.otag_counters.insert(7, 40);
-    assert_eq!(e.otag_pair(7).unwrap(), [40, 41]);
+    assert_eq!(e.otag_pair(7).unwrap(), [30, 31]);
     // below the record (an old state file): the record's top, no counter reused
     e.st.otag_counters.insert(7, 3);
     assert_eq!(e.otag_pair(7).unwrap(), [30, 31]);
@@ -131,11 +143,11 @@ fn a_restored_signer_is_brought_up_to_the_chain_by_the_scans_hits() {
 }
 
 /// The signer's admission rule (yewd `signer/src/yugenotag.rs` `admit`), restated: each
-/// counter below the ceiling and within the gap of the top, the top moved past each one.
+/// counter below the ceiling and at most the top (no skip), the top moved past each one.
 fn admitted(top: u32, cs: [u32; 2]) -> Option<u32> {
     let mut t = top;
     for c in cs {
-        if c >= yewd_yugen::scan::OTAG_SIGN_BOUND || c >= t + yugen_ref::params::OTAG_GAP {
+        if c >= yewd_yugen::scan::OTAG_SIGN_BOUND || c > t {
             return None;
         }
         t = t.max(c + 1);
@@ -150,7 +162,7 @@ fn admitted(top: u32, cs: [u32; 2]) -> Option<u32> {
 /// engine asks for is one the signer admits, none is on chain, none repeats.
 #[test]
 fn a_chain_of_paid_deposits_at_the_accounts_tags_never_stalls_the_wallet() {
-    let (mut e, _, dir) = engine("stuffed", 0);
+    let (mut e, _, dir, shared) = engine_top("stuffed", 0);
     let stuffed: Vec<u32> = (0..).map(|k| 18 + 19 * k).take_while(|&c| c < yewd_yugen::scan::OTAG_SIGN_BOUND).collect();
     assert!(stuffed.len() > 200 && *stuffed.last().unwrap() > 4070);
     for &c in &stuffed {
@@ -163,6 +175,8 @@ fn a_chain_of_paid_deposits_at_the_accounts_tags_never_stalls_the_wallet() {
     for n in 0..300 {
         let pair = e.otag_pair(7).unwrap_or_else(|m| panic!("transfer {n}: {m}"));
         top = admitted(top.max(*stuffed.last().unwrap() + 1), pair).unwrap_or_else(|| panic!("transfer {n}: {pair:?} refused at top {top}"));
+        // the signer's record after the signature
+        *shared.lock().unwrap() = top;
         for c in pair {
             assert!(!stuffed.contains(&c), "transfer {n}: {c} is a deposit's");
             assert!(used.insert(c), "transfer {n}: {c} again");

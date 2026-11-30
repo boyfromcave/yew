@@ -59,13 +59,21 @@ pub struct OtagBook {
     rec: Option<OnDisk>,
 }
 
-/// Admits `counters`, in order, against `top`: each must be below `top + OTAG_GAP` (with `top`
-/// moved past each one admitted) and below `OTAG_SIGN_BOUND`. The new top, or the first
-/// counter refused.
+/// Admits `counters`, in order, against `top`: each must be at most `top` (no counter skipped:
+/// the next unused one, or one below it; `top` moved past each one admitted) and below
+/// `OTAG_SIGN_BOUND`. The new top, or the first counter refused.
+///
+/// (Third review round, item 5 of the README's residuals: the rule was `c < top + OTAG_GAP`,
+/// which let one transfer signed at `top + 18, top + 19` that is never mined, then a retry at
+/// `top + 38, top + 39`, leave a step of 39 on chain that a restore by the spec's gap of 20
+/// does not cross. With no skip, the counters this signer signs are contiguous from the top
+/// the chain gave it, so a spec restore misses a counter only after 20 consecutive signed
+/// counters, ten transfers in a row, all went unmined. The chain's own tags still move the
+/// top by the gap: [`extend`].)
 pub fn admit(top: u32, counters: &[u32]) -> Result<u32, u32> {
     let mut t = top;
     for &c in counters {
-        if c >= OTAG_SIGN_BOUND || c >= t.saturating_add(OTAG_GAP) {
+        if c >= OTAG_SIGN_BOUND || c > t {
             return Err(c);
         }
         t = t.max(c + 1);
@@ -189,18 +197,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_counter_is_admitted_within_the_gap_of_the_top_only() {
+    fn a_counter_is_admitted_at_the_top_or_below_only() {
         assert_eq!(admit(0, &[0, 1]), Ok(2));
-        assert_eq!(admit(0, &[19]), Ok(20));
-        assert_eq!(admit(0, &[20]), Err(20));
-        // the second output's window counts the first's counter
-        assert_eq!(admit(0, &[19, 38]), Ok(39));
-        assert_eq!(admit(0, &[18, 39]), Err(39));
+        assert_eq!(admit(0, &[1]), Err(1));
+        assert_eq!(admit(0, &[19]), Err(19));
+        // the second output's counts the first's
+        assert_eq!(admit(5, &[5, 6]), Ok(7));
+        assert_eq!(admit(5, &[5, 7]), Err(7));
+        // third review round: an unmined transfer at the old gap's edge, then a retry at the
+        // next edge, is no longer signed
+        assert_eq!(admit(0, &[18, 19]), Err(18));
+        assert_eq!(admit(20, &[38, 39]), Err(38));
         // a counter below the top (reuse) is admitted and moves nothing
         assert_eq!(admit(30, &[3]), Ok(30));
         // the hard ceiling stays
-        assert_eq!(admit(4090, &[4095]), Ok(4096));
-        assert_eq!(admit(4095, &[4096]), Err(4096));
+        assert_eq!(admit(4095, &[4095]), Ok(4096));
+        assert_eq!(admit(4096, &[4096]), Err(4096));
     }
 
     #[test]
