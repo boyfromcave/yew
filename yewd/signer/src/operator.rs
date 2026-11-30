@@ -158,22 +158,45 @@ pub fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>, String> {
     line
 }
 
-/// The user the signer must run as: `-signeruid` when given, else the owner of the signer's
-/// directory when `-datadir` names it (the isolated install: the signer's own user), else this
-/// user.
+/// The user the signer must run as: `-signeruid` when given; else the owner of the signer's
+/// directory when `-datadir` names it (the isolated install: the signer's own user); else,
+/// with `-socket` only, the owner of the socket's directory when that is a directory no other
+/// user can write (third review round, M3: the isolated install's `<signer dir>/run`, whose
+/// owner is the signer's user); else this user. The second value says which was taken, for
+/// the operator to see (`None`: `-signeruid`, or this user).
 pub fn expected_uid(
     signeruid: Option<u32>,
     datadir: Option<&std::path::Path>,
-) -> Result<u32, String> {
+    socket: Option<&std::path::Path>,
+) -> Result<(u32, Option<String>), String> {
     use std::os::unix::fs::MetadataExt;
     if let Some(u) = signeruid {
-        return Ok(u);
+        return Ok((u, None));
     }
-    match datadir {
-        Some(d) => std::fs::metadata(d)
-            .map(|m| m.uid())
-            .map_err(|e| format!("{}: {e}", d.display())),
-        None => Ok(crate::server::my_uid()),
+    if let Some(d) = datadir {
+        return std::fs::metadata(d)
+            .map(|m| (m.uid(), None))
+            .map_err(|e| format!("{}: {e}", d.display()));
+    }
+    let me = crate::server::my_uid();
+    let Some(dir) = socket.and_then(std::path::Path::parent) else {
+        return Ok((me, None));
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        dir
+    };
+    match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() && m.mode() & 0o022 == 0 && m.uid() != me => Ok((
+            m.uid(),
+            Some(format!(
+                "yewd-signer: the signer's user is taken to be uid {}, the owner of {} (-signeruid=<uid> names it)",
+                m.uid(),
+                dir.display()
+            )),
+        )),
+        _ => Ok((me, None)),
     }
 }
 
@@ -267,9 +290,19 @@ pub fn connect_authenticated(
             format!("the process serving it runs as user {peer}, not {uid}"),
         );
     }
+    // macOS names the peer's program (`proc_pidpath`); Linux does not for this signer (it is
+    // not dumpable, so `/proc/<pid>/exe` is unreadable), and the check is then not made
     if let Some(exe) = crate::server::peer_pid(&s).and_then(crate::server::pid_executable) {
         let me = std::env::current_exe().map_err(|e| e.to_string())?;
-        if !same_program(&exe, &me) {
+        let exe = strip_deleted(&exe);
+        if !exe.exists() {
+            // the program file was removed or replaced since the signer started (a package
+            // upgrade): there is nothing to compare, and a legitimate unlock is not refused
+            eprintln!(
+                "yewd-signer: the signer's program {} is gone since it started (an upgrade?): its program is not checked",
+                exe.display()
+            );
+        } else if !same_program(&exe, &me) {
             return not_the_signer(
                 socket,
                 format!(
@@ -281,6 +314,16 @@ pub fn connect_authenticated(
         }
     }
     Ok(s)
+}
+
+/// A Linux `/proc/<pid>/exe` of a file replaced since the process started ends in
+/// " (deleted)": the path it was started from.
+fn strip_deleted(p: &std::path::Path) -> std::path::PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_suffix(" (deleted)") {
+        Some(t) => std::path::PathBuf::from(t),
+        None => p.to_path_buf(),
+    }
 }
 
 /// The passphrase of a new encryption: asked twice on a terminal.
@@ -422,5 +465,56 @@ pub fn adopt(
         )),
         Response::Refused(r) => Err(format!("refused ({}): {}", r.code, r.reason)),
         other => Err(format!("unexpected signer answer {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Third review round, M3: with `-socket` alone the signer's user is the owner of the
+    /// socket's directory when no other user can write it (the isolated install's `run`
+    /// directory, the signer user's), said on the way; `-signeruid` and `-datadir` come first;
+    /// a directory others can write (`/tmp`) names nobody, and this user is expected.
+    #[test]
+    fn the_signers_user_is_the_owner_of_a_closed_socket_directory() {
+        let me = crate::server::my_uid();
+        // a directory of root's that no other user writes (as the signer user's `run` is)
+        let (uid, why) = expected_uid(
+            None,
+            None,
+            Some(std::path::Path::new("/usr/bin/signer.sock")),
+        )
+        .unwrap();
+        assert_eq!(uid, 0);
+        assert!(why.unwrap().contains("the owner of /usr/bin"));
+        assert_eq!(
+            expected_uid(Some(4242), None, Some(std::path::Path::new("/usr/bin/s"))).unwrap(),
+            (4242, None)
+        );
+        let tmp = std::env::temp_dir().join(format!("yw13-op-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert_eq!(
+            expected_uid(None, Some(&tmp), Some(std::path::Path::new("/usr/bin/s"))).unwrap(),
+            (me, None)
+        );
+        // this user's own directory, and a sticky directory every user writes
+        assert_eq!(
+            expected_uid(None, None, Some(&tmp.join("s.sock"))).unwrap(),
+            (me, None)
+        );
+        assert_eq!(
+            expected_uid(None, None, Some(std::path::Path::new("/tmp/s.sock"))).unwrap(),
+            (me, None)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_replaced_program_still_names_its_path() {
+        assert_eq!(
+            strip_deleted(std::path::Path::new("/usr/bin/yewd-signer (deleted)")),
+            std::path::PathBuf::from("/usr/bin/yewd-signer")
+        );
     }
 }

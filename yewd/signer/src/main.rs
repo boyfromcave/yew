@@ -147,8 +147,12 @@ fn main() {
                 .map(|d| yewd_proto::client::socket_path(d, yewd_signer::server::my_uid()))
         });
         let Some(path) = path else { usage() };
-        let uid = yewd_signer::operator::expected_uid(signer_uid, datadir.as_deref())
-            .unwrap_or_else(|e| fail(e));
+        let (uid, why) =
+            yewd_signer::operator::expected_uid(signer_uid, datadir.as_deref(), Some(&path))
+                .unwrap_or_else(|e| fail(e));
+        if let Some(w) = why {
+            eprintln!("{w}");
+        }
         let done = if c == "adopt" {
             yewd_signer::operator::adopt(path, uid, from)
         } else {
