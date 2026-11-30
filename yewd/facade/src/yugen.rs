@@ -974,8 +974,9 @@ where
             withdraw(to, z).await.map(|r| r["txid"].clone())
         }
         // [addr | null, amount, memo?]: `amount` leaves the wallet's transparent coins and the
-        // note holds `amount` less the transfer fee, as one transaction (YW-1; decision record
-        // Y-W13: the deposit key of Y-W4 is retired)
+        // note holds `amount` less the transfer fee: a stock send to a fresh address of this
+        // wallet, then a YW-1 deposit of that coin (decision record Y-W13: the deposit key of
+        // Y-W4 is retired; the signer signs the deposit's input)
         "yugen_shield" => {
             let z = zats_of(params.get(1).unwrap_or(&Value::Null))
                 .ok_or((-8, "yugen_shield [addr, amount]".to_string()))?;

@@ -905,9 +905,16 @@ async fn deposit(
     Ok(json!({"txid": txid, "nf1": nf1, "fee": LEAF_FEE}))
 }
 
-/// `yugen_shield [addr | null, amount, memo?]`: `amount` leaves this wallet's transparent
-/// coins (any of them, one confirmation) into the Yugen pool as one deposit; the note holds
-/// `amount` less the transfer fee. Answers the txid.
+/// `yugen_shield [addr | null, amount, memo?]`: `amount` of this wallet's transparent coins
+/// goes into the Yugen pool; the note holds `amount` less the transfer fee. Answers the
+/// deposit's txid.
+///
+/// Two transactions, as before the deposit key was retired (decision record Y-W13): the stock
+/// `sendtoaddress` pays `amount` to a fresh transparent address of this wallet (it may spend
+/// any of the wallet's coins, coinbase among them, which a deposit's coin selection leaves
+/// out, as ycashd's does), then that one coin is deposited whole, unconfirmed, with no change
+/// ([`deposit`]: the signer checks the recipient and signs the input). If the deposit fails,
+/// the coin stays at the wallet's own address.
 pub async fn shield(to: Option<String>, amount: u64, memo: String) -> RpcResult<Value> {
     let fee = LEAF_FEE as u64;
     if amount <= fee {
@@ -920,7 +927,24 @@ pub async fn shield(to: Option<String>, amount: u64, memo: String) -> RpcResult<
         ));
     }
     yugen_active_next().await?;
-    let r = deposit("ANY_TADDR".into(), to, amount - fee, memo, 1).await?;
+    let hop = wallet_value("getnewaddress", &[]).await?;
+    let hop = hop
+        .as_str()
+        .ok_or((-1, "getnewaddress".to_string()))?
+        .to_string();
+    let funded = wallet_value(
+        "sendtoaddress",
+        &[json!(hop), json!(crate::yugen::coins_str(amount))],
+    )
+    .await?;
+    let r = deposit(hop.clone(), to, amount - fee, memo, 0)
+        .await
+        .map_err(|(c, m)| {
+            (
+                c,
+                format!("{m} (the coin of {funded} stays at this wallet's address {hop})"),
+            )
+        })?;
     Ok(r["txid"].clone())
 }
 
