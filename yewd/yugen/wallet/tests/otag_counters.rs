@@ -22,7 +22,10 @@ use yugen_ref::keys::AddrId;
 /// A relay whose signer record stands at `top` (shared: a test moves it as a signature
 /// would); it moves the top along the hits reported as the signer does (a chain with no step
 /// above the gap) and keeps every report.
-fn relay(seed: &[u8], top: Arc<Mutex<u32>>) -> (Relay, Arc<Mutex<Vec<Vec<u32>>>>) {
+/// In mode [`COMPLETE`] (seventh review round, B) it answers as a signer whose record of the
+/// epoch is complete: the top as its own signatures moved it, the report not followed; in mode
+/// [`REFUSES`] a report with hits is refused (a hit the façade could not confirm).
+fn relay(seed: &[u8], top: Arc<Mutex<u32>>, mode: u8) -> (Relay, Arc<Mutex<Vec<Vec<u32>>>>) {
     let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
     let full = Account::from_seed(seed, 2).unwrap();
     let reports = Arc::new(Mutex::new(Vec::new()));
@@ -48,6 +51,14 @@ fn relay(seed: &[u8], top: Arc<Mutex<u32>>) -> (Relay, Arc<Mutex<Vec<Vec<u32>>>>
                     seen.lock().unwrap().push(cs.clone());
                     cs.sort_unstable();
                     let mut top = top.lock().unwrap();
+                    if mode == COMPLETE {
+                        let _ = writeln!(w, "{}", json!({ "ok": {"top": *top, "complete": true} }));
+                        continue;
+                    }
+                    if mode == REFUSES && !cs.is_empty() {
+                        let _ = writeln!(w, "{}", json!({ "error": "yewd-signer refused" }));
+                        continue;
+                    }
                     for c in cs {
                         if c >= *top && c < *top + yugen_ref::params::OTAG_GAP {
                             *top = c + 1;
@@ -70,13 +81,21 @@ fn engine(name: &str, top: u32) -> (Engine, Arc<Mutex<Vec<Vec<u32>>>>, std::path
 
 type Reports = Arc<Mutex<Vec<Vec<u32>>>>;
 
+const FOLLOWS: u8 = 0;
+const COMPLETE: u8 = 1;
+const REFUSES: u8 = 2;
+
 fn engine_top(name: &str, top: u32) -> (Engine, Reports, std::path::PathBuf, Arc<Mutex<u32>>) {
+    engine_with(name, top, FOLLOWS)
+}
+
+fn engine_with(name: &str, top: u32, mode: u8) -> (Engine, Reports, std::path::PathBuf, Arc<Mutex<u32>>) {
     let top = Arc::new(Mutex::new(top));
     let dir = std::env::temp_dir().join(format!("yewd-yugen-otag-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let seed = [9u8; 32];
     let keys = ViewKeys::from_json(&common::bundle(&seed)).unwrap();
-    let (r, reports) = relay(&seed, top.clone());
+    let (r, reports) = relay(&seed, top.clone(), mode);
     (Engine::open_view(&dir, Rpc::new("127.0.0.1:1", "", ""), 2, &keys, Some(r)).unwrap(), reports, dir, top)
 }
 
@@ -197,6 +216,62 @@ fn a_chain_of_paid_deposits_at_the_accounts_tags_is_refused_not_linked() {
     }
     assert!(sent < 10, "{sent}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Seventh review round, B: in an epoch the signer's record holds completely, a chain of
+/// deposits at the account's tags (counters the signer never signed, taken on chain by
+/// someone holding the outgoing viewing key) no longer stalls or refuses the wallet: the pair
+/// is the signer's next two, through the deposits' counters, up to the ceiling. Before, the
+/// pair was refused as soon as the chain held one of its counters.
+#[test]
+fn in_a_complete_epoch_paid_deposits_at_the_accounts_tags_do_not_stall_the_wallet() {
+    let (mut e, reports, dir, shared) = engine_with("complete", 0, COMPLETE);
+    let stuffed: Vec<u32> = (0..).flat_map(|k| [18 + 40 * k, 19 + 40 * k]).take_while(|&c| c < yewd_yugen::scan::OTAG_SIGN_BOUND).collect();
+    for &c in &stuffed {
+        e.st.otag_hit(7, hit(c));
+    }
+    // also the very next pair is on chain already
+    e.st.otag_hit(7, hit(0));
+    e.st.otag_hit(7, hit(1));
+    let mut top = 0;
+    let mut used = std::collections::BTreeSet::new();
+    let mut sent = 0;
+    loop {
+        match e.otag_pair(7) {
+            Ok(pair) => {
+                top = admitted(top, pair).unwrap_or_else(|| panic!("{pair:?} refused at top {top}"));
+                *shared.lock().unwrap() = top;
+                for c in pair {
+                    assert!(used.insert(c), "{c} again");
+                }
+                sent += 1;
+            }
+            Err(m) => {
+                assert!(m.contains("used up") && m.contains("64512"), "{m}");
+                break;
+            }
+        }
+    }
+    assert_eq!(sent, yewd_yugen::scan::OTAG_SIGN_BOUND / 2, "the whole epoch, two counters a transfer");
+    assert!(reports.lock().unwrap().iter().all(|r| r.is_empty()), "a complete epoch is not reported");
+    let _ = std::fs::remove_dir_all(&dir);
+    // not complete, the report refused: a pair the chain holds is refused as before (it may be
+    // a counter this account signed before its signer's record was lost); the same signer
+    // with a complete record goes on
+    for (mode, ok) in [(REFUSES, false), (COMPLETE, true)] {
+        let (mut e, _, dir, _) = engine_with(&format!("held-{mode}"), 4, mode);
+        e.st.otag_hit(7, hit(5));
+        match e.otag_pair(7) {
+            Ok(p) => assert!(ok && p == [4, 5], "{p:?}"),
+            Err(m) => assert!(!ok && m.contains("behind"), "{m}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // an earlier façade's bare number is not complete
+    assert_eq!(yewd_yugen::engine::otag_state(&json!(7)), Some((7, false)));
+    assert_eq!(yewd_yugen::engine::otag_state(&json!({"top": 7, "complete": true})), Some((7, true)));
+    assert_eq!(yewd_yugen::engine::otag_state(&json!({"top": 7})), Some((7, false)));
+    assert_eq!(yewd_yugen::engine::otag_state(&json!("7")), None);
 }
 
 /// The pair is always the signer's top and the next; one the chain holds already (a report

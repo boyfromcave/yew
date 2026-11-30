@@ -133,3 +133,41 @@ fn restore_finds_change_after_a_gap_and_widens_past_the_bound() {
     let other = yewd_yugen::account::Account::from_seed(&[8u8; 32], 2).unwrap();
     assert!(restore(&other, &blocks).notes.is_empty());
 }
+
+/// Seventh review round, B: a tag of the account can be on chain twice (a deposit someone who
+/// holds the outgoing viewing key paid for, and the wallet's own output at the same counter,
+/// which the signer signs in an epoch it holds completely). A restore tries every output that
+/// carries a tag of the account: one that does not open (the planted one) neither hides, marks
+/// as found nor stops the wallet's own, before it or after it.
+#[test]
+fn restore_opens_every_output_under_one_tag() {
+    let mut acct = yewd_yugen::account::Account::from_seed(&[7u8; 32], 2).unwrap();
+    let mut blocks = change_blocks(&mut acct, &[0, 2, 4]);
+    // another account's deposit carrying this account's tags at counters 2 and 3, and one at
+    // 4 and 5: not openable by this account
+    let mut other = yewd_yugen::account::Account::from_seed(&[8u8; 32], 2).unwrap();
+    let ovk = acct.wallet.keys.ovk_view;
+    let planted = |b: &serde_json::Value, cs: [u32; 2], height: u32| {
+        let hexs = b["transfers"][0]["transfer"].as_str().unwrap();
+        let mut t = yugen_ref::transfer::Transfer::decode(&hex::decode(hexs).unwrap()).unwrap();
+        for (i, c) in cs.into_iter().enumerate() {
+            t.otag[i] = yugen_ref::transfer::otag(&ovk, 0, c);
+        }
+        json!({"height": height, "transfers": [{"txid": format!("p{height}"), "transfer": hex::encode(t.encode())}]})
+    };
+    let theirs = change_blocks(&mut other, &[40, 50]);
+    // block order: own 0,1 | planted 2,3 | own 2,3 | own 4,5 | planted 4,5
+    let p1 = planted(&theirs[0], [2, 3], 211);
+    let p2 = planted(&theirs[1], [4, 5], 214);
+    for (k, b) in blocks.iter_mut().enumerate() {
+        b["height"] = json!(match k { 0 => 210, 1 => 212, _ => 213 });
+    }
+    let chain = vec![blocks[0].clone(), p1, blocks[1].clone(), blocks[2].clone(), p2];
+    let st = restore(&acct, &chain);
+    assert_eq!(st.notes.len(), 6, "every own output is found, the planted ones are not");
+    assert!(st.notes.iter().all(|n| !n.txid.starts_with('p')));
+    assert_eq!(st.otag_counters.get(&0), Some(&6));
+    // only the outputs that opened are recorded as the account's tags on chain
+    assert_eq!(st.otag_hits[&0].iter().filter(|h| h.txid.starts_with('p')).count(), 0);
+    assert_eq!(st.otag_hits[&0].len(), 6);
+}

@@ -795,26 +795,34 @@ impl Engine {
     }
 
     /// The outgoing-tag counters of a transfer's two outputs in `epoch` (spec §7.5; output 1
-    /// first). yewd's signer signs a counter only at or below one past the highest it has
-    /// signed or been shown on chain in the epoch (no skip, third review round), and below `OTAG_SIGN_BOUND` (decision record Y-W13
-    /// §5.3, finding G): the engine asks it for that top first, reports the account's tags its
-    /// scan found above it (a restored signer's record is behind the chain), and picks the pair
-    /// with [`otag_choice`]. A report the signer refuses (a hit the façade could not confirm)
-    /// leaves the top as first answered: the transfer goes on. A full account (fixtures) counts
-    /// on its own.
+    /// first). yewd's signer signs exactly the epoch's next counter (none skipped, none twice)
+    /// and below `OTAG_SIGN_BOUND` (decision record Y-W13 §5.3, finding G): the engine asks it
+    /// for that top first, reports the account's tags its scan found at or above it (a restored
+    /// signer's record is behind the chain), and the pair is the top and the one after
+    /// ([`otag_choice`]).
+    ///
+    /// Seventh review round, B: the signer answers whether its record of the epoch is complete
+    /// (every counter it signed there is on record; it then does not follow reports). In a
+    /// complete epoch a tag of the account on chain at the pair's counters is not this
+    /// signer's (a deposit someone holding the outgoing viewing key paid for): the pair goes
+    /// on, so such deposits no longer stall the wallet. In an epoch that is not complete (a
+    /// restore, or a record that began in it) a pair the chain already holds is refused as
+    /// before: it may be a counter this account signed. An earlier façade's bare number counts
+    /// as not complete. A full account (fixtures) counts on its own.
     pub fn otag_pair(&mut self, epoch: u32) -> Result<[u32; 2], String> {
         if !self.acct.is_view() {
             return Ok([self.st.next_otag(epoch), self.st.next_otag(epoch)]);
         }
-        let ask = |hits: Vec<Value>| -> Result<u32, String> {
+        let ask = |hits: Vec<Value>| -> Result<(u32, bool), String> {
             let v = self.acct.relay(&json!({"op": "otag_report", "epoch": epoch, "hits": hits}))?;
-            v.as_u64().and_then(|t| u32::try_from(t).ok()).ok_or_else(|| "relay: otag_report: not a counter".to_string())
+            otag_state(&v).ok_or_else(|| "relay: otag_report: not a counter".to_string())
         };
-        let mut top = ask(Vec::new())?;
+        let (mut top, mut complete) = ask(Vec::new())?;
         let above: Vec<Value> = self.st.otag_hits.get(&epoch).map(|v| v.iter().filter(|h| h.c >= top).map(|h| json!({"height": h.height, "txid": h.txid, "j": h.j, "c": h.c})).collect()).unwrap_or_default();
-        if !above.is_empty() {
-            if let Ok(t) = ask(above) {
+        if !above.is_empty() && !complete {
+            if let Ok((t, c)) = ask(above) {
                 top = top.max(t);
+                complete = c;
             }
         }
         let on_chain: std::collections::BTreeSet<u32> = self.st.otag_hits.get(&epoch).map(|v| v.iter().map(|h| h.c).collect()).unwrap_or_default();
@@ -822,9 +830,10 @@ impl Engine {
         let own = self.st.otag_counters.get(&epoch).copied().unwrap_or(0);
         let pair = otag_choice(top, own, &on_chain, &assigned);
         if pair[1] >= crate::scan::OTAG_SIGN_BOUND {
-            return Err(format!("outgoing-tag counters of epoch {epoch} are used up ({top} signed): nothing is sent until the next epoch"));
+            let next = epoch.saturating_add(1).saturating_mul(yugen_ref::params::OTAG_EPOCH_BLOCKS);
+            return Err(format!("outgoing-tag counters of epoch {epoch} are used up ({top} signed): nothing is sent until the next epoch, which starts with anchors at height {next}"));
         }
-        if pair.iter().any(|c| on_chain.contains(c)) {
+        if !complete && pair.iter().any(|c| on_chain.contains(c)) {
             return Err(format!("the signer's counter record for epoch {epoch} ({top}) is behind this account's tags on chain and did not accept them: not sent (a repeated tag would link the transfers)"));
         }
         if pair[0] >= top {
@@ -1353,13 +1362,24 @@ pub fn node_refused(code: i64) -> bool {
     NODE_NOT_TAKEN.contains(&code)
 }
 
+/// The signer's answer to an `otag_report`, as the façade relays it: `{"top": t, "complete":
+/// b}` (seventh review round, B), or an earlier façade's bare top (not complete).
+pub fn otag_state(v: &Value) -> Option<(u32, bool)> {
+    if let Some(t) = v.as_u64() {
+        return u32::try_from(t).ok().map(|t| (t, false));
+    }
+    let t = u32::try_from(v["top"].as_u64()?).ok()?;
+    Some((t, v["complete"].as_bool().unwrap_or(false)))
+}
+
 /// The counter pair for a transfer, given the signer's `top` for the epoch (decision record
 /// Y-W13 §5.3): the top and the one after it, the only pair the signer signs (sixth review
 /// round, 7: each counter exactly the epoch's next, never one it signed before). `own`,
 /// `on_chain` and `assigned` are no longer used; [`Engine::otag_pair`] refuses a pair past the
-/// ceiling or one the chain already holds (a report the signer did not accept) instead of
-/// reusing a counter: two outputs with one tag would be linked publicly. A chain of deposits
-/// at the account's tags can therefore use the epoch up: the wallet then waits for the next.
+/// ceiling, and in an epoch the signer's record does not hold completely one the chain already
+/// holds (a report the signer did not accept), instead of reusing a counter: two outputs with
+/// one tag would be linked publicly. In a complete epoch the signer does not follow the chain,
+/// so deposits at the account's tags no longer use the epoch up (seventh review round, B).
 pub fn otag_choice(top: u32, own: u32, on_chain: &std::collections::BTreeSet<u32>, assigned: &std::collections::BTreeSet<u32>) -> [u32; 2] {
     // the signer signs each counter once, exactly the epoch's next (sixth review round, 7):
     // the pair is its top and the one after, whatever this engine's own next counter, the

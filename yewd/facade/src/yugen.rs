@@ -1739,7 +1739,7 @@ impl Relay {
         &mut self,
         v: &Value,
         signer: &dyn Fn(Request) -> Result<Response, String>,
-    ) -> Result<u32, String> {
+    ) -> Result<Value, String> {
         self.otag_reports = self.otag_reports.saturating_add(1);
         if self.otag_reports > RELAY_OTAG_REPORTS_MAX {
             return Err(format!(
@@ -1808,8 +1808,11 @@ impl Relay {
             activation,
             hits: evidence,
         };
+        // seventh review round, B: the top and whether the signer's record of the epoch is
+        // complete (it then did not follow the report); an earlier signer's top only
         match signer(Request::YugenOtagReport(r)) {
-            Ok(Response::YugenOtagTop(t)) => Ok(t),
+            Ok(Response::YugenOtagState(t)) => Ok(json!({"top": t.top, "complete": t.complete})),
+            Ok(Response::YugenOtagTop(t)) => Ok(json!(t)),
             Ok(Response::Refused(r)) => {
                 Err(format!("yewd-signer refused ({}): {}", r.code, r.reason))
             }
@@ -2029,7 +2032,7 @@ impl Relay {
                     }
                 }
             }
-            Some("otag_report") => self.otag_report(&v, signer).map(|t| json!(t)),
+            Some("otag_report") => self.otag_report(&v, signer),
             Some("node") => {
                 let method = v["method"].as_str().ok_or("relay: node: method")?;
                 node_call_allowed(method, &v["params"])?;
