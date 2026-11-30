@@ -162,6 +162,15 @@ pub fn init(cfg: &Config) {
         if let Err(e) = migration_load(&c.dir, &c.migration) {
             eprintln!("yewd: the Yugen migration record: {e}");
         }
+        // an engine process an earlier yewd left ends now, not at the first run (fifth
+        // review round, F)
+        let left = strays::sweep(&strays::real(&c.bin));
+        if !left.is_empty() {
+            eprintln!(
+                "yewd: WARNING: a process of the Yugen engine that no run owns could not be \
+                 stopped (pid {left:?}); no engine starts while one is left"
+            );
+        }
     }
 }
 
@@ -204,10 +213,21 @@ static ENGINE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// it. macOS has no pipe2(O_CLOEXEC).
 pub static SPAWN_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-/// `cmd.spawn()` under the read side of `SPAWN_LOCK`.
+/// `cmd.spawn()` under the read side of `SPAWN_LOCK`; the child is recorded as one yewd
+/// started (a stray sweep, which holds the lock for writing, leaves its tree alone).
 pub fn spawn_guarded(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
     let _g = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    cmd.spawn()
+    let child = cmd.spawn()?;
+    strays::spawned(child.id());
+    Ok(child)
+}
+
+/// Linux: makes yewd a child subreaper, so an orphan of the engine is adopted by yewd and a
+/// stray sweep finds it among yewd's own descendants whatever its program (fifth review
+/// round, F; [`strays::become_subreaper`]). Called once by the yewd program at its start,
+/// before it starts any process; elsewhere a no-op. True when it took effect.
+pub fn become_subreaper() -> bool {
+    strays::become_subreaper()
 }
 
 /// What one engine run may have signed (decision record Y-W13 §5.1). The engine states a

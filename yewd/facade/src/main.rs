@@ -54,6 +54,9 @@ fn harden_process() {
 
 fn main() {
     harden_process();
+    // Linux: an orphan of the Yugen engine is adopted by yewd, where the stray sweep finds
+    // it (fifth review round, F); before yewd starts any process
+    yewd_facade::yugen::become_subreaper();
     let cli = match Args::from_cli(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {

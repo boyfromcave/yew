@@ -241,10 +241,21 @@ yewd-cli getbalance                                        # works
   payment turns the user's retry into a second one; an engine run without a sandbox can
   read what the system shows of its user's other processes (their arguments and
   environment: give no password on any command line; under the macOS profile, since the
-  fifth review round, and under the bubblewrap launcher it cannot); during a run it can take up to 256 more processes of the
-  user (2,048 threads on Linux). The counter stall by paid deposits (§5.8 item 1) and the
-  catch-up that never completed (§5.8 item 2) are closed; an engine process left after a
-  run is killed (§5.9 M1).
+  fifth review round, and under the bubblewrap launcher it cannot); during a run it can
+  take up to 256 more processes of the user (2,048 threads on Linux; hard limits since the
+  fifth round, so it cannot raise them). The counter stall by paid deposits (§5.8 item 1)
+  and the catch-up that never completed (§5.8 item 2) are closed. An engine process left
+  after a run is killed when yewd starts, before each run and after it (§5.9 M1, fifth
+  round), stopped first and then killed, round after round until two listings in a row
+  find none: on macOS it is found by its program's path when it was orphaned (the profile
+  lets it run no other program); on Linux the yewd program is a child subreaper, so an
+  orphan of the engine is adopted by yewd and every descendant of yewd outside the trees
+  of what yewd started (the signer, a live run) is killed whatever its program, plus the
+  path rule for what an earlier yewd left (which a process that runs another program or
+  hides its executable escapes). A process that forks without pause can still slip
+  between a listing and its signals for as long as it keeps that up, bounded by the run's
+  process limit; one left after a run does not undo the run's answer, it stops the next
+  run from starting.
 - Every dump of the wallet carries a `yugenseed=` line (the account seed in the signer's
   custody, the phrase's own too): treat a dump as the keys.
 - The signer's channel goes to the first asker after its start. An engine process that
@@ -280,7 +291,7 @@ yewd-cli getbalance                                        # works
   directory with a space, behind a symbolic link or named through
   `/System/Volumes/Data` is found by its kernel path. Also there: the session, the
   environment allow-list, and a detached child ending with the run, a double fork with a
-  session of its own included (killed by its program's path; the run does not wait for the
+  session of its own included (killed by its program's path on macOS; the run does not wait for the
   output pipe it holds). Elsewhere (fourth round, §5.9): the operator's tool taking the
   signer's user from the socket's directory (`signer/src/operator.rs`), a password erased
   from yewd's own arguments as `KERN_PROCARGS2` shows them (`facade/src/argv.rs`; a

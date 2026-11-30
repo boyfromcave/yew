@@ -676,14 +676,25 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
 13. **during a run**, do what its sandbox allows, with up to 256 processes more than the user
    had when the run started (macOS; 2,048 threads on Linux, where the limit counts threads:
    `RLIMIT_NPROC`, per user, so for the run's length those slots are taken from the user's
-   other programs) and files of at most 8 GiB. **After the run** nothing of it is left:
-   every process whose program is the engine's and that no run of a yewd owns is killed
-   before each run and after it, a run does not start while one is left, and the façade
-   never waits for a pipe such a process holds (decision record §5.9, M1). Under a Linux
-   launcher with a PID namespace (the bubblewrap example) the namespace ends with the run as
-   well. A process is a stray when it was orphaned (adopted by init or a user manager); one
-   whose starter is alive (another yewd, a node using the same binary as its prover, a
-   shell) is left alone;
+   other programs) and files of at most 8 GiB (both hard limits too since the fifth review
+   round: the engine cannot raise them). **After the run** what it left is killed: when
+   yewd starts, before each run and after it, every stray is stopped and then killed, round
+   after round until two listings in a row find none; a run does not start while one is
+   left (one left after a run does not undo that run's answer: a warning, and the next run
+   is refused), and the façade never waits for a pipe such a process holds (decision record
+   §5.9, M1, and the fifth round). **macOS**: a stray is a process of the user whose
+   program is the engine's and that was orphaned (adopted by `launchd`); one whose starter
+   is alive (another yewd, a node using the same binary as its prover, a shell) is left
+   alone; the profile lets the engine run no other program. **Linux**: the yewd program is
+   a child subreaper, so an orphan of the engine is adopted by yewd, and a stray is every
+   descendant of yewd outside the trees of the processes yewd started (the signer, a live
+   run), whatever its program and whether its executable can be read; each signal goes
+   through a pidfd after its start time is checked, never to a recycled number. The path
+   rule stays there for what an earlier yewd left (a process that runs another program or
+   hides its executable escapes that one). Under a Linux launcher with a PID namespace (the
+   bubblewrap example) the namespace ends with the run as well. A process that forks
+   without pause can slip between a listing and its signals for as long as it keeps that
+   up, bounded by the run's process limit;
 14. **when it runs without a sandbox** (`-yugensandbox=0`, or Linux without a launcher),
    read what the system shows of other processes of its user: their arguments and
    environment. Under the macOS profile it cannot (since the fifth review round it reads

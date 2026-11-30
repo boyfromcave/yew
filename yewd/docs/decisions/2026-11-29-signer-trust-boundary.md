@@ -765,6 +765,29 @@ path (the macOS profile allows no other program; on Linux the launcher's PID nam
 what ends it); a stray whose orphan was adopted by a reaper yewd does not know (only init,
 `systemd` and `launchd` are) lives until that reaper's session ends.
 
+*Fifth review round (E, F).* The run's `RLIMIT_NPROC` and `RLIMIT_FSIZE` are set as hard
+limits too (the engine could raise the soft ones back to the user's hard ones). The sweep
+also runs once when yewd starts; it stops every match of a round and then kills them,
+round after round until two listings in a row find none (the earlier sweep returned at the
+first empty listing), lists the user's processes only, and checks each process's start
+time before a signal (Linux: through a pidfd), so a recycled number is never signalled. On
+Linux the yewd program makes itself a child subreaper (`PR_SET_CHILD_SUBREAPER`; the
+program, not the library, so an embedding program's own children are never taken for
+strays): an orphan of the engine is adopted by yewd, and a stray is every descendant of
+yewd outside the trees of the processes yewd started through `spawn_guarded` (the signer,
+a live run; recorded by number and start time), whatever its program and whether
+`/proc/<pid>/exe` is readable; the path rule stays beside it for what an earlier yewd left.
+A process left after a run no longer turns the run into an error (its answer, a payment's
+among them, was lost and a retry paid again): a warning, and the next run is refused.
+Tests: `strays.rs` `a_stray_is_any_descendant_of_yewd_outside_the_trees_it_started`
+(synthetic lists, yewd as the first process included),
+`a_sweep_ends_after_two_empty_listings_in_a_row`, `orphaned_processes_of_the_engine_are_swept`;
+`yugen.rs` `the_engine_cannot_raise_its_process_or_file_size_limit`,
+`a_stray_left_after_a_run_does_not_discard_its_output`. Not run: the Linux code (compiled
+and lint-checked for `x86_64-unknown-linux-gnu` only). Residual: a process that forks
+without pause can slip between a listing and its signals for as long as it keeps that up
+(bounded by the run's process limit, and the next sweep goes on).
+
 **M2. RPC passwords in yewd's arguments (Medium, demonstrated).** Under the profile
 `KERN_PROCARGS2` (allowed by §5.7 (c), `sysctl-read`) returns the arguments and the
 environment of every process of the user, so `-rpcpassword=` / `-backendrpcpassword=` on
