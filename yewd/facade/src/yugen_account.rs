@@ -754,11 +754,7 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
         async move {
             match kind {
                 Kind::Yugen => {
-                    let mut a = vec![json!(to), json!(coins)];
-                    if !memo_text.is_empty() {
-                        a.push(json!(memo_text));
-                    }
-                    let r = crate::yugen::engine("send", Value::Array(a)).await?;
+                    let r = crate::yugen::send(&to, amount, &memo_text).await?;
                     if !r["txid"].is_null() {
                         return Ok(r);
                     }
@@ -803,7 +799,7 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
                         }
                     }
                 }
-                Kind::Transparent => crate::yugen::engine("withdraw", json!([to, coins])).await,
+                Kind::Transparent => crate::yugen::withdraw(&to, amount).await,
                 Kind::Sapling => {
                     let wv = |m: String, p: Vec<Value>| async move { wallet_value(&m, &p).await };
                     crate::yugen::to_sapling(&wv, &to, &json!(coins), &json!(memo_text)).await
@@ -851,51 +847,81 @@ async fn to_yugen_sendmany(p: Vec<Value>) -> RpcResult<J> {
             && v["address_type"].as_str().or(v["type"].as_str()) == Some("sapling")
     };
     let run = move |_id: String| async move {
-        let w = crate::yugen::wallet_service().ok_or((-1, "no wallet".to_string()))?;
         let (source, min) = if sapling {
             (sapling_hop(&from, amount, minconf).await?, 0)
         } else {
             (from, minconf)
         };
-        let memo = if memo_text.is_empty() {
-            Value::Null
-        } else {
-            json!(memo_text)
-        };
-        let nf1 = Arc::new(Mutex::new(Value::Null));
-        let nf1_out = nf1.clone();
-        // the address as the user typed it goes to the signer too (its recipient check, H-1)
-        let typed = to.clone();
-        let txid = w
-            .yugen_deposit(
-                &source,
-                Some(&typed),
-                amount as i64,
-                min,
-                move |vin, vout| async move {
-                    let r = crate::yugen::engine(
-                        "depositbuild",
-                        json!([to, crate::yugen::coins_str(amount), memo, vin, vout]),
-                    )
-                    .await
-                    .map_err(|(c, m)| yewd_wallet::RpcError::new(c, m))?;
-                    *nf1_out.lock().unwrap_or_else(|e| e.into_inner()) = r["nf1"].clone();
-                    let d =
-                        yewd_wallet::yugendeposit::EngineDeposit::from_engine(&r).map_err(|e| {
-                            yewd_wallet::RpcError::new(
-                                -1,
-                                format!("Yugen: the engine's deposit: {e}"),
-                            )
-                        })?;
-                    Ok(d)
-                },
-            )
-            .await
-            .map_err(|e| (e.code, e.message))?;
-        let nf1 = nf1.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Ok(json!({"txid": txid, "nf1": nf1, "fee": LEAF_FEE}))
+        deposit(source, Some(to), amount, memo_text, min).await
     };
     Ok(J::Str(start_op(ctx, run)))
+}
+
+/// One transparent → Yugen deposit (YW-1): `amount` to `to` as the user typed it (`None`: this
+/// wallet's own change) from the coins of `source`, with the transfer fee on top. The engine
+/// builds and proves it over the wallet's coins (its two spends are dummies: no account
+/// signature, decision record Y-W13 §3), the signer checks the recipient and signs the
+/// transparent inputs, the wallet submits it. Answers `{txid, nf1, fee}`.
+async fn deposit(
+    source: String,
+    to: Option<String>,
+    amount: u64,
+    memo_text: String,
+    minconf: i64,
+) -> RpcResult<Value> {
+    let w = crate::yugen::wallet_service().ok_or((-1, "no wallet".to_string()))?;
+    let memo = if memo_text.is_empty() {
+        Value::Null
+    } else {
+        json!(memo_text)
+    };
+    let nf1 = Arc::new(Mutex::new(Value::Null));
+    let nf1_out = nf1.clone();
+    // the address as the user typed it goes to the signer too (its recipient check, H-1)
+    let typed = to.clone();
+    let txid = w
+        .yugen_deposit(
+            &source,
+            typed.as_deref(),
+            amount as i64,
+            minconf,
+            move |vin, vout| async move {
+                let r = crate::yugen::engine(
+                    "depositbuild",
+                    json!([to, crate::yugen::coins_str(amount), memo, vin, vout]),
+                )
+                .await
+                .map_err(|(c, m)| yewd_wallet::RpcError::new(c, m))?;
+                *nf1_out.lock().unwrap_or_else(|e| e.into_inner()) = r["nf1"].clone();
+                let d = yewd_wallet::yugendeposit::EngineDeposit::from_engine(&r).map_err(|e| {
+                    yewd_wallet::RpcError::new(-1, format!("Yugen: the engine's deposit: {e}"))
+                })?;
+                Ok(d)
+            },
+        )
+        .await
+        .map_err(|e| (e.code, e.message))?;
+    let nf1 = nf1.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Ok(json!({"txid": txid, "nf1": nf1, "fee": LEAF_FEE}))
+}
+
+/// `yugen_shield [addr | null, amount, memo?]`: `amount` leaves this wallet's transparent
+/// coins (any of them, one confirmation) into the Yugen pool as one deposit; the note holds
+/// `amount` less the transfer fee. Answers the txid.
+pub async fn shield(to: Option<String>, amount: u64, memo: String) -> RpcResult<Value> {
+    let fee = LEAF_FEE as u64;
+    if amount <= fee {
+        return Err((-8, "deposit below the transfer fee".into()));
+    }
+    if !crate::yugen::unlocked().await {
+        return Err((
+            -13,
+            "Error: Please enter the wallet passphrase with walletpassphrase first.".into(),
+        ));
+    }
+    yugen_active_next().await?;
+    let r = deposit("ANY_TADDR".into(), to, amount - fee, memo, 1).await?;
+    Ok(r["txid"].clone())
 }
 
 /// The Sapling leg of a Sapling → Yugen send (ycashd `SaplingHop`, decision N-S3): `amount + fee`

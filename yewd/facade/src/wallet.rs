@@ -408,12 +408,37 @@ impl WalletService {
         slot.as_ref().map(|w| w.signer_state().0).unwrap_or(false)
     }
 
-    /// The Yugen account seed (hex, N-A2) from the signer, for one engine call; the -13 error
-    /// ("Please enter the wallet passphrase …") while an encrypted wallet is locked.
-    pub async fn yugen_seed(&self) -> Result<yew_core::keys::SecretString, RpcError> {
+    /// The Yugen account's viewing keys from the signer, for one engine call (decision record
+    /// Y-W13 §5.1); the -13 error ("Please enter the wallet passphrase …") while an encrypted
+    /// wallet is locked.
+    pub async fn yugen_view_keys(&self) -> Result<yewd_proto::YugenViewKeys, RpcError> {
         let mut slot = self.wallet.lock().await;
         self.ensure_open(&mut slot).await?;
-        slot.as_ref().expect("opened").yugen_seed()
+        slot.as_ref().expect("opened").yugen_view_keys()
+    }
+
+    /// True when the signer answers Yugen requests now (the wallet is unlocked, or not
+    /// encrypted); a seed an earlier yewd left behind moves into the signer on the way.
+    pub async fn yugen_unlocked(&self) -> bool {
+        let mut slot = self.wallet.lock().await;
+        if self.ensure_open(&mut slot).await.is_err() {
+            return false;
+        }
+        let w = slot.as_ref().expect("opened");
+        w.ensure_unlocked().is_ok() && w.yugen_migrate().is_ok()
+    }
+
+    /// One request of a running Yugen engine's relay to the signer
+    /// ([`yewd_wallet::Wallet::yugen_relay`]).
+    pub async fn yugen_relay(
+        &self,
+        r: yewd_proto::Request,
+    ) -> Result<yewd_proto::Response, String> {
+        let mut slot = self.wallet.lock().await;
+        self.ensure_open(&mut slot)
+            .await
+            .map_err(|e| e.message.clone())?;
+        slot.as_ref().expect("opened").yugen_relay(r)
     }
 
     /// The raw-transaction helpers, served here (K-25): no wallet, the node's next height only.

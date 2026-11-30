@@ -187,7 +187,7 @@ pub struct YugenSealed {
     pub legacy_done: fn() -> Result<(), String>,
     /// `account seed hex` -> the account's seed (hex) and first address, if the account exists.
     pub export_seed: fn(&str) -> Result<Option<YugenSeedLine>, String>,
-    /// `(account seed hex now, yugenseed hex)`: whether the signer has to adopt the dump's seed
+    /// `(the account seed's fingerprint now, yugenseed hex)`: whether the signer has to adopt the dump's seed
     /// (`false`: it is the account's already); an error when the wallet's Yugen state was made
     /// with another seed.
     pub import_check: fn(&str, &str) -> Result<bool, String>,
@@ -277,14 +277,26 @@ impl Wallet {
         }
     }
 
-    /// The Yugen account seed (hex, decision N-A2) from the signer for one Yugen engine run;
-    /// `-13` while locked.
-    pub fn yugen_seed(&self) -> Result<yew_core::keys::SecretString, RpcError> {
+    /// The Yugen account's keys without spend authority, from the signer, for one Yugen engine
+    /// run (decision record Y-W13 §5.1); `-13` while locked. A seed an earlier yewd left in the
+    /// façade's directory moves into the signer first.
+    pub fn yugen_view_keys(&self) -> Result<yewd_proto::YugenViewKeys, RpcError> {
         self.ensure_unlocked()?;
         self.yugen_migrate()?;
-        match self.signer.request(Request::YugenEngineSeed) {
-            Ok(Response::Dumped(h)) => Ok(yew_core::keys::SecretString::new(h.to_string())),
+        match self.signer.request(Request::YugenViewKeys) {
+            Ok(Response::YugenViewKeys(v)) => Ok(v),
             other => Err(signer_error(other)),
+        }
+    }
+
+    /// The two requests the façade's relay makes for a running Yugen engine (Y-W13 §5.1):
+    /// `rkh_d` of address identifiers, and the signature of a transfer with the intent the
+    /// façade states. Any other request is refused here: the relay is not a general line to
+    /// the signer.
+    pub fn yugen_relay(&self, r: Request) -> Result<Response, String> {
+        match r {
+            Request::YugenAddressKeys(_) | Request::SignYugenTransfer(_) => self.signer.request(r),
+            _ => Err("not a request of the Yugen engine's relay".into()),
         }
     }
 
@@ -713,7 +725,11 @@ impl Wallet {
         if let Ok(t) = std::fs::read_to_string(path) {
             if let Some(x) = yugenseed_line(&t) {
                 let h = YUGEN_SEALED.get().ok_or_else(|| RpcError::new(code::WALLET_ERROR, "Yugen account: this yewd has no Yugen engine; the dump's yugenseed line cannot be restored"))?;
-                let held = self.yugen_seed()?;
+                // the account's seed stays in the signer: its fingerprint says whether the
+                // dump's line is this account's already
+                self.ensure_unlocked()?;
+                self.yugen_migrate()?;
+                let held = self.yugen_view_keys()?.seed_fp;
                 let adopt = (h.import_check)(&held, x).map_err(|e| {
                     RpcError::new(code::WALLET_ERROR, format!("Yugen account: {e}"))
                 })?;
