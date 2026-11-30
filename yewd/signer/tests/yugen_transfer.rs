@@ -134,7 +134,7 @@ fn payment() -> YugenTransferRequest {
         anchor_block_hash: hex::encode(ABH),
         value_balance: 0,
         vout: "00".into(),
-        otag_counters: [0, 1],
+        otag_counters: NEXT_PAIR,
         intent: YugenIntent::Send {
             to: text(Some(&to), None, None),
             amount_zat: AMOUNT,
@@ -170,8 +170,39 @@ fn withdrawal() -> (YugenTransferRequest, Vec<u8>) {
     (r, vout)
 }
 
+/// The counters of a request built without its own: the signer's next two, filled in when it
+/// is asked ([`resolve`]), as the engine asks the signer for its top before each build
+/// (`otag_pair`). The signer signs no counter twice (sixth review round, 7), so a request asked
+/// again takes the next ones.
+const NEXT_PAIR: [u32; 2] = [u32::MAX, u32::MAX];
+
+/// The signer's top for the requests' epoch, as the engine asks for it (an empty report;
+/// none from a locked signer).
+fn signer_top(c: &SignerCore) -> Option<u32> {
+    match c.handle(&Envelope::new(Request::YugenOtagReport(
+        yewd_proto::YugenOtagReport {
+            epoch: transfer::otag_epoch(HA),
+            activation: 16,
+            hits: vec![],
+        },
+    ))) {
+        Response::YugenOtagTop(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// `r` with [`NEXT_PAIR`] replaced by the signer's next two counters.
+fn resolve(c: &SignerCore, r: &YugenTransferRequest) -> YugenTransferRequest {
+    let mut r = r.clone();
+    if r.otag_counters == NEXT_PAIR {
+        let t = signer_top(c).unwrap_or(0);
+        r.otag_counters = [t, t + 1];
+    }
+    r
+}
+
 fn ask(c: &SignerCore, r: &YugenTransferRequest) -> Response {
-    c.handle(&Envelope::new(Request::SignYugenTransfer(r.clone())))
+    c.handle(&Envelope::new(Request::SignYugenTransfer(resolve(c, r))))
 }
 
 fn signed(c: &SignerCore, r: &YugenTransferRequest) -> YugenTransferSigned {
@@ -235,6 +266,7 @@ fn reference(w: &Wallet, r: &YugenTransferRequest, outputs: [Output; 2]) -> (Tra
 /// account key's over that transfer's digest (and over no other).
 fn check(c: &SignerCore, r: &YugenTransferRequest, outputs: [Output; 2]) -> Transfer {
     let w = own(c);
+    let r = &resolve(c, r);
     let s = signed(c, r);
     let (t, ctx) = reference(&w, r, outputs);
     assert_eq!(
@@ -287,7 +319,7 @@ fn a_payment_is_rebuilt_and_signed_by_the_account_key() {
             v: NOTE_V - AMOUNT - FEE,
         },
     ];
-    let t = check(&c, &r, outs);
+    let t = check(&c, &r, outs.clone());
     // the recipient opens the package; the change is found from the seed at its counter
     let (n, memo) = payee()
         .recover_static(&t, 1, 0, BRANCH)
@@ -298,6 +330,8 @@ fn a_payment_is_rebuilt_and_signed_by_the_account_key() {
         .expect("own change");
     assert_eq!((idx, ch.v), (4, NOTE_V - AMOUNT - FEE));
     // fields that are not the request's are not read: no fee class, no flags, no digest
+    // (the next counters: the signer signs none twice, sixth review round, 7)
+    let r = resolve(&c, &r);
     let mut v = serde_json::to_value(Envelope::new(Request::SignYugenTransfer(r.clone()))).unwrap();
     v["body"]["fee_class"] = 3.into();
     v["body"]["flags"] = 0x20.into();
@@ -305,7 +339,8 @@ fn a_payment_is_rebuilt_and_signed_by_the_account_key() {
     let Response::YugenTransferSigned(s) = c.handle(&serde_json::from_value(v).unwrap()) else {
         panic!()
     };
-    assert_eq!(s, signed(&c, &r));
+    let (t, _) = reference(&own(&c), &r, outs);
+    assert_eq!(s.transfer, hex::encode(t.encode()));
 }
 
 #[test]
@@ -654,14 +689,19 @@ fn the_engines_own_parts_are_rebuilt_to_the_engines_own_bytes() {
     };
     // the fixture's transfers take counters 6 and 7: a record at 6 (as after three transfers
     // of the epoch), since the signer skips no counter
+    // (each case on a signer whose record is at 6 again: all four take 6 and 7, and the signer
+    // signs no counter twice, sixth review round, 7)
     let d = std::env::temp_dir().join(format!("yewd-signer-ytr-fixture-{}", std::process::id()));
-    std::fs::write(
-        d.join(yewd_signer::yugenotag::FILE),
-        serde_json::json!({"format": "yewd-signer-yugen-otag-1", "account": a.seed_fp,
-                           "tops": {transfer::otag_epoch(48).to_string(): 6}})
-        .to_string(),
-    )
-    .unwrap();
+    let at_six = || {
+        std::fs::write(
+            d.join(yewd_signer::yugenotag::FILE),
+            serde_json::json!({"format": "yewd-signer-yugen-otag-1", "account": a.seed_fp,
+                               "tops": {transfer::otag_epoch(48).to_string(): 6}})
+            .to_string(),
+        )
+        .unwrap();
+        SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), &d).unwrap()
+    };
     let pk = own(&c).pk.clone();
     let cases = f["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 4);
@@ -672,6 +712,7 @@ fn the_engines_own_parts_are_rebuilt_to_the_engines_own_bytes() {
     };
     for case in cases {
         let name = case["name"].as_str().unwrap();
+        let c = at_six();
         let s = signed(&c, &request(&case["parts"], &case["intent"]));
         assert_eq!(s.transfer, case["transfer"].as_str().unwrap(), "{name}");
         assert_eq!(
@@ -693,14 +734,15 @@ fn the_engines_own_parts_are_rebuilt_to_the_engines_own_bytes() {
     for (parts, intent) in [(0, 1), (1, 0), (2, 3), (3, 0)] {
         let r = request(&cases[parts]["parts"], &cases[intent]["intent"]);
         assert!(
-            matches!(ask(&c, &r), Response::Refused(_)),
+            matches!(ask(&at_six(), &r), Response::Refused(_)),
             "parts {parts} under intent {intent}"
         );
     }
 }
 
-/// Finding G (decision record Y-W13 §5.3): the signer signs a counter only at or below the
-/// highest one it has signed in the epoch plus one (no skip, third review round: the old
+/// Finding G (decision record Y-W13 §5.3): the signer signs a counter only at the highest one
+/// it has signed in the epoch plus one (no skip, third review round; none below it again,
+/// sixth review round, 7: the old
 /// rule, within the spec's gap, let one unmined transfer at the gap's edge and a retry at the
 /// next edge leave a step a spec restore does not cross), keeps that record in its
 /// directory, and after a restore takes it from the chain only along a chain of tags that
@@ -731,12 +773,28 @@ fn counters_follow_the_spec_gap_and_the_record_is_rebuilt_from_the_chain() {
     assert!(matches!(at(&c, [3, 4]), Response::Refused(_)));
     assert!(matches!(at(&c, [21, 22]), Response::Refused(_)));
     assert!(matches!(at(&c, [2, 3]), Response::YugenTransferSigned(_)));
-    // a counter below the top (a retry after a transfer that was never mined) is signed
-    assert!(matches!(at(&c, [0, 1]), Response::YugenTransferSigned(_)));
-    // the record survives the process: a new signer on the same directory
+    // sixth review round, 7: a counter below the top is never signed again (before: a retry
+    // at 0 and 1 was, so a hostile engine could put the same tags on every transfer and link
+    // them); nor one counter on both outputs; a refusal writes nothing
     let dir = std::env::temp_dir().join(format!("yewd-signer-ytr-otag-{}", std::process::id()));
+    let file = dir.join(yewd_signer::yugenotag::FILE);
+    let before = std::fs::read(&file).unwrap();
+    for k in [[0, 1], [3, 4], [4, 4], [0, 4], [4, 0]] {
+        let Response::Refused(why) = at(&c, k) else {
+            panic!("{k:?} signed")
+        };
+        assert!(
+            why.reason.contains("outgoing-tag counter"),
+            "{k:?}: {}",
+            why.reason
+        );
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), before, "nothing written");
+    assert_eq!(signer_top(&c), Some(4));
+    // the record survives the process: a new signer on the same directory
     let c = SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), &dir).unwrap();
     assert!(matches!(at(&c, [5, 6]), Response::Refused(_)));
+    assert!(matches!(at(&c, [2, 3]), Response::Refused(_)));
     assert!(matches!(at(&c, [4, 5]), Response::YugenTransferSigned(_)));
     // a restore: a new directory, the same phrase; the record is empty, the chain is not
     let r = core("otag-restored");
@@ -800,17 +858,24 @@ fn counters_follow_the_spec_gap_and_the_record_is_rebuilt_from_the_chain() {
         Response::YugenOtagTop(23)
     );
     assert!(matches!(at(&r, [23, 24]), Response::YugenTransferSigned(_)));
+    // sixth review round, 7: every counter below the top a report moved counts as used (it may
+    // be on chain: signed before the record was lost), reported or not
+    for k in [[2, 3], [5, 6], [21, 22]] {
+        assert!(matches!(at(&r, k), Response::Refused(_)), "{k:?}");
+    }
 }
 
 /// The counter stall (decision record Y-W13 §5.3, second review round, item 4): someone who
 /// holds the account's viewing keys pays for deposits carrying its tags at counters 18, 37,
 /// ... up to the ceiling; the façade reads them from its node and the signer's top follows the
-/// chain there. The signer then still signs every pair below the ceiling that the engine
-/// takes (counters below the top among them: the engine's `otag_choice`), a hostile engine's
-/// counter past the ceiling stays refused, and losing the record file loses nothing: the next
-/// report rebuilds it from the same chain.
+/// chain there. The signer then signs the pairs from that top to the ceiling and, since the
+/// sixth review round (7), no counter below the top: those may be on chain, and a tag twice
+/// links two transfers (before, the engine's `otag_choice` took counters below the top and
+/// they were signed again). The epoch's counters are then used up a few transfers on: the
+/// wallet goes on in the next epoch. A hostile engine's counter past the ceiling stays
+/// refused, and a lost record file is rebuilt by the next report from the same chain.
 #[test]
-fn a_chain_of_paid_deposits_never_stalls_the_signer_and_a_lost_record_is_rebuilt() {
+fn a_chain_of_paid_deposits_moves_the_top_and_no_counter_below_it_is_signed_again() {
     let c = core("otag-stuffed");
     let dir = std::env::temp_dir().join(format!(
         "yewd-signer-ytr-otag-stuffed-{}",
@@ -856,21 +921,24 @@ fn a_chain_of_paid_deposits_never_stalls_the_signer_and_a_lost_record_is_rebuilt
     };
     let last = *stuffed.last().unwrap();
     assert_eq!(report(&c, &stuffed), Response::YugenOtagTop(last + 1));
-    // the engine's pairs: below the top, between the deposits, and the last ones to the
-    // ceiling, none skipped
-    let mut pairs = vec![[2, 3], [4, 5]];
+    // below the top, between the deposits: refused (sixth review round, 7)
+    for k in [[2, 3], [4, 5], [last - 1, last]] {
+        assert!(matches!(at(&c, k), Response::Refused(_)), "{k:?}");
+    }
+    // the pairs from the top to the ceiling, none skipped
     let mut k = last + 1;
     while k + 1 < OTAG_SIGN_BOUND {
-        pairs.push([k, k + 1]);
+        assert!(
+            matches!(at(&c, [k, k + 1]), Response::YugenTransferSigned(_)),
+            "{k}"
+        );
         k += 2;
     }
-    pairs.push([OTAG_SIGN_BOUND - 1, 6]);
-    for k in pairs {
-        assert!(
-            matches!(at(&c, k), Response::YugenTransferSigned(_)),
-            "{k:?}"
-        );
-    }
+    // the last counter with one below the top: refused (before: signed, a tag twice)
+    assert!(matches!(
+        at(&c, [OTAG_SIGN_BOUND - 1, 6]),
+        Response::Refused(_)
+    ));
     // the ceiling stays: a counter past it is refused whatever the top
     assert!(matches!(at(&c, [7, OTAG_SIGN_BOUND]), Response::Refused(_)));
     // a fresh account's record: the hostile engine's 4095 is refused
@@ -886,10 +954,7 @@ fn a_chain_of_paid_deposits_never_stalls_the_signer_and_a_lost_record_is_rebuilt
     let c = SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), &dir).unwrap();
     assert!(matches!(at(&c, [100, 101]), Response::Refused(_)));
     assert!(matches!(report(&c, &stuffed), Response::YugenOtagTop(t) if t == last + 1));
-    assert!(matches!(
-        at(&c, [100, 101]),
-        Response::YugenTransferSigned(_)
-    ));
+    assert!(matches!(at(&c, [100, 101]), Response::Refused(_)));
 }
 
 /// The two workspaces' constants are one (decision record Y-W13 §5.3): the engine's

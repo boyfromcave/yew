@@ -10,12 +10,21 @@
 //! signed any counter below a fixed bound (4,096) let a hostile engine put change at a counter
 //! such a restore never reaches. This record closes that: per epoch it keeps `top`, one past
 //! the highest counter the signer has signed (or has been shown on chain, below), and the
-//! signer signs a counter `c` only when `c < top + OTAG_GAP` and `c < OTAG_SIGN_BOUND`
-//! (**Original**, the Ycash developers 2026, on SPEC-53's signer rule, which asks for exactly
-//! the next counter; the gap keeps a run that fails after signing from blocking the next one).
-//! Every counter of every output the signer signs is checked and recorded, own change or not,
-//! so the counters it has signed form a chain from below `OTAG_GAP` with no step above the
-//! gap: a spec restore walks it as long as the transfers were mined.
+//! signer signs a counter `c` only when `c == top` (the next one; each output of a transfer
+//! the next after the one before it) and `c < OTAG_SIGN_BOUND` (**Original**, the Ycash
+//! developers 2026, on SPEC-53's signer rule, which asks for exactly the next counter). Every
+//! counter of every output the signer signs is checked and recorded, own change or not, so the
+//! counters it has signed are `0, 1, …, top - 1` of the epoch with no gap and no repeat: a spec
+//! restore walks them as long as no 20 in a row went unmined.
+//!
+//! **No counter is signed twice** (sixth review round, 7): a counter below the top was signed
+//! by this signer or may be on chain (a report moved the top past it, or the record is an older
+//! one that kept the top only), so its tag may already be public, and a second output with the
+//! same tag would link the two transfers. Every counter below the top therefore counts as
+//! used, and the rule above is "at most the top, none skipped" (third round) with "none
+//! below the top" added. A transfer or deposit that failed after its signature has burnt its
+//! counters: the engine asks for the top again and the retry takes the next ones. The record
+//! is written before the signature leaves.
 //!
 //! **After a restore** the record is empty while the chain is not. The engine then reports the
 //! account's tags it found on chain ([`yewd_proto::Request::YugenOtagReport`]); the façade
@@ -28,8 +37,10 @@
 //! deposits is one a spec restore walks too.
 //!
 //! The file is `<signer dir>/yugen-otag.json` (0600), the account's fingerprint with the tops
-//! of the most recent epochs. It holds no secret. Losing it loses nothing but the record,
-//! which the next report rebuilds.
+//! of the most recent epochs (every counter below a top counts as used, so the tops are the
+//! whole record). It holds no secret. Losing it loses the record, which the next report
+//! rebuilds from the chain; a counter signed before the loss whose tag the report does not
+//! name (an engine that withholds it) is not known to be used then.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -59,30 +70,32 @@ pub struct OtagBook {
     rec: Option<OnDisk>,
 }
 
-/// Admits `counters`, in order, against `top`: each must be at most `top` (no counter skipped:
-/// the next unused one, or one below it; `top` moved past each one admitted) and below
-/// `OTAG_SIGN_BOUND`. The new top, or the first counter refused.
+/// Admits `counters`, in order, against `top`: each must be exactly the next counter (`top`
+/// for the first, one more for each after it: none skipped, none below the top, none twice)
+/// and below `OTAG_SIGN_BOUND`. The new top, or the first counter refused.
 ///
 /// (Third review round, item 5 of the README's residuals: the rule was `c < top + OTAG_GAP`,
 /// which let one transfer signed at `top + 18, top + 19` that is never mined, then a retry at
 /// `top + 38, top + 39`, leave a step of 39 on chain that a restore by the spec's gap of 20
-/// does not cross. With no skip, the counters this signer signs are contiguous from the top
-/// the chain gave it, so a spec restore misses a counter only after 20 consecutive signed
-/// counters, ten transfers in a row, all went unmined. The chain's own tags still move the
-/// top by the gap: [`extend`].)
+/// does not cross. Sixth review round, 7: a counter below the top was admitted too, so a
+/// hostile engine could put counter 0 on every output and make the account's transfers
+/// linkable by their identical tags; every counter below the top counts as used now. The
+/// chain's own tags still move the top by the gap: [`extend`].)
 pub fn admit(top: u32, counters: &[u32]) -> Result<u32, u32> {
     let mut t = top;
     for &c in counters {
-        if c >= OTAG_SIGN_BOUND || c > t {
+        if c >= OTAG_SIGN_BOUND || c != t {
             return Err(c);
         }
-        t = t.max(c + 1);
+        t = c + 1;
     }
     Ok(t)
 }
 
 /// Moves `top` along `seen` (counters shown on chain, any order) as far as a chain with no
-/// step above the gap reaches; the counters past a break are not reached.
+/// step above the gap reaches; the counters past a break are not reached. Every counter below
+/// the new top counts as used from then on (shown on chain, or between two that are: a counter
+/// this signer may have signed before its record was lost), and none of them is signed again.
 pub fn extend(top: u32, seen: &[u32]) -> u32 {
     let mut s: Vec<u32> = seen.to_vec();
     s.sort_unstable();
@@ -235,8 +248,12 @@ mod tests {
         // next edge, is no longer signed
         assert_eq!(admit(0, &[18, 19]), Err(18));
         assert_eq!(admit(20, &[38, 39]), Err(38));
-        // a counter below the top (reuse) is admitted and moves nothing
-        assert_eq!(admit(30, &[3]), Ok(30));
+        // sixth round, 7: a counter below the top, or one counter twice, is refused
+        assert_eq!(admit(30, &[3]), Err(3));
+        assert_eq!(admit(2, &[0, 1]), Err(0));
+        assert_eq!(admit(0, &[0, 0]), Err(0));
+        assert_eq!(admit(5, &[5, 5]), Err(5));
+        assert_eq!(admit(5, &[6, 5]), Err(6));
         // the hard ceiling stays
         assert_eq!(admit(4095, &[4095]), Ok(4096));
         assert_eq!(admit(4096, &[4096]), Err(4096));
@@ -301,6 +318,19 @@ mod tests {
         b.set("c", 2, 5).unwrap();
         assert_eq!(b.top("c", 2).unwrap(), 5);
         assert_eq!(b.epochs("c").unwrap().len(), EPOCHS_KEPT);
+        // sixth round, 7: a record written before the rule (the top only) means every counter
+        // below its top is used: none of them is admitted again, the top is
+        std::fs::write(
+            d.join(FILE),
+            br#"{"format": "yewd-signer-yugen-otag-1", "account": "old", "tops": {"7": 5}}"#,
+        )
+        .unwrap();
+        let mut b = OtagBook::new(&d);
+        let top = b.top("old", 7).unwrap();
+        for c in 0..5 {
+            assert_eq!(admit(top, &[c]), Err(c), "counter {c} below the old top");
+        }
+        assert_eq!(admit(top, &[5, 6]), Ok(7));
         std::fs::write(d.join(FILE), b"{").unwrap();
         assert!(
             OtagBook::new(&d).top("b", 19).is_err(),

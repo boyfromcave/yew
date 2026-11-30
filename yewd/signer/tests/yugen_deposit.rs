@@ -46,7 +46,30 @@ fn dir(name: &str) -> PathBuf {
 }
 
 fn core(d: &std::path::Path) -> SignerCore {
+    NEXT.with(|n| n.set(0));
     SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), d).unwrap()
+}
+
+thread_local! {
+    /// The next outgoing-tag counter of the epoch, as the engine asks the signer for it before
+    /// a build (`otag_pair`: the signer's top): a case built without a counter takes this one
+    /// and the next. [`ask`] reads it back from the signer after every request, since the
+    /// signer signs no counter twice (sixth review round, 7).
+    static NEXT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The signer's top for the cases' epoch, as the engine asks for it (an empty report).
+fn signer_top(c: &SignerCore) -> Option<u32> {
+    match c.handle(&Envelope::new(Request::YugenOtagReport(
+        yewd_proto::YugenOtagReport {
+            epoch: transfer::otag_epoch(HA),
+            activation: 16,
+            hits: vec![],
+        },
+    ))) {
+        Response::YugenOtagTop(t) => Some(t),
+        _ => None,
+    }
 }
 
 fn p2pkh_of(c: &SignerCore, chain: u32, index: u32) -> Vec<u8> {
@@ -136,7 +159,10 @@ fn built_x(
     let mut orec = [[0u8; 12]; 2];
     let mut pkg: [Option<Vec<u8>>; 2] = [None, None];
     let mut opens = Vec::new();
-    let counter = tw.counter.unwrap_or([0, 1]);
+    let counter = tw.counter.unwrap_or_else(|| {
+        let n = NEXT.with(|n| n.get());
+        [n, n + 1]
+    });
     for (idx, o) in outs.iter().enumerate() {
         let j = idx as u8 + 1;
         let rho = note::rho_out(&NF1, j);
@@ -347,7 +373,11 @@ fn request(k: &Case, amount: i64) -> YugenDepositRequest {
 }
 
 fn ask(c: &SignerCore, r: YugenDepositRequest) -> Response {
-    c.handle(&Envelope::new(Request::SignYugenDeposit(r)))
+    let r = c.handle(&Envelope::new(Request::SignYugenDeposit(r)));
+    if let Some(t) = signer_top(c) {
+        NEXT.with(|n| n.set(t));
+    }
+    r
 }
 
 #[track_caller]
@@ -732,7 +762,10 @@ fn a_wallet_on_another_yugen_seed_is_checked_once_the_signer_holds_it() {
         matches!(r, Response::YugenAdopted(ref a) if a.stored),
         "{r:?}"
     );
-    for k in cases(&c) {
+    // each built just before it is asked: the next counters of the signer's record (it signs
+    // no counter twice, sixth review round, 7)
+    for i in 0..3 {
+        let k = cases(&c).into_iter().nth(i).unwrap();
         let r = ask(&c, req(&k));
         assert!(matches!(r, Response::Signed(_)), "{r:?}");
     }
@@ -842,7 +875,7 @@ fn own_change_is_recoverable_from_the_seed() {
     // restore by the spec's gap walks them), and never far above it
     let at = |n: u32| {
         let k = to_self(Tweak {
-            counter: Some([n, 0]),
+            counter: Some([n, n + 1]),
             ..Tweak::default()
         });
         ask(&c, request(&k, AMOUNT))
@@ -857,9 +890,30 @@ fn own_change_is_recoverable_from_the_seed() {
         matches!(at(19), Response::Refused(_)),
         "a counter past the top"
     );
-    for n in 0..5 {
+    // sixth review round, 7: a counter already signed (0, 1: the first deposit above), or one
+    // counter on both outputs, is refused and nothing is written (before: signed, so every
+    // deposit could carry the same tags and be linked by them)
+    assert_eq!(signer_top(&c), Some(2));
+    for k in [[0, 1], [1, 2], [2, 2]] {
+        let r = ask(
+            &c,
+            request(
+                &to_self(Tweak {
+                    counter: Some(k),
+                    ..Tweak::default()
+                }),
+                AMOUNT,
+            ),
+        );
+        let (code, why) = refused(r);
+        assert_eq!(code, refuse::GATE, "{k:?}");
+        assert!(why.contains("outgoing tag"), "{k:?}: {why}");
+        assert_eq!(signer_top(&c), Some(2), "{k:?}: nothing written");
+    }
+    for n in (2..12).step_by(2) {
         assert!(matches!(at(n), Response::Signed(_)), "counter {n}");
     }
+    assert!(matches!(at(2), Response::Refused(_)), "counter 2 again");
     let Response::Refused(why) = at(500) else {
         panic!("counter 500 signed")
     };

@@ -34,9 +34,10 @@
 //! 5. own change that holds value uses an outgoing-tag counter below
 //!    [`yewd_proto::OTAG_SIGN_BOUND`] (Y-W13 §5.3: every such counter is in the table a restore
 //!    builds) and a change index a restore can read (not the record's "not own" marker); and
-//!    **both** outputs' counters are within [`yewd_proto::OTAG_GAP`] of the highest counter of
-//!    the epoch this signer has signed or seen on chain ([`crate::yugenotag`], finding G), so
-//!    a restore by the spec's own gap finds them too. Its
+//!    **both** outputs' counters are the epoch's next ones, one past the highest this signer
+//!    has signed or seen on chain, none skipped and none signed twice ([`crate::yugenotag`],
+//!    finding G; sixth review round, 7), so a restore by the spec's own gap finds them and no
+//!    two outputs share a tag. Its
 //!    `rseed`, outgoing record and tag are the builder's, so they are the seed's by
 //!    construction; so are a recipient's `rseed` and KEM coins.
 //!
@@ -412,9 +413,9 @@ impl SignerCore {
                 "the built transfer does not decode to itself",
             );
         }
-        // rule 5, the counter record: no counter skipped (each at most the epoch's top, moved
-        // past the first); the record is held until the new top is written, which is before
-        // the signature leaves
+        // rule 5, the counter record: each counter exactly the next (none skipped, none below
+        // the top, none twice: sixth review round, 7); the record is held until the new top is
+        // written, which is before the signature leaves
         let epoch = transfer::otag_epoch(r.anchor_height);
         let account = self.otag_account()?;
         let mut book = self.otag.lock().unwrap_or_else(|e| e.into_inner());
@@ -424,9 +425,10 @@ impl SignerCore {
                 refuse::GATE,
                 format!(
                     "outgoing-tag counter {c} in epoch {epoch}: this signer has reached {top}; it signs \
-                     counters up to {} only, none skipped (so a restore by the spec's gap {OTAG_GAP} \
-                     finds them; decision record Y-W13 §5.3)",
-                    top.min(OTAG_SIGN_BOUND - 1)
+                     the next counters from {top} on (below {OTAG_SIGN_BOUND}) only, none skipped (so a \
+                     restore by the spec's gap {OTAG_GAP} finds them) and none it has signed or seen \
+                     on chain again (an outgoing tag twice links two transfers; decision record Y-W13 \
+                     §5.3)"
                 ),
             )
         })?;

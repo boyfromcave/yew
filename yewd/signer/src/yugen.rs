@@ -1319,8 +1319,10 @@ impl SignerCore {
             );
         }
         // the counter record (Y-W13 §5.3, finding G): each output's tag is this account's
-        // `otag` at a counter within the gap of the epoch's top; held until the new top is
-        // written, before the signatures leave
+        // `otag` at exactly the epoch's next counter (none skipped, fifth review round, J;
+        // none below the top or twice, sixth review round, 7, as for a transfer:
+        // [`crate::yugenotag::admit`]); held until the new top is written, before the
+        // signatures leave
         let epoch = otag_epoch(ha);
         let account = self.otag_account()?;
         let ovk = self.own_yugen_wallet()?.keys.ovk_view;
@@ -1328,20 +1330,18 @@ impl SignerCore {
         let top = book.top(&account, epoch)?;
         let mut new_top = top;
         for (i, tag) in t.otag.iter().enumerate() {
-            // fifth review round, J: no counter skipped, as for a transfer
-            // ([`crate::yugenotag::admit`]): at most the top, moved past each one found
-            let upto = new_top.saturating_add(1).min(OTAG_SIGN_BOUND);
-            let c = (0..upto).find(|&c| otag(&ovk, epoch, c) == *tag).ok_or_else(|| {
-                (
+            if new_top >= OTAG_SIGN_BOUND || otag(&ovk, epoch, new_top) != *tag {
+                return no(
                     refuse::GATE,
                     format!(
-                        "output {}: the outgoing tag is not this account's at a counter below {upto} \
-                         in epoch {epoch} (this signer has reached {new_top}; decision record Y-W13 §5.3)",
+                        "output {}: the outgoing tag is not this account's at counter {new_top} in \
+                         epoch {epoch}, the next this signer signs (below {OTAG_SIGN_BOUND}; none \
+                         skipped, none signed or seen on chain twice: decision record Y-W13 §5.3)",
                         i + 1
                     ),
-                )
-            })?;
-            new_top = new_top.max(c + 1);
+                );
+            }
+            new_top += 1;
         }
         // sign every input: ZIP-243 + hashYugen, the script code the prevout's script
         let mut sighashes = Vec::with_capacity(y.vin.len());
