@@ -595,7 +595,8 @@ error that says it will not be sent, and nothing is signed from the record
 a short address that must be resolved at the hosts do not work; a full address does.
 Reverses when Linux has a built-in sandbox (§8).
 
-**Open after this round** (each is in the README's lists as open):
+**Open after this round** (each was in the README's lists as open; 4 to 6 and most of 7 are
+closed in §5.8):
 4. the counter stall by paid deposits with a leaked `ovk_view` (§5.3, corrected text);
 5. the chain scan saves state only at the end of its range, so a catch-up longer than
    `-yugentimeout` never completes;
@@ -613,6 +614,67 @@ Reverses when Linux has a built-in sandbox (§8).
    launcher binds five files of `/etc` instead of all of it and says what
    `--share-net` leaves open.
 
+### 5.8 Third review round: the counter stall, scan checkpoints, whom the operator's tool talks to
+
+The open items of §5.7, each with a test that fails before the change and passes after.
+
+**1. The counter stall (§5.7 item 4, Medium).** Closed in the engine's choice of counters,
+not in the signer's window: §5.3 "The counter stall, closed" has the options (a) to (d), the
+one taken and why the restore property stays.
+
+**2. Scan checkpoints (§5.7 item 5, Medium).** Options: (K1) a no-progress timeout in the
+façade (the run's clock restarts at every relay call): rejected for now, a hostile engine
+could then run for ever by calling the relay, and proving makes no relay calls, so the
+clock would need two rules; (K2, chosen) the scan writes its state every
+`SCAN_CHECKPOINT_BLOCKS` (500) blocks, atomically (`write_private`: a new file renamed over
+the old, synced), and a run that is stopped or fails keeps every block up to the last
+checkpoint; the next call or scheduled sync goes on from there, and the façade's timeout
+error says so. A block that failed half way is never written. Cost: one state write per 500
+blocks (the file holds the note tree's leaves). Test:
+`yugen/wallet/tests/scan_checkpoint.rs` (checkpoint every 5 blocks, the node fails once at
+block 117: the state is at 114, and the next engine on the same directory asks from 115).
+
+**3. Whom the operator's tool talks to (§5.7 item 6, Medium).** `yewd-signer unlock |
+lock | encrypt | adopt` now connect and check **before** they read a passphrase, and send it
+on that one connection only (`SocketClient::connected`, never reopened): every directory
+from the socket's up to `/` is the signer's user's or root's and writable by no other user
+(a sticky directory above the first excepted); the socket file is a socket of that user; the
+kernel's peer user of the connection is that user (`getpeereid` / `SO_PEERCRED`); and where
+the system names the peer's executable (macOS `LOCAL_PEERPID` and `proc_pidpath`, Linux
+`/proc/<pid>/exe`, both readable for one's own processes) it is the same program as the tool
+or a file with the same bytes. The signer's user is `-signeruid=<uid>`, else the owner of
+`-datadir`, else the tool's own user. The fallback socket of a signer directory whose path
+is too long is no longer under the world-writable `/tmp` where the system gives the user a
+private directory: macOS `DARWIN_USER_TEMP_DIR/yewd-signer`, Linux `/run/user/<uid>/
+yewd-signer` (mode 0700, the user's), else `/tmp/yewd-<uid>` as before.
+
+| | Option | Verdict |
+|---|---|---|
+| P1 | peer user, path ownership and modes, the peer's executable | **chosen** |
+| P2 | P1 and a challenge the signer answers with an identity key whose public half the tool reads from the signer's directory | **not built**: in a single-user install the attacker is the same user and reads the private half (the key must work while the wallet is locked, so it is not sealed by the passphrase); against another user P1 already refuses (the socket's directory and its peer are the signer user's). It adds something only where a confinement lets a process bind in the socket's directory without reading the signer's files, which none of the guide's launchers does. Reverses if such a launcher is added |
+| P3 | the passphrase typed into the signer's own terminal (no socket at all) | not built: the signer runs without a terminal when yewd starts it; it is the confirmation display of §3's residual (O6) |
+
+**What it does not stop, plainly.** A process of the signer's **own user** that is not
+confined can replace the socket with its own server, and the peer and path checks pass for
+it except the executable check; it can pass that too by running a copy of `yewd-signer`
+that it changed, or by replacing the `yewd-signer` the operator runs. So in the
+single-user install without a sandbox the tool's checks stop another user and an accident,
+not the same user. What closes it is the engine's **sandbox** (macOS default: the engine can
+make no socket and write no file outside its directory) or the **isolated install** (the
+socket's directory is the signer user's). Tests: `signer/tests/roles.rs`
+`the_operators_command_sends_no_passphrase_to_a_process_that_is_not_the_signer` (a
+directory others can write; a socket and peer of another user, stated with `-signeruid`
+since the machine has no second user; this user's socket served by a program that is not
+`yewd-signer`: each refused, and nothing reaches the listener), `proto/src/client.rs`
+`the_fallback_directory_is_private_where_the_system_has_one`; every earlier operator test
+now runs through the checks.
+
+**5 (part). Ctrl-Z at the prompt.** SIGTSTP at the passphrase prompt puts the terminal's echo
+back while the command is stopped and turns it off again when it is continued (a handler that
+unblocks the signal and raises it with the default disposition). Test: `signer/tests/
+roles.rs` `a_signal_at_the_passphrase_prompt_restores_the_echo` (the prompt in a process group
+of its own on a pseudo-terminal: an orphaned group ignores SIGTSTP).
+
 ## 6. What each install protects
 
 After the review fixes. "Sandbox" is the engine under a `-yugenwrap` launcher that confines
@@ -623,7 +685,7 @@ it to its own directory.
 | Engine compromised: through the signer | no signature, key, export, import or adoption on any path (relay: the façade's intent; socket: not the channel, §5.6) | same | same |
 | Engine compromised: through files | **same user: it reads the signer's files (the phrase in the clear when the wallet is not encrypted), reads yewd's RPC cookie and spends as an RPC client while the wallet is unlocked or not encrypted, gets a planted seed adopted in a wallet that is not encrypted, replaces user-writable binaries, can take a passphrase typed into `yewd-signer unlock` by serving the socket itself, reads the clipboard and files outside HOME**. Not any more: a forged queued payment (off without a sandbox), a planted seed in an encrypted wallet | none outside its directory (macOS: the allow-list of §5.7; no program, Mach service or socket either) | none: the signer's files are another user's; the façade's are outside the launcher |
 | Engine compromised: at the node | nine relayed calls; more if it can read the node's own cookie (same user) | nine relayed calls | nine relayed calls |
-| Engine compromised: otherwise | views the account, denies service (counter stall with a leaked `ovk_view` and scan stall included, both open), hides a success so that the user pays twice, locks the wallet; counters only within the spec gap of the signer's record (finding G, §5.3) | same, **without the lock** (no Unix socket) | same; the lock only if the launcher leaves the socket reachable |
+| Engine compromised: otherwise | views the account, denies service (the counter stall and the scan stall are closed, §5.8), hides a success so that the user pays twice, locks the wallet; counters only within the spec gap of the signer's record (finding G, §5.3) | same, **without the lock** (no Unix socket) | same; the lock only if the launcher leaves the socket reachable |
 | Façade compromised: spending | **spends transparent, Sapling, post-quantum, vault and Yugen funds whenever the wallet is unlocked or not encrypted, with no user request** (§3) | same | same |
 | Façade compromised: keys and files | reads `seed.json` (sealed if encrypted), replaces signer files, sees RPC passphrases, exports with a passphrase it saw | same | cannot read or replace signer files; with `-norpcpassphrase`: sees no passphrase, cannot unlock, export, import, adopt a seed or clear the sign-once record |
 | RPC client | signer policy, export passphrase | same | same |
@@ -728,5 +790,8 @@ isolation and documents. Each line is updated by the commit that does the work.
 | Second review, 3. Seed adoption, queued payments | done (9640fc9) | §5.7. `yewd-proto` `YugenAdopt::Plain.passphrase` (additive); signer `sign.rs` `yugen_adopt` (a plain seed is stored in an encrypted wallet only past `export_gate`), `server.rs` (a path connection may send a plain adoption that carries a passphrase; refused for a wallet that is not encrypted), `operator.rs` `adopt` asks for the wallet passphrase; façade `migrate_in`'s message, `Relay::confined`, `intents_after_run(confined, ..)`. Tests: signer `tests/yugen_account.rs` `a_planted_seed_is_not_adopted_into_an_encrypted_wallet` (no passphrase, a wrong one, a sealed blob under another key: refused, account unchanged; the passphrase: stored; this wallet's own sealed blob: stored without); façade `a_forged_migration_record_ends_at_the_signers_refusal`, `an_unconfined_engine_gets_no_queued_payment_signed`. Not covered by one test end to end: `yewd-signer adopt` by the socket's path against an encrypted single-user wallet with the real binaries (the role rule and the core's check are each tested) |
 | Second review, 7 (part). | done | the engine's environment allow-list, its own session, the detached child (row 1); the bubblewrap launcher binds five files of `/etc` and states what `--share-net` leaves open; `harden_process` is the first statement of the signer's `main`, for every command (no test: attaching a debugger is not something the project's tests do); an `otag_report` hit at a height the node does not have is left out instead of failing the report (`an_otag_report_carries_the_nodes_transfers`, a hit at 9999) |
 | Second review, 8. Documents | done for 1 to 3 | `README.md` "The signer's trust model" (the node allow-list, the adoption rule and upgrade path, queued payments, engine items 8 to 11, the installs table with the node, the clipboard and outside-HOME reads, socket spoofing, the lock row split; every dump's `yugenseed=` line), this record §5.2, §5.3 (the "costs the wallet nothing" sentence corrected), §5.6, §5.7 (new), §6, §7, `docs/isolation/README.md`, the two launchers |
-| Second review, 4, 5, 6 and the rest of 7 | **not done** | listed as open in §5.7 and in the README: the counter stall (4), scan checkpoints (5), the passphrase tool's check of its peer (6); of 7: the 120 s client timeout, a count of `otag_report` calls, expiry and listing of queued payments, a failed queued signature reported, `encrypt` by a path connection |
+| Second review, 4, 5, 6 and the rest of 7 | closed in the third round except as its rows say | see the third-round rows below |
 | Second review: end to end with real proofs, binaries of f1cec56 | done | Release build (provers) in a target directory of its own, from a copy of the tree at f1cec56, as one job of the machine's heavy-job slot; then the regtest devnet run of the 6afea14 row again (two ycashd of the Yugen line, two yewd pairs; leaf proofs checked by the node's verifier), **with both engines under the built-in allow-list sandbox** (the macOS default; no `-yugenwrap`) **and every node call of the engine through the façade's relay** (the engine's command line names no node and no credential): deposit `yugen_shield 10.0` (9.997444), the verbose deposit (10.994888), `yugen_send 1.0` (credited 1.0), `yugen_withdraw 2.0` (received 2.0), a façade restart (the spawned signer ends and a new one serves; 0.5 sent, wallet 2 at 1.5), the encrypted wallet (`-13` while locked; after `walletpassphrase` a payment of 0.25 and a withdrawal of 0.2, the driver waiting for the mempool before it mines: received 0.2; `-13` after `walletlock` and after a restart; unlocked again). **Every check passed** (20 of 20); each proving call took 2 to 3 s; no credential file and no temporary directory was left in an engine's directory. The start-up warning of item 2 was not printed in this run and none was due (the devnet's nodes behind yewd run without a wallet); it has its unit test only and was not seen against a node with a wallet. The slot's memory figure for this run (333 MB) does not include the provers: the engine now leads its own session, and the slot accounts by process group (§7). Not exercised with these binaries: the mailbox-host walk (a queued payment; its rule changed only for an unconfined engine), Yugen -> Sapling, kogany as the backend, Linux |
+| Third review, 1. The counter stall | done (f3fe836, 578e035) | §5.3 "The counter stall, closed", §5.8. Engine `yugen/wallet/src/engine.rs` `otag_choice` (normal pair, else the lowest counters below the limit neither on chain nor built before, else reuse), `Engine::otag_pair` (a refused report keeps the first top), `store.rs` `otag_assigned`/`otag_assign`. Tests: `yugen/wallet/tests/otag_counters.rs` `a_chain_of_paid_deposits_at_the_accounts_tags_never_stalls_the_wallet` (failed before the change: the pair reached 4,096), `an_epoch_with_every_counter_used_still_gives_an_admitted_pair`; `signer/tests/yugen_transfer.rs` `a_chain_of_paid_deposits_never_stalls_the_signer_and_a_lost_record_is_rebuilt` (the signer's side, which needed no change: it passed before too) |
+| Third review, 2. Scan checkpoints | done (57a1a98) | §5.8. `engine.rs` `chain_scan` (`checkpoint_every`, `SCAN_CHECKPOINT_BLOCKS` 500), the façade's timeout error says the next call goes on. Test `yugen/wallet/tests/scan_checkpoint.rs` |
+| Third review, 3. Whom the operator's tool talks to | done (7514078) | §5.8. `signer/src/operator.rs` `connect_authenticated`, `expected_uid`, `-signeruid`; `server.rs` `peer_pid`, `pid_executable`; `yewd-proto` `SocketClient::connected` (`Mode::Once`), `fallback_dir`. Tests in `signer/tests/roles.rs` and `proto/src/client.rs`. Not done: P2 (a challenge key), for the reason in §5.8 |
