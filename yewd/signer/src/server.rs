@@ -3,9 +3,19 @@
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
 //! The signer's Unix-socket server (K-24 (a)): one JSON [`yewd_proto::Envelope`] per line in, one
-//! [`yewd_proto::Response`] per line out. The socket is created mode 0600 in the signer's mode-0700
-//! directory, and every connection's peer is checked to run as this process's user (the peer-UID
-//! check); requests are answered one at a time.
+//! [`yewd_proto::Response`] per line out. Requests are answered one at a time.
+//!
+//! **Who may connect** (decision record Y-W13 §5.4, [`Access`]). The user of every connection's
+//! peer is read from the kernel (`SO_PEERCRED` on Linux, `getpeereid` on macOS and the BSDs):
+//!
+//! - the single-user default: the peer must run as this process's own user, and may ask
+//!   anything. The socket is mode 0600 in the signer's mode-0700 directory;
+//! - an isolated signer (`-allowuid=<uid>`, `-adminuid=<uid>`): only the listed users connect.
+//!   An `-adminuid` peer is the **operator** and may ask anything; an `-allowuid` peer is the
+//!   **façade**: every request that signs, reads public material or locks, and, unless the
+//!   signer runs with `-norpcpassphrase`, also the administrative ones ([`administrative`]:
+//!   those that carry a passphrase, import a key or export one). The socket is then mode
+//!   0666: the allow-list is the gate, and the socket's directory decides who can reach it.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -73,8 +83,84 @@ pub fn my_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Bind the socket at `path` (a stale socket is replaced; any other file is an error), mode 0600.
-pub fn bind(path: &Path) -> Result<UnixListener, String> {
+/// The part a peer plays (decision record Y-W13 §5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Every request.
+    Operator,
+    /// The wallet façade: no administrative request when the signer runs `-norpcpassphrase`.
+    Facade,
+}
+
+/// Who may connect and what they may ask.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+    /// `-allowuid`: users in the façade role.
+    pub allow: Vec<u32>,
+    /// `-adminuid`: users in the operator role.
+    pub admin: Vec<u32>,
+    /// `-norpcpassphrase`: the façade role makes no administrative request, so no passphrase
+    /// and no key crosses the façade.
+    pub no_rpc_passphrase: bool,
+}
+
+/// A request that carries a passphrase, takes a key in or gives one out: `encrypt`, `unlock`,
+/// the imports (`import_key`, `import_pq`, `import_dump`, `yugen_adopt_seed`) and the exports
+/// (`dump_key`, `dump`, `backup`, `yugen_seed`).
+pub fn administrative(r: &Request) -> bool {
+    matches!(
+        r,
+        Request::Encrypt(_)
+            | Request::Unlock(_)
+            | Request::ImportKey(_)
+            | Request::ImportPq(_)
+            | Request::ImportDump(_)
+            | Request::YugenAdoptSeed(_)
+            | Request::DumpKey(_)
+            | Request::Dump(_)
+            | Request::Backup(_)
+            | Request::YugenSeed(_)
+    )
+}
+
+impl Access {
+    /// True when the signer admits listed users (not "its own user, every role").
+    pub fn isolated(&self) -> bool {
+        !self.allow.is_empty() || !self.admin.is_empty()
+    }
+
+    /// The role of a peer running as user `peer`, when this process runs as `own`; `None`:
+    /// the connection is refused.
+    pub fn role_of(&self, peer: u32, own: u32) -> Option<Role> {
+        if !self.isolated() {
+            return (peer == own).then_some(Role::Operator);
+        }
+        if self.admin.contains(&peer) {
+            Some(Role::Operator)
+        } else if self.allow.contains(&peer) {
+            Some(Role::Facade)
+        } else {
+            None
+        }
+    }
+
+    /// Whether `role` may make request `r`; the refusal's reason otherwise.
+    pub fn permits(&self, role: Role, r: &Request) -> Result<(), String> {
+        if role == Role::Facade && self.no_rpc_passphrase && administrative(r) {
+            return Err(
+                "this signer takes passphrases, imports and exports from its operator only (-norpcpassphrase): \
+                 unlock, lock or encrypt with `yewd-signer -socket=<socket> unlock|lock|encrypt`"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Bind the socket at `path` (a stale socket is replaced; any other file is an error) with
+/// permission bits `mode` (0600: this user alone; 0666 for an isolated signer, whose
+/// allow-list is the gate).
+pub fn bind(path: &Path, mode: u32) -> Result<UnixListener, String> {
     use std::os::unix::fs::FileTypeExt;
     // bound first under a temporary name (below), which must fit `sun_path` too
     let tmp = yewd_proto::client::bind_temp_path(path, std::process::id());
@@ -106,31 +192,33 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
         }
     }
-    // bound under a temporary name, made 0600, then renamed into place: the socket never appears
+    // bound under a temporary name, given its mode, then renamed into place: the socket never appears
     // at `path` with the default mode (a client, or a test, could otherwise meet it before the
     // chmod)
     let _ = std::fs::remove_file(&tmp);
     let l = UnixListener::bind(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(l)
 }
 
-/// Answer one connection until it closes.
-pub fn serve_connection(core: &Mutex<SignerCore>, s: UnixStream) {
+/// Answer one connection until it closes: the peer's user is read from the kernel and given
+/// its role, or refused.
+pub fn serve_connection(core: &Mutex<SignerCore>, s: UnixStream, access: &Access) {
     match peer_uid(&s) {
-        Ok(uid) if uid == my_uid() => {}
-        Ok(_) => {
-            eprintln!("yewd-signer: refused a connection from another user");
-            return;
-        }
-        Err(e) => {
-            eprintln!("yewd-signer: cannot check the peer: {e}");
-            return;
-        }
+        Ok(uid) => serve_peer(core, s, access, uid),
+        Err(e) => eprintln!("yewd-signer: cannot check the peer: {e}"),
     }
+}
+
+/// [`serve_connection`] for a peer running as user `peer` (the tests state the user).
+pub fn serve_peer(core: &Mutex<SignerCore>, s: UnixStream, access: &Access, peer: u32) {
+    let Some(role) = access.role_of(peer, my_uid()) else {
+        eprintln!("yewd-signer: refused a connection from user {peer}");
+        return;
+    };
     let mut w = match s.try_clone() {
         Ok(w) => w,
         Err(_) => return,
@@ -152,8 +240,13 @@ pub fn serve_connection(core: &Mutex<SignerCore>, s: UnixStream) {
             match serde_json::from_str::<Envelope>(line.trim_end()) {
                 Ok(env) => {
                     secret = carries_secret(&env.request);
-                    let c = core.lock().unwrap_or_else(|e| e.into_inner());
-                    c.handle(&env)
+                    match access.permits(role, &env.request) {
+                        Ok(()) => {
+                            let c = core.lock().unwrap_or_else(|e| e.into_inner());
+                            c.handle(&env)
+                        }
+                        Err(why) => Response::refused(yewd_proto::REFUSE_ROLE, why),
+                    }
                 }
                 Err(e) => {
                     // a request of another version may not parse as this one's: say so
@@ -194,6 +287,7 @@ pub fn carries_secret(r: &Request) -> bool {
         Request::Encrypt(_)
         | Request::Unlock(_)
         | Request::ImportKey(_)
+        | Request::ImportPq(_)
         | Request::YugenAdoptSeed(_) => true,
         Request::DumpKey(x) => x.passphrase.is_some(),
         Request::Dump(x) => x.passphrase.is_some(),
@@ -214,8 +308,14 @@ pub fn scrub(s: &mut String, secret: bool) {
 
 /// Serve `core` on `path` until the process exits. With `watch_stdin`, the server exits (and
 /// removes the socket) when its standard input closes: the façade that started it is gone.
-pub fn serve(core: SignerCore, path: PathBuf, watch_stdin: bool) -> Result<(), String> {
-    let l = bind(&path)?;
+pub fn serve(
+    core: SignerCore,
+    path: PathBuf,
+    watch_stdin: bool,
+    access: Access,
+) -> Result<(), String> {
+    let l = bind(&path, if access.isolated() { 0o666 } else { 0o600 })?;
+    let access = Arc::new(access);
     let core = Arc::new(Mutex::new(core));
     if watch_stdin {
         let p = path.clone();
@@ -234,8 +334,8 @@ pub fn serve(core: SignerCore, path: PathBuf, watch_stdin: bool) -> Result<(), S
     for s in l.incoming() {
         match s {
             Ok(s) => {
-                let c = core.clone();
-                std::thread::spawn(move || serve_connection(&c, s));
+                let (c, a) = (core.clone(), access.clone());
+                std::thread::spawn(move || serve_connection(&c, s, &a));
             }
             Err(e) => eprintln!("yewd-signer: accept: {e}"),
         }
@@ -260,7 +360,7 @@ mod tests {
         let path = yewd_proto::client::socket_path(&dir, my_uid());
         assert_eq!(path, dir.join("signer.sock"));
         assert_eq!(path.as_os_str().len(), max - 9);
-        let l = bind(&path).expect("the kept path binds under its temporary name");
+        let l = bind(&path, 0o600).expect("the kept path binds under its temporary name");
         assert!(std::fs::symlink_metadata(&path).is_ok());
         drop(l);
         let _ = std::fs::remove_dir_all(&base);
@@ -295,7 +395,82 @@ mod tests {
     fn a_path_without_room_for_the_temporary_name_is_refused_clearly() {
         let max = yewd_proto::client::MAX_SOCKET_PATH;
         let p = PathBuf::from(format!("/{}/signer.sock", "q".repeat(max - 12)));
-        let e = bind(&p).err().unwrap();
+        let e = bind(&p, 0o600).err().unwrap();
         assert!(e.contains("no room for its temporary name"), "{e}");
+    }
+
+    /// Y-W13 §5.4: the role of a peer is decided by its user alone. Without lists, this
+    /// process's own user is the operator and nobody else connects; with lists, only the
+    /// listed users connect (this process's own user included: it is not special).
+    #[test]
+    fn a_peers_role_follows_its_user() {
+        let (own, facade, operator, other) = (501, 601, 602, 603);
+        let single = Access::default();
+        assert!(!single.isolated());
+        assert_eq!(single.role_of(own, own), Some(Role::Operator));
+        for uid in [facade, operator, other, 0] {
+            assert_eq!(single.role_of(uid, own), None, "{uid}");
+        }
+        let isolated = Access {
+            allow: vec![facade],
+            admin: vec![operator],
+            no_rpc_passphrase: false,
+        };
+        assert!(isolated.isolated());
+        assert_eq!(isolated.role_of(facade, own), Some(Role::Facade));
+        assert_eq!(isolated.role_of(operator, own), Some(Role::Operator));
+        for uid in [own, other, 0] {
+            assert_eq!(isolated.role_of(uid, own), None, "{uid}");
+        }
+        // listed in both: the operator
+        let both = Access {
+            allow: vec![facade],
+            admin: vec![facade],
+            no_rpc_passphrase: true,
+        };
+        assert_eq!(both.role_of(facade, own), Some(Role::Operator));
+        // an allow-list alone: nobody is the operator over the socket
+        let only = Access {
+            allow: vec![facade],
+            ..Access::default()
+        };
+        assert_eq!(only.role_of(facade, own), Some(Role::Facade));
+        assert_eq!(only.role_of(own, own), None);
+    }
+
+    /// `-norpcpassphrase`: the façade role makes no request that carries a passphrase, takes a
+    /// key in or gives one out; everything else, and the operator, are unaffected.
+    #[test]
+    fn the_facade_role_makes_no_administrative_request_under_norpcpassphrase() {
+        use yewd_proto::{Secret, UnlockRequest, YugenSeedExport};
+        let unlock = Request::Unlock(UnlockRequest {
+            passphrase: Secret::new("p".into()),
+            timeout: 1,
+        });
+        let export = Request::YugenSeed(YugenSeedExport { passphrase: None });
+        let free = [Request::Hello, Request::Lock, Request::YugenViewKeys];
+        assert!(administrative(&unlock) && administrative(&export));
+        assert!(free.iter().all(|r| !administrative(r)));
+        let strict = Access {
+            allow: vec![601],
+            admin: vec![602],
+            no_rpc_passphrase: true,
+        };
+        for r in [&unlock, &export] {
+            assert!(strict
+                .permits(Role::Facade, r)
+                .unwrap_err()
+                .contains("yewd-signer"));
+            assert!(strict.permits(Role::Operator, r).is_ok());
+        }
+        for r in &free {
+            assert!(strict.permits(Role::Facade, r).is_ok());
+        }
+        // without the flag the façade role keeps ycashd's RPC forms
+        let compat = Access {
+            no_rpc_passphrase: false,
+            ..strict
+        };
+        assert!(compat.permits(Role::Facade, &unlock).is_ok());
     }
 }

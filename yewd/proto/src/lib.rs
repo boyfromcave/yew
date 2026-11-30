@@ -39,6 +39,10 @@ pub use yew_core::sapling_part::{SaplingOut, SaplingPart, SaplingSpend};
 /// `yugen_view_keys`, `yugen_address_keys` and `sign_yugen_transfer`.
 pub const PROTO_VERSION: u32 = 2;
 
+/// The refusal code of a request the peer's role may not make (decision record Y-W13 §5.4:
+/// a signer started with `-allowuid`/`-adminuid` gives each peer a role by its user).
+pub const REFUSE_ROLE: &str = "role";
+
 /// One spent output, as the signer needs it to recompute the ZIP-243 digest and the outflow.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prevout {

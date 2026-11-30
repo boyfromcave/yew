@@ -55,7 +55,16 @@ fn strerror(e: &std::io::Error) -> String {
     }
 }
 
-fn write_new(path: &str, text: &str, create_new: bool) -> Result<(), Refused> {
+/// Writes `text` to the file a request names, where this signer may write
+/// ([`crate::sign::Exchange`]): mode 0600, or 0660 inside an exchange directory (the façade's
+/// user reads it through the directory's group).
+fn write_new(
+    exchange: &crate::sign::Exchange,
+    path: &str,
+    text: &str,
+    create_new: bool,
+) -> Result<(), Refused> {
+    let (file, confined) = exchange.resolve(path).map_err(|e| (refuse::FAILED, e))?;
     let mut o = std::fs::OpenOptions::new();
     o.write(true);
     if create_new {
@@ -66,9 +75,12 @@ fn write_new(path: &str, text: &str, create_new: bool) -> Result<(), Refused> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
+        o.mode(if confined { 0o660 } else { 0o600 });
+        if confined {
+            o.custom_flags(libc::O_NOFOLLOW);
+        }
     }
-    let mut f = o.open(path).map_err(|e| {
+    let mut f = o.open(&file).map_err(|e| {
         (
             refuse::FAILED,
             format!("Cannot open wallet dump file {path}: {}", strerror(&e)),
@@ -77,6 +89,29 @@ fn write_new(path: &str, text: &str, create_new: bool) -> Result<(), Refused> {
     f.write_all(text.as_bytes())
         .and_then(|_| f.sync_all())
         .map_err(|e| (refuse::FAILED, format!("{path}: {e}")))
+}
+
+/// Reads a dump file. `confined` (an exchange directory): the name itself must be a regular
+/// file, never a symbolic link, a FIFO or a device.
+fn read_dump(file: &Path, confined: bool) -> std::io::Result<String> {
+    use std::io::Read;
+    if !confined {
+        return std::fs::read_to_string(file);
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut f = o.open(file)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut s = String::new();
+    f.read_to_string(&mut s)?;
+    Ok(s)
 }
 
 /// `PqSeedRoot::derive` returns the keygen seed of `(scheme, index)`.
@@ -165,7 +200,7 @@ impl SignerCore {
             }
             out.push('\n');
         }
-        write_new(&r.path, &out, true)?;
+        write_new(&self.exchange, &r.path, &out, true)?;
         Ok(r.path.clone())
     }
 
@@ -236,7 +271,11 @@ impl SignerCore {
     /// `importwallet` / `z_importwallet`: the dump at `path`, read here.
     pub fn import_dump(&self, r: &ImportDumpRequest) -> Result<ImportDumpResult, Refused> {
         drop(self.keys()?);
-        let text = std::fs::read_to_string(&r.path).map_err(|e| {
+        let (file, confined) = self
+            .exchange
+            .resolve(&r.path)
+            .map_err(|e| (refuse::MALFORMED, e))?;
+        let text = read_dump(&file, confined).map_err(|e| {
             (
                 refuse::MALFORMED,
                 format!("Cannot open wallet dump file {}: {}", r.path, strerror(&e)),
@@ -412,8 +451,17 @@ impl SignerCore {
             signer: files,
         };
         let text = serde_json::to_string(&b).map_err(|e| (refuse::FAILED, e.to_string()))?;
-        write_new(&r.path, &text, false)
-            .map_err(|_| (refuse::FAILED, "Error: Wallet backup failed!".to_string()))?;
+        write_new(&self.exchange, &r.path, &text, false).map_err(|(_, why)| {
+            // ycashd's text; an isolated signer adds why (the path is outside its directory)
+            let more = match self.exchange {
+                crate::sign::Exchange::Anywhere => String::new(),
+                _ => format!(" ({why})"),
+            };
+            (
+                refuse::FAILED,
+                format!("Error: Wallet backup failed!{more}"),
+            )
+        })?;
         Ok(r.path.clone())
     }
 }
@@ -453,7 +501,13 @@ pub fn restore(dir: &Path, from: &Path, salvage: bool) -> Result<String, String>
         match b.signer.get(*f) {
             Some(t) => {
                 let tmp = dir.join(format!("{f}.restore"));
-                write_new(tmp.to_str().unwrap_or_default(), t, false).map_err(|e| e.1)?;
+                write_new(
+                    &crate::sign::Exchange::Anywhere,
+                    tmp.to_str().unwrap_or_default(),
+                    t,
+                    false,
+                )
+                .map_err(|e| e.1)?;
                 std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))?;
             }
             None => {

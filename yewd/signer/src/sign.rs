@@ -89,6 +89,59 @@ pub struct SignerCore {
     unlocked_until: Mutex<i64>,
     /// The signer's directory.
     pub(crate) dir: std::path::PathBuf,
+    /// Where `dump`, `backup` and `import_dump` may write and read (Y-W13 §5.4).
+    pub exchange: Exchange,
+}
+
+/// Where the signer reads and writes the files a request names (`dump`, `backup`,
+/// `import_dump`; decision record Y-W13 §5.4). A signer that runs as its own user must not be
+/// a way for the façade to read or overwrite that user's files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Exchange {
+    /// Any path the signer's user can reach (the single-user default: the façade is that user).
+    #[default]
+    Anywhere,
+    /// Regular files directly inside this directory only (`-exchangedir`), no symbolic link
+    /// followed.
+    Dir(std::path::PathBuf),
+    /// None: an isolated signer started without `-exchangedir`.
+    Refused,
+}
+
+impl Exchange {
+    /// The path the signer opens for the request's `path`, and whether it must not follow a
+    /// link there; `Err` with the reason when the path is outside what this signer exchanges.
+    pub fn resolve(&self, path: &str) -> Result<(std::path::PathBuf, bool), String> {
+        use std::path::{Component, Path};
+        match self {
+            Exchange::Anywhere => Ok((Path::new(path).to_path_buf(), false)),
+            Exchange::Refused => Err(
+                "this signer exchanges no files (it runs isolated without -exchangedir=<dir>)"
+                    .into(),
+            ),
+            Exchange::Dir(d) => {
+                let p = Path::new(path);
+                let outside = || {
+                    format!(
+                        "{path}: this signer reads and writes files directly inside {} only (-exchangedir)",
+                        d.display()
+                    )
+                };
+                let name = match p.components().next_back() {
+                    Some(Component::Normal(n)) if p.is_absolute() => n,
+                    _ => return Err(outside()),
+                };
+                let (parent, dir) = (
+                    p.parent().and_then(|q| q.canonicalize().ok()),
+                    d.canonicalize().ok(),
+                );
+                if parent.is_none() || parent != dir {
+                    return Err(outside());
+                }
+                Ok((dir.expect("checked").join(name), true))
+            }
+        }
+    }
 }
 
 fn now() -> i64 {
@@ -160,6 +213,7 @@ impl SignerCore {
             pq_imported: Mutex::new(pq_imported),
             yugen_acct: Mutex::new(yugen_acct),
             dir: dir.to_path_buf(),
+            exchange: Exchange::default(),
         })
     }
 

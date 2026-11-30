@@ -10,9 +10,21 @@
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] init [-mnemonic="<words>" | -mnemonicfile=<file>] [-birthday=<h>]
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] public [-pq=<scheme>:<from>:<count>]...
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] serve [-socket=<path>] [-watchstdin]
+//!             [-allowuid=<uid>]... [-adminuid=<uid>]... [-norpcpassphrase] [-exchangedir=<dir>]
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] restore -from=<backup> [-salvage]
+//! yewd-signer (-datadir=<dir> | -socket=<path>) unlock [-timeout=<seconds>]
+//! yewd-signer (-datadir=<dir> | -socket=<path>) lock
+//! yewd-signer (-datadir=<dir> | -socket=<path>) encrypt [-pq=<scheme>:<from>:<count>]...
 //! yewd-signer -version
 //! ```
+//!
+//! `serve` with `-allowuid`/`-adminuid` admits those users only, each in its role, instead of
+//! "this process's own user" (decision record Y-W13 §5.4, `server.rs`); `-norpcpassphrase`
+//! then keeps every passphrase, import and export to the operator role, and `-exchangedir`
+//! names the one directory `dump`, `backup` and `import_dump` read and write in (without it
+//! an isolated signer refuses the three). `unlock`, `lock` and `encrypt` are the operator's
+//! commands: clients of a running signer's socket that read the passphrase from the terminal
+//! (echo off) or from standard input, so it passes through no other process (`operator.rs`).
 //!
 //! `init` prints `{"created": bool, "birthday": n}`; `public` prints the
 //! [`yewd_proto::PublicBundle`] JSON; `serve` (S2) answers the protocol of `yewd-proto` on the Unix
@@ -30,8 +42,10 @@ fn usage() -> ! {
     eprintln!(
         "usage: yewd-signer -datadir=<dir> [-regtest|-testnet] init [-mnemonic=\"<words>\" | -mnemonicfile=<file>] [-birthday=<h>]\n       \
          yewd-signer -datadir=<dir> [-regtest|-testnet] public [-pq=<scheme>:<from>:<count>]...\n       \
-         yewd-signer -datadir=<dir> [-regtest|-testnet] serve [-socket=<path>] [-watchstdin]\n       \
+         yewd-signer -datadir=<dir> [-regtest|-testnet] serve [-socket=<path>] [-watchstdin]\n                   \
+         [-allowuid=<uid>]... [-adminuid=<uid>]... [-norpcpassphrase] [-exchangedir=<dir>]\n       \
          yewd-signer -datadir=<dir> [-regtest|-testnet] restore -from=<backup> [-salvage]\n       \
+         yewd-signer (-datadir=<dir> | -socket=<path>) unlock [-timeout=<seconds>] | lock | encrypt [-pq=...]\n       \
          yewd-signer -version"
     );
     std::process::exit(2)
@@ -53,6 +67,9 @@ fn main() {
     let mut watch_stdin = false;
     let mut from: Option<PathBuf> = None;
     let mut salvage = false;
+    let mut access = yewd_signer::server::Access::default();
+    let mut exchange: Option<PathBuf> = None;
+    let mut timeout: Option<i64> = None;
     for arg in std::env::args().skip(1) {
         let body = arg
             .strip_prefix("--")
@@ -85,6 +102,11 @@ fn main() {
             "watchstdin" => watch_stdin = true,
             "from" => from = Some(PathBuf::from(value)),
             "salvage" => salvage = true,
+            "allowuid" => access.allow.push(value.parse().unwrap_or_else(|_| usage())),
+            "adminuid" => access.admin.push(value.parse().unwrap_or_else(|_| usage())),
+            "norpcpassphrase" => access.no_rpc_passphrase = true,
+            "exchangedir" => exchange = Some(PathBuf::from(value)),
+            "timeout" => timeout = Some(value.parse().unwrap_or_else(|_| usage())),
             "birthday" => birthday = value.parse().unwrap_or_else(|_| usage()),
             "pq" => {
                 let parts: Vec<&str> = value.split(':').collect();
@@ -107,6 +129,20 @@ fn main() {
             _ => fail(format!("yewd-signer: unknown option -{name}")),
         }
     }
+    // the operator's commands: clients of a running signer, by its socket or its directory
+    if let Some(c @ ("unlock" | "lock" | "encrypt")) = command.as_deref() {
+        let path = socket.or_else(|| {
+            datadir
+                .as_ref()
+                .map(|d| yewd_proto::client::socket_path(d, yewd_signer::server::my_uid()))
+        });
+        let Some(path) = path else { usage() };
+        match yewd_signer::operator::run(c, path, timeout, req.pq) {
+            Ok(line) => println!("{line}"),
+            Err(e) => fail(e),
+        }
+        return;
+    }
     let Some(dir) = datadir else { usage() };
     match command.as_deref() {
         Some("init") => match init(&dir, network, mnemonic.as_deref(), birthday) {
@@ -128,11 +164,27 @@ fn main() {
         }
         Some("serve") => {
             let ks = Keystore::load(&dir, network).unwrap_or_else(|e| fail(e));
-            let core = yewd_signer::sign::SignerCore::open(ks, &dir).unwrap_or_else(|e| fail(e));
+            let mut core =
+                yewd_signer::sign::SignerCore::open(ks, &dir).unwrap_or_else(|e| fail(e));
+            if access.no_rpc_passphrase && access.allow.is_empty() {
+                fail("yewd-signer: -norpcpassphrase needs -allowuid=<the façade's uid>: without roles every peer is the operator");
+            }
+            // an isolated signer reads and writes request-named files in one directory only
+            core.exchange = match exchange {
+                Some(d) => match d.canonicalize() {
+                    Ok(d) if d.is_dir() => yewd_signer::sign::Exchange::Dir(d),
+                    _ => fail(format!(
+                        "yewd-signer: -exchangedir={}: not a directory",
+                        d.display()
+                    )),
+                },
+                None if access.isolated() => yewd_signer::sign::Exchange::Refused,
+                None => yewd_signer::sign::Exchange::Anywhere,
+            };
             let path = socket.unwrap_or_else(|| {
                 yewd_proto::client::socket_path(&dir, yewd_signer::server::my_uid())
             });
-            if let Err(e) = yewd_signer::server::serve(core, path, watch_stdin) {
+            if let Err(e) = yewd_signer::server::serve(core, path, watch_stdin, access) {
                 fail(e)
             }
         }
