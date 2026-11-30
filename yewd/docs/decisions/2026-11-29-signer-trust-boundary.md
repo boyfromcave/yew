@@ -675,6 +675,44 @@ unblocks the signal and raises it with the default disposition). Test: `signer/t
 roles.rs` `a_signal_at_the_passphrase_prompt_restores_the_echo` (the prompt in a process group
 of its own on a pseudo-terminal: an orphaned group ignores SIGTSTP).
 
+**4. The client's read timeout (§5.7 item 7, Low).** The inherited channel has **no read
+timeout**: its signer is the façade's child, so a slow request is waited for (a fixed 120 s
+had dropped a channel that cannot be reopened, and every wallet call then failed until a
+restart), and a signer that ended ends the request at once (end of stream). A channel that
+is lost is reported by `SocketClient::lost`; the façade then ends and reaps the old process
+and **starts the signer again** (`SocketSigner::restart`): the request that met the loss
+answers an error that says so and is not sent again (it may have been acted on), and the
+new signer's wallet is locked until it is unlocked again. Connections by path (a signer
+someone else runs) keep their 120 s and reopen as before. Tests: `proto/src/client.rs`
+`the_inherited_channel_waits_and_reports_its_loss`, `facade/tests/isolation.rs`
+`a_lost_signer_is_started_again` (the real binaries: the signer is killed, the next request
+says yewd started it again, the one after is served).
+
+**5. The smaller items (§5.7 item 7).** Done: `otag_report` calls are capped per run
+(`RELAY_OTAG_REPORTS_MAX`, two per transfer and the most queued payments a sync sends:
+`facade/tests/yugen_relay.rs` `otag_reports_are_capped_per_run`); queued payments carry the
+tip height they were queued at and **expire** after `INTENT_EXPIRY_BLOCKS` (1,152, about a
+day): the façade refuses to sign one past it (checked against its own node's tip at the
+signing request) and marks it `expired`; a signature that fails marks the record `failed`
+with the reason, and a payment the engine reports failed or no longer lists is marked so
+(each logged), instead of being deleted while the engine may still show it waiting;
+`yugen_listqueued` lists the façade's record (`facade/tests/yugen_relay.rs`
+`a_queued_payment_that_fails_or_expires_is_reported_and_listed`); Ctrl-Z at the prompt (item
+3 above). **Not done**: `encrypt` by a same-user path connection on a wallet that is not
+encrypted (a denial: the wallet is encrypted under a passphrase the user does not know; the
+plan was to accept it only from the operator's tool reading a terminal, checked by the
+signer through the peer's executable, which same-user code can still drive through a pty);
+a size cap on import files read from the exchange directory.
+
+**6. Proving under the machine's memory bound.** The engine leads its own session (§5.7), so
+a harness that bounds memory by process group no longer counts the engine and its provers.
+On **regtest only**, `YEWD_REGTEST_ENGINE_IN_GROUP=1` in yewd's environment keeps the engine
+in yewd's process group (no `setsid`); the run's end still stops every process under the
+engine. On any other network the variable is ignored with a warning; the production default
+is unchanged. Test: `facade/src/yugen.rs`
+`the_engine_stays_in_yewds_group_on_regtest_only_and_only_when_asked` (the group the engine
+runs in, both ways).
+
 ## 6. What each install protects
 
 After the review fixes. "Sandbox" is the engine under a `-yugenwrap` launcher that confines
@@ -795,3 +833,6 @@ isolation and documents. Each line is updated by the commit that does the work.
 | Third review, 1. The counter stall | done (f3fe836, 578e035) | §5.3 "The counter stall, closed", §5.8. Engine `yugen/wallet/src/engine.rs` `otag_choice` (normal pair, else the lowest counters below the limit neither on chain nor built before, else reuse), `Engine::otag_pair` (a refused report keeps the first top), `store.rs` `otag_assigned`/`otag_assign`. Tests: `yugen/wallet/tests/otag_counters.rs` `a_chain_of_paid_deposits_at_the_accounts_tags_never_stalls_the_wallet` (failed before the change: the pair reached 4,096), `an_epoch_with_every_counter_used_still_gives_an_admitted_pair`; `signer/tests/yugen_transfer.rs` `a_chain_of_paid_deposits_never_stalls_the_signer_and_a_lost_record_is_rebuilt` (the signer's side, which needed no change: it passed before too) |
 | Third review, 2. Scan checkpoints | done (57a1a98) | §5.8. `engine.rs` `chain_scan` (`checkpoint_every`, `SCAN_CHECKPOINT_BLOCKS` 500), the façade's timeout error says the next call goes on. Test `yugen/wallet/tests/scan_checkpoint.rs` |
 | Third review, 3. Whom the operator's tool talks to | done (7514078) | §5.8. `signer/src/operator.rs` `connect_authenticated`, `expected_uid`, `-signeruid`; `server.rs` `peer_pid`, `pid_executable`; `yewd-proto` `SocketClient::connected` (`Mode::Once`), `fallback_dir`. Tests in `signer/tests/roles.rs` and `proto/src/client.rs`. Not done: P2 (a challenge key), for the reason in §5.8 |
+| Third review, 4. The client's read timeout | done (96cbe31) | §5.8 item 4. `proto/src/client.rs` (`inherited` without a read timeout, `lost`), `facade/src/wallet.rs` `SocketSigner::{start, restart, child_pid}`. Tests as listed there |
+| Third review, 5. Smaller items | done in part (76eeddf; Ctrl-Z in 7514078) | §5.8 item 5: the `otag_report` cap, queued-payment expiry, failure reports and `yugen_listqueued`, Ctrl-Z. **Not done**: `encrypt` by a same-user path connection, the import file size cap |
+| Third review, 6. The engine in the harness's process group | done (0bf99fe) | §5.8 item 6, `YEWD_REGTEST_ENGINE_IN_GROUP` (regtest only) |

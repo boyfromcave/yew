@@ -560,6 +560,10 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
   launcher elsewhere): without one the engine is the façade's user and could write an entry
   itself, so a payment that would have to wait for the mailbox hosts is refused with an
   error that says so, and nothing queued is ever signed. A read call gets no signature.
+  A queued payment not sent within 1,152 blocks (about a day) **expires**: it is dropped,
+  reported in yewd's log, and never signed after that; one whose signature fails is marked
+  failed with the reason. `yugen_listqueued` lists the façade's record (waiting, signed,
+  failed, expired, dropped) with what the user asked for, newest first.
 - **The engine has no authority at the node.** It is given neither the node's address nor
   its cookie or password. Its node calls go to the façade on the same inherited line, and
   the façade makes only these on its own connection, each with exactly the parameters it
