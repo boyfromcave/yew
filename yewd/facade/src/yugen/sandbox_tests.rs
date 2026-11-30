@@ -68,7 +68,12 @@ fn errno_word(r: i32) -> String {
     }
 }
 
-/// A `sysctl` by name (`hw.ncpu`, `kern.hostname`).
+/// A `sysctl` by name (`hw.ncpu`, `kern.hostname`; macOS).
+#[cfg(not(target_os = "macos"))]
+fn sysctl_name(_: &str) -> String {
+    "none".into()
+}
+#[cfg(target_os = "macos")]
 fn sysctl_name(name: &str) -> String {
     let Ok(n) = std::ffi::CString::new(name) else {
         return "error".into();
