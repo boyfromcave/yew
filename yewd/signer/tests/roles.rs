@@ -229,6 +229,44 @@ fn an_isolated_signer_exchanges_files_in_one_directory_only() {
         import(&c, &ex.join("d1")),
         Response::ImportedDump(_)
     ));
+    // finding H: a name that exists in the exchange directory is never written through. A
+    // hard link the façade's user planted to a file of the signer's is not truncated; a
+    // FIFO is not opened (the signer would wait for a reader with its core locked): each
+    // is refused, at once
+    let victim = sd.join("victim");
+    std::fs::write(&victim, "the signer's own").unwrap();
+    std::fs::hard_link(&victim, ex.join("b2")).unwrap();
+    let fifo = std::ffi::CString::new(ex.join("b3").display().to_string()).unwrap();
+    // SAFETY: mkfifo with a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o660) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let r = [
+                backup(&c, &ex.join("b1")), // written above
+                backup(&c, &ex.join("b2")),
+                backup(&c, &ex.join("b3")),
+                dump(&c, &ex.join("b3")),
+            ];
+            tx.send(r.iter().all(refused)).unwrap();
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(20));
+        if done.is_err() {
+            // unblock the writer so the test fails instead of hanging
+            let _ = std::fs::OpenOptions::new().read(true).open(ex.join("b3"));
+        }
+        assert_eq!(
+            done,
+            Ok(true),
+            "an existing name was written through, or the signer blocked on a FIFO"
+        );
+    });
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "the signer's own"
+    );
+    let _ = std::fs::remove_file(ex.join("b2"));
+    let _ = std::fs::remove_file(ex.join("b3"));
     // outside, below, above, relative, the signer's own files
     let bad = [
         out.join("d2"),

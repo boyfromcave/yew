@@ -67,7 +67,12 @@ fn write_new(
     let (file, confined) = exchange.resolve(path).map_err(|e| (refuse::FAILED, e))?;
     let mut o = std::fs::OpenOptions::new();
     o.write(true);
-    if create_new {
+    // In an exchange directory (which the façade's user writes too) the file is always made
+    // here, never opened: a name that exists is refused whatever it is. So a hard link
+    // planted under the name is not truncated, a symbolic link is not followed, and a FIFO
+    // is not opened (which would block this signer, with its core's lock held, until
+    // someone read it). O_NONBLOCK and the check below are a second line.
+    if create_new || confined {
         o.create_new(true);
     } else {
         o.create(true).truncate(true);
@@ -77,15 +82,33 @@ fn write_new(
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(if confined { 0o660 } else { 0o600 });
         if confined {
-            o.custom_flags(libc::O_NOFOLLOW);
+            o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
     }
     let mut f = o.open(&file).map_err(|e| {
         (
             refuse::FAILED,
-            format!("Cannot open wallet dump file {path}: {}", strerror(&e)),
+            if confined && e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("Cannot open wallet dump file {path}: it exists (a file in the exchange directory is never overwritten: remove it or name another)")
+            } else {
+                format!("Cannot open wallet dump file {path}: {}", strerror(&e))
+            },
         )
     })?;
+    #[cfg(unix)]
+    if confined {
+        use std::os::unix::fs::MetadataExt;
+        let regular = f
+            .metadata()
+            .map(|m| m.file_type().is_file() && m.nlink() == 1)
+            .unwrap_or(false);
+        if !regular {
+            return no(
+                refuse::FAILED,
+                format!("Cannot open wallet dump file {path}: not a regular file of its own"),
+            );
+        }
+    }
     f.write_all(text.as_bytes())
         .and_then(|_| f.sync_all())
         .map_err(|e| (refuse::FAILED, format!("{path}: {e}")))
