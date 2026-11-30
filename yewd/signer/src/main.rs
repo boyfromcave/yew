@@ -13,9 +13,9 @@
 //!             [-allowuid=<uid>]... [-adminuid=<uid>]... [-norpcpassphrase] [-exchangedir=<dir>]
 //! yewd-signer -datadir=<dir> [-regtest|-testnet] restore -from=<backup> [-salvage]
 //! yewd-signer (-datadir=<dir> | -socket=<path>) [-signeruid=<uid>] unlock [-timeout=<seconds>]
-//! yewd-signer (-datadir=<dir> | -socket=<path>) lock
-//! yewd-signer (-datadir=<dir> | -socket=<path>) encrypt [-pq=<scheme>:<from>:<count>]...
-//! yewd-signer (-datadir=<dir> | -socket=<path>) adopt [-from=<legacy-seed.sealed | wallet.json | hex file>]
+//! yewd-signer (-datadir=<dir> | -socket=<path>) [-signeruid=<uid>] lock
+//! yewd-signer (-datadir=<dir> | -socket=<path>) [-signeruid=<uid>] encrypt [-pq=<scheme>:<from>:<count>]...
+//! yewd-signer (-datadir=<dir> | -socket=<path>) [-signeruid=<uid>] adopt [-from=<legacy-seed.sealed | wallet.json | hex file>]
 //! yewd-signer -version
 //! ```
 //!
@@ -26,6 +26,11 @@
 //! an isolated signer refuses the three). `unlock`, `lock` and `encrypt` are the operator's
 //! commands: clients of a running signer's socket that read the passphrase from the terminal
 //! (echo off) or from standard input, so it passes through no other process (`operator.rs`).
+//! They expect the signer to run as this user unless `-signeruid=<uid>` names its user (an
+//! isolated signer: `-signeruid=$(id -u yewd-signer)`); the user is never inferred from the
+//! owner of `-datadir` or of the socket's directory, and with `-signeruid` a symbolic link on
+//! the socket's path is refused unless it sits in a root-owned directory no other user can
+//! write.
 //!
 //! `init` takes the recovery phrase from standard input (`-mnemonic=-`, one line), from a file
 //! (`-mnemonicfile`), or from the command line (`-mnemonic="<words>"`: any process of the user
@@ -52,8 +57,10 @@ fn usage() -> ! {
          [-allowuid=<uid>]... [-adminuid=<uid>]... [-norpcpassphrase] [-exchangedir=<dir>]\n       \
          yewd-signer -datadir=<dir> [-regtest|-testnet] restore -from=<backup> [-salvage]\n       \
          yewd-signer (-datadir=<dir> | -socket=<path>) [-signeruid=<uid>] unlock [-timeout=<seconds>] | lock | encrypt [-pq=...]\n       \
-         yewd-signer (-datadir=<dir> | -socket=<path>) adopt [-from=<file>]\n       \
-         yewd-signer -version"
+         yewd-signer (-datadir=<dir> | -socket=<path>) [-signeruid=<uid>] adopt [-from=<file>]\n       \
+         yewd-signer -version\n\n\
+         unlock, lock, encrypt and adopt expect the signer to run as this user; for a signer\n\
+         installed as its own user give -signeruid=<uid> (e.g. -signeruid=$(id -u yewd-signer))"
     );
     std::process::exit(2)
 }
@@ -176,18 +183,17 @@ fn main() {
     }
     // the operator's commands: clients of a running signer, by its socket or its directory
     if let Some(c @ ("unlock" | "lock" | "encrypt" | "adopt")) = command.as_deref() {
+        // the signer's user: -signeruid, else this user; never inferred from the path (sixth
+        // review round, 6: a symbolic link or another user's directory would name that user)
         let path = socket.or_else(|| {
-            datadir
-                .as_ref()
-                .map(|d| yewd_proto::client::socket_path(d, yewd_signer::server::my_uid()))
+            datadir.as_ref().map(|d| {
+                let u = signer_uid.unwrap_or_else(yewd_signer::server::my_uid);
+                yewd_proto::client::socket_path(d, u)
+            })
         });
         let Some(path) = path else { usage() };
-        let (uid, why) =
-            yewd_signer::operator::expected_uid(signer_uid, datadir.as_deref(), Some(&path))
-                .unwrap_or_else(|e| fail(e));
-        if let Some(w) = why {
-            eprintln!("{w}");
-        }
+        let uid =
+            yewd_signer::operator::expected_uid(signer_uid, &path).unwrap_or_else(|e| fail(e));
         let done = if c == "adopt" {
             yewd_signer::operator::adopt(path, uid, from)
         } else {
@@ -195,6 +201,9 @@ fn main() {
         };
         match done {
             Ok(line) => println!("{line}"),
+            Err(e) if signer_uid.is_none() && e.contains("this may not be the signer") => fail(format!(
+                "{e}\n(the signer is expected to run as this user; a signer installed as its own user is named with -signeruid=<uid>, e.g. -signeruid=$(id -u yewd-signer))"
+            )),
             Err(e) => fail(e),
         }
         return;

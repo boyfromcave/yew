@@ -95,7 +95,7 @@ the project's tests**; "What was exercised" at the end says what was.
      in `<datadir>/<net>/yugen/wallet.json`): with `-norpcpassphrase` the façade cannot hand
      it over, and every Yugen call says so until you do, once, with the wallet unlocked:
      `sudo -u yewd cat /var/lib/yewd/yugen/legacy-seed.sealed > /var/lib/yewd-exchange/legacy`,
-     then `yewd-signer -socket=/run/yewd-signer/signer.sock adopt -from=/var/lib/yewd-exchange/legacy`,
+     then `yewd-signer -socket=/run/yewd-signer/signer.sock -signeruid=$(id -u yewd-signer) adopt -from=/var/lib/yewd-exchange/legacy`,
      then remove that copy. The next Yugen call finds the signer holding the seed and
      removes the façade's own copy.
    - `-exchangedir`: the one directory the signer writes dumps and backups to and reads
@@ -118,20 +118,23 @@ the project's tests**; "What was exercised" at the end says what was.
 5. **Encrypt, unlock, lock** (the operator, on a terminal):
 
    ```sh
-   yewd-signer -socket=/run/yewd-signer/signer.sock encrypt      # asks twice, echo off
+   yewd-signer -socket=/run/yewd-signer/signer.sock -signeruid=$(id -u yewd-signer) encrypt   # asks twice, echo off
    systemctl restart yewd-signer yewd                            # as after ycashd's encryptwallet
-   yewd-signer -socket=/run/yewd-signer/signer.sock unlock -timeout=600
-   yewd-signer -socket=/run/yewd-signer/signer.sock lock
+   yewd-signer -socket=/run/yewd-signer/signer.sock -signeruid=$(id -u yewd-signer) unlock -timeout=600
+   yewd-signer -socket=/run/yewd-signer/signer.sock -signeruid=$(id -u yewd-signer) lock
    ```
 
-   With `-socket` alone the tool takes the signer's user to be the owner of the socket's
-   directory (`/run/yewd-signer`, the signer user's, which no other user can write) and says
-   so on standard error, but only when the path is absolute and every directory above that
-   one is root's and writable by no other user (no sticky exception); under `/tmp` (the
-   fallback `/tmp/yewd-<uid>/`, which another user could have made first) or any other path
-   it refuses and asks for `-signeruid`; `-signeruid=$(id -u yewd-signer)` names it explicitly, and
-   `-datadir=/var/lib/yewd-signer` (the owner of that directory) does too. It then checks the
-   directories, the socket and the connected process's user before it asks for anything.
+   The tool expects the signer to run as the tool's own user unless `-signeruid=<uid>` names
+   the signer's user, so here, where the signer is `yewd-signer`, give
+   `-signeruid=$(id -u yewd-signer)` (with `-socket`, or with
+   `-datadir=/var/lib/yewd-signer`, from which the socket's path is derived). It never takes
+   the signer's user from the path: not from the owner of the socket's directory nor from the
+   owner of `-datadir`, since a symbolic link or a directory another user made (under `/tmp`,
+   say) would then name that user and the passphrase would go to it. With `-signeruid`, a
+   symbolic link on the socket's path as typed is refused unless the directory holding it is
+   root's and writable by no other user (the system's `/var` and `/tmp` links on macOS pass);
+   give the real path otherwise. It then checks the directories, the socket and the connected
+   process's user against that user before it asks for anything.
 
    The passphrase is read from the terminal with the echo off, or as one line of standard
    input when that is not a terminal (`systemd-ask-password | yewd-signer ... unlock`). It is
@@ -209,9 +212,9 @@ the project's tests**; "What was exercised" at the end says what was.
 
 ```sh
 sudo -u yewd cat /var/lib/yewd-signer/seed.json            # must fail: Permission denied
-sudo -u yewd yewd-signer -socket=/run/yewd-signer/signer.sock unlock </dev/null
+sudo -u yewd yewd-signer -socket=/run/yewd-signer/signer.sock -signeruid=$(id -u yewd-signer) unlock </dev/null
                                                            # must fail: refused (role)
-sudo -u nobody yewd-signer -socket=/run/yewd-signer/signer.sock lock
+sudo -u nobody yewd-signer -socket=/run/yewd-signer/signer.sock -signeruid=$(id -u yewd-signer) lock
                                                            # must fail: cannot connect, or the connection is closed
 yewd-cli walletpassphrase x 60                             # must fail, naming yewd-signer (with -norpcpassphrase)
 yewd-cli getbalance                                        # works
