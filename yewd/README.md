@@ -645,6 +645,8 @@ The public bundle gains `imported` (the imported keys' public keys, in store ord
 | `sapling_build` | `SaplingBuildRequest` (`z_sendmany`) | `built` (the transaction, hex) |
 | `sign` | `SignRequest` with `sapling: SaplingPart` (a YED builder's Sapling part) | `signed` |
 | `yugen_adopt_seed` | `{form: "plain", seed}` \| `{form: "sealed", blob}` (Y-W13 §5.2: a Yugen account seed that is not the phrase's) | `yugen_adopted` `{stored, seed_fp}` |
+| `yugen_view_keys` | — (Y-W13 §5.1: the Yugen account's keys without the Falcon signing seed, `rkm`, `sk_a`, `delm`; not yet used by the engine) | `yugen_view_keys` `{network, account, nk, ovk_view, rsk, ivk_req, dkm, saltm, falcon_pk, seed_fp, host_del_token}` |
+| `yugen_address_keys` | `[{kind, a, b}]` (at most 4,096 address identifiers) | `yugen_address_keys` `[rkh_d hex]` |
 
 `hello` gains `encrypted` and `unlocked_until`. The encrypted store (`signer/src/seal.rs`): the phrase,
 and the imported keys, sealed with ChaCha20-Poly1305 under PBKDF2-HMAC-SHA256 (100,000 iterations) of

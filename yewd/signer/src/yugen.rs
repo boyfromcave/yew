@@ -929,6 +929,73 @@ impl SignerCore {
 }
 
 impl SignerCore {
+    /// [`yewd_proto::Request::YugenViewKeys`] (decision record Y-W13 §5.1): the account's keys
+    /// without the Falcon signing seed, `rkm`, `sk_a` or `delm`.
+    pub fn yugen_view_keys(&self) -> Result<yewd_proto::YugenViewKeys, Refused> {
+        use yewd_proto::Secret;
+        let seed = self.yugen_seed()?;
+        let bytes = zeroize::Zeroizing::new(
+            hex::decode(&*seed).map_err(|_| (refuse::FAILED, "Yugen seed".to_string()))?,
+        );
+        let w = self.own_yugen_wallet()?;
+        let k = &w.keys;
+        let key = |b: &B32| Secret::new(hex::encode(b));
+        let del = blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(b"YugenDelToken\0\0\0")
+            .hash(&bytes);
+        Ok(yewd_proto::YugenViewKeys {
+            network: k.network,
+            account: k.account,
+            nk: key(&k.nk),
+            ovk_view: key(&k.ovk_view),
+            rsk: key(&k.rsk),
+            ivk_req: key(&k.ivk_req),
+            dkm: key(&k.dkm),
+            saltm: key(&k.saltm),
+            falcon_pk: hex::encode(&w.pk),
+            seed_fp: yugen_seed_fp(&bytes),
+            host_del_token: Secret::new(hex::encode(del.as_bytes())),
+        })
+    }
+
+    /// [`yewd_proto::Request::YugenAddressKeys`]: `rkh_d` of each identifier. `rk_d` itself
+    /// never leaves the signer.
+    pub fn yugen_address_keys(
+        &self,
+        ids: &[yewd_proto::YugenAddrId],
+    ) -> Result<Vec<String>, Refused> {
+        if ids.len() > yewd_proto::YUGEN_ADDRESS_KEYS_MAX {
+            return no(
+                refuse::MALFORMED,
+                format!(
+                    "at most {} address identifiers a request",
+                    yewd_proto::YUGEN_ADDRESS_KEYS_MAX
+                ),
+            );
+        }
+        if let Some(d) = ids.iter().find(|d| d.kind > yugen_ref::keys::KIND_INTERNAL) {
+            return no(
+                refuse::MALFORMED,
+                format!("address identifier kind {}: unknown (spec §4.3)", d.kind),
+            );
+        }
+        let w = self.own_yugen_wallet()?;
+        Ok(ids
+            .iter()
+            .map(|d| {
+                let d = AddrId {
+                    kind: d.kind,
+                    a: d.a,
+                    b: d.b,
+                };
+                hex::encode(w.address_keys(d).rkh_d)
+            })
+            .collect())
+    }
+}
+
+impl SignerCore {
     /// The Yugen deposit request (the module's rules 1–8, then the signatures).
     pub fn sign_yugen_deposit(&self, r: &YugenDepositRequest) -> Result<Signed, Refused> {
         let raw = hex::decode(&r.tx).map_err(|e| (refuse::MALFORMED, format!("tx: {e}")))?;

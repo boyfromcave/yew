@@ -442,6 +442,10 @@ impl SignerCore {
                 .yugen_seed()
                 .map(|h| Response::Dumped(yewd_proto::Secret::new(h.to_string()))),
             Request::YugenAdoptSeed(a) => self.yugen_adopt(a).map(Response::YugenAdopted),
+            Request::YugenViewKeys => self.yugen_view_keys().map(Response::YugenViewKeys),
+            Request::YugenAddressKeys(ids) => {
+                self.yugen_address_keys(ids).map(Response::YugenAddressKeys)
+            }
         };
         r.unwrap_or_else(|(c, m)| Response::refused(c, m))
     }

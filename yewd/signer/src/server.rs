@@ -177,8 +177,11 @@ pub fn serve_connection(core: &Mutex<SignerCore>, s: UnixStream) {
         let mut out = serde_json::to_string(&resp).expect("serializable");
         out.push('\n');
         let sent = w.write_all(out.as_bytes());
-        // an answer can hold a secret too (a dumped key, the engine's seed)
-        scrub(&mut out, matches!(resp, Response::Dumped(_)));
+        // an answer can hold a secret too (a dumped key, the engine's seed, its viewing keys)
+        scrub(
+            &mut out,
+            matches!(resp, Response::Dumped(_) | Response::YugenViewKeys(_)),
+        );
         if sent.is_err() {
             return;
         }

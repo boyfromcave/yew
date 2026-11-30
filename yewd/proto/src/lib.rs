@@ -534,6 +534,44 @@ pub struct YugenAdopted {
     pub seed_fp: String,
 }
 
+/// The Yugen account's keys without spend authority (decision record Y-W13 §5.1; yugen-spec
+/// §4.2, §4.5): what the Yugen engine scans and builds with. Not among them: the Falcon signing
+/// seed, the recovery-key master `rkm` (its `rk_d` spends through the hash-only exit and in mode
+/// 1), the account key `sk_a` (it derives `rkm`) and `delm`. Each key is 32 bytes, hex. The
+/// holder sees everything the account does and can sign nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenViewKeys {
+    /// The Yugen network byte (spec §2) and the account number.
+    pub network: u8,
+    pub account: u32,
+    pub nk: Secret,
+    pub ovk_view: Secret,
+    pub rsk: Secret,
+    pub ivk_req: Secret,
+    pub dkm: Secret,
+    pub saltm: Secret,
+    /// The account's Falcon-512 public key (897 bytes, hex): witness material, never on chain.
+    pub falcon_pk: String,
+    /// The account seed's fingerprint as the engine's state file keeps it
+    /// (`BLAKE2b-256("Ycash_YugenSd_FP", seed)`, hex).
+    pub seed_fp: String,
+    /// The engine's mailbox-host deletion token (`BLAKE2b-256("YugenDelToken", seed)`, hex):
+    /// it replaces or deletes this wallet's address records at the hosts, nothing else.
+    pub host_del_token: Secret,
+}
+
+/// A Yugen address identifier `d` (spec §4.3): `kind` 0 static, 1 request, 2 internal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenAddrId {
+    pub kind: u8,
+    pub a: u32,
+    #[serde(default)]
+    pub b: u16,
+}
+
+/// The most address identifiers one [`Request::YugenAddressKeys`] names.
+pub const YUGEN_ADDRESS_KEYS_MAX: usize = 4096;
+
 /// `importwallet` / `z_importwallet`: read the dump at `path`; the signer keeps its secrets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportDumpRequest {
@@ -734,6 +772,15 @@ pub enum Request {
     /// Take a Yugen account seed that is not the phrase's into the signer's custody (Y-W13
     /// §5.2), answered with [`Response::YugenAdopted`].
     YugenAdoptSeed(YugenAdopt),
+    /// The Yugen account's keys without spend authority, for the engine (Y-W13 §5.1), answered
+    /// with [`Response::YugenViewKeys`]; refused while locked. Not an export of a spending key:
+    /// no passphrase is asked.
+    YugenViewKeys,
+    /// `rkh_d = H_rkh(rk_d)` (spec §4.3, 32 bytes hex) of each address identifier, in order (at
+    /// most [`YUGEN_ADDRESS_KEYS_MAX`]): the one part of `auth_d` the viewing keys do not give,
+    /// since it comes from the recovery key. Answered with [`Response::YugenAddressKeys`];
+    /// refused while locked.
+    YugenAddressKeys(Vec<YugenAddrId>),
 }
 
 /// A request with its protocol version.
@@ -789,6 +836,8 @@ pub enum Response {
     /// A built transaction, hex (`sapling_build`).
     Built(String),
     YugenAdopted(YugenAdopted),
+    YugenViewKeys(YugenViewKeys),
+    YugenAddressKeys(Vec<String>),
     Refused(Refusal),
 }
 
