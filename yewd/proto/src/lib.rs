@@ -694,6 +694,15 @@ pub struct YugenTransferRequest {
     pub intent: YugenIntent,
 }
 
+/// [`Request::YugenOwnAddress`]: the address as text, and for a short form the full address
+/// it names (hex), which the signer recomputes from its own keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenOwnAddress {
+    pub address: String,
+    #[serde(default)]
+    pub full: Option<String>,
+}
+
 /// A transfer the signer built and signed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YugenTransferSigned {
@@ -952,6 +961,12 @@ pub enum Request {
     /// [`Response::YugenOtagTop`]: one past the highest outgoing-tag counter of the epoch the
     /// signer has signed or now accepts from the chain; refused while locked.
     YugenOtagReport(YugenOtagReport),
+    /// Is this Yugen address text (with the full address of a short form, hex) one of this
+    /// account's (fifth review round, I)? Static address 0 in full or short form, with an
+    /// optional payment request of the account's. Answered with [`Response::YugenOwnAddress`];
+    /// refused while locked. The façade asks before it hands an address the engine made to the
+    /// user, and before it trusts the engine-writable address file.
+    YugenOwnAddress(YugenOwnAddress),
     /// The façade's channel (decision record Y-W13 §5.6): the connection that asks first after
     /// the signer's start becomes the one on which the signer signs, and is given a resume
     /// secret; a later connection is the channel only with that secret. Answered by the server
@@ -1032,6 +1047,8 @@ pub enum Response {
     YugenAddressKeys(Vec<String>),
     YugenTransferSigned(YugenTransferSigned),
     YugenOtagTop(u32),
+    /// [`Request::YugenOwnAddress`]: true when the address is this account's.
+    YugenOwnAddress(bool),
     /// [`Request::OpenChannel`] was granted.
     Channel(ChannelOpened),
     Refused(Refusal),

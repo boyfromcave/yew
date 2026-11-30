@@ -508,6 +508,7 @@ impl SignerCore {
                 .sign_yugen_transfer(t)
                 .map(Response::YugenTransferSigned),
             Request::YugenOtagReport(r) => self.yugen_otag_report(r).map(Response::YugenOtagTop),
+            Request::YugenOwnAddress(a) => self.yugen_own_address(a).map(Response::YugenOwnAddress),
         };
         r.unwrap_or_else(|(c, m)| Response::refused(c, m))
     }

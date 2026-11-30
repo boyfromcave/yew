@@ -2728,6 +2728,64 @@ where
     });
 }
 
+/// Addresses the signer confirmed as the account's in this process (fifth review round, I).
+static OWN_CONFIRMED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// True when `address` was confirmed as the account's in this process.
+pub fn own_confirmed(address: &str) -> bool {
+    OWN_CONFIRMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(address)
+}
+
+/// Fifth review round, I: an address the engine made is handed to the user (or trusted as the
+/// account's) only once the signer confirms from its own keys that it is the account's, its
+/// encapsulation key, hosts and payment request included: an engine cannot have the user
+/// publish an address whose payments go elsewhere. A short form is checked with the full
+/// address it names (the engine's `staticaddress`; the signer recomputes it). Refused while
+/// the wallet is locked.
+pub async fn confirm_own(address: &str) -> Result<(), (i64, String)> {
+    if own_confirmed(address) {
+        return Ok(());
+    }
+    let w = WALLET
+        .get()
+        .ok_or((-1, "yugen engine: no wallet".to_string()))?
+        .clone();
+    let full = engine("staticaddress", json!([]))
+        .await?
+        .get("address")
+        .and_then(Value::as_str)
+        .map(String::from);
+    match w.yugen_own_address(address, full).await {
+        Ok(true) => {
+            OWN_CONFIRMED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(address.to_string());
+            Ok(())
+        }
+        Ok(false) => Err((
+            -4,
+            "Yugen: the address the engine made is not this wallet's Yugen account's (the signer does not \
+             confirm it): it is not handed out"
+                .into(),
+        )),
+        Err(e) => Err((e.code, e.message)),
+    }
+}
+
+/// An engine answer that is an address, confirmed as the account's before it is returned.
+async fn confirmed_address(v: Value) -> Result<Value, (i64, String)> {
+    let a = v
+        .as_str()
+        .ok_or((-4, "Yugen: the engine answered no address".to_string()))?;
+    confirm_own(a).await?;
+    Ok(v)
+}
+
 /// Maps the RPC names to engine methods. `wallet(method, params)` calls this yewd's own
 /// (transparent and Sapling) wallet: `yugen_send` to a Sapling address forwards with
 /// `z_sendmany`. `yugen_shield` is a deposit over the wallet's transparent coins (YW-1).
@@ -2743,9 +2801,11 @@ where
     match method {
         // The one Yugen address (ruling 15): the short form by default; [{"onetime": true}] adds a
         // fresh payment request. ({"reusable": true} is accepted and is the default.)
-        "yugen_getaddress" => engine("getaddress", json!(params)).await,
+        "yugen_getaddress" => confirmed_address(engine("getaddress", json!(params)).await?).await,
         // a new one-time address (short + fresh request), as getaddress [{"onetime": true}]
-        "yugen_newaddress" | "yugen_getnewaddress" => engine("newaddress", json!([])).await,
+        "yugen_newaddress" | "yugen_getnewaddress" => {
+            confirmed_address(engine("newaddress", json!([])).await?).await
+        }
         "yugen_getbalance" => engine("getbalance", json!([])).await,
         // spendable, pending (found, not yet anchored; change), outgoing_pending, the schedule
         "yugen_getbalances" => engine("getbalances", json!([])).await,

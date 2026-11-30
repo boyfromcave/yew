@@ -388,8 +388,28 @@ pub fn addresses() -> Vec<String> {
         .collect()
 }
 
-fn is_own(a: &str) -> bool {
-    addresses().iter().any(|x| x == a)
+/// An address of this wallet's Yugen account: on the façade's list (a file in the engine's
+/// directory, which the engine can write) **and** confirmed by the signer (fifth review round,
+/// I). While the wallet is locked the signer cannot be asked: a read (`strict` false) then
+/// takes the list's word, which only decides what the account's own balance is shown for; a
+/// send (`strict`) is refused.
+async fn is_own(a: &str, strict: bool) -> bool {
+    if !addresses().iter().any(|x| x == a) {
+        return false;
+    }
+    if crate::yugen::own_confirmed(a) {
+        return true;
+    }
+    if !strict && !crate::yugen::unlocked().await {
+        return true;
+    }
+    crate::yugen::confirm_own(a).await.is_ok()
+}
+
+/// What may be written to the address file: one address of the Yugen text form, no line break
+/// or other character the engine could slip in (fifth review round, J).
+fn address_text_ok(a: &str) -> bool {
+    !a.is_empty() && a.len() <= 8192 && a.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 static ADDR_LOCK: Mutex<()> = Mutex::new(());
@@ -397,8 +417,14 @@ static ADDR_LOCK: Mutex<()> = Mutex::new(());
 fn record_address(a: &str) -> RpcResult<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    if !address_text_ok(a) {
+        return Err((
+            -4,
+            "Yugen account: the engine answered no address".to_string(),
+        ));
+    }
     let _g = ADDR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if is_own(a) {
+    if addresses().iter().any(|x| x == a) {
         return Ok(());
     }
     let d = dir().ok_or((-4, "Yugen account: no engine directory".to_string()))?;
@@ -736,7 +762,7 @@ fn one_recipient(p: &[Value], what: &str) -> RpcResult<(String, u64, String)> {
 /// ycashd `YugenAccountSendMany` (N-A3).
 async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
     let from = p[0].as_str().unwrap_or("");
-    if !exists().await || !is_own(from) {
+    if !exists().await || !is_own(from, true).await {
         return Err((
             -5,
             "Invalid from address: not a Yugen address of this wallet's Yugen account".into(),
@@ -1174,10 +1200,13 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                     "Yugen account: getaddress returned no address".into(),
                 )));
             };
+            if let Err(e) = crate::yugen::confirm_own(a).await {
+                return Some(Err(e));
+            }
             record_address(a).map(|_| J::Str(a.to_string()).text())
         }
         "z_getbalance" if yugen_arg => {
-            if !exists().await || !is_own(s0.as_deref().unwrap_or("")) {
+            if !exists().await || !is_own(s0.as_deref().unwrap_or(""), false).await {
                 return Some(Err((
                     -5,
                     "From address does not belong to this node, Yugen address not found.".into(),
@@ -1196,7 +1225,7 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
             run.await
         }
         "z_listreceivedbyaddress" if yugen_arg => {
-            if !exists().await || !is_own(s0.as_deref().unwrap_or("")) {
+            if !exists().await || !is_own(s0.as_deref().unwrap_or(""), false).await {
                 return Some(Err((
                     -5,
                     "From address does not belong to this node, Yugen address not found.".into(),
@@ -1355,7 +1384,7 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
             if any_yugen {
                 for a in filter.into_iter().flatten() {
                     let y = a.as_str().is_some_and(looks_like_yugen);
-                    if y && !is_own(a.as_str().unwrap_or("")) {
+                    if y && !is_own(a.as_str().unwrap_or(""), false).await {
                         return Some(Err((
                             -8,
                             format!(
@@ -1544,6 +1573,17 @@ mod tests {
             "{msg}"
         );
         assert!(SAPLING_HOP_TIMEOUT >= std::time::Duration::from_secs(60));
+    }
+
+    /// Fifth review round, J: what the engine answers as an address is written to the address
+    /// file only as one line of the address alphabet.
+    #[test]
+    fn only_an_address_text_reaches_the_address_file() {
+        assert!(address_text_ok("yqrf1qqsomething0"));
+        assert!(!address_text_ok(""));
+        assert!(!address_text_ok("yqrf1a\nyqrf1b"));
+        assert!(!address_text_ok("yqrf1a b"));
+        assert!(!address_text_ok(&"a".repeat(8193)));
     }
 
     #[test]

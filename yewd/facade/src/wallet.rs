@@ -539,6 +539,20 @@ impl WalletService {
         slot.as_ref().expect("opened").yugen_view_keys()
     }
 
+    /// Is `address` one of the Yugen account's, by the signer's own keys (fifth review round,
+    /// I)? `full`: the full address (hex) of a short form.
+    pub async fn yugen_own_address(
+        &self,
+        address: &str,
+        full: Option<String>,
+    ) -> Result<bool, RpcError> {
+        let mut slot = self.wallet.lock().await;
+        self.ensure_open(&mut slot).await?;
+        slot.as_ref()
+            .expect("opened")
+            .yugen_own_address(address, full)
+    }
+
     /// True when the signer answers Yugen requests now (the wallet is unlocked, or not
     /// encrypted).
     pub async fn yugen_unlocked(&self) -> bool {

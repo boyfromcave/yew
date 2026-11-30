@@ -691,6 +691,10 @@ fn open_output(o: &yewd_proto::YugenOpening, t: &Transfer, j: u8) -> Result<Open
 /// `IMPORTED_PQ_BASE`); within it, that the index is the wallet's next one is the façade's.
 pub const OWN_INDEX_BOUND: u32 = 100_000;
 
+/// The payment requests of one issue day the own-address check tries (fifth review round, I):
+/// the engine counts requests per day from 0.
+pub const OWN_REQUEST_C_MAX: u16 = 1024;
+
 /// The Yugen engine's seed fingerprint (`yewd-yugen` `store.rs` `seed_fingerprint`, ycashd
 /// `FingerprintHex`): `BLAKE2b-256(personal "Ycash_YugenSd_FP", seed)`, hex.
 pub fn yugen_seed_fp(seed: &[u8]) -> String {
@@ -1065,6 +1069,38 @@ impl SignerCore {
                 let scheme2 = flags & yugen_ref::params::ADDR_FLAG_SCHEME2 != 0;
                 bech32m_encode(&yaddr_hrp(k.network, scheme2), &p)
             },
+        })
+    }
+
+    /// [`yewd_proto::Request::YugenOwnAddress`] (fifth review round, I): true when `a.address`
+    /// is static address 0 of the account in custody, in full form (the whole full address,
+    /// its encapsulation key and hosts included, recomputed here) or in short form (with
+    /// `a.full`, the full address it names, recomputed the same way), and its payment request,
+    /// if any, is one of the account's (`day` from the request, counter below
+    /// [`OWN_REQUEST_C_MAX`]). Anything that does not parse is not the account's.
+    pub fn yugen_own_address(&self, a: &yewd_proto::YugenOwnAddress) -> Result<bool, Refused> {
+        let net = yugen_network(self.network);
+        let w = self.own_yugen_wallet()?;
+        let Ok((stat, req)) = parse_typed_parts(&a.address, net) else {
+            return Ok(false);
+        };
+        let mine =
+            |f: &FullAddress| f.network == net && *f == w.full_address(0, f.flags, f.hosts.clone());
+        let stat_ok = match stat {
+            Typed::Full(f) => mine(&f),
+            Typed::Short(flags, sa) => a
+                .full
+                .as_deref()
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| FullAddress::from_bytes(&b))
+                .is_some_and(|f| f.flags == flags && f.short() == sa && mine(&f)),
+        };
+        if !stat_ok {
+            return Ok(false);
+        }
+        Ok(match req {
+            None => true,
+            Some(r) => (0..OWN_REQUEST_C_MAX).any(|c| w.request(r.day, c) == r),
         })
     }
 

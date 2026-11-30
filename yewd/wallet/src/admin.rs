@@ -275,6 +275,21 @@ impl Wallet {
         }
     }
 
+    /// Is `address` (with the full address `full` of a short form, hex) one of the Yugen
+    /// account's? The signer answers from its own keys (fifth review round, I).
+    pub fn yugen_own_address(&self, address: &str, full: Option<String>) -> Result<bool, RpcError> {
+        self.ensure_unlocked()?;
+        match self
+            .signer
+            .request(Request::YugenOwnAddress(yewd_proto::YugenOwnAddress {
+                address: address.to_string(),
+                full,
+            })) {
+            Ok(Response::YugenOwnAddress(b)) => Ok(b),
+            other => Err(signer_error(other)),
+        }
+    }
+
     /// The three requests the façade's relay makes for a running Yugen engine (Y-W13 §5.1,
     /// §5.3): `rkh_d` of address identifiers, the signature of a transfer with the intent the
     /// façade states, and the account's tags on chain as the façade read them (the counter

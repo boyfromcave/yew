@@ -202,3 +202,83 @@ fn a_locked_wallet_gives_no_keys() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The Yugen address text form (the engine's `yaddr.rs`): form byte (0x01 full, 0x02
+/// request), the full address with its length or the 34-byte short address, the request.
+fn yaddr(full: Option<&[u8]>, short: Option<(u8, [u8; 32])>, req: Option<Vec<u8>>) -> String {
+    let mut p = vec![u8::from(full.is_some()) | if req.is_some() { 0x02 } else { 0 }];
+    if let Some(b) = full {
+        p.extend((b.len() as u16).to_le_bytes());
+        p.extend(b);
+    }
+    if let Some((flags, sa)) = short {
+        p.push(yugen_ref::params::ADDR_VERSION);
+        p.push(flags);
+        p.extend(sa);
+    }
+    if let Some(r) = req {
+        p.extend(r);
+    }
+    yewd_signer::yugen::bech32m_encode(&yewd_signer::yugen::yaddr_hrp(NET_REGTEST, false), &p)
+}
+
+/// Fifth review round, I: the signer says whether an address is the account's, from its own
+/// keys: static address 0 full (encapsulation key and hosts included) or short (with the full
+/// address it names), with or without one of the account's payment requests; an address of
+/// another account, a full address with another encapsulation key, a short form whose full
+/// address is not given or not the account's, and a request of another account are not.
+#[test]
+fn the_signer_confirms_the_accounts_own_addresses_only() {
+    use yewd_proto::YugenOwnAddress;
+    let d = dir("own");
+    yewd_signer::init(&d, Network::Regtest, Some(PHRASE), 0).unwrap();
+    let c = SignerCore::open(Keystore::load(&d, Network::Regtest).unwrap(), &d).unwrap();
+    let seed = hex::decode(&*c.yugen_seed().unwrap()).unwrap();
+    let full = derive_account(&seed, NET_REGTEST, 0).unwrap();
+    let w = yugen_ref::wallet::Wallet::new(
+        full.clone(),
+        Signer::from_seed(&full.falcon_seed).public_key(),
+    );
+    let other_full = derive_account(&[9u8; 32], NET_REGTEST, 0).unwrap();
+    let other = yugen_ref::wallet::Wallet::new(
+        other_full.clone(),
+        Signer::from_seed(&other_full.falcon_seed).public_key(),
+    );
+    let is = |address: String, full: Option<Vec<u8>>| match ask(
+        &c,
+        Request::YugenOwnAddress(YugenOwnAddress {
+            address,
+            full: full.map(hex::encode),
+        }),
+    ) {
+        Response::YugenOwnAddress(b) => b,
+        other => panic!("{other:?}"),
+    };
+    let flags = yugen_ref::params::ADDR_FLAG_ONCHAIN;
+    let hosts = vec![b"a.example".to_vec(), b"b.example".to_vec()];
+    let mine = w.full_address(0, flags, hosts.clone());
+    let theirs = other.full_address(0, flags, hosts.clone());
+    let mb = mine.to_bytes();
+    assert!(is(yaddr(Some(&mb), None, None), None));
+    assert!(is(view(&c).first_address, None));
+    assert!(!is(yaddr(Some(&theirs.to_bytes()), None, None), None));
+    // the account's auth and nkc with another encapsulation key: not the account's
+    let mut forged = mine.clone();
+    forged.ek = theirs.ek.clone();
+    assert!(!is(yaddr(Some(&forged.to_bytes()), None, None), None));
+    // short form: only with the account's full address behind it
+    let short = Some((mine.flags, mine.short()));
+    assert!(is(yaddr(None, short, None), Some(mb.clone())));
+    assert!(!is(yaddr(None, short, None), None));
+    assert!(!is(
+        yaddr(None, Some((theirs.flags, theirs.short())), None),
+        Some(theirs.to_bytes())
+    ));
+    // with a payment request: the account's (day 3, counter 2), or another account's
+    let req = w.request(3, 2).to_bytes();
+    assert!(is(yaddr(None, short, Some(req)), Some(mb.clone())));
+    let their_req = other.request(3, 2).to_bytes();
+    assert!(!is(yaddr(None, short, Some(their_req)), Some(mb.clone())));
+    assert!(!is("yqrf1notanaddress".into(), None));
+    let _ = std::fs::remove_dir_all(&d);
+}
