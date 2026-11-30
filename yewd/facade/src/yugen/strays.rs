@@ -198,6 +198,23 @@ pub(crate) fn sweep(engine: &Path) -> Vec<i32> {
     left
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: what the next [`sweep_after_run`] of this thread answers instead of sweeping
+    /// (a process that could not be stopped is not something a test can make).
+    pub(crate) static LEFT_AFTER_RUN: std::cell::RefCell<Option<Vec<i32>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`sweep`] at the end of a run.
+pub(crate) fn sweep_after_run(engine: &Path) -> Vec<i32> {
+    #[cfg(test)]
+    if let Some(v) = LEFT_AFTER_RUN.with(|l| l.borrow_mut().take()) {
+        return v;
+    }
+    sweep(engine)
+}
+
 /// The number of processes of this user (the engine's process limit is this plus a margin).
 #[cfg(target_os = "macos")]
 pub(crate) fn mine() -> usize {

@@ -1654,7 +1654,9 @@ fn run_engine(
 /// [`run_engine`] with its limits, its temporary directory, and `engine`, the engine's own
 /// binary (the program itself, or the one a wrapper runs): when given, every process of that
 /// binary that no live run owns is killed before the run starts and after it ends
-/// (Y-W13 §5.9, M1; [`strays::sweep`]), and the run is refused while one is left.
+/// (Y-W13 §5.9, M1; [`strays::sweep`]), and the run is refused while one is left. One left
+/// after the run does not undo the run: its output is answered, with a warning on standard
+/// error, and the next run is refused until the process is gone.
 fn run_engine_limited(
     bin: &std::path::Path,
     args: &[String],
@@ -1855,16 +1857,18 @@ fn run_engine_limited(
         // a process of the run that left its tree and its group (a double fork with a
         // session of its own) ends here; then the readers stop waiting for the pipes it
         // may hold
-        let left = engine.map(strays::sweep).unwrap_or_default();
+        let left = engine.map(strays::sweep_after_run).unwrap_or_default();
         over.store(true, std::sync::atomic::Ordering::SeqCst);
         let stdout = stdout.join().unwrap_or_default();
         let stderr = stderr.join().unwrap_or_default();
         let status = status?;
         if !left.is_empty() {
-            return Err(std::io::Error::other(format!(
-                "a process the Yugen engine left could not be stopped (pid {left:?}); no engine \
-                 starts while one is left"
-            )));
+            // the run's own output stands (a payment it made is not lost to the caller); the
+            // next run's sweep comes first and refuses to start while one is still there
+            eprintln!(
+                "yewd: WARNING: a process the Yugen engine left could not be stopped (pid \
+                 {left:?}); no engine starts while one is left"
+            );
         }
         if timed_out {
             return Err(std::io::Error::other(format!(
@@ -2818,6 +2822,32 @@ mod seed_tests {
                 .contains(&lines[1][1].to_string()),
             "{s}"
         );
+    }
+
+    /// Fifth review round, F (3): a process left after a run that could not be stopped does
+    /// not turn a finished run into an error (its output, a payment's answer among them, is
+    /// answered); the next run's own sweep is what refuses (fails before: the run was an
+    /// error and its output lost).
+    #[test]
+    fn a_stray_left_after_a_run_does_not_discard_its_output() {
+        let engine = std::path::Path::new("/nonexistent/yw13-no-such-engine");
+        strays::LEFT_AFTER_RUN.with(|l| *l.borrow_mut() = Some(vec![999_999]));
+        let out = run_engine_limited(
+            std::path::Path::new("/bin/sh"),
+            &["-c".into(), "echo '{\"txid\":\"aa\"}'".into()],
+            b"{}\n",
+            EngineLimits::default(),
+            None,
+            Some(engine),
+            |_| json!({"ok": null}),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            "{\"txid\":\"aa\"}"
+        );
+        assert!(strays::LEFT_AFTER_RUN.with(|l| l.borrow().is_none()));
     }
 
     /// Review item I: the relay's shutdown after the child exits is of the relay's own socket.
