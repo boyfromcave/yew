@@ -155,3 +155,59 @@ fn the_macos_profile_denies_unix_socket_connects_and_the_users_files() {
     assert_eq!(String::from_utf8_lossy(&fed.stdout).trim(), "x");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Finding A with the real binaries: the façade starts `yewd-signer`, which inherits the
+/// channel as descriptor 3. The façade is served over it (the wallet opens, the viewing keys
+/// come); another process of the same user that opens the signer's socket by its path, as a
+/// Yugen engine could, is given no key.
+#[tokio::test]
+async fn the_signer_yewd_starts_serves_its_channel_and_not_the_path() {
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.parent()?.parent()?.join("yewd-signer")));
+    let Some(bin) = bin.filter(|b| b.is_file()) else {
+        eprintln!("skipped: no yewd-signer binary beside the tests");
+        return;
+    };
+    // a short path: the signer's socket lives in this directory
+    let d = std::path::PathBuf::from(format!("/tmp/yw13ch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    WalletService::init_offline(Network::Regtest, &d, bin.clone(), None, false, None).unwrap();
+    let backend = Arc::new(Backend::new(
+        "127.0.0.1:1".parse().unwrap(),
+        BackendAuth::UserPass("u".into(), "p".into()),
+    ));
+    let w = WalletService::new(
+        Network::Regtest,
+        &d,
+        backend,
+        SignerSource::Process(bin),
+        false,
+    );
+    w.yugen_ready()
+        .await
+        .expect("the wallet opens over the channel");
+    let keys = w.yugen_view_keys().await.expect("the channel answers keys");
+    assert_eq!(keys.seed_fp.len(), 64);
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let sock = yewd_proto::client::socket_path(&d.join("regtest").join("signer"), uid);
+    let by_path = yewd_proto::client::SocketClient::new(sock.clone());
+    assert!(matches!(
+        by_path.call(Request::Hello),
+        Ok(Response::Hello(_))
+    ));
+    for q in [Request::YugenViewKeys, Request::ListSigned] {
+        match by_path.call(q.clone()).unwrap() {
+            Response::Refused(r) => assert_eq!(r.code, yewd_proto::REFUSE_ROLE, "{q:?}"),
+            other => panic!("{q:?} was answered by path: {other:?}"),
+        }
+    }
+    assert!(yewd_proto::client::SocketClient::channel(sock)
+        .call(Request::Hello)
+        .unwrap_err()
+        .contains("inherited"));
+    drop(w);
+    let _ = std::fs::remove_dir_all(&d);
+}
