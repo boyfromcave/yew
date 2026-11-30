@@ -474,7 +474,9 @@ pub(crate) async fn node_relayed(method: &str, params: Value) -> RpcResult<Value
 }
 
 async fn node_as(method: &str, params: Value, lost: Option<i64>) -> RpcResult<Value> {
-    let b = NODE.get().ok_or((lost.unwrap_or(-1), "no backend".to_string()))?;
+    let b = NODE
+        .get()
+        .ok_or((lost.unwrap_or(-1), "no backend".to_string()))?;
     let body = json!({"jsonrpc": "1.0", "id": "yugen-account", "method": method, "params": params});
     let (_, out) = b
         .call("/", bytes::Bytes::from(body.to_string()))
@@ -780,6 +782,10 @@ fn one_recipient(p: &[Value], what: &str) -> RpcResult<(String, u64, String)> {
     Ok((to.to_string(), amount, memo))
 }
 
+/// How often a queued payment's operation reads its record (every 2 s: about 26 hours, past
+/// the record's expiry of [`crate::yugen::INTENT_EXPIRY_BLOCKS`] at 75 s a block).
+const QUEUED_OP_POLLS: u32 = 48_000;
+
 /// ycashd `YugenAccountSendMany` (N-A3).
 async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
     let from = p[0].as_str().unwrap_or("");
@@ -830,12 +836,14 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
         };
     yugen_active_next().await?;
     let ctx = json!({"fromaddress": p[0], "amounts": p[1]});
+    // sixth review round, 4(b): the recipient's {"pay_while_undecided": true}
+    let anyway = p[1][0][crate::yugen::PAY_WHILE_UNDECIDED] == json!(true);
     let coins = crate::yugen::coins_str(amount);
     let run = move |id: String| {
         async move {
             match kind {
                 Kind::Yugen => {
-                    let r = crate::yugen::send(&to, amount, &memo_text).await?;
+                    let r = crate::yugen::send(&to, amount, &memo_text, anyway).await?;
                     if !r["txid"].is_null() {
                         return Ok(r);
                     }
@@ -849,7 +857,10 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
                     let Ok(qid) = u32::try_from(qid) else {
                         return Err((-4, "Yugen: the engine named no queued payment".into()));
                     };
-                    loop {
+                    // the operation ends with the record's first outcome the façade's node
+                    // gives (sixth review round, 3: a mined or submitted record without a
+                    // txid ends it too), and after QUEUED_OP_POLLS at most
+                    for _ in 0..QUEUED_OP_POLLS {
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                         let Some(q) = crate::yugen::intent_record(qid) else {
                             return Err((
@@ -858,24 +869,17 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
                             ));
                         };
                         match q.state.as_str() {
-                            "submitted" | "mined" if q.txid.is_some() => {
+                            "submitted" | "mined" => {
                                 return Ok(json!({
                                     "txid": q.txid,
+                                    "state": q.state,
                                     "route": "static",
                                     "fee": Value::Number(serde_json::Number::from_f64(LEAF_FEE as f64 / 1e8).expect("finite")),
                                     "queued_at": q.queued,
                                 }));
                             }
-                            // still to be sent, signed and followed, or seen without its txid yet
-                            "waiting" | "signing" | "signed" | "submitted" | "mined" => {}
-                            "interrupted" => {
-                                return Err((
-                                    -4,
-                                    format!(
-                                        "Yugen: queued payment {qid} was interrupted while it was signed; it may have been sent (yugen_listqueued follows it)"
-                                    ),
-                                ))
-                            }
+                            // still to be sent, or signed and not yet seen by the node
+                            "waiting" | "signing" | "signed" => {}
                             s => {
                                 return Err((
                                     -4,
@@ -887,11 +891,19 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
                             }
                         }
                     }
+                    Err((
+                        -4,
+                        format!(
+                            "Yugen: queued payment {qid} is still followed (yugen_listqueued shows its state): \
+                             this operation stops waiting for it"
+                        ),
+                    ))
                 }
-                Kind::Transparent => crate::yugen::withdraw(&to, amount).await,
+                Kind::Transparent => crate::yugen::withdraw(&to, amount, anyway).await,
                 Kind::Sapling => {
                     let wv = |m: String, p: Vec<Value>| async move { wallet_value(&m, &p).await };
-                    crate::yugen::to_sapling(&wv, &to, &json!(coins), &json!(memo_text)).await
+                    crate::yugen::to_sapling(&wv, &to, &json!(coins), &json!(memo_text), anyway)
+                        .await
                 }
             }
         }

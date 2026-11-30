@@ -241,8 +241,12 @@ pub const YUGEN_REORG_MARGIN: u32 = 100;
 /// (decision record Y-W13, fifth review round, B): the anchor is not above the tip (an epoch
 /// ahead of the chain cannot be named), and it is recent enough to still be mined (one far
 /// below cannot be named either). Both bound the epochs the signer's counter record holds.
+///
+/// Strict at the top (sixth review round, 4(c)): the transfer enters the block after `tip` at
+/// the earliest, so at `tip = anchor + YUGEN_ANCHOR_WINDOW` it could no longer be mined and is
+/// not signed (it would only hold the wallet's later payments back).
 pub fn yugen_anchor_current(anchor: u32, tip: u32) -> bool {
-    anchor <= tip && anchor.saturating_add(YUGEN_ANCHOR_WINDOW) >= tip
+    anchor <= tip && anchor.saturating_add(YUGEN_ANCHOR_WINDOW) > tip
 }
 
 /// A transparent → Yugen payment as ONE transaction (kogany Yugen M5 YW-1, ycashd `YugenSendMany`):
@@ -1130,7 +1134,8 @@ mod tests {
     fn an_anchor_is_current_at_or_below_the_tip_within_the_window() {
         assert!(yugen_anchor_current(48, 60));
         assert!(yugen_anchor_current(48, 48));
-        assert!(yugen_anchor_current(48, 48 + YUGEN_ANCHOR_WINDOW));
+        assert!(yugen_anchor_current(48, 47 + YUGEN_ANCHOR_WINDOW));
+        assert!(!yugen_anchor_current(48, 48 + YUGEN_ANCHOR_WINDOW));
         assert!(!yugen_anchor_current(48, 49 + YUGEN_ANCHOR_WINDOW));
         assert!(!yugen_anchor_current(64, 60));
         assert!(!yugen_anchor_current(u32::MAX - 15, 60));
