@@ -554,6 +554,19 @@ impl WalletService {
             .yugen_own_address(address, full, hosts)
     }
 
+    /// The canonical recipient key of a typed Yugen address (the signer's short hash of the
+    /// static address it names); `None` for text the signer does not read as one.
+    pub async fn yugen_recipient_key(&self, typed: &str) -> Option<String> {
+        self.yugen_recipient(typed).await.map(|r| r.key)
+    }
+
+    /// [`Self::yugen_recipient_key`] with whether the text carries a payment request.
+    pub async fn yugen_recipient(&self, typed: &str) -> Option<yewd_proto::YugenRecipient> {
+        let mut slot = self.wallet.lock().await;
+        self.ensure_open(&mut slot).await.ok()?;
+        slot.as_ref().expect("opened").yugen_recipient(typed)
+    }
+
     /// True when the signer answers Yugen requests now (the wallet is unlocked, or not
     /// encrypted).
     pub async fn yugen_unlocked(&self) -> bool {

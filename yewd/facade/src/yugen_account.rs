@@ -376,14 +376,22 @@ fn store_file() -> Option<PathBuf> {
 /// The account's addresses (default first): the façade's own list, outside the engine's
 /// directory, of addresses the signer confirmed (sixth review round, 5; [`crate::yugen::own_addresses`]).
 pub async fn addresses() -> Vec<String> {
-    crate::yugen::own_addresses().await
+    match crate::yugen::own_addresses().await {
+        Ok(l) => l,
+        // a list that cannot be read is said so (seventh round, C); z_listaddresses answers
+        // the error itself ([`listed`])
+        Err((_, e)) => {
+            eprintln!("yewd: {e}");
+            Vec::new()
+        }
+    }
 }
 
 /// An address of this wallet's Yugen account: on the façade's list, which holds only
 /// addresses the signer confirmed for the account's seed (sixth review round, 5). Nothing
 /// the engine writes decides it, locked or unlocked.
 async fn is_own(a: &str) -> bool {
-    addresses().await.iter().any(|x| x == a)
+    crate::yugen::is_own(a).await
 }
 
 /// The text of an address on an earlier yewd's list: one address of the Yugen text form, no
@@ -483,29 +491,40 @@ async fn state(scan: bool) -> RpcResult<Value> {
     }
     let p = store_file().ok_or((-4, "Yugen account: no engine directory".to_string()))?;
     // fifth review round, H: the engine's summary (no note tree), else (an engine of before
-    // it) the state file itself. Sixth, 10: the file is chosen before it is read, and a
-    // summary older than the state file (an engine that stopped between the two writes) is
-    // not taken
+    // it) the state file itself. Seventh, D: the summary is taken only when it carries the
+    // stamp of the state file as it stands now (the engine writes a fresh one into both at
+    // every save); an earlier engine's files, without a stamp, go by their times as before
     let summary = p.with_file_name(SUMMARY_FILE);
-    let p = if summary_current(&summary, &p) {
-        summary
-    } else {
-        p
+    let parse = |p: &std::path::Path, max: u64| -> RpcResult<Value> {
+        let b = crate::yugen::read_regular(p, max)
+            .map_err(|e| (-4, format!("Yugen account: {e}")))?
+            .unwrap_or_default();
+        let text = if b.is_empty() {
+            "{}".into()
+        } else {
+            String::from_utf8_lossy(&b).into_owned()
+        };
+        serde_json::from_str(&text)
+            .map_err(|e| (-4, format!("Yugen account: {}: {e}", p.display())))
     };
-    let max = if p.ends_with(SUMMARY_FILE) {
-        SUMMARY_MAX
-    } else {
-        crate::yugen::ENGINE_FILE_MAX
-    };
-    let b = crate::yugen::read_regular(&p, max)
-        .map_err(|e| (-4, format!("Yugen account: {e}")))?
-        .unwrap_or_default();
-    let text = if b.is_empty() {
-        "{}".into()
-    } else {
-        String::from_utf8_lossy(&b).into_owned()
-    };
-    serde_json::from_str(&text).map_err(|e| (-4, format!("Yugen account: {}: {e}", p.display())))
+    let stamp = crate::yugen::wallet_head(&p)
+        .ok()
+        .flatten()
+        .and_then(|h| h.stamp)
+        .filter(|s| !s.is_empty());
+    match stamp {
+        Some(st) => match parse(&summary, SUMMARY_MAX) {
+            Ok(v) if summary_stands_for(&v, &st) => Ok(v),
+            _ => parse(&p, crate::yugen::ENGINE_FILE_MAX),
+        },
+        None if summary_current(&summary, &p) => parse(&summary, SUMMARY_MAX),
+        None => parse(&p, crate::yugen::ENGINE_FILE_MAX),
+    }
+}
+
+/// True when the summary `v` carries the stamp `stamp` of the state file (seventh round, D).
+fn summary_stands_for(v: &Value, stamp: &str) -> bool {
+    v["stamp"].as_str() == Some(stamp)
 }
 
 /// True when the engine's summary exists and is not older than its state file (or there is
@@ -788,13 +807,13 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
     yugen_active_next().await?;
     let ctx = json!({"fromaddress": p[0], "amounts": p[1]});
     // sixth review round, 4(b): the recipient's {"pay_while_undecided": true}
-    let anyway = p[1][0][crate::yugen::PAY_WHILE_UNDECIDED] == json!(true);
+    let opts = crate::yugen::PayOpts::of(p[1].get(0));
     let coins = crate::yugen::coins_str(amount);
     let run = move |id: String| {
         async move {
             match kind {
                 Kind::Yugen => {
-                    let r = crate::yugen::send(&to, amount, &memo_text, anyway).await?;
+                    let r = crate::yugen::send(&to, amount, &memo_text, opts.clone()).await?;
                     if !r["txid"].is_null() {
                         return Ok(r);
                     }
@@ -850,11 +869,17 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
                         ),
                     ))
                 }
-                Kind::Transparent => crate::yugen::withdraw(&to, amount, anyway).await,
+                Kind::Transparent => crate::yugen::withdraw(&to, amount, opts.clone()).await,
                 Kind::Sapling => {
                     let wv = |m: String, p: Vec<Value>| async move { wallet_value(&m, &p).await };
-                    crate::yugen::to_sapling(&wv, &to, &json!(coins), &json!(memo_text), anyway)
-                        .await
+                    crate::yugen::to_sapling(
+                        &wv,
+                        &to,
+                        &json!(coins),
+                        &json!(memo_text),
+                        opts.clone(),
+                    )
+                    .await
                 }
             }
         }
@@ -1301,7 +1326,11 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
                 Ok(t) => t,
                 Err(e) => return Some(Err(e)),
             };
-            let ys = addresses().await;
+            // a list that cannot be read is an error, not an account without addresses
+            let ys = match crate::yugen::own_addresses().await {
+                Ok(l) => l,
+                Err(e) => return Some(Err(e)),
+            };
             if ys.is_empty() {
                 return Some(Ok(w));
             }
@@ -1568,6 +1597,20 @@ mod tests {
         assert!(!address_text_ok("yqrf1a\nyqrf1b"));
         assert!(!address_text_ok("yqrf1a b"));
         assert!(!address_text_ok(&"a".repeat(8193)));
+    }
+
+    /// Seventh round, D: a summary stands for the state file by its stamp, not by its time.
+    #[test]
+    fn a_summary_is_taken_by_the_states_stamp() {
+        assert!(summary_stands_for(
+            &json!({"stamp": "s1", "notes": []}),
+            "s1"
+        ));
+        assert!(!summary_stands_for(
+            &json!({"stamp": "s0", "notes": []}),
+            "s1"
+        ));
+        assert!(!summary_stands_for(&json!({"notes": []}), "s1"));
     }
 
     #[test]

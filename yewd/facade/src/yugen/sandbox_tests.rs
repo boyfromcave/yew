@@ -336,6 +336,28 @@ fn probe(name: &str, arg: &str) -> String {
                 io_word::<()>(Err(std::io::Error::last_os_error()))
             }
         },
+        // SAFETY: plain libc calls on a name of this process; the object is unlinked.
+        "pshm" => unsafe {
+            let name = std::ffi::CString::new(format!("/yw{}", libc::getpid() & 0xffff)).unwrap();
+            let fd = libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600);
+            if fd < 0 {
+                return io_word::<()>(Err(std::io::Error::last_os_error()));
+            }
+            libc::close(fd);
+            libc::shm_unlink(name.as_ptr());
+            "ok".into()
+        },
+        // SAFETY: as above.
+        "psem" => unsafe {
+            let name = std::ffi::CString::new(format!("/yw{}", libc::getpid() & 0xffff)).unwrap();
+            let s = libc::sem_open(name.as_ptr(), libc::O_CREAT, 0o600, 1);
+            if s == libc::SEM_FAILED {
+                return io_word::<()>(Err(std::io::Error::last_os_error()));
+            }
+            libc::sem_close(s);
+            libc::sem_unlink(name.as_ptr());
+            "ok".into()
+        },
         _ => "unknown".into(),
     }
 }
@@ -808,6 +830,31 @@ mod macos {
             got["sem="], "ok",
             "macOS now mediates semget: update the residual"
         );
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// Seventh review round, D: POSIX IPC under the profile (`(deny ipc-posix*)`, and
+    /// `deny default` before it): a named shared memory object (`shm_open`) and a named
+    /// semaphore (`sem_open`) cannot be created by the engine; without the profile both work
+    /// (the control). Unlike System V semaphores, macOS mediates both.
+    #[test]
+    fn the_built_in_sandbox_refuses_posix_shared_memory_and_semaphores() {
+        if !have_sandbox() {
+            return;
+        }
+        assert!(SANDBOX_PROFILE.contains("(deny ipc-posix*)"));
+        let b = base("posixipc");
+        let dir = b.join("regtest/yugen");
+        let exe = std::env::current_exe().unwrap();
+        let wrap = engine_wrap(&[], None, &dir, &exe, &[]).unwrap();
+        let ops: Vec<String> = ["pshm=", "psem="].iter().map(|s| s.to_string()).collect();
+        let got = run_probe(&wrap, None, EngineLimits::default(), &ops).unwrap();
+        let control =
+            run_probe(&EngineWrap::default(), None, EngineLimits::default(), &ops).unwrap();
+        assert_eq!(control["pshm="], "ok", "the probe itself");
+        assert_eq!(control["psem="], "ok", "the probe itself");
+        assert_eq!(got["pshm="], "denied", "{got:?}");
+        assert_eq!(got["psem="], "denied", "{got:?}");
         let _ = std::fs::remove_dir_all(&b);
     }
 
