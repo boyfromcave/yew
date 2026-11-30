@@ -186,7 +186,10 @@ impl Engine {
         for hgt in from..=i.tip {
             let v = self.node.call("yugen_getblockdata", json!([hgt])).map_err(err)?;
             let b = BlockData::from_json(&v)?;
-            apply_block(&mut self.st, &self.acct, &b, i.activation, i.branch_id)?;
+            if let Err(e) = apply_block(&mut self.st, &self.acct, &b, i.activation, i.branch_id) {
+                self.keep_address_keys();
+                return Err(e);
+            }
             // (a node that names no hash leaves the block unchecked)
             if let Some(hash) = b.hash.or_else(|| self.block_hash(hgt).ok()) {
                 self.st.hashes.insert(hgt, hash);
@@ -200,6 +203,23 @@ impl Engine {
         self.follow_submitted(i.tip);
         self.save()?;
         Ok(i)
+    }
+
+    /// Eighth review round, 5: a scan that stops on a block (the façade's relay answers only so
+    /// many address identifiers in one run, and outputs planted with the account's outgoing
+    /// tags make a view account ask for one each) writes the address keys it has fetched into
+    /// the last checkpoint's state, and nothing else of the half-applied block. The next run
+    /// starts with them and asks only for the rest, so the stop is not permanent: every run
+    /// gets as many identifiers further as the relay allows. A failure here changes nothing
+    /// (the scan's own error is what the caller sees).
+    fn keep_address_keys(&self) {
+        if !self.acct.is_view() {
+            return;
+        }
+        if let Some(saved) = Store::load(&self.dir) {
+            *saved.rkh.borrow_mut() = self.acct.rkh_table().iter().map(|(d, r)| (hex::encode(d), hex::encode(r))).collect();
+            let _ = saved.save(&self.dir);
+        }
     }
 
     /// The node's hash of block `h` (display hex).
