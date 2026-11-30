@@ -275,6 +275,7 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         return Err((e.code, e.message));
     }
     let (bin, mut args, dir) = (c.bin.clone(), c.args.clone(), c.dir.clone());
+    let engine_bin = bin.clone();
     args.push("-keysfd=3".into());
     args.push("-relayfd=4".into());
     args.push(method.to_string());
@@ -320,7 +321,8 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         // sandbox), removed with whatever the run left in it
         let tmp = RunTmp::new(&dir)
             .map_err(|e| (-1, format!("the engine's temporary directory: {e}")))?;
-        let out = run_engine_limited(&bin, &args, &line, limits, Some(&tmp.0), |l| {
+        let real = strays::real(&engine_bin);
+        let out = run_engine_limited(&bin, &args, &line, limits, Some(&tmp.0), Some(&real), |l| {
             relay.answer(l, &signer)
         })
         .map_err(|e| (-1, format!("cannot run the Yugen engine: {e}")))?;
@@ -1450,20 +1452,54 @@ fn exited_unreaped(pid: i32) -> bool {
 }
 
 /// Reads `r` to its end, keeping at most `max` bytes; `over_now` is called once, as soon as
-/// more came than that (the rest is drained and dropped). `Ok(true)` when it was.
-fn read_bounded(
-    mut r: impl std::io::Read,
+/// more came than that (the rest is drained and dropped). `Ok(true)` when it was. The read
+/// never blocks for good (Y-W13 §5.9, M1): `r` is made non-blocking and polled, and once
+/// `stop` is set (the run is over and its processes are gone) what is still buffered is read
+/// for at most [`READ_GRACE`] and the reader returns, even when a process the run left holds
+/// the other end open.
+fn read_bounded<R: std::io::Read + std::os::fd::AsRawFd>(
+    mut r: R,
     max: usize,
     keep: &mut Vec<u8>,
+    stop: &std::sync::atomic::AtomicBool,
     mut over_now: impl FnMut(),
 ) -> std::io::Result<bool> {
+    use std::sync::atomic::Ordering;
+    let fd = r.as_raw_fd();
+    // SAFETY: fcntl on a descriptor `r` owns; only this reader uses its end.
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
     let mut buf = [0u8; 64 * 1024];
     let mut over = false;
+    let mut stopped_at: Option<std::time::Instant> = None;
     loop {
+        if stopped_at.is_none() && stop.load(Ordering::SeqCst) {
+            stopped_at = Some(std::time::Instant::now());
+        }
+        if stopped_at.is_some_and(|t| t.elapsed() >= READ_GRACE) {
+            return Ok(over);
+        }
         let n = match r.read(&mut buf) {
             Ok(0) => return Ok(over),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if stopped_at.is_some() {
+                    return Ok(over); // nothing left buffered
+                }
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one pollfd of a descriptor `r` owns.
+                unsafe { libc::poll(&mut pfd, 1, 50) };
+                continue;
+            }
             Err(e) => return Err(e),
         };
         let room = max.saturating_sub(keep.len());
@@ -1474,6 +1510,21 @@ fn read_bounded(
         }
     }
 }
+
+/// How long a reader of the engine's output goes on after the run is over ([`read_bounded`]).
+const READ_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The process limit of an engine run (`RLIMIT_NPROC`, Y-W13 §5.9): the processes this user
+/// has now plus this margin, so a run that forks without end stops there instead of taking
+/// the user's (and the machine's) process table. On Linux the limit counts threads, and the
+/// engine's proving threads with them, so the margin there is larger.
+#[cfg(target_os = "macos")]
+const ENGINE_NPROC_MARGIN: usize = 256;
+#[cfg(not(target_os = "macos"))]
+const ENGINE_NPROC_MARGIN: usize = 2048;
+
+/// The largest file an engine run may write (`RLIMIT_FSIZE`): far above its state file.
+const ENGINE_FSIZE_MAX: u64 = 8 << 30;
 
 /// Runs the engine with the key bundle `keys` (one line, ended by a newline) on a pipe the
 /// child sees as fd 3, and one end of a socket pair as its fd 4; `serve` answers each request
@@ -1493,20 +1544,36 @@ fn run_engine(
     keys: &[u8],
     serve: impl FnMut(&str) -> Value + Send,
 ) -> std::io::Result<std::process::Output> {
-    run_engine_limited(bin, args, keys, EngineLimits::default(), None, serve)
+    run_engine_limited(bin, args, keys, EngineLimits::default(), None, None, serve)
 }
 
+/// [`run_engine`] with its limits, its temporary directory, and `engine`, the engine's own
+/// binary (the program itself, or the one a wrapper runs): when given, every process of that
+/// binary that no live run owns is killed before the run starts and after it ends
+/// (Y-W13 §5.9, M1; [`strays::sweep`]), and the run is refused while one is left.
 fn run_engine_limited(
     bin: &std::path::Path,
     args: &[String],
     keys: &[u8],
     limits: EngineLimits,
     tmp: Option<&std::path::Path>,
+    engine: Option<&std::path::Path>,
     mut serve: impl FnMut(&str) -> Value + Send,
 ) -> std::io::Result<std::process::Output> {
     use std::io::{BufRead, Read, Write};
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
+    if let Some(e) = engine {
+        let left = strays::sweep(e);
+        if !left.is_empty() {
+            return Err(std::io::Error::other(format!(
+                "a process of the Yugen engine that no run owns could not be stopped (pid {left:?}); \
+                 no engine starts while one is left"
+            )));
+        }
+    }
+    // the engine's process limit: this user's processes now, plus a margin
+    let nproc = (strays::mine() + ENGINE_NPROC_MARGIN) as libc::rlim_t;
     let (kr, kw, ours, theirs): (OwnedFd, OwnedFd, OwnedFd, OwnedFd) = {
         let _g = SPAWN_LOCK.write().unwrap_or_else(|e| e.into_inner());
         let mut p = [0i32; 2];
@@ -1553,6 +1620,18 @@ fn run_engine_limited(
             if own_session && libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // a bound on the processes and the file size of the run (never above the
+            // limits it would have had): a fork without end stops at the margin
+            let mut rl: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NPROC, &mut rl) == 0 && nproc < rl.rlim_cur {
+                rl.rlim_cur = nproc;
+                libc::setrlimit(libc::RLIMIT_NPROC, &rl);
+            }
+            let fsize = ENGINE_FSIZE_MAX as libc::rlim_t;
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut rl) == 0 && fsize < rl.rlim_cur {
+                rl.rlim_cur = fsize;
+                libc::setrlimit(libc::RLIMIT_FSIZE, &rl);
+            }
             if libc::dup2(kfd, 3) < 0 || libc::dup2(sfd, 4) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -1593,6 +1672,8 @@ fn run_engine_limited(
         }
     };
     let flooded = std::sync::atomic::AtomicBool::new(false);
+    // set once the run is over and its strays are gone: the readers stop waiting
+    let over = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(move || {
             let sock = relay_end;
@@ -1614,7 +1695,7 @@ fn run_engine_limited(
         let stdout = s.spawn(|| {
             let mut keep = Vec::new();
             if let Some(o) = out.take() {
-                let _ = read_bounded(o, limits.stdout_max, &mut keep, || {
+                let _ = read_bounded(o, limits.stdout_max, &mut keep, &over, || {
                     flooded.store(true, std::sync::atomic::Ordering::SeqCst);
                     kill_group();
                 });
@@ -1624,7 +1705,7 @@ fn run_engine_limited(
         let stderr = s.spawn(|| {
             let mut keep = Vec::new();
             if let Some(e) = err.take() {
-                let _ = read_bounded(e, limits.stderr_max, &mut keep, || {});
+                let _ = read_bounded(e, limits.stderr_max, &mut keep, &over, || {});
             }
             keep
         });
@@ -1663,9 +1744,20 @@ fn run_engine_limited(
         };
         // the child is gone: whatever still holds its end, the relay stops here
         let _ = stop.shutdown(std::net::Shutdown::Both);
+        // a process of the run that left its tree and its group (a double fork with a
+        // session of its own) ends here; then the readers stop waiting for the pipes it
+        // may hold
+        let left = engine.map(strays::sweep).unwrap_or_default();
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
         let stdout = stdout.join().unwrap_or_default();
         let stderr = stderr.join().unwrap_or_default();
         let status = status?;
+        if !left.is_empty() {
+            return Err(std::io::Error::other(format!(
+                "a process the Yugen engine left could not be stopped (pid {left:?}); no engine \
+                 starts while one is left"
+            )));
+        }
         if timed_out {
             return Err(std::io::Error::other(format!(
                 "the Yugen engine ran past {} s and was stopped (-yugentimeout); a chain scan \
@@ -2345,6 +2437,7 @@ mod amount_tests {
                 b"{}\n",
                 limits,
                 None,
+                None,
                 |_| json!({"ok": null}),
             )
             .unwrap();
@@ -2604,6 +2697,7 @@ mod seed_tests {
             b"{}\n",
             limits,
             None,
+            None,
             |_| json!({"ok": null}),
         )
         .unwrap_err();
@@ -2640,6 +2734,7 @@ mod seed_tests {
             b"{}\n",
             limits,
             None,
+            None,
             |_| json!({"ok": null}),
         )
         .unwrap_err();
@@ -2658,6 +2753,7 @@ mod seed_tests {
             ],
             b"{}\n",
             limits,
+            None,
             None,
             |_| json!({"ok": null}),
         )
@@ -3503,3 +3599,5 @@ mod seed_tests {
 
 #[cfg(test)]
 mod sandbox_tests;
+
+mod strays;

@@ -159,6 +159,29 @@ fn probe(name: &str, arg: &str) -> String {
             }
             "ok".into()
         }
+        // the same, with a session of its own: out of the engine's tree and its group; it
+        // holds the run's standard output and keeps writing a file (Y-W13 §5.9, M1)
+        "detachsid" => {
+            // SAFETY: fork twice with setsid between; the grandchild only writes and sleeps.
+            unsafe {
+                let p = libc::fork();
+                if p == 0 {
+                    libc::setsid();
+                    let q = libc::fork();
+                    if q == 0 {
+                        let _ = std::fs::write(arg, libc::getpid().to_string());
+                        for _ in 0..600 {
+                            let _ = std::fs::write(format!("{arg}.alive"), b"x");
+                            libc::sleep(1);
+                        }
+                    }
+                    libc::_exit(0);
+                }
+                let mut st = 0;
+                libc::waitpid(p, &mut st, 0);
+            }
+            "ok".into()
+        }
         "sleep" => {
             std::thread::sleep(std::time::Duration::from_secs(arg.parse().unwrap_or(1)));
             "ok".into()
@@ -192,6 +215,7 @@ fn run_probe(
         b"the-key-line\n",
         limits,
         tmp,
+        Some(&exe),
         |_| json!({"ok": null}),
     )?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -299,6 +323,39 @@ fn a_detached_child_of_the_engine_ends_with_the_run() {
     .unwrap_err();
     assert!(e.to_string().contains("ran past"), "{e}");
     assert!(gone(&p2), "a detached child outlived a stopped run");
+    // a double fork with a session of its own between (third review round, M1): out of the
+    // tree and the group, holding the run's standard output; the run still ends at once
+    for (name, secs, limit) in [("three.pid", 1, 60), ("four.pid", 60, 2)] {
+        let p3 = b.join(name);
+        let t = std::time::Instant::now();
+        let limits = EngineLimits {
+            timeout: std::time::Duration::from_secs(limit),
+            ..EngineLimits::default()
+        };
+        let r = run_probe(
+            &EngineWrap::default(),
+            None,
+            limits,
+            &[
+                format!("detachsid={}", p3.display()),
+                format!("sleep={secs}"),
+            ],
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "the run waited {:?} for a detached session",
+            t.elapsed()
+        );
+        if limit == 2 {
+            assert!(r.unwrap_err().to_string().contains("ran past"));
+        } else {
+            r.unwrap();
+        }
+        assert!(
+            gone(&p3),
+            "a child with a session of its own outlived the run"
+        );
+    }
     let _ = std::fs::remove_dir_all(&b);
 }
 
