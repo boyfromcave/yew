@@ -12,23 +12,17 @@ use std::sync::OnceLock;
 use serde_json::{json, Value};
 use yewd_proto::{Request, Response, YugenAddrId, YugenIntent, YugenTransferRequest};
 
-use crate::config::{BackendAuth, Config, Network};
+use crate::config::{Config, Network};
 
 pub struct YugenCfg {
     pub bin: PathBuf,
     pub args: Vec<String>,
-    /// `-backendrpcuser/-backendrpcpassword`: written per call to a 0600 cookie-format file the
-    /// engine reads (`-rpccookiefile`), never put on the command line (visible to every local user).
-    pub userpass: Option<yew_core::keys::SecretString>,
     /// The command the engine is run under: the `-yugenwrap` launcher, else the built-in
     /// sandbox ([`engine_wrap`]); empty: run directly.
     pub wrap: Vec<String>,
     /// Why the engine cannot run as configured (the built-in sandbox was asked for and cannot
     /// be applied): every run is refused with it, never run unconfined instead.
     pub wrap_error: Option<String>,
-    /// The node's cookie file, copied per run into a credential file in the engine's directory
-    /// when the engine runs under a sandbox (which keeps it from the node's directory).
-    pub cookie: Option<PathBuf>,
     /// `-signer=<socket>`: the signer is someone else's. The engine is then run only under a
     /// `-yugenwrap` launcher (decision record Y-W13 §5.6).
     pub external_signer: bool,
@@ -78,10 +72,35 @@ pub fn init(cfg: &Config) {
         .flatten()
         .find(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("yewd-yugen"));
-    let ydir = cfg.datadir.join(cfg.network.subdir()).join("yugen");
+    let mut ydir = cfg.datadir.join(cfg.network.subdir()).join("yugen");
+    // what the engine connects to: the mailbox hosts and nothing else. The node's calls go
+    // through the relay ([`node_call_allowed`]): the engine is given neither the node's
+    // address nor its cookie or password.
+    let mut tcp = Vec::new();
+    if let Some(h) = &cfg.yugen_hosts {
+        tcp.extend(
+            h.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty()),
+        );
+    }
+    let (wrap, wrap_error) =
+        match engine_wrap(&cfg.yugen_wrap, cfg.yugen_sandbox, &ydir, &bin, &tcp) {
+            Ok(w) => (w, None),
+            Err(e) => (EngineWrap::default(), Some(e)),
+        };
+    // under the built-in sandbox the engine is run by the real paths the profile names
+    let bin = match &wrap.real {
+        Some((d, b)) => {
+            ydir = d.clone();
+            b.clone()
+        }
+        None => bin,
+    };
+    let wrap = wrap.words;
     let mut args = vec![
         format!("-datadir={}", ydir.display()),
-        format!("-node={}", cfg.backend),
+        format!("-nodelocal={}", u8::from(cfg.backend.ip().is_loopback())),
         format!(
             "-network={}",
             match cfg.network {
@@ -91,35 +110,14 @@ pub fn init(cfg: &Config) {
             }
         ),
     ];
-    let netdir = cfg.datadir.join(cfg.network.subdir());
-    let (wrap, wrap_error) = match engine_wrap(&cfg.yugen_wrap, cfg.yugen_sandbox, &ydir, &netdir) {
-        Ok(w) => (w, None),
-        Err(e) => (Vec::new(), Some(e)),
-    };
-    let mut cookie = None;
-    let userpass = match &cfg.backend_auth {
-        // under a sandbox the engine cannot read the node's directory: the façade copies the
-        // cookie into the engine's per run
-        BackendAuth::Cookie(p) if !wrap.is_empty() => {
-            cookie = Some(p.clone());
-            None
-        }
-        BackendAuth::Cookie(p) => {
-            args.push(format!("-rpccookiefile={}", p.display()));
-            None
-        }
-        BackendAuth::UserPass(u, p) => Some(yew_core::keys::SecretString::new(format!("{u}:{p}"))),
-    };
     if let Some(h) = &cfg.yugen_hosts {
         args.push(format!("-yugenhosts={h}"));
     }
     let _ = CFG.set(YugenCfg {
         bin,
         args,
-        userpass,
         wrap,
         wrap_error,
-        cookie,
         external_signer: cfg.signer.is_some(),
         intents: cfg
             .datadir
@@ -286,29 +284,6 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         );
         line.push(b'\n');
         drop(keys);
-        let cred_err = |e: std::io::Error| {
-            (
-                -1,
-                format!("cannot write the engine's credential file: {e}"),
-            )
-        };
-        let cred = match (
-            CFG.get().and_then(|c| c.userpass.as_ref()),
-            CFG.get().and_then(|c| c.cookie.as_ref()),
-        ) {
-            (Some(up), _) => Some(CredFile::new(&dir, up).map_err(cred_err)?),
-            (None, Some(p)) => {
-                let text = zeroize::Zeroizing::new(
-                    std::fs::read_to_string(p)
-                        .map_err(|e| (-28, format!("the node's cookie {}: {e}", p.display())))?,
-                );
-                Some(CredFile::new(&dir, text.trim()).map_err(cred_err)?)
-            }
-            (None, None) => None,
-        };
-        if let Some(f) = &cred {
-            args.insert(0, format!("-rpccookiefile={}", f.0.display()));
-        }
         // a payment the engine queues is recorded with the intent of this call
         let asked = match &ctx {
             Ctx::Intent(i @ YugenIntent::Send { .. }) => Some(i.clone()),
@@ -317,13 +292,18 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
         let h3 = h2.clone();
         let mut relay = Relay::new(ctx, intents.clone()).with_node(Box::new(move |m, p| {
             h3.block_on(crate::yugen_account::node(m, p))
-                .map_err(|(c, e)| format!("node {m}: {e} ({c})"))
         }));
         let wrap = CFG.get().map(|c| c.wrap.as_slice()).unwrap_or(&[]);
-        let (bin, args) = command_line(wrap, &bin, args);
+        let (bin, args) = command_line(wrap, &bin, std::mem::take(&mut args));
         let limits = CFG.get().map(|c| c.limits).unwrap_or_default();
-        let out = run_engine_limited(&bin, &args, &line, limits, |l| relay.answer(l, &signer))
-            .map_err(|e| (-1, format!("cannot run the Yugen engine: {e}")))?;
+        // the run's own temporary directory, inside the engine's (all it may write under a
+        // sandbox), removed with whatever the run left in it
+        let tmp = RunTmp::new(&dir)
+            .map_err(|e| (-1, format!("the engine's temporary directory: {e}")))?;
+        let out = run_engine_limited(&bin, &args, &line, limits, Some(&tmp.0), |l| {
+            relay.answer(l, &signer)
+        })
+        .map_err(|e| (-1, format!("cannot run the Yugen engine: {e}")))?;
         // still under the engine lock: the scheduled sync cannot run before the record exists
         intents_after_run(&intents, asked.filter(|_| relay.unused()), &out.stdout)
             .map_err(|e| (-1, e))?;
@@ -346,23 +326,106 @@ pub const SANDBOX_PROFILE: &str = include_str!("../../docs/isolation/yewd-yugen.
 /// The macOS sandbox launcher.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
+/// The most TCP destinations the built-in profile has parameters for.
+const SANDBOX_TCP_MAX: usize = 4;
+
+/// How the engine is run ([`engine_wrap`]).
+#[derive(Debug, Default, PartialEq)]
+pub struct EngineWrap {
+    /// The command the engine's command line is appended to; empty: run directly.
+    pub words: Vec<String>,
+    /// Under the built-in sandbox: the real paths (no symbolic link) of the engine's
+    /// directory and binary, the only forms the profile's rules match; the engine is run by
+    /// them.
+    pub real: Option<(PathBuf, PathBuf)>,
+}
+
+/// The built-in profile's TCP rules for the destinations `dests` (`host:port` each): one
+/// `localhost:<port>` or `*:<port>` a destination (the profile language filters by port, and
+/// by host only for this machine), and whether a name must be resolved.
+pub fn sandbox_tcp(dests: &[String]) -> Result<(Vec<String>, bool), String> {
+    let (mut rules, mut dns) = (Vec::new(), false);
+    for d in dests {
+        let (host, port) = d
+            .rsplit_once(':')
+            .ok_or(format!("the built-in sandbox: {d}: host:port"))?;
+        let port: u16 = port
+            .parse()
+            .map_err(|_| format!("the built-in sandbox: {d}: the port"))?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let local = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => ip.is_loopback(),
+            Err(_) => {
+                dns = true;
+                host.eq_ignore_ascii_case("localhost")
+            }
+        };
+        let rule = format!("{}:{port}", if local { "localhost" } else { "*" });
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    if rules.len() > SANDBOX_TCP_MAX {
+        return Err(format!(
+            "the built-in sandbox has rules for {SANDBOX_TCP_MAX} TCP destinations, {} were named",
+            rules.len()
+        ));
+    }
+    Ok((rules, dns))
+}
+
+/// The path the kernel gives the file or directory `p` once it is open: no symbolic link,
+/// and on macOS no firmlink prefix either (`F_GETPATH`). The sandbox's rules are matched
+/// against this form.
+fn kernel_path(p: &std::path::Path) -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStringExt;
+        let f = std::fs::File::open(p)?;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL-ended, into the buffer.
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        buf.truncate(n);
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    p.canonicalize()
+}
+
 /// The command the engine runs under (decision record Y-W13 §5.6, C6): the operator's
 /// `-yugenwrap` launcher when one is given; else, when the built-in sandbox is on (`sandbox`,
 /// `None` = the platform's default: on for macOS, off elsewhere), `sandbox-exec` with
-/// [`SANDBOX_PROFILE`] over the engine's directory `dir`, the network directory `netdir` and
-/// the user's home; else nothing. `Err` when the built-in sandbox is asked for and cannot be
-/// applied: the engine is then not run at all (yewd never falls back to running it unconfined).
+/// [`SANDBOX_PROFILE`], an allow-list: the engine's directory `dir`, the engine binary `bin`
+/// and the TCP destinations `tcp` (`host:port`), nothing else of the machine. Else nothing.
+/// `Err` when the built-in sandbox is asked for and cannot be applied: the engine is then not
+/// run at all (yewd never falls back to running it unconfined).
+///
+/// The profile names real paths, found here as the kernel names the open file
+/// ([`kernel_path`]): a data directory behind a symbolic link or a firmlink
+/// (`/System/Volumes/Data/...`, which `realpath` leaves in place and the sandbox does not
+/// match), on another volume, outside the user's home or with spaces in its name is the
+/// directory the sandbox sees. The user's home
+/// is no parameter (nothing under it is allowed unless it is the engine's directory or
+/// binary), so `HOME` unset, wrong or `/` changes nothing.
 pub fn engine_wrap(
     launcher: &[String],
     sandbox: Option<bool>,
     dir: &std::path::Path,
-    netdir: &std::path::Path,
-) -> Result<Vec<String>, String> {
+    bin: &std::path::Path,
+    tcp: &[String],
+) -> Result<EngineWrap, String> {
     if !launcher.is_empty() {
-        return Ok(launcher.to_vec());
+        return Ok(EngineWrap {
+            words: launcher.to_vec(),
+            real: None,
+        });
     }
     if !sandbox.unwrap_or(cfg!(target_os = "macos")) {
-        return Ok(Vec::new());
+        return Ok(EngineWrap::default());
     }
     if !cfg!(target_os = "macos") {
         return Err(
@@ -377,8 +440,7 @@ pub fn engine_wrap(
         ));
     }
     let real = |p: &std::path::Path| {
-        p.canonicalize()
-            .map_err(|e| format!("the built-in sandbox: {}: {e}", p.display()))
+        kernel_path(p).map_err(|e| format!("the built-in sandbox: {}: {e}", p.display()))
     };
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -388,29 +450,43 @@ pub fn engine_wrap(
             .create(dir)
             .map_err(|e| format!("the built-in sandbox: {}: {e}", dir.display()))?;
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(
-        "the built-in sandbox: HOME is not set; -yugensandbox=0 runs the engine without it",
-    )?;
-    // the profile matches real paths only (no symbolic link in them)
-    let (d, n, h) = (real(dir)?, real(netdir)?, real(&home)?);
-    if d.parent() != Some(n.as_path()) {
+    let (d, b) = (real(dir)?, real(bin)?);
+    if !b.is_file() {
         return Err(format!(
-            "the built-in sandbox: {} is not directly inside {}",
-            d.display(),
-            n.display()
+            "the built-in sandbox: {} is not a file",
+            b.display()
         ));
     }
-    Ok(vec![
+    // the engine's directory is all the engine may write: its own binary is not inside it
+    if b.starts_with(&d) {
+        return Err(format!(
+            "the built-in sandbox: the engine binary {} is inside the engine's directory {}",
+            b.display(),
+            d.display()
+        ));
+    }
+    let (rules, dns) = sandbox_tcp(tcp)?;
+    let mut words = vec![
         SANDBOX_EXEC.to_string(),
         "-D".into(),
         format!("DATADIR={}", d.display()),
         "-D".into(),
-        format!("NETDIR={}", n.display()),
-        "-D".into(),
-        format!("HOME={}", h.display()),
-        "-p".into(),
-        SANDBOX_PROFILE.to_string(),
-    ])
+        format!("ENGINE={}", b.display()),
+    ];
+    for (i, r) in rules.iter().enumerate() {
+        words.push("-D".into());
+        words.push(format!("TCP{i}={r}"));
+    }
+    if dns {
+        words.push("-D".into());
+        words.push("DNS=1".into());
+    }
+    words.push("-p".into());
+    words.push(SANDBOX_PROFILE.to_string());
+    Ok(EngineWrap {
+        words,
+        real: Some((d, b)),
+    })
 }
 
 /// With `-signer=<socket>` (the isolated install) the engine runs under a `-yugenwrap`
@@ -587,7 +663,74 @@ pub struct Relay {
 }
 
 /// One node call of the façade's own (`method`, `params`) -> its result.
-pub type NodeRead = Box<dyn Fn(&str, Value) -> Result<Value, String> + Send>;
+pub type NodeRead = Box<dyn Fn(&str, Value) -> Result<Value, (i64, String)> + Send>;
+
+/// The node calls the engine may make through the relay (second review round, item 2), with
+/// the exact shape of their parameters: the reads its scan and its builder need and the two
+/// submissions of a finished transaction, as `yewd/yugen/docs/node-interface.md` (W-RPC)
+/// lists them and `yugen/wallet/src/{engine,main}.rs` make them. Everything else of the
+/// node's interface is refused here, whatever the node would answer: no wallet call (a
+/// ycashd backend with its own wallet has `sendtoaddress`, `dumpprivkey`, `backupwallet`),
+/// no control call (`stop`, `invalidateblock`, `setban`), no call that writes a file. None
+/// of the allowed calls takes a path or an option: a parameter that is not the one number,
+/// hex string, address text or `{tx, route}` object the call takes is refused.
+pub fn node_call_allowed(method: &str, params: &Value) -> Result<(), String> {
+    let p = params.as_array().ok_or("node: params")?;
+    let one = || (p.len() == 1).then(|| &p[0]);
+    let hex = |v: &Value, max: usize| {
+        v.as_str().is_some_and(|s| {
+            !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    };
+    let ok = match method {
+        "yugen_getinfo" | "getblockcount" => p.is_empty(),
+        "yugen_getblockdata" | "getblockhash" => {
+            one().is_some_and(|v| v.as_u64().is_some_and(|h| h <= u32::MAX as u64))
+        }
+        "gettransferstatus" => one().is_some_and(|v| hex(v, 128)),
+        "sendrawtransaction" => one().is_some_and(|v| hex(v, NODE_TX_HEX_MAX)),
+        "submittransfer" => one().and_then(Value::as_object).is_some_and(|o| {
+            o.len() == 2
+                && o.get("tx").is_some_and(|t| hex(t, NODE_TX_HEX_MAX))
+                && o.get("route").and_then(Value::as_str) == Some("leaf")
+        }),
+        "validateaddress" | "z_validateaddress" => one().and_then(Value::as_str).is_some_and(|a| {
+            !a.is_empty() && a.len() <= 4096 && a.bytes().all(|b| b.is_ascii_alphanumeric())
+        }),
+        _ => return Err(format!("node: {method} is not a call the engine may make")),
+    };
+    ok.then_some(()).ok_or(format!(
+        "node: {method}: not the parameters this call takes"
+    ))
+}
+
+/// What yewd says at start when its node answers `getwalletinfo`, that is, has a wallet of
+/// its own (second review round, item 2). yewd is made for a node without one (kogany, or
+/// ycashd with `-disablewallet`): the engine cannot reach the node's wallet (its calls are
+/// the allow-list above), but yewd's RPC clients can, through the calls yewd forwards, and
+/// the node's own wallet is then a second set of keys this install's trust model says
+/// nothing about. `None`: the node has no wallet, or did not answer.
+pub fn backend_wallet_warning(getwalletinfo: &Result<Value, (i64, String)>) -> Option<String> {
+    getwalletinfo.is_ok().then(|| {
+        "yewd: WARNING: THE BACKEND NODE HAS A WALLET OF ITS OWN ENABLED. yewd is made for a node \
+         without one (koganyd, or ycashd -disablewallet): the node's wallet holds keys outside \
+         yewd's signer, and whoever reaches the node's RPC can spend them. Restart the node \
+         with -disablewallet unless you mean to run both."
+            .to_string()
+    })
+}
+
+/// Asks the node once, at start, and prints [`backend_wallet_warning`] if it applies.
+pub async fn warn_backend_wallet() {
+    let r = crate::yugen_account::node("getwalletinfo", json!([])).await;
+    if let Some(w) = backend_wallet_warning(&r) {
+        eprintln!("{w}");
+    }
+}
+
+/// The longest transaction (hex) the engine may hand the node: the node's own limit on a
+/// transaction is 2 MB.
+const NODE_TX_HEX_MAX: usize = 4_200_000;
 
 /// The most address identifiers one engine run may ask `rkh_d` for (review item I): sixteen
 /// full requests of the signer's 4,096. A wallet's whole table is asked for once and then
@@ -595,8 +738,9 @@ pub type NodeRead = Box<dyn Fn(&str, Value) -> Result<Value, String> + Send>;
 /// cannot keep the signer deriving keys for as long as its run lasts.
 pub const RELAY_ADDRESS_IDS_MAX: usize = 16 * 4096;
 
-/// The longest request line the relay reads (4,096 address identifiers are about 160 kB).
-const RELAY_LINE_MAX: u64 = 1 << 20;
+/// The longest request line the relay reads (4,096 address identifiers are about 160 kB; a
+/// transaction handed to the node is at most [`NODE_TX_HEX_MAX`]).
+const RELAY_LINE_MAX: u64 = 5 << 20;
 
 impl Relay {
     pub fn new(ctx: Ctx, intents: PathBuf) -> Relay {
@@ -643,6 +787,7 @@ impl Relay {
             .node
             .as_ref()
             .ok_or("relay: otag_report: this call reads no chain")?;
+        let node = |m: &str, p: Value| node(m, p).map_err(|(c, e)| format!("node {m}: {e} ({c})"));
         let activation = node("yugen_getinfo", json!([]))?["activation_height"]
             .as_u64()
             .and_then(|h| u32::try_from(h).ok())
@@ -772,6 +917,18 @@ impl Relay {
                 }
             }
             Some("otag_report") => self.otag_report(&v, signer).map(|t| json!(t)),
+            Some("node") => {
+                let method = v["method"].as_str().ok_or("relay: node: method")?;
+                node_call_allowed(method, &v["params"])?;
+                let node = self.node.as_ref().ok_or("relay: node: no node")?;
+                // the node's own error is the engine's answer, with its code
+                Ok(match node(method, v["params"].clone()) {
+                    Ok(r) => json!({ "result": r }),
+                    Err((code, message)) => {
+                        json!({ "error": { "code": code, "message": message } })
+                    }
+                })
+            }
             _ => Err("relay: unknown request".into()),
         }
     }
@@ -801,35 +958,47 @@ fn legacy_plain_warning(dir: &std::path::Path) -> Option<String> {
     })
 }
 
-/// A 0600 `user:password` file for one engine call, removed when dropped.
-struct CredFile(PathBuf);
-impl CredFile {
-    fn new(dir: &std::path::Path, up: &str) -> std::io::Result<Self> {
-        use std::io::Write;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+/// A 0700 directory for one engine run (`<engine dir>/.tmp-<random>`, the run's `TMPDIR`),
+/// removed with its contents when dropped.
+struct RunTmp(PathBuf);
+impl RunTmp {
+    fn new(dir: &std::path::Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
         let mut r = [0u8; 8];
         getrandom::getrandom(&mut r).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let p = dir.join(format!(".rpccred-{}", hex::encode(r)));
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&p)?;
-        let c = CredFile(p);
-        f.write_all(up.as_bytes())?;
-        Ok(c)
+        let p = dir.join(format!(".tmp-{}", hex::encode(r)));
+        std::fs::DirBuilder::new().mode(0o700).create(&p)?;
+        Ok(RunTmp(p))
     }
 }
-impl Drop for CredFile {
+impl Drop for RunTmp {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/// The environment variables an engine run keeps (second review round): everything else of
+/// yewd's environment (tokens, agent sockets, whatever the user's shell exported) is not
+/// passed on. `TMPDIR` is set to the run's own directory. A launcher's own parameters are
+/// the `YEWD_YUGEN_` variables.
+pub const ENGINE_ENV: [&str; 10] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "RAYON_NUM_THREADS",
+    "RUST_BACKTRACE",
+];
+/// The prefix of the launcher's own variables, also kept.
+pub const ENGINE_ENV_PREFIX: &str = "YEWD_YUGEN_";
 
 /// A fresh descriptor that is close-on-exec and numbered 10 or above (so the child's `dup2`
 /// onto 3 and 4 never meets its own source), made from `fd`, which is closed.
@@ -932,8 +1101,10 @@ fn children_of(pid: i32) -> Vec<i32> {
 }
 
 /// Stops the engine `pid` and every process under it (its provers): each is stopped first, so
-/// none can start another, then killed, deepest first. The engine keeps the process group of
-/// yewd (a service manager and a job's memory accounting see its provers as yewd's).
+/// none can start another, then killed, deepest first; then whatever is left of the engine's
+/// process group (the engine leads a session and group of its own, [`run_engine_limited`]): a
+/// child that detached from its parent and was adopted by init is not under the engine any
+/// more, and is still in its group unless it made a session of its own.
 fn kill_tree(pid: i32) {
     let mut all = vec![pid];
     let mut i = 0;
@@ -948,6 +1119,32 @@ fn kill_tree(pid: i32) {
     for &p in all.iter().rev() {
         // SAFETY: as above; a stopped process cannot reap its children.
         unsafe { libc::kill(p, libc::SIGKILL) };
+    }
+    kill_group_of(pid);
+}
+
+/// Kills the process group the engine `pid` leads. Called only while the engine is not
+/// reaped: until then its number names it, and with it the group of that number, which is
+/// the engine's own (`setsid` in the child, or the run fails) or, before the child has got
+/// that far, no group at all. It is never yewd's group.
+fn kill_group_of(pid: i32) {
+    // SAFETY: killpg on the unreaped child's number.
+    unsafe { libc::killpg(pid, libc::SIGKILL) };
+}
+
+/// True when the child `pid` has exited and is still waiting to be reaped (`waitid` with
+/// `WNOWAIT`: it is left as it is).
+fn exited_unreaped(pid: i32) -> bool {
+    // SAFETY: `info` is a zeroed siginfo the call fills; `pid` is this process's own child.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == 0
+            && info.si_pid() == pid
     }
 }
 
@@ -983,7 +1180,9 @@ fn read_bounded(
 /// descriptor is made close-on-exec while `SPAWN_LOCK` is held for writing (no other spawn of
 /// this process can fork in between); the child's `dup2` onto 3 and 4 clears the flag on its
 /// copies only, and the child closes every descriptor from 5 up that is not close-on-exec
-/// before exec. The child and every process under it (its provers) are stopped when the run
+/// before exec. The child leads a session and process group of its own (`setsid`), is given
+/// an environment of [`ENGINE_ENV`] only, and `TMPDIR` = `tmp` when one is given. The child
+/// and every process under it or left in its group (its provers) are stopped when the run
 /// passes `limits.timeout` or writes more than `limits.stdout_max` on its standard output; the
 /// run is then an error. (The tests' form: default limits.)
 #[cfg(test)]
@@ -993,7 +1192,7 @@ fn run_engine(
     keys: &[u8],
     serve: impl FnMut(&str) -> Value + Send,
 ) -> std::io::Result<std::process::Output> {
-    run_engine_limited(bin, args, keys, EngineLimits::default(), serve)
+    run_engine_limited(bin, args, keys, EngineLimits::default(), None, serve)
 }
 
 fn run_engine_limited(
@@ -1001,6 +1200,7 @@ fn run_engine_limited(
     args: &[String],
     keys: &[u8],
     limits: EngineLimits,
+    tmp: Option<&std::path::Path>,
     mut serve: impl FnMut(&str) -> Value + Send,
 ) -> std::io::Result<std::process::Output> {
     use std::io::{BufRead, Read, Write};
@@ -1030,13 +1230,27 @@ fn run_engine_limited(
     let (kfd, sfd) = (kr.as_raw_fd(), theirs.as_raw_fd());
     let mut cmd = std::process::Command::new(bin);
     cmd.args(args)
-        .stdin(std::process::Stdio::null())
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| {
+            k.to_str()
+                .is_some_and(|k| ENGINE_ENV.contains(&k) || k.starts_with(ENGINE_ENV_PREFIX))
+        }));
+    if let Some(t) = tmp {
+        cmd.env("TMPDIR", t);
+    }
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     // SAFETY: dup2, fcntl, close and sysconf are async-signal-safe; this runs in the child
     // between fork and exec.
     unsafe {
         cmd.pre_exec(move || {
+            // a session and a process group of its own: no controlling terminal (nothing to
+            // push input into), and no group shared with yewd (a signal to "its group" stays
+            // among the engine and its provers)
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             if libc::dup2(kfd, 3) < 0 || libc::dup2(sfd, 4) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -1122,8 +1336,13 @@ fn run_engine_limited(
             let mut r = reaped.lock().unwrap_or_else(|e| e.into_inner());
             let st = if timed_out {
                 child.wait().map(Some)
+            } else if exited_unreaped(pid) {
+                // the engine is over and not reaped yet, so its number still names its
+                // group: whatever it left running there (a child that detached) ends now
+                kill_group_of(pid);
+                child.wait().map(Some)
             } else {
-                child.try_wait()
+                Ok(None)
             };
             match st {
                 Ok(Some(st)) => {
@@ -2029,6 +2248,7 @@ mod seed_tests {
             ],
             b"{}\n",
             limits,
+            None,
             |_| json!({"ok": null}),
         )
         .unwrap_err();
@@ -2064,6 +2284,7 @@ mod seed_tests {
             &["-c".into(), "exec yes flood".into()],
             b"{}\n",
             limits,
+            None,
             |_| json!({"ok": null}),
         )
         .unwrap_err();
@@ -2082,6 +2303,7 @@ mod seed_tests {
             ],
             b"{}\n",
             limits,
+            None,
             |_| json!({"ok": null}),
         )
         .unwrap();
@@ -2135,7 +2357,7 @@ mod seed_tests {
                     json!({"height": 50, "transfers": [{"txid": "aa", "transfer": "0a0b"}]})
                 }
                 "yugen_getblockdata" => json!({"height": 51, "transfers": []}),
-                _ => return Err("no".into()),
+                _ => return Err((-1, "no".into())),
             })
         }));
         assert_eq!(r.answer(&line, &signer), json!({"ok": 1}));
@@ -2161,73 +2383,178 @@ mod seed_tests {
     #[test]
     fn the_engine_runs_under_the_built_in_sandbox_by_default_on_macos() {
         let base = tmp("wrapsel");
-        let (net, dir) = (base.join("regtest"), base.join("regtest/yugen"));
-        std::fs::create_dir_all(&net).unwrap();
+        let dir = base.join("regtest/yugen");
+        let bin = std::env::current_exe().unwrap();
         let own = vec!["/opt/box".to_string(), "-x".to_string()];
-        assert_eq!(engine_wrap(&own, Some(true), &dir, &net).unwrap(), own);
-        assert!(engine_wrap(&[], Some(false), &dir, &net)
-            .unwrap()
-            .is_empty());
-        let w = engine_wrap(&[], None, &dir, &net);
+        assert_eq!(
+            engine_wrap(&own, Some(true), &dir, &bin, &[])
+                .unwrap()
+                .words,
+            own
+        );
+        assert_eq!(
+            engine_wrap(&[], Some(false), &dir, &bin, &[]).unwrap(),
+            EngineWrap::default()
+        );
+        let w = engine_wrap(&[], None, &dir, &bin, &["127.0.0.1:18232".into()]);
         if cfg!(target_os = "macos") {
             let w = w.unwrap();
-            assert_eq!(w[0], "/usr/bin/sandbox-exec");
-            assert!(w.contains(&format!("NETDIR={}", net.canonicalize().unwrap().display())));
-            assert_eq!(w.last().unwrap(), SANDBOX_PROFILE);
-            assert!(
-                dir.is_dir(),
-                "the engine's directory is made for the profile"
+            let (d, b) = w.real.unwrap();
+            assert_eq!(
+                (&d, &b),
+                (&dir.canonicalize().unwrap(), &bin.canonicalize().unwrap())
             );
+            assert_eq!(w.words[0], "/usr/bin/sandbox-exec");
+            assert!(w.words.contains(&format!("DATADIR={}", d.display())));
+            assert!(w.words.contains(&format!("ENGINE={}", b.display())));
+            assert!(w.words.contains(&"TCP0=localhost:18232".to_string()));
+            // the user's home is no parameter of the profile: nothing depends on $HOME
+            assert!(!w.words.iter().any(|x| x.starts_with("HOME=")));
+            assert_eq!(w.words.last().unwrap(), SANDBOX_PROFILE);
+            // an engine binary that is missing, or inside the directory the engine may
+            // write, is refused: never an unconfined run instead
+            assert!(engine_wrap(&[], None, &dir, &base.join("absent"), &[]).is_err());
+            let inside = dir.join("yewd-yugen");
+            std::fs::write(&inside, "").unwrap();
+            assert!(engine_wrap(&[], None, &dir, &inside, &[])
+                .unwrap_err()
+                .contains("inside the engine's directory"));
         } else {
-            assert!(w.unwrap().is_empty());
-            assert!(engine_wrap(&[], Some(true), &dir, &net)
+            assert_eq!(w.unwrap(), EngineWrap::default());
+            assert!(engine_wrap(&[], Some(true), &dir, &bin, &[])
                 .unwrap_err()
                 .contains("-yugenwrap"));
         }
     }
 
-    /// C6 on macOS, with the real `sandbox-exec`: under the built-in profile a run writes its
-    /// own directory and reads its descriptors, and cannot read the signer's files beside it,
-    /// write the façade's record of queued payments, or read the user's other files. The data
-    /// directory here is outside HOME, so the network directory's own rule is what holds.
-    #[cfg(target_os = "macos")]
+    /// The profile's TCP rules: this machine by name, any other host by port; a name needs
+    /// the resolver; more destinations than the profile has rules for are refused.
     #[test]
-    fn the_built_in_sandbox_keeps_a_run_in_its_own_directory() {
-        let base = std::path::PathBuf::from(format!("/private/tmp/yw13c6-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let (net, dir) = (base.join("regtest"), base.join("regtest/yugen"));
-        std::fs::create_dir_all(net.join("signer")).unwrap();
-        std::fs::write(net.join("signer/seed.json"), "secret").unwrap();
-        std::fs::write(net.join("yugen-intents.json"), "{}").unwrap();
-        let wrap = engine_wrap(&[], None, &dir, &net).unwrap();
-        let home_file = std::env::var("HOME").unwrap() + "/.yw13c6-probe-absent";
-        let script = format!(
-            "read k <&3; echo \"keys=$k\"; echo x > {d}/w && echo wrote; \
-             cat {n}/signer/seed.json 2>/dev/null && echo LEAK-seed; \
-             (echo '{{\"1\":1}}' > {n}/yugen-intents.json) 2>/dev/null && echo LEAK-intents; \
-             (echo y > {h}) 2>/dev/null && echo LEAK-home; true",
-            d = dir.canonicalize().unwrap().display(),
-            n = net.canonicalize().unwrap().display(),
-            h = home_file,
-        );
-        let (p, a) = command_line(
-            &wrap,
-            std::path::Path::new("/bin/sh"),
-            vec!["-c".into(), script],
-        );
-        let out = run_engine(&p, &a, b"kb\n", |_| json!({"ok": null})).unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
+    fn the_sandbox_names_tcp_destinations_by_port() {
+        let d = |v: &[&str]| sandbox_tcp(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
         assert_eq!(
-            text.lines().collect::<Vec<_>>(),
-            ["keys=kb", "wrote"],
-            "{text}"
+            d(&[
+                "127.0.0.1:8232",
+                "[::1]:9",
+                "10.0.0.7:443",
+                "127.0.0.1:8232"
+            ])
+            .unwrap(),
+            (
+                vec![
+                    "localhost:8232".to_string(),
+                    "localhost:9".into(),
+                    "*:443".into()
+                ],
+                false
+            )
         );
         assert_eq!(
-            std::fs::read_to_string(net.join("yugen-intents.json")).unwrap(),
-            "{}"
+            d(&["localhost:1", "hosts.example:2"]).unwrap(),
+            (vec!["localhost:1".to_string(), "*:2".into()], true)
         );
-        assert!(!std::path::Path::new(&home_file).exists());
-        let _ = std::fs::remove_dir_all(&base);
+        assert!(d(&["nohostport"]).is_err());
+        assert!(d(&["h:notaport"]).is_err());
+        // a rule is a profile parameter: nothing but a port number ever reaches it
+        assert!(d(&["h:1\")(allow default)(\""]).is_err());
+        assert!(d(&["a:1", "a:2", "a:3", "a:4", "a:5"]).is_err());
+    }
+
+    /// Second review round, item 2: the engine's node calls go through the relay and are an
+    /// allow-list. A wallet call, a control call or a call that writes a file is refused
+    /// before the node is asked, as is an allowed call with a parameter it does not take;
+    /// an allowed call reaches the node as stated and the node's own error keeps its code.
+    #[test]
+    fn the_engines_node_calls_are_an_allow_list() {
+        let dir = tmp("nodecalls");
+        let (_seen, signer) = recorder();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let a2 = asked.clone();
+        let mut r = Relay::new(Ctx::Read, dir.join("i.json")).with_node(Box::new(move |m, p| {
+            a2.lock().unwrap().push((m.to_string(), p));
+            match m {
+                "submittransfer" => Err((-32601, "Method not found".into())),
+                _ => Ok(json!(7)),
+            }
+        }));
+        let mut call = |m: &str, p: Value| {
+            r.answer(
+                &json!({"op": "node", "method": m, "params": p}).to_string(),
+                &signer,
+            )
+        };
+        for (m, p) in [
+            ("sendtoaddress", json!(["s1abc", 1.0])),
+            ("stop", json!([])),
+            ("dumpprivkey", json!(["s1abc"])),
+            ("backupwallet", json!(["/tmp/x"])),
+            ("dumpwallet", json!(["/tmp/x"])),
+            ("z_exportwallet", json!(["x"])),
+            ("invalidateblock", json!(["00"])),
+            ("setban", json!(["1.2.3.4", "add"])),
+            ("getwalletinfo", json!([])),
+            ("z_sendmany", json!(["a", []])),
+            ("generate", json!([1])),
+            // an allowed call with what it does not take
+            ("sendrawtransaction", json!(["00", true])),
+            ("sendrawtransaction", json!(["zz"])),
+            (
+                "submittransfer",
+                json!([{"tx": "00", "route": "leaf", "file": "/tmp/x"}]),
+            ),
+            ("submittransfer", json!([{"tx": "00", "route": "bundle"}])),
+            ("getblockhash", json!(["1"])),
+            ("yugen_getblockdata", json!([1, true])),
+            ("yugen_getinfo", json!([1])),
+            ("validateaddress", json!(["../../x"])),
+            ("gettransferstatus", json!([{"a": 1}])),
+            ("getblockcount", json!({"a": 1})),
+        ] {
+            let ans = call(m, p.clone());
+            assert!(
+                ans["error"]
+                    .as_str()
+                    .is_some_and(|e| e.starts_with("node: ")),
+                "{m} {p}: {ans}"
+            );
+        }
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "a refused call reached the node"
+        );
+        for (m, p) in [
+            ("yugen_getinfo", json!([])),
+            ("getblockcount", json!([])),
+            ("yugen_getblockdata", json!([120])),
+            ("getblockhash", json!([120])),
+            ("gettransferstatus", json!(["ab".repeat(32)])),
+            ("sendrawtransaction", json!(["0400"])),
+            (
+                "validateaddress",
+                json!(["smEPRc8pHWmnXXvctNdgfWotK5qMSDA8dhn"]),
+            ),
+            ("z_validateaddress", json!(["ys1abc"])),
+        ] {
+            assert_eq!(call(m, p.clone()), json!({"ok": {"result": 7}}), "{m}");
+            assert_eq!(asked.lock().unwrap().last().unwrap(), &(m.to_string(), p));
+        }
+        assert_eq!(
+            call("submittransfer", json!([{"tx": "0400", "route": "leaf"}])),
+            json!({"ok": {"error": {"code": -32601, "message": "Method not found"}}})
+        );
+        // a call that reads no chain (no node given) is refused, not passed anywhere
+        let mut bare = Relay::new(Ctx::Read, dir.join("i.json"));
+        let ans = bare.answer(
+            &json!({"op": "node", "method": "getblockcount", "params": []}).to_string(),
+            &signer,
+        );
+        assert!(ans["error"].as_str().is_some());
+        // the start-up warning: a node that answers getwalletinfo has a wallet of its own
+        assert!(backend_wallet_warning(&Ok(json!({"balance": 0})))
+            .unwrap()
+            .contains("-disablewallet"));
+        assert!(backend_wallet_warning(&Err((-32601, "Method not found".into()))).is_none());
+        assert!(backend_wallet_warning(&Err((-28, "loading".into()))).is_none());
     }
 
     /// Y-W13 §5.1: the intent of a signing request is the façade's. A read call gets no
@@ -2722,21 +3049,7 @@ mod seed_tests {
         assert!(import_check_in(&b, &held, &"zz".repeat(32)).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
-
-    #[test]
-    fn credential_file_is_private_and_removed() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("yewd-yugen-cred-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let f = CredFile::new(&dir, "u:p").unwrap();
-        let p = f.0.clone();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "u:p");
-        assert_eq!(
-            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        drop(f);
-        assert!(!p.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
+
+#[cfg(test)]
+mod sandbox_tests;

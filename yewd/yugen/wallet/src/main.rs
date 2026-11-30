@@ -114,10 +114,16 @@ fn wipe_json(v: &mut Value) {
 }
 
 fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) -> Result<Value, String> {
+    let relay = match o.get("relayfd") {
+        Some(n) => Some(yewd_yugen::account::Relay::from_fd(n.parse().map_err(|_| "-relayfd: a descriptor number")?)?),
+        None => None,
+    };
     let node_addr = o.get("node").cloned().unwrap_or_else(|| "127.0.0.1:18232".into());
-    let node = match o.get("rpccookiefile") {
-        Some(c) => Rpc::from_cookie(&node_addr, c).map_err(|e| e.to_string())?,
-        None => Rpc::new(&node_addr, o.get("rpcuser").map(String::as_str).unwrap_or(""), o.get("rpcpassword").map(String::as_str).unwrap_or("")),
+    // under yewd (no -node): the node's calls go through the relay; the engine has no credential
+    let node = match (&relay, o.get("node"), o.get("rpccookiefile")) {
+        (Some(r), None, _) => Rpc::relayed(r.another()?, o.get("nodelocal").map(String::as_str) == Some("1")),
+        (_, _, Some(c)) => Rpc::from_cookie(&node_addr, c).map_err(|e| e.to_string())?,
+        _ => Rpc::new(&node_addr, o.get("rpcuser").map(String::as_str).unwrap_or(""), o.get("rpcpassword").map(String::as_str).unwrap_or("")),
     };
     let network = match o.get("network").map(String::as_str) {
         Some("main") => 0,
@@ -135,10 +141,6 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
     let mut v: Value = serde_json::from_slice(&line).map_err(|_| "-keysfd: not a key bundle".to_string())?;
     let view = yewd_yugen::account::ViewKeys::from_json(&v);
     wipe_json(&mut v);
-    let relay = match o.get("relayfd") {
-        Some(n) => Some(yewd_yugen::account::Relay::from_fd(n.parse().map_err(|_| "-relayfd: a descriptor number")?)?),
-        None => None,
-    };
     let mut e = Engine::open_view(&dir, node, network, &view?, relay)?;
     if let Some(hs) = o.get("yugenhosts").filter(|s| !s.is_empty()) {
         e.set_hosts(yewd_yugen::hosts::Pair::new(hs)?);

@@ -145,6 +145,8 @@ fn main() {
                 "cookie"
             }
         );
+        // said once, loudly, when the node has a wallet of its own (yewd expects none)
+        tokio::spawn(yewd_facade::yugen::warn_backend_wallet());
         let facade = running.facade.clone();
         tokio::spawn(async move {
             wait_for_signal().await;

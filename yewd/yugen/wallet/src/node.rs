@@ -14,6 +14,12 @@ use serde_json::{json, Value};
 pub struct Rpc {
     pub addr: String,
     pub auth: String,
+    /// The node behind yewd's relay (decision record Y-W13, second review round): the calls go
+    /// to the façade on the inherited line, which makes the few it allows on its own
+    /// connection. The engine then holds no credential of the node and opens no connection to it.
+    pub via: Option<std::sync::Arc<std::sync::Mutex<crate::account::Relay>>>,
+    /// With `via`: the façade says its node is on this host.
+    pub local: bool,
 }
 
 #[derive(Debug)]
@@ -29,7 +35,11 @@ impl std::fmt::Display for RpcError {
 
 impl Rpc {
     pub fn new(addr: &str, user: &str, pass: &str) -> Self {
-        Rpc { addr: addr.into(), auth: base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")) }
+        Rpc { addr: addr.into(), auth: base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")), via: None, local: false }
+    }
+    /// The node through yewd's relay `relay`; `local`: the façade's node is on this host.
+    pub fn relayed(relay: crate::account::Relay, local: bool) -> Self {
+        Rpc { addr: "relay".into(), auth: String::new(), via: Some(std::sync::Arc::new(std::sync::Mutex::new(relay))), local }
     }
     pub fn from_cookie(addr: &str, cookie: &str) -> std::io::Result<Self> {
         let c = std::fs::read_to_string(cookie)?;
@@ -40,6 +50,9 @@ impl Rpc {
     /// another machine.
     pub fn is_loopback(&self) -> bool {
         use std::net::ToSocketAddrs;
+        if self.via.is_some() {
+            return self.local;
+        }
         match self.addr.to_socket_addrs() {
             Ok(mut a) => {
                 let v: Vec<_> = a.by_ref().collect();
@@ -49,6 +62,19 @@ impl Rpc {
         }
     }
     pub fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if let Some(r) = &self.via {
+            // {"op":"node"} is answered {"result": v} or {"error": {"code", "message"}} (the node's
+            // own error), or refused by the façade (not a call the engine may make)
+            let v = r
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .call(&json!({"op": "node", "method": method, "params": params}))
+                .map_err(|e| RpcError { code: -1, message: format!("{method}: {e}") })?;
+            return match v.get("error") {
+                Some(e) if !e.is_null() => Err(RpcError { code: e["code"].as_i64().unwrap_or(-1), message: e["message"].as_str().unwrap_or("").into() }),
+                _ => Ok(v["result"].clone()),
+            };
+        }
         let io = |e: std::io::Error| RpcError { code: -1, message: format!("{}: {e}", self.addr) };
         let body = json!({"jsonrpc": "1.0", "id": "yugen", "method": method, "params": params}).to_string();
         let mut s = TcpStream::connect(&self.addr).map_err(io)?;

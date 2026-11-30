@@ -100,6 +100,7 @@ impl ViewKeys {
 /// one JSON object per line each way. The engine asks for `rkh_d` of address identifiers and for
 /// the signature of a transfer it states by its parts; the façade adds the user's intent to the
 /// latter before the signer sees it. The engine never holds the signer's socket.
+#[derive(Debug)]
 pub struct Relay {
     r: BufReader<std::fs::File>,
     w: std::fs::File,
@@ -119,6 +120,11 @@ impl Relay {
         let f = unsafe { std::fs::File::from_raw_fd(fd) };
         Relay::from_file(f)
     }
+    /// A second handle on the same line (requests are made one at a time, each answered before
+    /// the next).
+    pub fn another(&self) -> Result<Relay, String> {
+        Relay::from_file(self.w.try_clone().map_err(|e| format!("relay: {e}"))?)
+    }
     pub fn from_file(f: std::fs::File) -> Result<Relay, String> {
         let w = f.try_clone().map_err(|e| format!("relay: {e}"))?;
         Ok(Relay { r: BufReader::new(f), w })
@@ -129,7 +135,7 @@ impl Relay {
         line.push('\n');
         self.w.write_all(line.as_bytes()).map_err(|e| format!("relay: {e}"))?;
         let mut ans = String::new();
-        let n = std::io::Read::take(&mut self.r, 1 << 22).read_line(&mut ans).map_err(|e| format!("relay: {e}"))?;
+        let n = std::io::Read::take(&mut self.r, 1 << 26).read_line(&mut ans).map_err(|e| format!("relay: {e}"))?;
         if n == 0 {
             return Err("relay: closed (the wallet's signer is not reachable)".into());
         }
