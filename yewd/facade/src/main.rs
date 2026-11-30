@@ -61,6 +61,17 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // a password on the command line (decision record Y-W13 §5.9, M2): erased from the
+    // argument area other processes read, now that it is parsed, and said loudly
+    let secrets: Vec<&str> = yewd_facade::argv::SECRET_OPTIONS
+        .iter()
+        .copied()
+        .filter(|n| cli.get(n).is_some())
+        .collect();
+    let scrubbed = yewd_facade::argv::scrub_secrets().is_some();
+    if !secrets.is_empty() {
+        eprintln!("{}", yewd_facade::argv::warning(&secrets, scrubbed));
+    }
     if cli.has("help") || cli.has("?") {
         println!("{USAGE}");
         return;

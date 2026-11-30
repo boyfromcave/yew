@@ -7,6 +7,7 @@
 //! S0: authentication, the method table, forwarding of every node RPC, `help` and `stop`.
 
 pub mod allowip;
+pub mod argv;
 pub mod auth;
 pub mod backend;
 pub mod config;
