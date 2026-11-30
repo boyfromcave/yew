@@ -838,8 +838,9 @@ impl Engine {
         self.save()?;
         match self.submit(t) {
             Ok(_) => Ok(txid),
-            Err((code, m)) if code != -1 => {
-                // stated by the node: not taken
+            Err((code, m)) if node_refused(code) => {
+                // stated by the node: not taken (sixth review round, 2: only these codes; any
+                // other answer, a transport failure the relay reports among them, is followed)
                 for n in self.st.notes.iter_mut().filter(|n| n.pending.as_deref() == Some(txid.as_str()) && n.spent_in.is_none()) {
                     n.pending = None;
                     n.pending_expiry = None;
@@ -1321,6 +1322,18 @@ fn random_dummy_start() -> u32 {
     let mut b = [0u8; 4];
     getrandom::getrandom(&mut b).expect("the system random source");
     (1u32 << 31) + u32::from_le_bytes(b) % ((1u32 << 31) - (1u32 << 20))
+}
+
+/// The node's codes that state a transfer was not taken (sixth review round, 2):
+/// `RPC_VERIFY_ERROR` (-25), `RPC_VERIFY_REJECTED` (-26), `RPC_DESERIALIZATION_ERROR` (-22).
+/// Only these release a submitted transfer's notes; every other failure (the node warming up,
+/// the façade's relay or the connection losing the answer) may hide an accepted submission,
+/// so the transfer is followed until it is mined or expires.
+pub const NODE_NOT_TAKEN: [i64; 3] = [-25, -26, -22];
+
+/// True when a submission's error `code` states that the node did not take the transfer.
+pub fn node_refused(code: i64) -> bool {
+    NODE_NOT_TAKEN.contains(&code)
 }
 
 /// The counter pair for a transfer, given the signer's `top` for the epoch (decision record

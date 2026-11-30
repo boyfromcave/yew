@@ -256,3 +256,17 @@ fn a_rescan_keeps_pending_spends_until_their_notes_are_found_again() {
     assert_eq!(e.st.balance(), 5);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sixth review round, 2: only the node's own "not taken" codes release a submitted transfer's
+/// notes. A lost answer (the node warming up, -28; the façade's relay without the node's
+/// answer, -32098; a connection error, -1) may hide an accepted submission: followed.
+#[test]
+fn only_the_nodes_refusal_codes_release_a_submission() {
+    use yewd_yugen::engine::node_refused;
+    for c in [-25, -26, -22] {
+        assert!(node_refused(c), "{c}");
+    }
+    for c in [-1, -28, -32098, -32601, -8, 0] {
+        assert!(!node_refused(c), "{c}");
+    }
+}

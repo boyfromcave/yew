@@ -459,13 +459,34 @@ fn record_address(a: &str) -> RpcResult<()> {
 }
 
 pub(crate) async fn node(method: &str, params: Value) -> RpcResult<Value> {
-    let b = NODE.get().ok_or((-1, "no backend".to_string()))?;
+    node_as(method, params, None).await
+}
+
+/// The code the relay gives the engine when the façade has no answer of the node's own (sixth
+/// review round, 2): no backend, the backend not answering, an answer that is not JSON. The
+/// node never uses it, so the engine cannot take it for the node's refusal.
+pub const NODE_LOST: i64 = -32098;
+
+/// [`node`] for the engine's relayed calls: a failure that is not the node's own answer has
+/// the code [`NODE_LOST`].
+pub(crate) async fn node_relayed(method: &str, params: Value) -> RpcResult<Value> {
+    node_as(method, params, Some(NODE_LOST)).await
+}
+
+async fn node_as(method: &str, params: Value, lost: Option<i64>) -> RpcResult<Value> {
+    let b = NODE.get().ok_or((lost.unwrap_or(-1), "no backend".to_string()))?;
     let body = json!({"jsonrpc": "1.0", "id": "yugen-account", "method": method, "params": params});
     let (_, out) = b
         .call("/", bytes::Bytes::from(body.to_string()))
         .await
-        .map_err(|_| (-28, "the backend node is not answering".to_string()))?;
-    let v: Value = serde_json::from_slice(&out).map_err(|_| (-1, format!("{method}: no JSON")))?;
+        .map_err(|_| {
+            (
+                lost.unwrap_or(-28),
+                "the backend node is not answering".to_string(),
+            )
+        })?;
+    let v: Value = serde_json::from_slice(&out)
+        .map_err(|_| (lost.unwrap_or(-1), format!("{method}: no JSON")))?;
     match &v["error"] {
         Value::Null => Ok(v["result"].clone()),
         e => Err((

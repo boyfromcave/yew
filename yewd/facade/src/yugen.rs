@@ -367,7 +367,7 @@ pub async fn engine_as(method: &str, params: Value, ctx: Ctx) -> Result<Value, (
             };
             let h3 = h2.clone();
             let mut relay = Relay::new(ctx, intents.clone()).with_node(Box::new(move |m, p| {
-                h3.block_on(crate::yugen_account::node(m, p))
+                h3.block_on(crate::yugen_account::node_relayed(m, p))
             }));
             let wrap = CFG.get().map(|c| c.wrap.as_slice()).unwrap_or(&[]);
             relay = relay.confined(confined);
