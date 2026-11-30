@@ -160,10 +160,16 @@ pub fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>, String> {
 
 /// The user the signer must run as: `-signeruid` when given; else the owner of the signer's
 /// directory when `-datadir` names it (the isolated install: the signer's own user); else,
-/// with `-socket` only, the owner of the socket's directory when that is a directory no other
-/// user can write (third review round, M3: the isolated install's `<signer dir>/run`, whose
-/// owner is the signer's user); else this user. The second value says which was taken, for
-/// the operator to see (`None`: `-signeruid`, or this user).
+/// with `-socket` only, this user when the socket's directory is this user's, and otherwise
+/// the directory's owner **only** when nobody but that owner and root can have made the path
+/// (fifth review round, A): the path is absolute, and every directory above the socket's
+/// directory, real paths followed, is root's and writable by no other user, with no sticky
+/// exception (the isolated install's `<signer dir>/run` under root-owned parents). A socket
+/// directory under `/tmp` (the documented fallback `/tmp/yewd-<uid>/`) or any other directory
+/// another user could have created names nobody: the command refuses and asks for
+/// `-signeruid`, since another local user could have made that directory to receive the
+/// passphrase. The second value says which was taken, for the operator to see (`None`:
+/// `-signeruid`, or this user).
 pub fn expected_uid(
     signeruid: Option<u32>,
     datadir: Option<&std::path::Path>,
@@ -187,17 +193,49 @@ pub fn expected_uid(
     } else {
         dir
     };
-    match std::fs::metadata(dir) {
-        Ok(m) if m.is_dir() && m.mode() & 0o022 == 0 && m.uid() != me => Ok((
-            m.uid(),
-            Some(format!(
-                "yewd-signer: the signer's user is taken to be uid {}, the owner of {} (-signeruid=<uid> names it)",
-                m.uid(),
-                dir.display()
-            )),
-        )),
-        _ => Ok((me, None)),
+    let m = match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => m,
+        // nothing there (yet): the connection below fails and says so
+        _ => return Ok((me, None)),
+    };
+    if m.uid() == me {
+        return Ok((me, None));
     }
+    let refuse = |why: String| {
+        Err(format!(
+            "{}: the socket's directory belongs to user {}, and {why}, so that user cannot be taken              to be the signer's (another local user could have made it); name the signer's user              with -signeruid=<uid>",
+            socket.map(|s| s.display().to_string()).unwrap_or_default(),
+            m.uid()
+        ))
+    };
+    if !socket.is_some_and(std::path::Path::is_absolute) {
+        return refuse("the path is relative".into());
+    }
+    if m.mode() & 0o022 != 0 {
+        return refuse(format!("{} can be written by other users", dir.display()));
+    }
+    let real = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for a in real.ancestors().skip(1) {
+        let am = std::fs::metadata(a).map_err(|e| format!("{}: {e}", a.display()))?;
+        if am.uid() != 0 {
+            return refuse(format!("{} above it is not root's", a.display()));
+        }
+        if am.mode() & 0o022 != 0 {
+            return refuse(format!(
+                "{} above it can be written by other users (mode {:o})",
+                a.display(),
+                am.mode() & 0o7777
+            ));
+        }
+    }
+    Ok((
+        m.uid(),
+        Some(format!(
+            "yewd-signer: the signer's user is taken to be uid {}, the owner of {} (-signeruid=<uid> names it)",
+            m.uid(),
+            dir.display()
+        )),
+    ))
 }
 
 fn not_the_signer<T>(socket: &std::path::Path, why: String) -> Result<T, String> {
@@ -472,14 +510,16 @@ pub fn adopt(
 mod tests {
     use super::*;
 
-    /// Third review round, M3: with `-socket` alone the signer's user is the owner of the
-    /// socket's directory when no other user can write it (the isolated install's `run`
-    /// directory, the signer user's), said on the way; `-signeruid` and `-datadir` come first;
-    /// a directory others can write (`/tmp`) names nobody, and this user is expected.
+    /// Third review round, M3, as corrected in the fifth (A): with `-socket` alone the
+    /// signer's user is the owner of the socket's directory only when every directory above it
+    /// is root's and closed to other users; a directory under a sticky one (`/tmp`), a relative
+    /// path, or one others can write names nobody and is refused; this user's own directory is
+    /// this user. Runs as root too (no panic: root's own directory is then "this user").
     #[test]
     fn the_signers_user_is_the_owner_of_a_closed_socket_directory() {
+        use std::os::unix::fs::MetadataExt;
         let me = crate::server::my_uid();
-        // a directory of root's that no other user writes (as the signer user's `run` is)
+        // /usr/bin: root's, under root's / and /usr (the isolated install's shape)
         let (uid, why) = expected_uid(
             None,
             None,
@@ -487,7 +527,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(uid, 0);
-        assert!(why.unwrap().contains("the owner of /usr/bin"));
+        if me != 0 {
+            assert!(why.unwrap().contains("the owner of /usr/bin"));
+        }
         assert_eq!(
             expected_uid(Some(4242), None, Some(std::path::Path::new("/usr/bin/s"))).unwrap(),
             (4242, None)
@@ -498,16 +540,61 @@ mod tests {
             expected_uid(None, Some(&tmp), Some(std::path::Path::new("/usr/bin/s"))).unwrap(),
             (me, None)
         );
-        // this user's own directory, and a sticky directory every user writes
+        // this user's own directory
         assert_eq!(
             expected_uid(None, None, Some(&tmp.join("s.sock"))).unwrap(),
             (me, None)
         );
-        assert_eq!(
-            expected_uid(None, None, Some(std::path::Path::new("/tmp/s.sock"))).unwrap(),
-            (me, None)
+        // /tmp itself: root's and sticky, the owner is not this user (unless root): refused
+        let r = expected_uid(None, None, Some(std::path::Path::new("/tmp/s.sock")));
+        if me != 0 {
+            assert!(r.unwrap_err().contains("-signeruid"));
+        }
+        // a directory another user made under /tmp (the documented fallback
+        // /tmp/yewd-<uid>/): found as one of root's under the sticky /tmp, whose owner is
+        // not this user; it must be refused, never taken to be the signer's user
+        let found = std::fs::read_dir("/tmp").ok().and_then(|rd| {
+            rd.flatten().map(|e| e.path()).find(|p| {
+                std::fs::symlink_metadata(p)
+                    .is_ok_and(|m| m.is_dir() && m.uid() != me && m.mode() & 0o022 == 0)
+            })
+        });
+        if let Some(d) = found {
+            let r = expected_uid(None, None, Some(&d.join("signer.sock")));
+            assert!(r.is_err(), "{} under sticky /tmp: {r:?}", d.display());
+        }
+        // a relative path to a directory that is not this user's
+        let r = expected_uid(
+            None,
+            None,
+            Some(&std::path::PathBuf::from(format!(
+                "{}usr/bin/s",
+                "../".repeat(40)
+            ))),
         );
+        if me != 0 {
+            assert!(r.unwrap_err().contains("relative"));
+        }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The fifth round's case (A) without depending on /tmp's contents: the ancestor rule
+    /// itself, over a directory whose parent is sticky and world-writable.
+    #[test]
+    fn a_sticky_or_open_ancestor_names_nobody() {
+        use std::os::unix::fs::MetadataExt;
+        let me = crate::server::my_uid();
+        if me == 0 {
+            return; // root owns everything below: nothing to tell apart
+        }
+        // /private/var/tmp (macOS) or /var/tmp: root's, sticky, world-writable
+        let var_tmp = std::path::Path::new("/var/tmp");
+        let m = std::fs::metadata(var_tmp).unwrap();
+        assert!(m.mode() & 0o1002 == 0o1002, "/var/tmp is sticky and open");
+        // root's own /var/tmp/.. path: a socket in /var/tmp names its owner (root) only if
+        // every ancestor is closed; /var/tmp's own mode refuses
+        let r = expected_uid(None, None, Some(&var_tmp.join("s.sock")));
+        assert!(r.unwrap_err().contains("written by other users"));
     }
 
     #[test]

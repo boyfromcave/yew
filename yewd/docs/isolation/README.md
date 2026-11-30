@@ -126,7 +126,10 @@ the project's tests**; "What was exercised" at the end says what was.
 
    With `-socket` alone the tool takes the signer's user to be the owner of the socket's
    directory (`/run/yewd-signer`, the signer user's, which no other user can write) and says
-   so on standard error; `-signeruid=$(id -u yewd-signer)` names it explicitly, and
+   so on standard error, but only when the path is absolute and every directory above that
+   one is root's and writable by no other user (no sticky exception); under `/tmp` (the
+   fallback `/tmp/yewd-<uid>/`, which another user could have made first) or any other path
+   it refuses and asks for `-signeruid`; `-signeruid=$(id -u yewd-signer)` names it explicitly, and
    `-datadir=/var/lib/yewd-signer` (the owner of that directory) does too. It then checks the
    directories, the socket and the connected process's user before it asks for anything.
 
