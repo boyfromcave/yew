@@ -68,7 +68,9 @@ fn engine(name: &str, top: u32) -> (Engine, Arc<Mutex<Vec<Vec<u32>>>>, std::path
     (e, r, d)
 }
 
-fn engine_top(name: &str, top: u32) -> (Engine, Arc<Mutex<Vec<Vec<u32>>>>, std::path::PathBuf, Arc<Mutex<u32>>) {
+type Reports = Arc<Mutex<Vec<Vec<u32>>>>;
+
+fn engine_top(name: &str, top: u32) -> (Engine, Reports, std::path::PathBuf, Arc<Mutex<u32>>) {
     let top = Arc::new(Mutex::new(top));
     let dir = std::env::temp_dir().join(format!("yewd-yugen-otag-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
