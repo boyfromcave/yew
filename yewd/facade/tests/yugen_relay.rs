@@ -39,7 +39,17 @@ fn signer(dir: &std::path::Path, seed: &str) -> SignerCore {
         seed: Secret::new(seed.to_string()),
         passphrase: None,
     })));
-    assert!(matches!(r, Response::YugenAdopted(_)), "{r:?}");
+    let Response::YugenAdopted(a) = r else {
+        panic!("{r:?}")
+    };
+    // the fixture's transfers take counters 6 and 7 (anchor 48, epoch 0): a record at 6, as
+    // after three transfers of the epoch, since the signer skips no counter
+    std::fs::write(
+        dir.join(yewd_signer::yugenotag::FILE),
+        json!({"format": "yewd-signer-yugen-otag-1", "account": a.seed_fp, "tops": {"0": 6}})
+            .to_string(),
+    )
+    .unwrap();
     c
 }
 
