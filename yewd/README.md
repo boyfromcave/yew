@@ -684,12 +684,16 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
    well. A process is a stray when it was orphaned (adopted by init or a user manager); one
    whose starter is alive (another yewd, a node using the same binary as its prover, a
    shell) is left alone;
-14. read what the system shows of other processes of its user: their arguments and
-   environment (macOS `KERN_PROCARGS2` is allowed by the profile, §5.7 (c)). yewd erases a
-   password given on its own command line at once and warns; **a node started with
-   `-rpcpassword=` on its command line exposes that password**: give it in the node's
-   configuration file or use its cookie. Passwords in `yewd.conf` and cookies are files the
-   sandbox does not let the engine read.
+14. **when it runs without a sandbox** (`-yugensandbox=0`, or Linux without a launcher),
+   read what the system shows of other processes of its user: their arguments and
+   environment. Under the macOS profile it cannot (since the fifth review round it reads
+   facts of itself only and no `sysctl` but the `hw.` names, §5.7 (c)), nor under the
+   bubblewrap launcher (a PID namespace and a `/proc` of its own). yewd erases a password
+   given on its own command line at once and warns, and `yewd-signer` a recovery phrase
+   (`-mnemonic=<words>`; `-mnemonic=-` reads it from standard input); without a sandbox **a
+   node started with `-rpcpassword=` on its command line exposes that password**: give it
+   in the node's configuration file or use its cookie. Passwords in `yewd.conf` and cookies
+   are files the sandbox does not let the engine read.
 
 It cannot sign a spend, use the hash-only exit or mode 1, change a recipient, amount, memo,
 fee or withdrawal script, get a signature, a key or an export from the signer on any path, or

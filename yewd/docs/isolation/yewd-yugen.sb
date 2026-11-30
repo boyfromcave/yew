@@ -20,7 +20,9 @@
 ;;
 ;; What the engine gets: read of the system's libraries and of its own binary; read and
 ;; write inside DATADIR; exec of its own binary only; TCP to the named ports; a signal to
-;; itself only. What it does not get, among the rest: any other file (the user's, the
+;; itself only; the hw. sysctl names; facts of itself only. What it does not get, among the
+;; rest: any other process's arguments, environment, path or information, the process
+;; list, any other sysctl, any other file (the user's, the
 ;; wallet's, the signer's, /tmp, /Users/Shared, other volumes, yewd's binaries), any other
 ;; program (no shell, no /usr/bin/open, no pbpaste), any Mach service (LaunchServices, the
 ;; pasteboard, the keychain's agent, the window server), any Unix socket (the signer's,
@@ -32,7 +34,10 @@
 (version 1)
 (deny default)
 
-;; the engine and its provers: one binary
+;; the engine and its provers: one binary. process-fork stays: the engine starts each prover
+;; as a child of its own binary (posix_spawn, which the profile checks as a fork; without
+;; the rule the start is refused). A child is sandboxed as its parent, and the run's
+;; RLIMIT_NPROC (set by yewd, hard limit too) bounds how many there are.
 (allow process-fork)
 (allow process-exec (literal (param "ENGINE")))
 (allow file-read* file-map-executable (literal (param "ENGINE")))
@@ -57,8 +62,18 @@
 (allow file-read* (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/null"))
 (allow file-write-data (literal "/dev/null"))
 
-;; processor count and features (the provers' thread pool)
-(allow sysctl-read)
+;; processor count and features (the provers' thread pool): the hw. names only. Not the
+;; rest (fifth review round): the whole sysctl-read let the engine read KERN_PROCARGS2, the
+;; arguments and environment of every process of the user (a password or a recovery phrase
+;; on a command line), and KERN_PROC_ALL, the process table. Rust's thread count, thread
+;; start, allocator and process start need no other name (the tests run them under this
+;; profile).
+(allow sysctl-read (sysctl-name-prefix "hw."))
+
+;; no other process's facts (arguments, program path, BSD and task information, the process
+;; list), its own only; a child of the engine is a process of its own and reads its own
+(deny process-info*)
+(allow process-info* (target self))
 
 ;; no signal leaves the process: not to yewd, not to the signer
 (allow signal (target self))

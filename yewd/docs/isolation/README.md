@@ -238,9 +238,10 @@ yewd-cli getbalance                                        # works
   the wallet, or encrypt one that is not encrypted with a passphrase of its own (denial).
   Payments that wait for the mailbox hosts are refused there. Give `-yugenwrap`.
 - Open in every install (decision record §5.7, §5.9): an engine that hides a successful
-  payment turns the user's retry into a second one; a running engine can read what the
-  system shows of its user's other processes (their arguments and environment: give no
-  password on any command line); during a run it can take up to 256 more processes of the
+  payment turns the user's retry into a second one; an engine run without a sandbox can
+  read what the system shows of its user's other processes (their arguments and
+  environment: give no password on any command line; under the macOS profile, since the
+  fifth review round, and under the bubblewrap launcher it cannot); during a run it can take up to 256 more processes of the
   user (2,048 threads on Linux). The counter stall by paid deposits (§5.8 item 1) and the
   catch-up that never completed (§5.8 item 2) are closed; an engine process left after a
   run is killed (§5.9 M1).
@@ -272,14 +273,18 @@ yewd-cli getbalance                                        # works
   `/usr/bin/open -g -n` of a harmless application bundle (which is not started),
   LaunchServices, pasteboard, security-server and window-server Mach lookups, Unix sockets
   inside and outside its directory, an unnamed TCP port, a listening socket, the terminal
-  and a signal to yewd; a name resolves only when a host was given by name; a data
+  and a signal to yewd; yewd's arguments and environment (`KERN_PROCARGS2`), the process
+  table (`KERN_PROC_ALL`), another process's path and information, and `sysctl` names
+  outside `hw.`, while the processor count, threads and a child of its own binary still
+  work (fifth round); a name resolves only when a host was given by name; a data
   directory with a space, behind a symbolic link or named through
   `/System/Volumes/Data` is found by its kernel path. Also there: the session, the
   environment allow-list, and a detached child ending with the run, a double fork with a
   session of its own included (killed by its program's path; the run does not wait for the
   output pipe it holds). Elsewhere (fourth round, §5.9): the operator's tool taking the
   signer's user from the socket's directory (`signer/src/operator.rs`), a password erased
-  from yewd's own arguments as `KERN_PROCARGS2` shows them (`facade/src/argv.rs`), the
+  from yewd's own arguments as `KERN_PROCARGS2` shows them (`facade/src/argv.rs`; a
+  recovery phrase from `yewd-signer`'s, `signer/tests/mnemonic_argv.rs`), the
   façade refusing a FIFO, a link and an oversized file in the engine's directory, and a
   second caller not ending a restarted signer (`facade/tests/isolation.rs`).
 - Proving inside the macOS profile (decision record §10, follow-up rows): a regtest run with

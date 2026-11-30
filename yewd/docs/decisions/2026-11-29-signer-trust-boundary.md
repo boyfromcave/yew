@@ -512,7 +512,9 @@ profile language is Apple's, undocumented, as used by the system's own profiles)
 `file-read*` of `/` itself (the loader lists it), `/dev/urandom`, `/dev/random`,
 `/dev/null`; `file-read-metadata` of the directories above the binary and the data
 directory; `file-read*`/`file-write*` under the engine's directory (yewd makes a per-run
-`TMPDIR` inside it and removes it); `sysctl-read`; `signal` to itself; `network-outbound`
+`TMPDIR` inside it and removes it); `sysctl-read` of the `hw.` names only and
+`process-info*` of itself only (both since the fifth review round; before, `sysctl-read`
+was whole); `signal` to itself; `network-outbound`
 to at most four TCP rules, one per mailbox host (`localhost:<port>` or `*:<port>`: the
 language filters by port, by host only for this machine), none when no host is configured;
 when a host is given by name, the resolver's socket `/private/var/run/mDNSResponder` and
@@ -529,13 +531,23 @@ it. HOME is no parameter, so `HOME=/` or a wrong `$HOME` changes nothing.
 Residuals of the profile, each allowed because it could not be narrowed: (a) TCP rules
 are by port, so the engine reaches the mailbox hosts' port numbers on **any** address, this
 machine's included when a host is local; (b) with a host given by name it can talk to the
-system resolver (a channel to any DNS server; it has TCP anyway); (c) `sysctl-read` is
-whole (hardware and kernel facts, and through `KERN_PROCARGS2` the arguments and
-environment of every process of the user: yewd erases a password from its own arguments
-since §5.9 M2; another process's, a node started with `-rpcpassword=`, stays readable); (d) it can tell whether a path exists (`access`
+system resolver (a channel to any DNS server; it has TCP anyway); (c) **corrected in the
+fifth review round**: this item said `sysctl-read` had to be whole, and with it the engine
+read `KERN_PROCARGS2` (the arguments and environment of every process of the user: a
+password or a recovery phrase on a command line) and `KERN_PROC_ALL` (the process table),
+as a reviewer showed. Now `sysctl-read` is the `hw.` names only (the processor count and
+features; Rust's thread count, thread start, allocator and process start need nothing
+else) and `process-info*` is denied but for the process itself: under the profile the
+engine reads no other process's arguments, environment, program path, BSD or task
+information, nor the process list, and its provers (children of the same binary, sandboxed
+too) read their own. Test: `sandbox_tests.rs`
+`the_built_in_sandbox_hides_other_processes_and_keeps_the_processor_count` (fails before:
+`KERN_PROCARGS2` of yewd answered). What stays: the `hw.` facts (model, memory size, CPU
+features), which are not secrets; (d) it can tell whether a path exists (`access`
 answers "not permitted" or "no such file"), never read or list it; (e) `process-fork` is
 unlimited by the profile (since §5.9 M1 the run has `RLIMIT_NPROC`, the user's processes
-plus 256); (f) a child that makes a session of its own escapes the group kill (it stays
+plus 256; the rule itself stays because the engine starts its provers with `posix_spawn`,
+which the profile checks as a fork: without it the provers do not start); (f) a child that makes a session of its own escapes the group kill (it stays
 sandboxed and has nothing but the engine's directory; since §5.9 M1 it is killed by its
 program's path after the run, and the façade no longer waits for a pipe it holds);
 (g) the profile language is not a published interface: a system update can change it, and
@@ -759,18 +771,28 @@ environment of every process of the user, so `-rpcpassword=` / `-backendrpcpassw
 yewd's command line reached the engine, which could send them out through a mailbox port.
 Options: (a) refuse them on the command line: breaks every harness that starts yewd so (the
 developers' devnet does), for a hole (b) closes; (b) **chosen**: yewd overwrites the value
-in its own argument area as soon as it has parsed it (macOS `_NSGetArgv`, Linux the
-`argv` that `.init_array` receives, which `/proc/<pid>/cmdline` reads) and warns loudly
+in its own argument area as soon as it has parsed it (macOS `_NSGetArgv`, glibc Linux the
+`argv` that `.init_array` receives, which `/proc/<pid>/cmdline` reads; musl passes those
+functions nothing, so there yewd cannot erase and says so) and warns loudly
 that the password was exposed until then and belongs in `yewd.conf` (0600) or a cookie;
 (c) re-exec with the secret on a descriptor: same effect as (b) with a second process start,
-not needed. Code: `facade/src/argv.rs`, `main.rs`. Test: `argv.rs`
-`a_password_on_the_command_line_is_erased_from_what_other_processes_read` (a child with both
-options after `--` erases them; `KERN_PROCARGS2` / `/proc/<pid>/cmdline` then show the option
-names and not the value; fails before: the value is there). **Residual** (§5.7 (c) amended):
-the engine still reads the arguments and environment of the user's *other* processes; a
-node started with `-rpcpassword=` exposes it (give it in the node's configuration file, or
-use the cookie); the window between yewd's start and the erasure is open to the user's
-other processes (the engine does not run yet).
+not needed. Since the fifth round the erasure covers every form yewd's parser accepts
+(white space around the name, `-rpcpassword =x`; a value left to the next word, whose word
+is erased whole), lives in `yewd-proto` (`proto/src/argv.rs`) and is used by `yewd-signer`
+too for `-mnemonic=<words>` (erased, with a warning; `-mnemonic=-` reads the phrase from
+standard input, `-mnemonicfile=` from a file). Code: `proto/src/argv.rs`,
+`facade/src/argv.rs`, `main.rs`, `signer/src/main.rs`. Tests: `argv.rs`
+`a_password_on_the_command_line_is_erased_from_what_other_processes_read` (a child with the
+options after `--`, in four forms, erases them; `KERN_PROCARGS2` / `/proc/<pid>/cmdline`
+then show the option names and not the value; fails before: the value is there), the form
+tests of `proto/src/argv.rs`, `signer/tests/mnemonic_argv.rs`. **Residual** (§5.7 (c),
+corrected in the fifth round): under the macOS profile the engine reads no other process's
+arguments or environment at all any more (`process-info*` of itself only, `sysctl-read`
+of `hw.` only), and under the bubblewrap launcher it has a PID namespace and a `/proc` of
+its own; an engine run **without** a sandbox (`-yugensandbox=0`, or Linux without a
+launcher) still reads them, so a node started with `-rpcpassword=` exposes it there (give
+it in the node's configuration file, or use the cookie); the window between yewd's start
+and the erasure is open to the user's other processes (the engine does not run yet).
 
 **M3. The operator's commands in the isolated guide (Medium).** `yewd-signer
 -socket=/run/yewd-signer/signer.sock unlock` (no `-signeruid`, no `-datadir`) expected the

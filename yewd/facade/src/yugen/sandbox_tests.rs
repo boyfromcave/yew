@@ -60,6 +60,104 @@ fn mach_lookup(_: &str) -> String {
     "none".into()
 }
 
+fn errno_word(r: i32) -> String {
+    if r == 0 {
+        "ok".into()
+    } else {
+        io_word::<()>(Err(std::io::Error::last_os_error()))
+    }
+}
+
+/// A `sysctl` by name (`hw.ncpu`, `kern.hostname`).
+fn sysctl_name(name: &str) -> String {
+    let Ok(n) = std::ffi::CString::new(name) else {
+        return "error".into();
+    };
+    let mut v = [0u8; 512];
+    let mut l = v.len();
+    // SAFETY: the buffer is `l` bytes long; the call writes at most that many.
+    errno_word(unsafe {
+        libc::sysctlbyname(
+            n.as_ptr(),
+            v.as_mut_ptr().cast(),
+            &mut l,
+            std::ptr::null_mut(),
+            0,
+        )
+    })
+}
+
+/// A fact of process `who` ("parent" or "self"): its arguments and environment
+/// (`KERN_PROCARGS2`), its program's path, its BSD information.
+#[cfg(target_os = "macos")]
+fn proc_fact(what: &str, who: &str) -> String {
+    // SAFETY: plain queries of this process's numbers.
+    let pid = unsafe {
+        if who == "self" {
+            libc::getpid()
+        } else {
+            libc::getppid()
+        }
+    };
+    let mut buf = vec![0u8; 1 << 20];
+    match what {
+        "procargs" => {
+            let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+            let mut len = buf.len();
+            // SAFETY: the buffer is `len` bytes long; sysctl writes at most that many.
+            errno_word(unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            })
+        }
+        "pidpath" => {
+            // SAFETY: the buffer is far longer than PROC_PIDPATHINFO_MAXSIZE.
+            let k = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), 4096) };
+            errno_word(if k > 0 { 0 } else { -1 })
+        }
+        _ => {
+            let sz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+            // SAFETY: the buffer is far longer than a proc_bsdinfo.
+            let k = unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, buf.as_mut_ptr().cast(), sz)
+            };
+            errno_word(if k == sz { 0 } else { -1 })
+        }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn proc_fact(_: &str, _: &str) -> String {
+    "none".into()
+}
+
+/// The machine's process table (`KERN_PROC_ALL`), its size only.
+#[cfg(target_os = "macos")]
+fn proc_all() -> String {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+    let mut len = 0usize;
+    // SAFETY: a null buffer asks for the size only.
+    errno_word(unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    })
+}
+#[cfg(not(target_os = "macos"))]
+fn proc_all() -> String {
+    "none".into()
+}
+
 fn probe(name: &str, arg: &str) -> String {
     use std::io::{BufRead, Write};
     use std::os::fd::FromRawFd;
@@ -186,6 +284,20 @@ fn probe(name: &str, arg: &str) -> String {
             std::thread::sleep(std::time::Duration::from_secs(arg.parse().unwrap_or(1)));
             "ok".into()
         }
+        // what the provers' thread pool reads, and threads started
+        "par" => match std::thread::available_parallelism() {
+            Ok(n) => format!("ok:{n}"),
+            Err(e) => io_word::<()>(Err(e)),
+        },
+        "threads" => {
+            let hs: Vec<_> = (0..8u64).map(|i| std::thread::spawn(move || i)).collect();
+            let s: u64 = hs.into_iter().map(|h| h.join().unwrap_or(0)).sum();
+            format!("ok:{s}")
+        }
+        "sysctl" => sysctl_name(arg),
+        // another process's facts: "parent" (yewd) or "self"
+        "procargs" | "pidpath" | "pidinfo" => proc_fact(name, arg),
+        "procall" => proc_all(),
         _ => "unknown".into(),
     }
 }
@@ -559,6 +671,75 @@ mod macos {
         }
         drop(tmp);
         let _ = std::fs::remove_file(&user_tmp);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// Fifth review round, D: under the profile the engine reads no other process's facts:
+    /// not yewd's arguments and environment (`KERN_PROCARGS2`: a password or a phrase on a
+    /// command line), not the process table (`KERN_PROC_ALL`), not a program path or BSD
+    /// information of another process, and no `sysctl` outside `hw.`; it still reads the
+    /// processor count, starts threads, and runs its own binary as a child that does the
+    /// same (the provers). Fails before: `sysctl-read` was whole and `KERN_PROCARGS2` of the
+    /// parent answered.
+    #[test]
+    fn the_built_in_sandbox_hides_other_processes_and_keeps_the_processor_count() {
+        if !have_sandbox() {
+            return;
+        }
+        let b = base("pinfo");
+        let dir = b.join("regtest/yugen");
+        let exe = std::env::current_exe().unwrap();
+        let wrap = engine_wrap(&[], None, &dir, &exe, &[]).unwrap();
+        let (_, rexe) = wrap.real.clone().unwrap();
+        let hidden = [
+            "procargs=parent",
+            "procall=",
+            "pidpath=parent",
+            "pidinfo=parent",
+            "sysctl=kern.hostname",
+            "sysctl=kern.boottime",
+            "sysctl=vm.loadavg",
+        ];
+        let kept = [
+            "procargs=self",
+            "sysctl=hw.ncpu",
+            "sysctl=hw.physicalcpu",
+            "sysctl=hw.pagesize",
+            "threads=",
+        ];
+        // the engine's own binary as its child (one operation each: ';' separates the
+        // parent's operations)
+        let child = |op: &str| {
+            format!(
+                "exec={},sandbox_tests::probe_child,{PROBE}{op},--nocapture",
+                rexe.display()
+            )
+        };
+        let children = [child("par="), child("threads="), child("procargs=parent")];
+        let mut ops: Vec<String> = hidden.iter().chain(&kept).map(|s| s.to_string()).collect();
+        ops.push("par=".into());
+        ops.extend(children.iter().cloned());
+        let got = run_probe(&wrap, None, EngineLimits::default(), &ops).unwrap();
+        // the control: the same probes without the sandbox all answer
+        let control =
+            run_probe(&EngineWrap::default(), None, EngineLimits::default(), &ops).unwrap();
+        for h in hidden {
+            assert!(
+                control[h].starts_with("ok"),
+                "the probe itself fails: {h} {}",
+                control[h]
+            );
+            assert_eq!(got[h], "denied", "{h}");
+        }
+        for k in kept {
+            assert!(got[k].starts_with("ok"), "{k}: {}", got[k]);
+        }
+        assert_eq!(got["threads="], "ok:28");
+        assert_eq!(got["par="], control["par="], "the processor count");
+        // the child of the engine's own binary: sandboxed as well, with its threads
+        assert_eq!(got[&children[0]], format!("ok:P par=\t{}", control["par="]));
+        assert_eq!(got[&children[1]], "ok:P threads=\tok:28");
+        assert_eq!(got[&children[2]], "ok:P procargs=parent\tdenied");
         let _ = std::fs::remove_dir_all(&b);
     }
 
