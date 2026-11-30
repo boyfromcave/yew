@@ -598,7 +598,44 @@ fn intents_after_run(
                     .collect()
             })
             .unwrap_or_default();
-        for (id, r) in m.iter_mut().filter(|(_, r)| r.state == "waiting") {
+        // A record still `signing` after the run is one whose outcome was never written (this
+        // run writes each outcome as the signer answers): yewd stopped half way. Whether the
+        // signature was given is not known, so it is never signed again; the engine's report
+        // below still moves it on if the engine sent it.
+        for (id, r) in m.iter_mut().filter(|(_, r)| r.state == "signing") {
+            r.state = "interrupted".into();
+            r.error = Some(
+                "yewd stopped while this payment was being signed: it may have been sent; it is not signed again \
+                 (yugen_listqueued shows its transfer once the engine reports one)"
+                    .into(),
+            );
+            eprintln!("yewd: queued Yugen payment {id} was interrupted while being signed");
+        }
+        for (id, r) in m.iter_mut().filter(|(_, r)| following(r)) {
+            if r.state != "waiting" {
+                // signed or submitted: the record follows the engine's report of its transfer
+                let Some(x) = engine.get(id) else { continue };
+                if let Some(t) = x["txid"].as_str() {
+                    r.txid = Some(t.to_string());
+                }
+                match x["state"].as_str().unwrap_or("") {
+                    "submitted" | "sent" => r.state = "submitted".into(),
+                    "mined" => {
+                        r.state = "mined".into();
+                        r.error = None;
+                    }
+                    "unmined" => {
+                        r.state = "unmined".into();
+                        r.error = x["error"].as_str().map(String::from);
+                        eprintln!(
+                            "yewd: queued Yugen payment {id} was not mined: {}",
+                            r.error.as_deref().unwrap_or("")
+                        );
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if let Some(t) = tip {
                 if r.queued == 0 {
                     r.queued = t;
@@ -628,7 +665,11 @@ fn intents_after_run(
                         r.error.as_deref().unwrap_or("")
                     );
                 }
-                Some("sent") => r.state = "signed".into(),
+                Some("sent" | "submitted") => {
+                    r.state = "submitted".into();
+                    r.txid = engine[id]["txid"].as_str().map(String::from);
+                }
+                Some("mined") => r.state = "mined".into(),
                 _ => {
                     r.state = "dropped".into();
                     r.error =
@@ -694,7 +735,17 @@ pub struct IntentRec {
     pub state: String,
     #[serde(default)]
     pub error: Option<String>,
+    /// The transfer that pays it, once the engine reports one.
+    #[serde(default)]
+    pub txid: Option<String>,
+    /// Signatures asked for and refused for a reason that can pass (a locked wallet, the
+    /// signer out of reach): after [`INTENT_SIGN_TRIES`] the payment fails for good.
+    #[serde(default)]
+    pub tries: u32,
 }
+
+/// Refusals that can pass before a queued payment fails for good.
+pub const INTENT_SIGN_TRIES: u32 = 3;
 
 fn waiting_state() -> String {
     "waiting".into()
@@ -730,6 +781,8 @@ fn intents_load(p: &std::path::Path) -> Result<Intents, String> {
                             queued: 0,
                             state: waiting_state(),
                             error: None,
+                            txid: None,
+                            tries: 0,
                         },
                     };
                     (k, r)
@@ -742,6 +795,15 @@ fn intents_load(p: &std::path::Path) -> Result<Intents, String> {
 /// Records still to be sent (`waiting`, or `signing` while its signature is asked for).
 fn open_state(r: &IntentRec) -> bool {
     r.state == "waiting" || r.state == "signing"
+}
+
+/// Records the façade follows after a run: those still to be sent, and those signed whose
+/// transfer is not yet mined (or whose signing was interrupted).
+fn following(r: &IntentRec) -> bool {
+    matches!(
+        r.state.as_str(),
+        "waiting" | "signed" | "submitted" | "interrupted"
+    )
 }
 
 /// Keeps the most recent finished records only (by id).
@@ -764,15 +826,15 @@ pub fn intents_list(p: &std::path::Path) -> Result<Value, String> {
         .iter()
         .filter_map(|(k, r)| {
             let id: u32 = k.parse().ok()?;
-            let (kind, to, amount_zat, memo) = match &r.intent {
-                YugenIntent::Send { to, amount_zat, memo } => ("send", to, amount_zat, memo.as_str()),
-                YugenIntent::Withdraw { to, amount_zat } => ("withdraw", to, amount_zat, ""),
+            // only a payment to a short address is ever queued
+            let YugenIntent::Send { to, amount_zat, memo } = &r.intent else {
+                return None;
             };
             Some((
                 id,
-                json!({"id": id, "kind": kind, "to": to, "amount": coins_str(*amount_zat), "memo": memo,
+                json!({"id": id, "kind": "send", "to": to, "amount": coins_str(*amount_zat), "memo": memo,
                        "queued": r.queued, "expires": r.queued.saturating_add(INTENT_EXPIRY_BLOCKS),
-                       "state": r.state, "error": r.error}),
+                       "state": r.state, "txid": r.txid, "error": r.error}),
             ))
         })
         .collect();
@@ -826,6 +888,8 @@ pub fn intents_put(
             queued: tip,
             state: waiting_state(),
             error: None,
+            txid: None,
+            tries: 0,
         },
     );
     intents_prune(&mut m);
@@ -859,14 +923,24 @@ fn intents_take(p: &std::path::Path, id: u32, tip: Option<u32>) -> Result<YugenI
     Ok(i)
 }
 
-/// The outcome of queued payment `id`'s signature: `signed`, or `failed` with the reason (it
-/// is reported in `yugen_listqueued` and is not signed again).
-fn intents_outcome(p: &std::path::Path, id: u32, outcome: &Result<(), String>) {
+/// The outcome of queued payment `id`'s signature: `signed`; back to `waiting` for a refusal
+/// that can pass (`transient`: a locked wallet, the signer out of reach; at most
+/// [`INTENT_SIGN_TRIES`] times); else `failed` with the reason (it is reported in
+/// `yugen_listqueued` and is not signed again).
+fn intents_outcome(p: &std::path::Path, id: u32, outcome: &Result<(), (String, bool)>) {
     let Ok(mut m) = intents_load(p) else { return };
     if let Some(r) = m.get_mut(&id.to_string()) {
         match outcome {
             Ok(()) => r.state = "signed".into(),
-            Err(e) => {
+            Err((e, true)) if r.tries + 1 < INTENT_SIGN_TRIES => {
+                r.tries += 1;
+                r.state = waiting_state();
+                r.error = Some(format!(
+                    "not signed yet ({e}): tried again at the next sync"
+                ));
+                eprintln!("yewd: queued Yugen payment {id}: not signed yet, tried again: {e}");
+            }
+            Err((e, _)) => {
                 r.state = "failed".into();
                 r.error = Some(e.clone());
                 eprintln!("yewd: queued Yugen payment {id}: its signature failed: {e}");
@@ -1181,19 +1255,31 @@ impl Relay {
                     "intent".into(),
                     serde_json::to_value(&intent).map_err(|e| e.to_string())?,
                 );
+                // a refusal that can pass: the signer could not be asked, or its wallet is locked
+                let mut transient = false;
                 let answer = serde_json::from_value::<YugenTransferRequest>(body)
                     .map_err(|e| format!("relay: sign_transfer: {e}"))
                     .and_then(|req| match signer(Request::SignYugenTransfer(req)) {
                         Ok(Response::YugenTransferSigned(s)) => {
                             serde_json::to_value(s).map_err(|e| e.to_string())
                         }
-                        other => Err(refused(other)),
+                        other => {
+                            transient = match &other {
+                                Err(_) => true,
+                                Ok(Response::Refused(r)) => r.reason.starts_with("locked"),
+                                Ok(_) => false,
+                            };
+                            Err(refused(other))
+                        }
                     });
                 if let Some(id) = queued_id {
                     intents_outcome(
                         &self.intents,
                         id,
-                        &answer.as_ref().map(|_| ()).map_err(Clone::clone),
+                        &answer
+                            .as_ref()
+                            .map(|_| ())
+                            .map_err(|e| (e.clone(), transient)),
                     );
                 }
                 answer
@@ -3194,8 +3280,10 @@ mod seed_tests {
             "{a}"
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
-        // the other record is untouched
-        assert_eq!(intents_load(&file).unwrap().len(), 1);
+        // the other record is untouched (4 stays on record, signed, never signed again)
+        let m = intents_load(&file).unwrap();
+        assert_eq!(m["4"].state, "signed");
+        assert_eq!(m["5"].state, "waiting");
         // a damaged record is an error, never "no record, sign anyway"
         std::fs::write(&file, b"{").unwrap();
         let a = r.answer(&sign_line(json!(5), parts(json!({}))), &signer);
@@ -3488,7 +3576,7 @@ mod seed_tests {
             .collect();
         assert_eq!(
             states,
-            [("0", "signed"), ("1", "dropped"), ("2", "waiting")]
+            [("0", "submitted"), ("1", "dropped"), ("2", "waiting")]
         );
         // an answer without the list (a read) removes nothing
         intents_after_run(true, &p, None, br#"{"spendable":"1.0"}"#, None).unwrap();
@@ -3503,6 +3591,8 @@ mod seed_tests {
                     queued: 1,
                     state: "waiting".into(),
                     error: None,
+                    txid: None,
+                    tries: 0,
                 },
             );
         }
@@ -3510,6 +3600,101 @@ mod seed_tests {
         assert!(intents_put(&p, 5, &send("y"), 100)
             .unwrap_err()
             .contains("on record already"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Third review round, M4: a refusal that can pass (the signer out of reach, the wallet
+    /// locked) puts a queued payment back to waiting, at most INTENT_SIGN_TRIES times; a
+    /// signed payment follows its transfer (submitted, then mined or unmined) as the engine
+    /// reports it; a record left `signing` by a yewd that stopped half way is interrupted,
+    /// never signed again.
+    #[test]
+    fn a_queued_payment_follows_its_transfer_and_a_passing_refusal_is_tried_again() {
+        let dir = tmp("follow");
+        let file = dir.join("yugen-intents.json");
+        intents_put(&file, 4, &pay("yr1a", 7), 100).unwrap();
+        let unreachable =
+            |_: Request| -> Result<Response, String> { Err("the signer is not reachable".into()) };
+        let locked = |_: Request| -> Result<Response, String> {
+            Ok(Response::refused(
+                "refused",
+                "locked: the wallet is encrypted and locked; walletpassphrase first",
+            ))
+        };
+        let mut r = Relay::new(Ctx::Queue, file.clone()).confined(true);
+        assert!(
+            r.answer(&sign_line(json!(4), parts(json!({}))), &unreachable)["error"].is_string()
+        );
+        let m = intents_load(&file).unwrap();
+        assert_eq!((m["4"].state.as_str(), m["4"].tries), ("waiting", 1));
+        assert!(r.answer(&sign_line(json!(4), parts(json!({}))), &locked)["error"].is_string());
+        assert_eq!(intents_load(&file).unwrap()["4"].state, "waiting");
+        assert!(r.answer(&sign_line(json!(4), parts(json!({}))), &locked)["error"].is_string());
+        assert_eq!(
+            intents_load(&file).unwrap()["4"].state,
+            "failed",
+            "the third refusal is final"
+        );
+        // a refusal of the signer's own judgement fails at once
+        intents_put(&file, 5, &pay("yr1b", 7), 100).unwrap();
+        let no = |_: Request| -> Result<Response, String> {
+            Ok(Response::refused("refused", "the intent does not match"))
+        };
+        assert!(r.answer(&sign_line(json!(5), parts(json!({}))), &no)["error"].is_string());
+        assert_eq!(intents_load(&file).unwrap()["5"].state, "failed");
+        // signed, then followed
+        intents_put(&file, 6, &pay("yr1c", 7), 100).unwrap();
+        let (_seen, signer) = recorder();
+        assert_eq!(
+            r.answer(&sign_line(json!(6), parts(json!({}))), &signer)["ok"]["sig"],
+            "cc"
+        );
+        let report = |state: &str| {
+            json!({"pending_sends": [{"id": 6, "state": state, "txid": "ab", "error": "its transfer ab was not mined by its expiry height 240"}]})
+                .to_string()
+        };
+        intents_after_run(true, &file, None, report("submitted").as_bytes(), Some(150)).unwrap();
+        let m = intents_load(&file).unwrap();
+        assert_eq!(
+            (m["6"].state.as_str(), m["6"].txid.as_deref()),
+            ("submitted", Some("ab"))
+        );
+        intents_after_run(true, &file, None, report("unmined").as_bytes(), Some(240)).unwrap();
+        let m = intents_load(&file).unwrap();
+        assert_eq!(m["6"].state, "unmined");
+        assert!(m["6"].error.as_deref().unwrap().contains("not mined"));
+        // an earlier engine's "sent", then mined
+        intents_put(&file, 8, &pay("yr1e", 7), 100).unwrap();
+        assert!(r.answer(&sign_line(json!(8), parts(json!({}))), &signer)["ok"].is_object());
+        let sent = json!({"pending_sends": [{"id": 8, "state": "sent", "txid": "cd"}]}).to_string();
+        intents_after_run(true, &file, None, sent.as_bytes(), Some(150)).unwrap();
+        assert_eq!(intents_load(&file).unwrap()["8"].state, "submitted");
+        let mined =
+            json!({"pending_sends": [{"id": 8, "state": "mined", "txid": "cd"}]}).to_string();
+        intents_after_run(true, &file, None, mined.as_bytes(), Some(151)).unwrap();
+        assert_eq!(intents_load(&file).unwrap()["8"].state, "mined");
+        // left in `signing` by a yewd that stopped: interrupted, never signed again
+        intents_put(&file, 7, &pay("yr1d", 7), 100).unwrap();
+        let mut m = intents_load(&file).unwrap();
+        m.get_mut("7").unwrap().state = "signing".into();
+        intents_save(&file, &m).unwrap();
+        intents_after_run(true, &file, None, br#"{"pending_sends": []}"#, Some(150)).unwrap();
+        assert_eq!(intents_load(&file).unwrap()["7"].state, "interrupted");
+        let a = r.answer(&sign_line(json!(7), parts(json!({}))), &signer);
+        assert!(
+            a["error"]
+                .as_str()
+                .unwrap()
+                .contains("no intent is recorded"),
+            "{a}"
+        );
+        // the listing shows the transfer
+        let l = intents_list(&file).unwrap();
+        assert!(l
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["id"] == 6 && x["txid"] == "ab"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

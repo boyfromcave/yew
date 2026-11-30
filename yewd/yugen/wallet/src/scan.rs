@@ -178,6 +178,7 @@ pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u3
                     nf: hx(&nf),
                     spent_in: None,
                     pending: None,
+                    pending_expiry: None,
                     applied: false,
                     memo,
                 });

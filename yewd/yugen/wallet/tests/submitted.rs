@@ -1,0 +1,148 @@
+// Copyright (c) 2026 The Ycash developers
+// Distributed under the MIT software license, see the accompanying
+// file LICENSE or https://www.opensource.org/licenses/mit-license.php .
+
+//! Decision record Y-W13, third review round, M4: a submitted transfer is followed until it
+//! is mined or expires. One that is never mined releases the notes it would have spent once
+//! its expiry height is scanned, and its queued payment says so; one the node lost while it
+//! can still be mined is submitted again; a spend of an earlier engine's file (no expiry
+//! kept) is released once the node no longer knows it.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use yewd_yugen::account::{Account, Relay, ViewKeys};
+use yewd_yugen::engine::{Engine, PENDING_TX_DIR};
+use yewd_yugen::node::Rpc;
+use yewd_yugen::store::{NoteRec, PendingSend, Store, Submitted};
+use yugen_ref::keys::AddrId;
+
+const ACTIVATION: u32 = 100;
+
+/// The façade's relay with a node of empty blocks up to `tip`, answering `gettransferstatus`
+/// "unknown" and recording every `submittransfer`.
+fn relay(seed: &[u8], tip: Arc<AtomicU32>) -> (Relay, Arc<Mutex<Vec<String>>>) {
+    let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+    let full = Account::from_seed(seed, 2).unwrap();
+    let subs = Arc::new(Mutex::new(Vec::new()));
+    let seen = subs.clone();
+    std::thread::spawn(move || {
+        let mut w = b.try_clone().unwrap();
+        for line in BufReader::new(b).lines() {
+            let Ok(line) = line else { return };
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let ans = match (v["op"].as_str(), v["method"].as_str()) {
+                (Some("address_keys"), _) => {
+                    let r: Vec<String> = v["ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|d| AddrId { kind: d["kind"].as_u64().unwrap() as u8, a: d["a"].as_u64().unwrap() as u32, b: d["b"].as_u64().unwrap() as u16 })
+                        .map(|d| hex::encode(full.wallet.address_keys(d).rkh_d))
+                        .collect();
+                    json!({ "ok": r })
+                }
+                (Some("node"), Some("yugen_getinfo")) => json!({"ok": {"result": {"activation_height": ACTIVATION, "tip_height": tip.load(Ordering::SeqCst)}}}),
+                (Some("node"), Some("yugen_getblockdata")) => {
+                    let h = v["params"][0].as_u64().unwrap() as u32;
+                    json!({"ok": {"result": {"height": h, "transfers": []}}})
+                }
+                (Some("node"), Some("gettransferstatus")) => json!({"ok": {"result": {"state": "unknown"}}}),
+                (Some("node"), Some("submittransfer")) => {
+                    seen.lock().unwrap().push(v["params"][0]["tx"].as_str().unwrap_or("").to_string());
+                    json!({"ok": {"result": {"txid": "x"}}})
+                }
+                _ => json!({"error": "refused"}),
+            };
+            let _ = writeln!(w, "{ans}");
+        }
+    });
+    (Relay::from_file(std::fs::File::from(std::os::fd::OwnedFd::from(a))).unwrap(), subs)
+}
+
+fn note(nf: &str, pending: Option<&str>, expiry: Option<u32>) -> NoteRec {
+    NoteRec {
+        d: "00000000000000".into(),
+        v: 5,
+        auth: String::new(),
+        nkc: String::new(),
+        rho: String::new(),
+        rcm: String::new(),
+        pos: 0,
+        height: ACTIVATION,
+        txid: String::new(),
+        nf: nf.into(),
+        spent_in: None,
+        pending: pending.map(String::from),
+        pending_expiry: expiry,
+        applied: true,
+        memo: None,
+    }
+}
+
+fn sub(txid: &str, expiry: u32, queued: Option<u32>) -> Submitted {
+    Submitted { txid: txid.into(), nfs: vec!["11".repeat(32)], expiry, state: "submitted".into(), height: None, queued, node_state: None, resubmitted: 0 }
+}
+
+#[test]
+fn a_transfer_never_mined_releases_its_notes_at_expiry_and_its_payment_says_so() {
+    let dir = std::env::temp_dir().join(format!("yewd-yugen-submitted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seed = [7u8; 32];
+    let keys = ViewKeys::from_json(&common::bundle(&seed)).unwrap();
+    let tip = Arc::new(AtomicU32::new(130));
+    let (r, subs) = relay(&seed, tip.clone());
+    let node = Rpc::relayed(r.another().unwrap(), true);
+    let mut e = Engine::open_view(&dir, node, 2, &keys, Some(r)).unwrap();
+    let (lost, mined) = ("aa".repeat(32), "bb".repeat(32));
+    e.st.notes = vec![
+        note("n1", Some(&lost), Some(140)),
+        // spent by a block the scan has read: the transfer is mined
+        NoteRec { spent_in: Some(mined.clone()), ..note("n2", Some(&mined), Some(140)) },
+        // an earlier engine's spend: no expiry kept
+        note("n3", Some(&"cc".repeat(32)), None),
+    ];
+    e.st.submitted = vec![sub(&lost, 140, Some(0)), sub(&mined, 140, None)];
+    e.st.pending_sends = vec![PendingSend {
+        id: 0,
+        to: "yr1x".into(),
+        amount: 1,
+        memo: None,
+        queued: 120,
+        state: "submitted".into(),
+        txid: Some(lost.clone()),
+        error: None,
+        expiry: Some(140),
+        tries: 0,
+    }];
+    std::fs::create_dir_all(dir.join(PENDING_TX_DIR)).unwrap();
+    std::fs::write(dir.join(PENDING_TX_DIR).join(format!("{lost}.hex")), "abcd").unwrap();
+    // before expiry: the node lost it, so the same bytes go again; the notes stay pending
+    e.chain_scan().unwrap();
+    assert_eq!(*subs.lock().unwrap(), vec!["abcd".to_string()]);
+    let st = Store::load(&dir).unwrap();
+    assert_eq!(st.submitted[0].state, "submitted");
+    assert_eq!(st.submitted[0].resubmitted, 1);
+    assert_eq!(st.submitted[0].node_state.as_deref(), Some("unknown"));
+    assert_eq!(st.submitted[1].state, "mined");
+    assert!(st.notes[0].pending.is_some());
+    assert_eq!(st.pending_sends[0].state, "submitted");
+    // the earlier engine's spend is unknown to the node: released
+    assert!(st.notes[2].pending.is_none());
+    // its expiry height scanned without it: unmined, the note spendable again
+    tip.store(140, Ordering::SeqCst);
+    e.chain_scan().unwrap();
+    let st = Store::load(&dir).unwrap();
+    assert_eq!(st.submitted[0].state, "unmined");
+    assert!(st.notes[0].pending.is_none() && st.notes[0].spent_in.is_none());
+    assert_eq!(st.pending_sends[0].state, "unmined");
+    assert!(st.pending_sends[0].error.as_deref().unwrap().contains("not mined"));
+    assert!(!dir.join(PENDING_TX_DIR).join(format!("{lost}.hex")).exists());
+    assert_eq!(subs.lock().unwrap().len(), 1, "never submitted past its expiry");
+    assert_eq!(e.st.balance(), 10, "n1 and n3 are spendable again");
+    let _ = std::fs::remove_dir_all(&dir);
+}

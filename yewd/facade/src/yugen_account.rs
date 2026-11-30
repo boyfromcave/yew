@@ -775,7 +775,8 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
                                 continue;
                             }
                             let s = q["state"].as_str().unwrap_or("");
-                            if s == "sent" {
+                            // submitted (an earlier engine: sent) or already mined
+                            if matches!(s, "sent" | "submitted" | "mined") {
                                 return Ok(json!({
                                     "txid": q["txid"],
                                     "route": "static",

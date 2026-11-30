@@ -72,8 +72,13 @@ pub struct NoteRec {
     pub txid: String,
     pub nf: String,
     pub spent_in: Option<String>,
-    /// Pending spend submitted (txid), cleared if the transfer expires.
+    /// Pending spend submitted (txid): cleared when the transfer is mined (the note is then
+    /// `spent_in`) or when its expiry height is scanned without it ([`NoteRec::pending_expiry`]).
     pub pending: Option<String>,
+    /// The expiry height of the transfer named by `pending` (absent in an earlier engine's
+    /// file: such a spend is released once the node no longer knows its nullifier).
+    #[serde(default)]
+    pub pending_expiry: Option<u32>,
     /// The membership path recomputed to the root after the block matched (spec §7.7).
     pub applied: bool,
     /// The 512-byte memo of a note package (§10.1), hex; absent for no memo.
@@ -176,6 +181,10 @@ pub struct Store {
     /// Payments to short addresses waiting for the sync session that resolves them (ruling 16).
     #[serde(default)]
     pub pending_sends: Vec<PendingSend>,
+    /// The transfers this wallet submitted, followed until they are mined or expire (third
+    /// review round, M4); the most recent finished ones are kept for the listing.
+    #[serde(default)]
+    pub submitted: Vec<Submitted>,
     /// Short addresses already resolved (hex `flags || short` -> full address hex, §12.2/§12.3).
     #[serde(default)]
     pub resolved: BTreeMap<String, String>,
@@ -188,6 +197,31 @@ pub struct Store {
     pub rkh: std::cell::RefCell<BTreeMap<String, String>>,
 }
 
+/// A transfer this wallet submitted (third review round, M4): `submitted` until a scanned
+/// block spends one of its notes (`mined`), or `unmined` once its expiry height is scanned
+/// without that (its notes are spendable again).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Submitted {
+    pub txid: String,
+    /// Both nullifiers, hex (the first is the one `gettransferstatus` is asked about).
+    pub nfs: Vec<String>,
+    pub expiry: u32,
+    /// "submitted" | "mined" | "unmined"
+    pub state: String,
+    /// The scanned height at which it was seen mined.
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// The queued payment it pays, if any.
+    #[serde(default)]
+    pub queued: Option<u32>,
+    /// The node's last answer to `gettransferstatus` ("mempool", "mined", "unknown").
+    #[serde(default)]
+    pub node_state: Option<String>,
+    /// How often it was submitted again after the node had lost it.
+    #[serde(default)]
+    pub resubmitted: u32,
+}
+
 /// A payment to a short Yugen address queued until a scheduled sync resolves it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PendingSend {
@@ -197,10 +231,17 @@ pub struct PendingSend {
     pub memo: Option<String>,
     /// Tip height when queued.
     pub queued: u32,
-    /// "waiting" | "sent" | "failed" | "invalid-record"
+    /// "waiting" | "submitted" | "mined" | "unmined" | "failed" | "invalid-record" ("sent": an
+    /// earlier engine's, for "submitted")
     pub state: String,
     pub txid: Option<String>,
     pub error: Option<String>,
+    /// The expiry height of the submitted transfer.
+    #[serde(default)]
+    pub expiry: Option<u32>,
+    /// Failed attempts so far (a payment fails for good after `QUEUED_TRIES`).
+    #[serde(default)]
+    pub tries: u32,
 }
 
 impl Store {

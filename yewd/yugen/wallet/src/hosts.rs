@@ -252,6 +252,7 @@ impl Pair {
                             nf: hx(&nf),
                             spent_in: None,
                             pending: None,
+                            pending_expiry: None,
                             applied: true,
                             memo: (!plain.memo.is_empty()).then(|| hx(&plain.memo)),
                         });

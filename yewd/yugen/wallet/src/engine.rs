@@ -24,7 +24,7 @@ use crate::account::Account;
 use crate::coins;
 use crate::node::Rpc;
 use crate::scan::{apply_block, BlockData};
-use crate::store::{h, NoteRec, PendingSend, Store};
+use crate::store::{h, NoteRec, PendingSend, Store, Submitted};
 use crate::tx::{self, TxIn, TxOut, YugenTx};
 use crate::yaddr::{self, Choice, Static, YugenAddress};
 
@@ -71,6 +71,15 @@ pub struct Info {
     pub branch_id: u32,
     pub tip: u32,
 }
+
+/// Attempts at a queued payment before it fails for good (third review round, M4).
+pub const QUEUED_TRIES: u32 = 3;
+
+/// Finished submitted transfers kept in the state.
+const SUBMITTED_DONE_KEPT: usize = 64;
+
+/// The engine directory's folder of submitted transfers' bytes (removed when each is over).
+pub const PENDING_TX_DIR: &str = "pending-tx";
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -166,12 +175,139 @@ impl Engine {
             let v = self.node.call("yugen_getblockdata", json!([hgt])).map_err(err)?;
             let b = BlockData::from_json(&v)?;
             apply_block(&mut self.st, &self.acct, &b, i.activation, i.branch_id)?;
-            if (hgt - from + 1) % every == 0 && hgt < i.tip {
+            if (hgt - from + 1).is_multiple_of(every) && hgt < i.tip {
                 self.save()?;
             }
         }
+        self.follow_submitted(i.tip);
         self.save()?;
         Ok(i)
+    }
+
+    /// Follows the transfers this wallet submitted (third review round, M4), after a scan:
+    /// one whose note a scanned block spends is `mined`; one whose expiry height is scanned
+    /// without that is `unmined`, and the notes it would have spent are spendable again; one
+    /// still open is looked up on the node (`gettransferstatus` of its first nullifier) and,
+    /// when the node no longer knows it and it can still be mined, submitted again from the
+    /// copy kept at submission (the same bytes: the node takes a copy it holds as accepted).
+    /// A queued payment's record follows its transfer. A spend of an earlier engine's file
+    /// (no expiry kept) is released once the node no longer knows its nullifier.
+    pub fn follow_submitted(&mut self, tip: u32) {
+        let Some(scanned) = self.st.scanned else { return };
+        let mut changed = Vec::new();
+        for k in 0..self.st.submitted.len() {
+            let s = self.st.submitted[k].clone();
+            if s.state != "submitted" {
+                continue;
+            }
+            let mined = self.st.notes.iter().any(|n| n.spent_in.as_deref() == Some(s.txid.as_str()));
+            let e = &mut self.st.submitted[k];
+            if mined {
+                e.state = "mined".into();
+                e.height = Some(scanned);
+            } else if scanned >= s.expiry {
+                e.state = "unmined".into();
+            } else {
+                let st = s.nfs.first().and_then(|nf| self.node.call("gettransferstatus", json!([nf])).ok());
+                let ns = st.as_ref().and_then(|v| v["state"].as_str()).map(String::from);
+                if ns.as_deref() == Some("unknown") && tip.saturating_add(4) <= s.expiry {
+                    if let Some(hexs) = self.pending_tx(&s.txid) {
+                        if self.node.call("submittransfer", json!([{"tx": hexs, "route": "leaf"}])).is_ok() {
+                            self.st.submitted[k].resubmitted += 1;
+                        }
+                    }
+                }
+                self.st.submitted[k].node_state = ns;
+                continue;
+            }
+            changed.push(k);
+        }
+        for k in changed {
+            let s = self.st.submitted[k].clone();
+            let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{}.hex", s.txid)));
+            if s.state == "unmined" {
+                for n in self.st.notes.iter_mut().filter(|n| n.pending.as_deref() == Some(s.txid.as_str()) && n.spent_in.is_none()) {
+                    n.pending = None;
+                    n.pending_expiry = None;
+                }
+            }
+            for p in self.st.pending_sends.iter_mut().filter(|p| p.txid.as_deref() == Some(s.txid.as_str())) {
+                p.state = s.state.clone();
+                if s.state == "unmined" {
+                    p.error = Some(format!("its transfer {} was not mined by its expiry height {}: it was not paid, and its notes are spendable again; send it again", s.txid, s.expiry));
+                }
+            }
+        }
+        // spends whose transfer is past its expiry, or (an earlier engine's) unknown to the node
+        let mut legacy = Vec::new();
+        for n in self.st.notes.iter_mut().filter(|n| n.pending.is_some() && n.spent_in.is_none()) {
+            match n.pending_expiry {
+                Some(e) if scanned >= e => {
+                    n.pending = None;
+                    n.pending_expiry = None;
+                }
+                Some(_) => {}
+                None => legacy.push(n.nf.clone()),
+            }
+        }
+        for nf in legacy {
+            let unknown = self.node.call("gettransferstatus", json!([nf])).ok().is_some_and(|v| v["state"].as_str() == Some("unknown"));
+            if unknown {
+                if let Some(n) = self.st.notes.iter_mut().find(|n| n.nf == nf) {
+                    n.pending = None;
+                }
+            }
+        }
+        // the most recent finished records only
+        let done = self.st.submitted.iter().filter(|s| s.state != "submitted").count();
+        let mut drop_n = done.saturating_sub(SUBMITTED_DONE_KEPT);
+        self.st.submitted.retain(|s| {
+            if drop_n > 0 && s.state != "submitted" {
+                drop_n -= 1;
+                return false;
+            }
+            true
+        });
+    }
+
+    /// The transfers this wallet submitted and their state (`yugen_listsubmitted` in the
+    /// engine's interface; also in a sync's answer).
+    pub fn submitted_json(&self) -> Value {
+        json!(self.st.submitted.iter().map(|s| json!({"txid": s.txid, "state": s.state, "expiry": s.expiry, "height": s.height,
+            "queued": s.queued, "node_state": s.node_state, "resubmitted": s.resubmitted})).collect::<Vec<_>>())
+    }
+
+    /// Records a submitted transfer (and keeps its bytes, for a resubmission while it can
+    /// still be mined).
+    fn track(&mut self, t: &YugenTx, txid: &str, built: &Built) {
+        if txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let _ = crate::store::write_private(&self.dir.join(PENDING_TX_DIR), &format!("{txid}.hex"), hex::encode(t.serialize()).as_bytes(), false);
+        }
+        self.st.submitted.push(Submitted {
+            txid: txid.to_string(),
+            nfs: built.transfer.nf.iter().map(hex::encode).collect(),
+            expiry: t.expiry,
+            state: "submitted".into(),
+            height: None,
+            queued: self.queued,
+            node_state: None,
+            resubmitted: 0,
+        });
+    }
+
+    /// The bytes of submitted transfer `txid`, as kept by [`Engine::track`].
+    fn pending_tx(&self, txid: &str) -> Option<String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !(txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return None;
+        }
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(self.dir.join(PENDING_TX_DIR).join(format!("{txid}.hex"))).ok()?;
+        if !f.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::Read::take(f, 8 << 20), &mut s).ok()?;
+        (s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
     }
 
     /// The status of the fixed sync schedule and the balances (no host session).
@@ -179,7 +315,7 @@ impl Engine {
         let i = self.chain_scan()?;
         Ok(json!({"tip": i.tip, "scanned": self.st.scanned, "hosts": self.hosts.is_some(),
                   "last_sync": self.st.host_synced, "next_sync": crate::schedule::next_boundary(i.tip.max(self.st.host_synced.unwrap_or(0))),
-                  "pending_sends": self.pending_json()}))
+                  "pending_sends": self.pending_json(), "submitted": self.submitted_json()}))
     }
 
     /// The scheduled sync (spec §17.8; ruling 16). Run by yewd's scheduler only, never on a
@@ -261,24 +397,35 @@ impl Engine {
             let e = self.st.pending_sends.iter_mut().find(|x| x.id == ps.id).expect("queued");
             match r {
                 Ok(v) => {
-                    e.state = "sent".into();
+                    // submitted, not paid: the record follows the transfer until it is mined
+                    // or expires (`follow_submitted`)
+                    e.state = "submitted".into();
                     e.txid = v["txid"].as_str().map(String::from);
+                    e.expiry = v["expiry"].as_u64().map(|x| x as u32);
+                    e.error = None;
                     sent.push(v);
                 }
                 Err(m) => {
-                    e.state = "failed".into();
+                    // a refusal that can pass (a locked wallet, the signer or the node out of
+                    // reach, notes still pending) is tried again at the next session; the
+                    // payment fails for good after QUEUED_TRIES, or at once when yewd has no
+                    // record of it to sign from
+                    e.tries += 1;
+                    if e.tries >= QUEUED_TRIES || m.contains("no intent is recorded") {
+                        e.state = "failed".into();
+                    }
                     e.error = Some(m);
                 }
             }
             self.save()?;
         }
         Ok(json!({"tip": i.tip, "session": true, "boundary": target, "via_hosts": via_hosts, "sent": sent,
-                  "pending_sends": self.pending_json()}))
+                  "pending_sends": self.pending_json(), "submitted": self.submitted_json()}))
     }
 
     fn pending_json(&self) -> Value {
         json!(self.st.pending_sends.iter().map(|p| json!({"id": p.id, "to": p.to, "amount": coins(p.amount), "state": p.state,
-            "queued": p.queued, "txid": p.txid, "error": p.error})).collect::<Vec<_>>())
+            "queued": p.queued, "txid": p.txid, "expiry": p.expiry, "tries": p.tries, "error": p.error})).collect::<Vec<_>>())
     }
 
     /// The full address of a short Yugen address this wallet has resolved before.
@@ -638,10 +785,11 @@ impl Engine {
         Ok(sp.try_into().unwrap_or_else(|_| unreachable!()))
     }
 
-    fn mark_pending(&mut self, picked: &[NoteRec], txid: &str) {
+    fn mark_pending(&mut self, picked: &[NoteRec], txid: &str, expiry: u32) {
         for p in picked {
             if let Some(n) = self.st.notes.iter_mut().find(|x| x.nf == p.nf) {
                 n.pending = Some(txid.to_string());
+                n.pending_expiry = Some(expiry);
             }
         }
     }
@@ -771,12 +919,13 @@ impl Engine {
         let outputs = [first, Output::Change { n: n0, v: sum - amount - fee }];
         let (built, t) = self.make(&i, spends, outputs, ha, abh, 0, vec![], vec![])?;
         let txid = self.submit(&t)?;
-        self.mark_pending(&picked, &txid);
+        self.mark_pending(&picked, &txid, t.expiry);
+        self.track(&t, &txid, &built);
         if let Some(k) = paid_k {
             self.st.paid_requests.push(k);
         }
         self.save()?;
-        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "route": route}))
+        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "route": route, "expiry": t.expiry}))
     }
 
     /// Queues a payment to a short address until the scheduled sync that resolves it (ruling
@@ -800,9 +949,12 @@ impl Engine {
             state: "waiting".into(),
             txid: None,
             error: None,
+            expiry: None,
+            tries: 0,
         });
         self.save()?;
-        let next = crate::schedule::next_boundary(tip);
+        // the session that sends it: an overdue boundary's when one is due now, else the next
+        let next = self.info().ok().and_then(|i| crate::schedule::due(self.st.host_synced, tip, i.activation)).unwrap_or_else(|| crate::schedule::next_boundary(tip));
         Ok(json!({"txid": null, "status": "pending", "id": id, "next_sync": next,
                   "message": format!("queued: the address is resolved at the next scheduled sync (block {next}), then paid")}))
     }
@@ -843,9 +995,10 @@ impl Engine {
         let vout = vec![TxOut { value: amount, script }];
         let (built, t) = self.make(&i, spends, outputs, ha, abh, amount as i64, vout, vec![])?;
         let txid = self.submit(&t)?;
-        self.mark_pending(&picked, &txid);
+        self.mark_pending(&picked, &txid, t.expiry);
+        self.track(&t, &txid, &built);
         self.save()?;
-        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "script": hex::encode(&t.vout[0].script)}))
+        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "script": hex::encode(&t.vout[0].script), "expiry": t.expiry}))
     }
 }
 
