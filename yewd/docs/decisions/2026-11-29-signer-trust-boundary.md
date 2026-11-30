@@ -662,7 +662,7 @@ the system names the peer's executable (macOS `LOCAL_PEERPID` and `proc_pidpath`
 Linux in practice**, corrected in §5.9: the signer is not dumpable, so `/proc/<pid>/exe` is
 unreadable and the check is skipped) it is the same program as the tool or a file with the
 same bytes. The signer's user is `-signeruid=<uid>`, else the owner of `-datadir`, else the
-tool's own user (since §5.9 M3: else the owner of a socket directory no other user writes). The fallback socket of a signer directory whose path
+tool's own user (since §5.9 M3: else the owner of a socket directory no other user writes; since §5.11, 6: `-signeruid` else the tool's own user, never a user taken from a path). The fallback socket of a signer directory whose path
 is too long is no longer under the world-writable `/tmp` where the system gives the user a
 private directory: macOS `DARWIN_USER_TEMP_DIR/yewd-signer`, Linux `/run/user/<uid>/
 yewd-signer` (mode 0700, the user's), else `/tmp/yewd-<uid>` as before.
@@ -827,7 +827,8 @@ directory when that is a directory no other user can write (the isolated install
 and the guide says both. Test: `signer/src/operator.rs`
 `the_signers_user_is_the_owner_of_a_closed_socket_directory` (a root-owned 0755 directory
 names root; a sticky world-writable `/tmp` and this user's own directory name this user;
-`-signeruid` and `-datadir` come first).
+`-signeruid` and `-datadir` come first). **Superseded by §5.11, 6**: no user is taken from a
+path any more; the guide's commands carry `-signeruid`.
 
 **M4. Spends of a transfer that is never mined (Medium).** `pending` notes were never
 released, a queued payment was `sent` once `submittransfer` accepted it, a transient signer
@@ -940,7 +941,7 @@ guide (the counter stall, the catch-up) removed.
 Both reviews of `60f63ed..bfddb56` asked for fixes before a cut. Each fix is a commit of its
 own with a test that fails before it where one could be written (said otherwise below).
 
-**A. Whom the operator's tool takes to be the signer's user.** With `-socket` alone the tool
+**A. Whom the operator's tool takes to be the signer's user** (superseded by §5.11, 6). With `-socket` alone the tool
 took the owner of a socket directory closed to other users. Another local user could make
 `/tmp/yewd-<uid>/` (the documented fallback) first and receive the passphrase. Now the owner
 is taken only for an absolute path whose every ancestor, real paths followed, is root's and
@@ -1036,17 +1037,187 @@ below the window (G). **Left documented**: a deposit's own change at an internal
 index the signer does not track (it checks a fixed bound; tracking the index would be a
 second record).
 
+### 5.11 Sixth review round: two independent reviews of the fifth round
+
+Both reviews of `bfddb56..4a5ea61` asked for fixes first. This round takes the simplest
+design that fails closed for each item, so the next review has less to read. Each group is
+a commit of its own with a test that fails before it where one could be written.
+
+**1. The signature log failed open.** An engine that filled the disk got its signature, the
+log write failed (silently), and the user's retry was a second payment. Now the log
+(`<netdir>/yugen-intents.signed.json`) is written ahead: the request (intent, anchor, the
+façade's tip) is written and fsynced, with its directory, before the signer is asked;
+nothing is asked if it cannot be. The signer's answer reaches the engine only after the
+entry says `signed` (nullifiers, SHA-256 of the transfer's bytes) and, for a queued
+payment, its record says `signed`; a failed write withholds the signature. A refusal of
+the signer, or an answer that never came, marks the entry `refused` (no signature exists
+outside the signer then). A log that cannot be read, is not a regular file, is over 4 MiB
+or does not parse refuses every signature and every payment and is never overwritten.
+Entries are dropped only when their window (anchor + 96 + 100) has ended or the signer
+refused them; with 256 entries inside their window nothing more is signed (none is dropped
+to make room). Since a signature leaves the façade only after its record says so, a queued
+payment's record left `signing` after a run was never handed out: it becomes
+`interrupted`, "not paid", and no report of the engine changes it. **Residual**: the log is
+on the volume the engine writes to; an engine that fills that volume stops every Yugen
+payment (denial, never a double payment). Keeping the log on another volume needs an
+operator path option; not added. `facade/src/yugen.rs` `signed_log_begin`,
+`signed_log_finish`, `signed_log_load`; test `the_signature_log_is_written_ahead_and_fails_closed`.
+
+**2. A lost answer was taken as a refusal.** The engine released a submitted transfer's
+notes and marked it failed on any error code but -1, so the façade's own transport failure
+(-28 "backend not answering") freed notes of a transfer that may sit in the mempool. Now
+only the node's `RPC_VERIFY_ERROR` (-25), `RPC_VERIFY_REJECTED` (-26) and
+`RPC_DESERIALIZATION_ERROR` (-22) release (`NODE_NOT_TAKEN`); everything else is followed
+until mined or expired. The relay answers a failure that is not the node's own answer with
+`NODE_LOST` (-32098), a code the node does not use (`yugen_account::node_relayed`). Test:
+engine `submitted.rs` `only_the_nodes_refusal_codes_release_a_submission`.
+
+**3. "Mined" must be the signed transfer.** A queued payment's record keeps the digest of
+the signed bytes; `node_decides` takes `mined` only when the transfer the node mined at the
+nullifier has those bytes. Another transfer spending the note means this one was not paid:
+`conflicted`, followed through the reorganisation margin as `mined` is (a reorganisation
+that takes the other one out puts the record back to `signed`). A block that cannot be read
+changes nothing. The engine's report no longer moves any signed record. The queued
+`z_sendmany` operation ends at `submitted` or `mined` with or without a txid, and after at
+most 48,000 reads of the record (about 26 hours). Tests:
+`a_signed_payment_is_decided_by_the_facades_node_not_the_engine` (conflicted, then mined),
+`a_queued_payment_follows_its_transfer_and_a_passing_refusal_is_tried_again`.
+
+**4. Double payment after a reported failure.** (a) Once a call's signature was handed to
+the engine, a failure the engine then reports is answered with the façade's own text, never
+the engine's string (logged only): "Yugen: this payment was SIGNED (anchor A) and the engine
+then reported a failure. It may still be mined until block A+96: do NOT pay it again. yewd
+refuses further Yugen payments until then, or until its node shows the payment's note spent
+(yugen_listsubmitted, the node's mempool); if you are sure it was not paid, repeat with the
+option pay_while_undecided=true" (`signed_but_failed`, code -4). (b) The fifth round's
+check for an identical payment (bypassed by one zatoshi more) is replaced by
+`undecided_check`: **no Yugen payment** (`yugen_send`, `yugen_withdraw`, the Yugen account's
+`z_sendmany`, Yugen -> Sapling) while a transfer this wallet signed or asked the signer for
+can still be mined and the façade's node does not show its note spent, nor while a queued
+payment to the same recipient waits; refused with -4 "not sent: a payment of this wallet
+(X to Y) was signed at anchor A and can still be mined until block A+96 (tip T); another
+payment now could pay twice. Wait until then and check the payment (yugen_listsubmitted,
+yugen_listqueued, the node's mempool), or, if you are sure it was not paid, repeat the call
+with the option pay_while_undecided=true". The option: `{"pay_while_undecided": true}` in
+`yugen_send`'s options object, `yugen_withdraw`'s third or fourth parameter, or the
+recipient object of `z_sendmany` from the Yugen account; the answer then carries a
+`warning` naming the earlier payment, and yewd logs it. A log that cannot be read refuses
+whatever the option says. The scheduled sync's queued payments are not held back (the user
+asked for them earlier). (c) The refusal ends at the transfer's expiry height: undecided
+while `anchor + 96 > tip`; `yugen_anchor_current` is strict the same way, so a transfer that
+could not enter the next block is never signed (and never holds the wallet back). **Not
+done as asked**: ending the refusal when the façade's node refuses the submitted bytes. The
+relay sees `submittransfer` and the node's answer, but the transaction it carries holds the
+engine's proofs: a hostile engine submits the signed transfer with a broken proof, the node
+refuses it (-26), the refusal ends, the user pays again, and the engine then submits the
+first with its real proof; both are mined. The refusal therefore lasts at most 96 blocks
+(about two hours at 75 s) after the anchor, and the user who knows better has the option.
+**Residual**: a reorganisation that takes the chain back below the expiry height after the
+user paid again lets the first transfer be mined too (it needs blocks mined with it in
+them); the queued payments' record keeps the deeper margin (100 blocks) for its decisions.
+Tests: `a_signed_payment_is_decided_by_the_facades_node_not_the_engine` (any amount refused,
+strict end), `a_waiting_queued_payment_holds_back_a_payment_to_its_recipient`,
+`a_signed_payment_reported_failed_is_answered_with_the_facades_text`, `yewd-proto`
+`an_anchor_is_current_at_or_below_the_tip_within_the_window`.
+
+**5. Own addresses.** The engine-writable `yewd-addresses.txt` fed `z_listaddresses`, the
+rows' address and `is_own` while locked. Now `<netdir>/yugen-addresses.json` (beside the
+queued payments' record, outside the engine's directory) is written only by `confirm_own`,
+after the signer confirmed the address, with the account's seed fingerprint; listings, rows,
+balance lookups and sends use it alone, locked or unlocked; nothing the engine writes is
+shown or trusted. When the account's seed changes the list is emptied and the confirmed
+cache cleared. An earlier yewd's list is migrated once, at the first call while unlocked,
+each entry confirmed (one the signer refuses is dropped and logged), then never read again.
+`yugen_debug_getstaticaddress` and `yugen_debug_getpaymentrequest` are removed (nothing
+uses them). `YugenOwnAddress` carries the façade's `-yugenhosts` (an additive field): the
+signer recomputes static address 0 with those hosts, not with the candidate's, so an
+address that names other mailbox hosts (where its payers' requests would go) is not the
+account's. Tests: `the_accounts_addresses_are_the_facades_confirmed_list_only`, signer
+`the_signer_confirms_the_accounts_own_addresses_only` (an address with other hosts).
+
+**6. Whom the operator's tool takes to be the signer's user.** A symbolic link
+(`/tmp/yewd-<uid>` to another user's directory) still named a foreign user. Now the tool
+never takes a user from a path, neither `-socket`'s directory nor `-datadir`'s owner: the
+signer's user is the tool's own unless `-signeruid` names it. With `-signeruid` the typed
+socket path is walked component by component (`lstat`), and a symbolic link is refused
+unless the directory holding it is root's and writable by nobody else (`/var`, `/tmp` in
+`/` on macOS pass); the later checks (the directories, the socket's owner, the peer's uid)
+are unchanged. The isolated install's commands now carry `-signeruid=$(id -u
+yewd-signer)` (the guide). `signer/src/operator.rs` `expected_uid`, `no_foreign_link`;
+tests `the_signers_user_is_this_user_unless_signeruid_names_it`,
+`a_symlink_on_the_socket_path_names_nobody_and_is_refused_unless_in_roots_closed_dir`. This
+replaces §5.10 A.
+
+**7. Outgoing-tag counters could repeat.** `admit` took any counter at or below the top, so
+an engine could sign counter 0 for every output: identical tags on chain, linkable. Now the
+signer signs each output's counter only when it is exactly the epoch's next (the first at
+the top, the second one above), for a transfer and a deposit; the record is the top, as
+before, since under this rule the counters signed are always exactly those below it (a
+bitmap, as suggested, would always be full below the top; the file format is unchanged, and
+an earlier record means every counter below its top is used). A counter accepted from the
+chain by a report moves the top as before; everything below the new top counts as used.
+**Rule for a retry after a failed submission**: a counter once signed is never signed
+again; the retry takes the next ones. The engine's `otag_choice` is now the signer's top and
+the one after; `otag_pair` refuses a pair past the ceiling or one the chain already holds (a
+report the signer did not accept) instead of reusing a counter. **Consequence**: the second
+round's counter stall comes back as a refusal: whoever holds `ovk_view` can pay for about
+215 deposits at the account's tags (18, 37, … up to 4,095) and use the epoch up; the wallet
+then cannot send until the next epoch (8,064 blocks, about a week). Denial, never a link.
+**Residual**: after the signer's record is lost, counters signed before the loss whose tags
+the engine leaves out of its report can be signed again (the record is the only memory; it
+is in the signer's directory). Tests: signer `a_counter_is_admitted_at_the_top_or_below_only`,
+`the_record_is_per_account_never_lowered_and_written`, `tests/yugen_transfer.rs`,
+`tests/yugen_deposit.rs` `own_change_is_recoverable_from_the_seed`; engine
+`a_chain_of_paid_deposits_at_the_accounts_tags_is_refused_not_linked`,
+`the_pair_is_the_signers_next_two_or_none`.
+
+**8. Linux strays.** The owner of `/proc/<pid>` is root for a process that is not dumpable,
+so such an engine process was neither listed nor counted; the uid is now the real uid of
+`/proc/<pid>/status`. `sweep_rounds` answered a stale pick when its bound ended on an empty
+listing. Tests `the_uid_is_the_status_lines_real_uid`, `a_sweep_ends_after_two_empty_listings_in_a_row`.
+Linux code is lint-clean for x86_64-unknown-linux-gnu and **was never run on Linux**.
+
+**9. System V IPC.** The profile denies `ipc-sysv*` and `ipc-posix*` by name. The test
+shows what that buys on macOS: attaching a shared memory segment was already refused
+(`deny default`); **creating a segment and System V semaphores are not mediated by macOS's
+sandbox at all**: no rule, explicit or per operation, refuses them. They remain a narrow
+channel between the engine and another process of the same user, beside the **existence
+oracle** (a denied call's error says whether a path outside the rules exists). Test
+`the_built_in_sandbox_refuses_system_v_shared_memory_and_states_what_it_cannot_refuse` (it
+asserts that `semget` still answers, so a change of macOS shows).
+
+**10. Smaller items.** The rescan re-arm flag is set by the engine's spawn itself, not
+before it (`ENGINE_STARTED`; test `a_rescan_is_asked_again_only_when_the_engine_never_started`).
+The state file's two fields are read from its first MiB only (`wallet_head`: a visitor stops
+at the note tree; a string longer than that is refused, never allocated); the plain-seed
+rewrite reads at most the façade's 256 MiB cap, a sealed seed at most 64 KiB. The account's
+rows come from `summary.json` only when it is not older than `wallet.json` (chosen before
+the read). A node whose tip is below the last scanned block is "behind" only when its chain
+matches the kept hash at the highest kept height at or below its tip; a mismatch there is a
+reorganisation to a shorter, heavier chain and is rewound (test
+`a_reorg_to_a_shorter_chain_is_rewound_not_taken_for_a_node_behind`, which also walks the
+fork search down the kept hashes deterministically). A held pending spend always has an
+expiry (an earlier engine's: the last scanned block + 96; test
+`a_held_pending_spend_always_expires`). The two broken string continuations are gone (the
+identical-payment message with its check; the operator's `refuse` with item 6), and three
+test descriptions are back on their tests (the relay's intent, the TCP rules, the import's
+`yugenseed=` line), `init`'s on `init`.
+
 ## 6. What each install protects
 
 After the review fixes. "Sandbox" is the engine under a `-yugenwrap` launcher that confines
-it to its own directory.
+it to its own directory. The residuals that hold in every install (a reorganisation deeper
+than 100 blocks, a malicious node colluding with the engine, a second payment while one is
+undecided, the shared disk, the existence oracle and System V IPC under the macOS sandbox,
+network reach on the mailbox ports, fork churn of strays, Linux never run) are rows of the
+README's protection table (§5.11).
 
 | | Single-user, no sandbox (Linux default; macOS `-yugensandbox=0`) | Single-user + sandbox (macOS default, C6) | Isolated (operator-activated; launcher required) |
 |---|---|---|---|
 | Engine compromised: through the signer | no signature, key, export, import or adoption on any path (relay: the façade's intent; socket: not the channel, §5.6) | same | same |
 | Engine compromised: through files | **same user: it reads the signer's files (the phrase in the clear when the wallet is not encrypted), reads yewd's RPC cookie and spends as an RPC client while the wallet is unlocked or not encrypted, gets a planted seed adopted in a wallet that is not encrypted, replaces user-writable binaries, can take a passphrase typed into `yewd-signer unlock` by serving the socket itself, reads the clipboard and files outside HOME**. Not any more: a forged queued payment (off without a sandbox), a planted seed in an encrypted wallet | none outside its directory (macOS: the allow-list of §5.7; no program, Mach service or socket either) | none: the signer's files are another user's; the façade's are outside the launcher |
 | Engine compromised: at the node | nine relayed calls; more if it can read the node's own cookie (same user) | nine relayed calls | nine relayed calls |
-| Engine compromised: otherwise | views the account, denies service (the counter stall and the scan stall are closed, §5.8), hides a success so that the user pays twice, locks the wallet; counters only within the spec gap of the signer's record (finding G, §5.3) | same, **without the lock** (no Unix socket) | same; the lock only if the launcher leaves the socket reachable |
+| Engine compromised: otherwise | views the account, denies service (the scan stall is closed, §5.8; the counter stall is back as a refusal for the rest of an epoch, §5.11, 7), hides a success (the façade then says the payment was signed and refuses a second one until its expiry height unless the user passes `pay_while_undecided`, §5.11, 4), locks the wallet; each counter exactly the signer's next, never twice (§5.11, 7) | same, **without the lock** (no Unix socket) | same; the lock only if the launcher leaves the socket reachable |
 | Façade compromised: spending | **spends transparent, Sapling, post-quantum, vault and Yugen funds whenever the wallet is unlocked or not encrypted, with no user request** (§3) | same | same |
 | Façade compromised: keys and files | reads `seed.json` (sealed if encrypted), replaces signer files, sees RPC passphrases, exports with a passphrase it saw | same | cannot read or replace signer files; with `-norpcpassphrase`: sees no passphrase, cannot unlock, export, import, adopt a seed or clear the sign-once record |
 | RPC client | signer policy, export passphrase | same | same |

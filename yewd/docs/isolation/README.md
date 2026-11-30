@@ -243,8 +243,16 @@ yewd-cli getbalance                                        # works
   `yewd-signer unlock` connects and take the passphrase typed there (open); it can lock
   the wallet, or encrypt one that is not encrypted with a passphrase of its own (denial).
   Payments that wait for the mailbox hosts are refused there. Give `-yugenwrap`.
-- Open in every install (decision record §5.7, §5.9): an engine that hides a successful
-  payment turns the user's retry into a second one; an engine run without a sandbox can
+- Open in every install (decision record §5.7, §5.9, §5.11): an engine that hides a
+  successful payment can turn a retry into a second one only when the user overrides
+  yewd's refusal (`pay_while_undecided`) or after the first's expiry height followed by a
+  reorganisation back below it; the façade's node is trusted for that decision (a node
+  colluding with the engine is out of reach); under the macOS profile the engine can still
+  tell whether a path exists (the error of a denied call) and use System V semaphores and
+  create shared-memory segments, which macOS's sandbox does not mediate (a narrow channel
+  to another process of the user); the profile's TCP rules are by port, so the engine
+  reaches any host on the mailbox hosts' ports; the Linux pieces (the bubblewrap launcher,
+  the subreaper sweep) have never been run on Linux; an engine run without a sandbox can
   read what the system shows of its user's other processes (their arguments and
   environment: give no password on any command line; under the macOS profile, since the
   fifth review round, and under the bubblewrap launcher it cannot); during a run it can
