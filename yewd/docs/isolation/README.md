@@ -19,7 +19,7 @@ the project's tests**; "What was exercised" at the end says what was.
 | | Single-user default | Isolated |
 |---|---|---|
 | A compromised engine gets a signature, a key or an export from the signer | no: the signer answers those on the façade's channel only | no |
-| A compromised engine reads the signer's files, forges the façade's record of queued payments | macOS: no, the built-in sandbox (unless `-yugensandbox=0`); Linux: **yes** unless it runs under a launcher (`-yugenwrap`): it is the same user | no: another user's directory; and the launcher of step 6, which is required, keeps it out of the façade's files |
+| A compromised engine reads the signer's files, yewd's RPC cookie, the user's other files | macOS: no, the built-in sandbox (unless `-yugensandbox=0`); Linux: **yes** unless it runs under a launcher (`-yugenwrap`): it is the same user (a forged queued payment is not signed there, and a planted seed is not adopted by an encrypted wallet) | no: another user's directory; and the launcher of step 6, which is required, keeps it out of the façade's files |
 | A compromised façade reads `seed.json` | yes (sealed if the wallet is encrypted) | no: another user's 0700 directory |
 | ... replaces the signer's files, runs `yewd-signer init`/`restore` | yes | no |
 | ... unlocks, exports or imports keys, adopts a Yugen seed, clears the sign-once record | yes | no, with `-norpcpassphrase`: the operator's |
@@ -143,20 +143,33 @@ the project's tests**; "What was exercised" at the end says what was.
    The value is split at spaces, so put anything longer in a script:
 
    - Linux: `yewd-yugen-sandbox.bwrap.sh` (bubblewrap): the engine sees its own directory
-     read-write, the system read-only, the network, and nothing else of the machine: not the
-     façade's other files, not `/run/yewd-signer`. Set `DATADIR` in it (on mainnet
-     `/var/lib/yewd/yugen`: the network part of the path is empty there).
-   - macOS: the built-in sandbox applies `yewd-yugen.sb` (`sandbox-exec`): no file of the
-     user's, and nothing in the network directory (the signer's directory, the façade's
-     records), outside the engine's directory, and no connection to any Unix socket.
-     `yewd-yugen-sandbox.macos.sh` applies the same profile as a launcher, for an operator who
-     changes it; it finds the engine's directory on the engine's command line.
+     read-write, `/usr` and five files of `/etc` read-only, the network, and nothing else of
+     the machine: not the façade's other files, not `/run/yewd-signer`, not the node's
+     directory. Set `DATADIR` in it (on mainnet `/var/lib/yewd/yugen`: the network part of
+     the path is empty there). **It shares the host's network namespace** (the mailbox hosts
+     are reached over it, so `--unshare-net` is not possible): the engine can connect to
+     every TCP port of the machine and to every *abstract* Unix socket (a name that is not a
+     file, which a mount namespace does not hide). Closing that takes a network namespace
+     of its own with a route to the two hosts only, which is the operator's to build.
+   - macOS: the built-in sandbox applies `yewd-yugen.sb` (`sandbox-exec`), an **allow-list**
+     (decision record §5.7): the system's libraries, the engine's own binary, its own
+     directory, TCP to the mailbox hosts' ports, and for a host given by name the system
+     resolver's socket. Nothing else: no other file anywhere (the user's, the wallet's,
+     `/tmp`, other volumes), no other program (no shell, no `open`), no Mach service (no
+     LaunchServices, no pasteboard), no Unix socket, no listening socket, no signal to
+     another process. `yewd-yugen-sandbox.macos.sh` applies the same profile as a launcher,
+     for an operator who changes it; it takes the engine's binary and directory from the
+     engine's command line and the hosts' ports from `YEWD_YUGEN_TCP0..3`.
 
-   The engine needs: its binary and libraries (it runs itself again as `prove a|b`), read and
-   write in `<datadir>/<net>/yugen`, the node's RPC port and its credentials (under a launcher
-   or the built-in sandbox yewd copies the node's cookie into a file in the engine's directory
-   per run, so the node's directory need not be visible), outbound TCP to the
-   mailbox hosts, the system random source, and memory for the provers. **A wrong profile
+   The engine needs: its binary and the system's libraries (it runs itself again as `prove
+   a|b`), read and write in `<datadir>/<net>/yugen` (yewd makes the run's `TMPDIR` inside
+   it), outbound TCP to the mailbox hosts, the system random source, the processor count,
+   and memory for the provers. It needs **no route to the node and no credential of it**:
+   its node calls go through yewd on descriptor 4, nine calls and no other (README, "The
+   signer's trust model"). yewd runs it in a session of its own with an environment of a
+   short allow-list (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`,
+   `RAYON_NUM_THREADS`, `RUST_BACKTRACE`, and `YEWD_YUGEN_*` for a launcher's own
+   parameters): a launcher that needs another variable sets it itself. **A wrong profile
    breaks proving**: after any change, send one payment on a test network before relying on it.
 
 7. **Backups and restores.** With `-norpcpassphrase`, `backupwallet` is refused over the RPC.
@@ -197,6 +210,22 @@ yewd-cli getbalance                                        # works
 - It does not protect against root, the kernel, or someone with the machine.
 - It does not hide from the engine what the account does; the sandbox only limits what a
   compromised engine can touch on the machine.
+- **Without a sandbox or a launcher (the single-user Linux default)** the engine is the
+  façade's user: it reads the signer's files (the phrase itself when the wallet is not
+  encrypted), yewd's RPC cookie (and is then an RPC client that spends while the wallet is
+  unlocked), the node's cookie if the node is the same user's, the clipboard and the
+  user's other files; it has a planted Yugen seed adopted by a wallet that is not
+  encrypted (encrypting the wallet does prevent that one since the second review round:
+  the signer asks the operator for the passphrase); it can serve a socket where
+  `yewd-signer unlock` connects and take the passphrase typed there (open); it can lock
+  the wallet, or encrypt one that is not encrypted with a passphrase of its own (denial).
+  Payments that wait for the mailbox hosts are refused there. Give `-yugenwrap`.
+- Open in every install (decision record §5.7): a holder of the account's outgoing viewing
+  key can stall its Yugen payments for an epoch with about 110 paid deposits; a chain
+  catch-up longer than `-yugentimeout` never completes; an engine that hides a successful
+  payment turns the user's retry into a second one.
+- Every dump of the wallet carries a `yugenseed=` line (the account seed in the signer's
+  custody, the phrase's own too): treat a dump as the keys.
 - The signer's channel goes to the first asker after its start. An engine process that
   outlived its façade could be that asker; the units' control group and the launcher
   (`--die-with-parent`, no socket in its namespace) are what prevent it. Run by hand without
@@ -213,12 +242,23 @@ yewd-cli getbalance                                        # works
   real binary with the passphrase on standard input (`adopt` among them), the socket's mode,
   the engine's command line under a wrapper that execs in place, the refusal to run the
   engine without a launcher, the refusal of `-wallet=<backup>` with `-signer=<socket>`, and
-  the macOS profile under `sandbox-exec` with harmless probes (no Unix-socket connect
-  inside or outside the home directory, no read or write of the user's other files, the
-  data directory and an inherited descriptor still usable).
+  the macOS profile under the real `sandbox-exec` through yewd's own engine run, the test
+  binary standing in for the engine (`facade/src/yugen/sandbox_tests.rs`): its directory,
+  its `TMPDIR`, its key line, its own binary as a child and the named TCP port work;
+  refused are the signer's file and the façade's record beside it, a list of the home
+  directory and of `/Volumes`, a file in the user's temporary directory, writes to `/tmp`,
+  `/private/var/tmp`, `/Users/Shared` and its own binary, `/bin/sh`, `pbpaste`,
+  `/usr/bin/open -g -n` of a harmless application bundle (which is not started),
+  LaunchServices, pasteboard, security-server and window-server Mach lookups, Unix sockets
+  inside and outside its directory, an unnamed TCP port, a listening socket, the terminal
+  and a signal to yewd; a name resolves only when a host was given by name; a data
+  directory with a space, behind a symbolic link or named through
+  `/System/Volumes/Data` is found by its kernel path. Also there: the session, the
+  environment allow-list, and a detached child ending with the run.
 - Proving inside the macOS profile (decision record §10, follow-up rows): a regtest run with
   real proofs (deposit, payments, withdrawals, an encrypted wallet, façade restarts) with
-  both wallets' engines under `yewd-yugen-sandbox.macos.sh`; the built-in profile against harmless probes with a data directory outside HOME
-  (`facade/src/yugen.rs` `the_built_in_sandbox_keeps_a_run_in_its_own_directory`).
+  both wallets' engines under the profile; the row for the allow-list profile of the second
+  review round says what passed inside it.
 - Not exercised: two real OS users, the systemd units, the bubblewrap launcher (proving under
-  it included), and the two anti-attach calls (`PR_SET_DUMPABLE`, `PT_DENY_ATTACH`).
+  it included), the macOS profile on another system version or with the data directory on
+  another volume, and the two anti-attach calls (`PR_SET_DUMPABLE`, `PT_DENY_ATTACH`).

@@ -59,6 +59,10 @@ fn fail(m: impl std::fmt::Display) -> ! {
 }
 
 fn main() {
+    // before anything else, and for every command: this process is about to hold a seed, a
+    // passphrase or a key (serve, init, restore, the operator's prompts), and closes itself
+    // to inspection by its own user first (second review round, lower item)
+    yewd_signer::server::harden_process();
     let mut datadir: Option<PathBuf> = None;
     let mut network = Network::Mainnet;
     let mut command: Option<String> = None;

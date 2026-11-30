@@ -1,7 +1,9 @@
 # Decision record: the signer's trust boundary for Yugen (Y-W13)
 
 Date: 2026-11-29. Status: **chosen and implemented**, then **corrected after two independent
-reviews** the same day (§5.6, the review rows of the log; what is still open is said there).
+reviews** the same day (§5.6, the review rows of the log; what is still open is said there),
+and **again after a second review round** (§5.7: the sandbox as an allow-list, the node behind
+the façade, seed adoption decided by the signer; its open items are listed there).
 The log at the end says what is built, what was tested and what was not. Ruling behind it: the lead architect ruled that the gap
 between the signer and the
 façade/engine is fixed in beta5, not documented as a residual. Supersedes the "Planned before
@@ -236,6 +238,12 @@ from the signer's answers alone (finding F). `yugen_seed` (the export) and every
 seed, so `account_not_phrase` disappears: rules 10 and 11 of the deposit check hold for every
 account.
 
+**Corrected after the second review round (§5.7, item 3):** M3's record is the façade's file,
+and the signer adopted any plain seed when it held none, so whoever wrote the record chose
+the account. The decision is the signer's now: a sealed seed vouches for itself (it opens
+under a key made from the wallet's phrase), a plain seed needs the wallet passphrase in an
+encrypted wallet. M3 stays as the façade's bookkeeping of the one-time move.
+
 ### 5.3 Restore scan and counters (C)
 
 - **Scan** (**Adapted** from spec §7.5 "Restore"): per epoch the engine builds a table
@@ -272,8 +280,15 @@ account.
   transfer's anchor (resolved from the anchor slot and the block height as the engine's scan
   does), and moves its top along those counters only as far as a chain from its current top
   with no step above the gap reaches (`yugenotag::extend`). A single tag far above the rest
-  (one deposit an attacker paid for, built with the leaked `ovk_view`) is not reached; a
-  chain of such deposits is one a spec restore walks too, so it costs the wallet nothing. Before
+  (one deposit an attacker paid for, built with the leaked `ovk_view`) is not reached. A
+  *chain* of such deposits is reached, and **it does cost the wallet** (second review round,
+  item 4; the first text said "nothing"): about 110 deposits at counters spaced 19 apart
+  bring the top to the ceiling `OTAG_SIGN_BOUND`, after which the signer refuses every
+  transfer of the account until the epoch ends, and the attacker can repeat it every epoch
+  for the price of the deposits' fees. **Open**: the fix planned is that reports raise the
+  top only as far as a restore needs (never past what the signer's own signed history or
+  spendable own change proves), and that near the ceiling the engine takes an unused
+  counter below the top (`admit` allows it) instead of failing. Before
   every transfer the engine asks for the epoch's top (`otag_report` with no hits), reports its
   hits at or above it, and starts at its own next counter when that is within the gap, else at
   the signer's top (counters between were never signed, so no tag of the account is there).
@@ -368,7 +383,7 @@ without relying on an optional sandbox.
 | C3 | The engine under a third OS user | cannot connect (allow-list) | the façade needs a privilege to change user (`CAP_SETUID`, a setuid helper): a compromised façade could then become the signer's user | rejected as the mechanism; an operator may still do it with a launcher of their own |
 | C4 | Peer process identity (`SO_PEERCRED` pid, `/proc/<pid>/exe`) | a race on pid reuse, Linux only, defeated by `exec` of the same binary | medium | rejected |
 | **C5** | **A channel bound at start**: the signer signs on one connection only. A signer the façade starts inherits one end of a socket pair; a signer someone else starts gives the channel to the first connection that asks after its start and returns a resume secret kept in the façade's memory | has no descriptor of the pair (both ends close-on-exec in the façade; the engine is given descriptors 3 and 4 only) and no secret (never in argv, the environment, a file or a descriptor the engine inherits) | small: one request, one flag | **chosen** |
-| C6 | C5 plus a sandbox applied by yewd itself by default | also loses the user's files | a profile per platform that must not break proving; no unprivileged built-in one on Linux without a helper | **chosen for macOS** (after the follow-up run of §10 proved real proving inside the profile): yewd runs the engine under `sandbox-exec` with `docs/isolation/yewd-yugen.sb` (compiled in) unless `-yugensandbox=0` or a `-yugenwrap` launcher is given. **Linux: opt-in, not proven** (lead architect's ruling: the sandbox is on by default on every platform where the end-to-end run with real proofs passes inside it). No Linux machine was available here, so proving inside the bubblewrap launcher has not been run; also bubblewrap may be absent and unprivileged user namespaces are disabled on some distributions, and yewd will not ship a setuid helper (C3's objection). A Linux operator gives `-yugenwrap=` (the bubblewrap launcher); `-yugensandbox=1` there is refused with that advice rather than run unconfined. **What a Linux check needs** to turn it on there: a Linux x86_64 host (or VM) with bubblewrap and unprivileged user namespaces; ycashd of the Yugen line with `yugen-leafverify` built for it; yewd, yewd-signer and yewd-yugen (provers) built there; the regtest devnet flow of §10 (deposit, payment, withdrawal, encrypted wallet with lock/unlock, façade restart, a queued payment through two mailbox hosts) with `-yugenwrap=docs/isolation/yewd-yugen-sandbox.bwrap.sh` passing; and the probes of `the_built_in_sandbox_keeps_a_run_in_its_own_directory` (no read of `<netdir>/signer`, no write of `yugen-intents.json`, no Unix-socket connect) under that launcher. Then `engine_wrap` builds the bubblewrap command line on Linux when `bwrap` is found and user namespaces work, and refuses (not falls back) otherwise |
+| C6 | C5 plus a sandbox applied by yewd itself by default | also loses the user's files | a profile per platform that must not break proving; no unprivileged built-in one on Linux without a helper | **chosen for macOS** (after the follow-up run of §10 proved real proving inside the profile): yewd runs the engine under `sandbox-exec` with `docs/isolation/yewd-yugen.sb` (compiled in; **an allow-list since the second review round, §5.7**) unless `-yugensandbox=0` or a `-yugenwrap` launcher is given. **Linux: opt-in, not proven** (lead architect's ruling: the sandbox is on by default on every platform where the end-to-end run with real proofs passes inside it). No Linux machine was available here, so proving inside the bubblewrap launcher has not been run; also bubblewrap may be absent and unprivileged user namespaces are disabled on some distributions, and yewd will not ship a setuid helper (C3's objection). A Linux operator gives `-yugenwrap=` (the bubblewrap launcher); `-yugensandbox=1` there is refused with that advice rather than run unconfined. **What a Linux check needs** to turn it on there: a Linux x86_64 host (or VM) with bubblewrap and unprivileged user namespaces; ycashd of the Yugen line with `yugen-leafverify` built for it; yewd, yewd-signer and yewd-yugen (provers) built there; the regtest devnet flow of §10 (deposit, payment, withdrawal, encrypted wallet with lock/unlock, façade restart, a queued payment through two mailbox hosts) with `-yugenwrap=docs/isolation/yewd-yugen-sandbox.bwrap.sh` passing; and the probes of `the_built_in_sandbox_keeps_a_run_in_its_own_directory` (no read of `<netdir>/signer`, no write of `yugen-intents.json`, no Unix-socket connect) under that launcher. Then `engine_wrap` builds the bubblewrap command line on Linux when `bwrap` is found and user namespaces work, and refuses (not falls back) otherwise |
 
 **Chosen (C5; Original, the Ycash developers 2026, on the descriptor-passing practice of
 privilege-separated daemons, Provos et al. 2003).**
@@ -394,13 +409,12 @@ privilege-separated daemons, Provos et al. 2003).**
 - With `-signer=<socket>` the façade **refuses to run the engine without a launcher**
   (`Yugen is off: ...`): see the second residual below. On macOS the built-in sandbox (C6)
   is one; elsewhere `-yugenwrap` is required.
-- **C6 on macOS** (`facade/src/yugen.rs` `engine_wrap`): `sandbox-exec -D DATADIR=<engine
-  dir> -D NETDIR=<netdir> -D HOME=<home> -p <profile>`, real paths; the profile now also
-  denies the network directory itself (the signer's directory, the façade's records) apart
-  from the engine's directory, so the rule holds for a data directory outside HOME. Under a
-  sandbox the engine cannot read the node's cookie, so the façade copies it per run into a
-  credential file in the engine's directory (as it already did for `-backendrpcuser`). A
-  built-in sandbox that cannot be applied (no `sandbox-exec`, no HOME) refuses every run: yewd
+- **C6 on macOS** (`facade/src/yugen.rs` `engine_wrap`; as rewritten in §5.7): `sandbox-exec
+  -D DATADIR=<engine dir> -D ENGINE=<engine binary> [-D TCPn=<port rule>] [-D DNS=1] -p
+  <profile>`, the paths as the kernel names them. (As first built: a deny-list with `NETDIR`
+  and `HOME` parameters, and the node's cookie copied into the engine's directory per run;
+  both are gone.) A built-in sandbox that cannot be applied (no `sandbox-exec`, no engine
+  binary, the binary inside the engine's directory) refuses every run: yewd
   never falls back to an unconfined engine. Opt-out: `-yugensandbox=0`. yewd cannot check what a launcher
   does; the guide's launchers are the reference.
 - `PROTO_VERSION` 3: a façade that does not open the channel would be refused request by
@@ -410,16 +424,17 @@ privilege-separated daemons, Provos et al. 2003).**
 
 | Install | The engine cannot | The engine still can |
 |---|---|---|
-| Single-user default without a sandbox (yewd starts the signer; Linux, or macOS with `-yugensandbox=0`) | get a signature, a key or an export from the signer: neither over the relay (the façade states the intent, §5.1) nor by connecting to the socket (not the channel) | everything the user's files allow, because it is the user: read `seed.json` (the seed itself when the wallet is **not encrypted**; sealed when it is), write the façade's own files (its record of queued payments, `yugen-intents.json`: a forged entry is signed at the next scheduled sync while the wallet is unlocked; the migration marker of §5.2), replace a binary the user can write. `lock`, and `encrypt` of a wallet that is not encrypted, by path: denial. **So the requirement is met for the signer's interfaces and not for the user's files**; only the next row closes those |
-| Single-user with the engine in a sandbox (macOS: the default, C6; Linux: `-yugenwrap`, the bubblewrap launcher an example, not run here) | the above, and: read or write any file outside its own directory, connect to any Unix socket | view the account (it holds the viewing keys), deny service, use its network path |
+| Single-user default without a sandbox (yewd starts the signer; Linux, or macOS with `-yugensandbox=0`) | get a signature, a key or an export from the signer: neither over the relay (the façade states the intent, §5.1) nor by connecting to the socket (not the channel); get a queued payment signed (off without a sandbox, §5.7); have a planted seed adopted by an **encrypted** wallet (§5.7) | everything the user's files allow, because it is the user: read `seed.json` (the seed itself when the wallet is **not encrypted**; sealed when it is); **read yewd's RPC cookie or configured password and act as an RPC client, which spends while the wallet is unlocked or not encrypted**; read the node's cookie if the node runs as the same user (the node's whole RPC, its wallet included); have a planted seed adopted by a wallet that is not encrypted; replace a binary the user can write; serve a socket of its own where the operator's `yewd-signer unlock` connects and take the passphrase (§5.7, open); read the clipboard, other programs' files and sockets. `lock`, and `encrypt` of a wallet that is not encrypted, by path: denial. **So the requirement is met for the signer's interfaces and not for the user's files**; only the next row closes those |
+| Single-user with the engine in a sandbox (macOS: the default, C6; Linux: `-yugenwrap`, the bubblewrap launcher an example, not run here) | the above, and on macOS (the allow-list of §5.7, tested): read or write any file outside its own directory, run any program but itself, reach any Mach service (LaunchServices, the pasteboard), connect to any Unix socket (so no `lock`), connect to any TCP port but the mailbox hosts', signal yewd, reach the node except through the nine relayed calls | view the account (it holds the viewing keys), deny service (README items 1 to 11: the counter stall and the scan stall among them), reach the mailbox hosts' ports on any address, learn whether a path exists. Under the Linux launcher also: every local TCP port and abstract Unix socket (shared network namespace) |
 | Isolated (`-signer=<socket>`, signer under its own user, launcher required) | the above; the signer's files are another user's whatever the launcher does | as the row above. If the operator's launcher confines nothing: the façade user's files (the records again), and the restart race below |
 
 **Residuals, stated plainly.**
 
 1. *Same-user files without a sandbox* (the table's first row: Linux by default, macOS with
-   `-yugensandbox=0`). Not closable by a protocol: the engine is the user. Closed by the
-   sandbox: on macOS by default (C6); on Linux by the operator's launcher. A `-signerdir`
-   outside both HOME and the network directory is not covered by the built-in profile.
+   `-yugensandbox=0`). Not closable by a protocol: the engine is the user, and with the
+   RPC cookie it is an RPC client. Closed by the sandbox: on macOS by default (C6); on
+   Linux by the operator's launcher. (Since §5.7 the built-in profile allows nothing but
+   the engine's directory, so a `-signerdir` anywhere is covered.)
 2. *The restart race of a signer someone else starts.* The channel goes to the first asker of a
    signer run. An engine process that outlives its façade (it must have escaped its launcher
    and its service's control group) could ask before a restarted façade does. Under systemd the
@@ -438,6 +453,137 @@ privilege-separated daemons, Provos et al. 2003).**
 4. *The launcher is the operator's.* `-yugenwrap=/usr/bin/env` satisfies the check and
    confines nothing.
 
+### 5.7 Second review round: the sandbox, the node, seed adoption, queued payments
+
+Two reviewers re-read §5.1 to §5.6 as built: the protocol fixes hold and every first-round
+attack is closed; verdict "fix first" for the findings below. Items 1 to 3 are fixed here;
+4 to 7 are open and listed at the end.
+
+**1. The macOS sandbox was escapable (High, demonstrated).** The profile was a deny-list
+over `(allow default)`. A sandboxed process ran `/usr/bin/open -g -n Probe.app` (a bundle it
+had written to a writable directory) and the application ran outside the sandbox as the
+user. Also allowed: every Mach service, exec of anything, the pasteboard, writes to `/tmp`,
+`$TMPDIR`, `/Users/Shared`, `/Volumes`, `/opt/homebrew`, `/usr/local`, reads outside HOME,
+signals to yewd and the signer.
+
+| | Option | Verdict |
+|---|---|---|
+| S1 | keep the deny-list, add the escapes found | rejected: a deny-list is complete only until the next service is found |
+| S2 | the App Sandbox (entitlements, a signed bundle) | rejected: needs code signing identities the project does not use, and a container layout |
+| **S3** | **`(deny default)` and an allow-list in the same mechanism** | **chosen** |
+| S4 | import the system's `bsd.sb` and add to it | rejected: it allows metadata of every file and a set of Mach services that changes with the system; the engine needs none of them |
+
+The allow-list (`docs/isolation/yewd-yugen.sb`, **Original**, the Ycash developers 2026; the
+profile language is Apple's, undocumented, as used by the system's own profiles):
+`process-fork`; `process-exec` of the engine binary only (its provers are the same binary);
+`file-read*` and `file-map-executable` of that binary and of `/usr/lib`, `/System/Library`,
+`/System/Cryptexes`, `/System/Volumes/Preboot/Cryptexes`, `/private/var/db/dyld`;
+`file-read*` of `/` itself (the loader lists it), `/dev/urandom`, `/dev/random`,
+`/dev/null`; `file-read-metadata` of the directories above the binary and the data
+directory; `file-read*`/`file-write*` under the engine's directory (yewd makes a per-run
+`TMPDIR` inside it and removes it); `sysctl-read`; `signal` to itself; `network-outbound`
+to at most four TCP rules, one per mailbox host (`localhost:<port>` or `*:<port>`: the
+language filters by port, by host only for this machine), none when no host is configured;
+when a host is given by name, the resolver's socket `/private/var/run/mDNSResponder` and
+the metadata of `/var`. Nothing else: no other file, no other program (no shell, no
+`open`, no `pbpaste`), **no Mach service at all** (name resolution needs none; the hosts
+are plain TCP, so no trust evaluation), no Unix socket, no listening socket, no terminal.
+yewd also runs every engine (sandboxed or not) in a session of its own (`setsid`: no
+controlling terminal, not in yewd's process group), with an environment of an allow-list
+(`ENGINE_ENV`, plus `YEWD_YUGEN_*` for a launcher), and ends whatever is left of the
+engine's process group when the run ends. Paths are the kernel's (`F_GETPATH`): `realpath`
+leaves the `/System/Volumes/Data` firmlink prefix in place and the sandbox does not match
+it. HOME is no parameter, so `HOME=/` or a wrong `$HOME` changes nothing.
+
+Residuals of the profile, each allowed because it could not be narrowed: (a) TCP rules
+are by port, so the engine reaches the mailbox hosts' port numbers on **any** address, this
+machine's included when a host is local; (b) with a host given by name it can talk to the
+system resolver (a channel to any DNS server; it has TCP anyway); (c) `sysctl-read` is
+whole (hardware and kernel facts); (d) it can tell whether a path exists (`access`
+answers "not permitted" or "no such file"), never read or list it; (e) `process-fork` is
+unlimited within the run's time and memory; (f) a child that makes a session of its own
+escapes the group kill (it stays sandboxed and has nothing but the engine's directory);
+(g) the profile language is not a published interface: a system update can change it, and
+then the tests of `facade/src/yugen/sandbox_tests.rs` fail or the engine does not start,
+never the reverse silently, since everything is denied by default; (h) not run on another
+macOS version than the one of the log, nor with the data directory on another volume (the
+path rule is by kernel path and has no volume in it; the firmlink and symbolic-link
+spellings are tested).
+
+**2. The engine had the node's whole RPC (High with a wallet backend).** It was given the
+cookie (or a copy of it). Options: (N1) keep, document: rejected; (N2) a second RPC user at
+the node with a whitelist: rejected, ycashd's `rpcauth` has no per-method rules and kogany
+has no users; **(N3, chosen)** the façade is the engine's node: relay op
+`{"op":"node","method","params"}`, answered from the façade's own connection for nine
+calls with checked parameter shapes (`node_call_allowed`), everything else refused before
+the node is asked. The engine holds no credential and, under the sandbox, has no route to
+the node. Trade-off: one more hop per node call (a scan reads a block per call); the
+relay's line limit is 5 MiB a request and 64 MiB an answer. What stays: the two submission
+calls broadcast whatever valid transaction the engine hands over (it can relay anyone's
+transaction; it holds no key to make one of the wallet's). yewd warns at start when its
+node has a wallet.
+
+**3. Seed adoption and queued payments were decided by the façade's files (High where the
+engine can write them).** Seed: options (A1) keep the façade's record: the finding; (A2)
+the signer records at first start what adoption it expects, in its own state: rejected,
+because a first-start record is trust on first use of what the façade says, and a file in
+the signer's directory can be deleted by the same user to bring "first start" back, with
+no counter to stop a replaced file; (A3) no automatic move at all: rejected for sealed
+seeds, which need none of it; **(A4, chosen)** the seed vouches for itself or the
+operator vouches for it: a **sealed** legacy seed is authenticated by its own sealing key
+(`BLAKE2b-256("Ycash_YugenWrap_", the phrase's Yugen seed)`, ChaCha20-Poly1305, RFC 8439,
+**Published** primitives in an earlier yewd's construction), which no engine of this
+version holds, so the façade's one-time move of it stays; a **plain** seed is stored in
+an encrypted wallet only with the wallet passphrase in the request
+(`YugenAdopt::Plain.passphrase`, checked as an export's), which only the operator's
+`yewd-signer adopt` supplies, and that command is accepted on the socket's path of a
+single-user install for exactly this. **Upgrade path, precisely**: (i) sealed legacy seed:
+moved automatically, as before; (ii) plain legacy seed, wallet not encrypted: moved
+automatically, as before; (iii) plain legacy seed, wallet encrypted: every Yugen call
+answers the `adopt` command until the operator has run it once with the passphrase (the
+message also says to remove the file if no earlier yewd used this wallet); (iv)
+`z_importwallet` of a dump with another account's `yugenseed=` line into an encrypted
+wallet: refused with the same command; into a wallet that is not encrypted: as before.
+What stays: in a wallet that is **not encrypted** a forged record is still followed;
+there the forger reads the recovery phrase itself, so nothing is lost that was not
+already. A sealed blob made by an engine of an **earlier** version (which held the seed,
+finding A of §1) would be accepted: a compromise before this version is outside what it
+can undo. The operator can be talked into running `adopt` on a planted file; the message
+says when not to.
+
+Queued payments: options (Q1) keep the façade's file: the finding (a forged entry is
+signed at the next sync while unlocked); (Q2) a key in the façade's memory per run:
+rejected by the reviewers, entries do not survive a restart; (Q3) the signer keeps the
+intents, or authenticates them with a key of its own: considered and **not chosen**: in a
+wallet that is not encrypted the same user reads the key's source, and in any wallet an
+entry the engine has read can be written back after it was used (a second payment to a
+genuine recipient), which no file of the same user can prevent (no counter survives a
+replaced file); **(Q4, chosen)** queued payments need a confined engine: without a
+sandbox or a launcher a payment that would wait for the mailbox hosts is refused with an
+error that says it will not be sent, and nothing is signed from the record
+(`Relay::confined`, `intents_after_run`). Cost: on Linux without `-yugenwrap`, payments to
+a short address that must be resolved at the hosts do not work; a full address does.
+Reverses when Linux has a built-in sandbox (§8).
+
+**Open after this round** (each is in the README's lists as open):
+4. the counter stall by paid deposits with a leaked `ovk_view` (§5.3, corrected text);
+5. the chain scan saves state only at the end of its range, so a catch-up longer than
+   `-yugentimeout` never completes;
+6. `yewd-signer unlock|encrypt` does not check whom it talks to: a same-user process that
+   replaces the socket file takes the passphrase (not under the macOS sandbox, which
+   allows no socket; not in the isolated install, where the directory is the signer
+   user's);
+7. smaller: `harden_process` is not the first thing in the signer's `main`; a signer
+   request slower than 120 s loses the inherited channel for the run; an `otag_report` hit
+   above the tip fails the whole report; `otag_report` calls are not counted per run;
+   queued payments do not expire and have no façade-side listing, and one that fails to
+   sign is dropped by the façade while the engine still shows it waiting; a path
+   connection can `encrypt` a wallet that is not encrypted (denial; documented, not
+   closed). Done from this list: the engine's environment is an allow-list, the engine
+   leads its own session and group and a detached child ends with the run, the bubblewrap
+   launcher binds five files of `/etc` instead of all of it and says what
+   `--share-net` leaves open.
+
 ## 6. What each install protects
 
 After the review fixes. "Sandbox" is the engine under a `-yugenwrap` launcher that confines
@@ -446,8 +592,9 @@ it to its own directory.
 | | Single-user, no sandbox (Linux default; macOS `-yugensandbox=0`) | Single-user + sandbox (macOS default, C6) | Isolated (operator-activated; launcher required) |
 |---|---|---|---|
 | Engine compromised: through the signer | no signature, key, export, import or adoption on any path (relay: the façade's intent; socket: not the channel, §5.6) | same | same |
-| Engine compromised: through files | **same user: it reads the signer's files (the phrase in the clear when the wallet is not encrypted), can forge the façade's record of queued payments (signed at the next sync while unlocked) and the migration record, and replace user-writable binaries** | none outside its directory | none: the signer's files are another user's; the façade's are outside the launcher |
-| Engine compromised: otherwise | views the account, denies service, locks the wallet; counters only within the spec gap of the signer's record (finding G, §5.3) | same, without the lock (no Unix socket) | same |
+| Engine compromised: through files | **same user: it reads the signer's files (the phrase in the clear when the wallet is not encrypted), reads yewd's RPC cookie and spends as an RPC client while the wallet is unlocked or not encrypted, gets a planted seed adopted in a wallet that is not encrypted, replaces user-writable binaries, can take a passphrase typed into `yewd-signer unlock` by serving the socket itself, reads the clipboard and files outside HOME**. Not any more: a forged queued payment (off without a sandbox), a planted seed in an encrypted wallet | none outside its directory (macOS: the allow-list of §5.7; no program, Mach service or socket either) | none: the signer's files are another user's; the façade's are outside the launcher |
+| Engine compromised: at the node | nine relayed calls; more if it can read the node's own cookie (same user) | nine relayed calls | nine relayed calls |
+| Engine compromised: otherwise | views the account, denies service (counter stall with a leaked `ovk_view` and scan stall included, both open), hides a success so that the user pays twice, locks the wallet; counters only within the spec gap of the signer's record (finding G, §5.3) | same, **without the lock** (no Unix socket) | same; the lock only if the launcher leaves the socket reachable |
 | Façade compromised: spending | **spends transparent, Sapling, post-quantum, vault and Yugen funds whenever the wallet is unlocked or not encrypted, with no user request** (§3) | same | same |
 | Façade compromised: keys and files | reads `seed.json` (sealed if encrypted), replaces signer files, sees RPC passphrases, exports with a passphrase it saw | same | cannot read or replace signer files; with `-norpcpassphrase`: sees no passphrase, cannot unlock, export, import, adopt a seed or clear the sign-once record |
 | RPC client | signer policy, export passphrase | same | same |
@@ -469,9 +616,14 @@ commit 4): create the signer user, create its directory outside the façade's tr
 - `OTAG_SIGN_BOUND` caps an account at 2,048 transfers with own change per epoch (about a week).
 - The counter record (§5.3): one relay round trip more per transfer; a signer restore needs the
   chain read once through the façade before it signs past the gap.
-- The built-in macOS sandbox (C6): the engine cannot read anything under HOME or the network
-  directory but its own directory; a deployment that keeps engine inputs elsewhere under HOME
-  must pass them in or turn the sandbox off.
+- The built-in macOS sandbox (C6, §5.7): the engine reads nothing but the system's libraries,
+  its binary and its own directory, and connects to the mailbox hosts' ports only; the
+  engine binary must not be inside the engine's directory.
+- Queued payments need a confined engine (§5.7): off on Linux without `-yugenwrap`.
+- An encrypted wallet with a plain legacy seed needs one operator command after the upgrade
+  (§5.7).
+- The engine leads its own session: a job monitor that accounts by process group sees yewd
+  without its provers.
 - Y-W4's `shield` from the deposit key is gone in yewd; `yugen_shield` funds a fresh address of
   the wallet and deposits that coin as a YW-1 deposit (two transactions, as before; the second
   is now signed by the signer instead of the engine's deposit key).
@@ -542,3 +694,9 @@ isolation and documents. Each line is updated by the commit that does the work.
 | Follow-up: end to end with real proofs, binaries of 6afea14 (G, I, C6 in) | done | Release build as above from a copy of the tree at 6afea14. **The run of the e90e9a9 row again**, with the engines under the **built-in sandbox** (no `-yugenwrap`: the macOS default), plus `yugen_shield 1.0` with `{"verbose": true}` (answered `{txid, fee 0.002556, funding_txid, funding_fee 0.0001}`; both deposits credited, 10.994888): every leg passed, real proofs accepted by the node. The signer's counter record after it: wallet 1 epoch 0 top 10 (two deposits and three transfers, two counters each), wallet 2 top 4. A watcher using the system's `sandbox_check` on every `yewd-yugen` process of the run: in a repeat of the run, 31 of 31 engine and prover processes were sandboxed (that repeat lost one check, the encrypted withdrawal's receipt, because the script mined before the transaction had reached the mining node; the script now waits for the mempool). **Queued payment and Yugen -> Sapling** (the developers' launcher's mailbox-host walk, two hosts on the two nodes, same binaries, built-in sandbox on): the payment to a short address was queued (`status: pending`, next sync 160), resolved through both hosts and **signed and sent at the scheduled sync from the façade's record** (mined at 161), credited by wallet 2 at its sync covering 176 with the memo; a ycashd wallet's `z_sendmany` to wallet 2's short address credited 0.7; `yugen_send` to a Sapling address (one call, two transactions) paid 0.5. Walk result: PASS. Not exercised: kogany as the backend, the isolated install (two OS users), Linux |
 | Follow-up: Linux compile check | done | `cargo check` and `cargo clippy -D warnings --all-targets` of the yewd workspace for `x86_64-unknown-linux-gnu`, and `cargo check --all-targets` of the engine workspace (provers included), on this macOS machine with `rustup target add` only: the C sources of dependencies were not compiled (a stand-in compiler that writes empty objects, since no Linux C toolchain is installed), so the Rust code, the Linux-only code among it (`SO_PEERCRED`, `PR_SET_DUMPABLE`, the `/proc` child walk of `kill_tree`), type-checks and is lint-clean; nothing was linked or run on Linux |
 | Review: re-run | done (follow-up) | yewd workspace at 6afea14: `cargo fmt --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace` all pass (twice in a row; `table.rs` fixed above). Engine workspace without provers: every test file but `tests/proofs.rs` (53 tests) passes, clippy `-D warnings` clean for the lib, the binary and the new test (the engine workspace stays in its own unformatted style). The binaries have now sent payments with real proofs, encrypted wallet and restarts included: the two end-to-end rows above. `tests/proofs.rs` itself was not re-run (the end-to-end runs prove and verify through the node instead) |
+| Second review, 1. The sandbox is an allow-list | done (8997d00) | §5.7. `docs/isolation/yewd-yugen.sb` rewritten (`(deny default)`; parameters `ENGINE`, `DATADIR`, `TCP0..3`, `DNS`); `facade/src/yugen.rs` `engine_wrap` (now `EngineWrap {words, real}`; `kernel_path`: `F_GETPATH`; the binary must exist and not be inside the engine's directory), `sandbox_tcp`, `RunTmp` (the run's `TMPDIR`), `ENGINE_ENV`, `setsid` in the child, `kill_group_of` / `exited_unreaped` (the engine's group ends with the run). Before, with a probe under the old profile: `/usr/bin/open -g -n` of a bundle started it outside the sandbox (its marker file appeared), `/tmp` was written, the pasteboard service was found, the parent could be signalled; under the new profile all four are refused. Tests `facade/src/yugen/sandbox_tests.rs` (real `sandbox-exec`, the test binary as the engine through `run_engine_limited`): `the_built_in_sandbox_is_an_allow_list` (with an unsandboxed control for the same probes), `..._resolves_names_only_for_named_hosts`, `..._takes_any_spelling_of_the_data_directory`, `an_engine_run_has_its_own_session_and_a_scrubbed_environment`, `a_detached_child_of_the_engine_ends_with_the_run`; `the_sandbox_names_tcp_destinations_by_port`. The old `facade/tests/isolation.rs` profile test (it ran `nc`, `cat` and `sh` under the profile, which the profile now refuses to start) is replaced by these. One LaunchServices registration of the "before" probe bundle (a path in a temporary directory that no longer exists) may remain on the machine that ran the check; the tests register nothing (the bundle is never started). Not run: another macOS version, a data directory on another volume |
+| Second review, 2. The node behind the façade | done (8997d00) | §5.7. Engine `node.rs` `Rpc::relayed` / `via` (relay op `node`), `account.rs` `Relay::another`, `main.rs` (no `-node`: relayed; `-nodelocal`); façade `node_call_allowed` (nine calls, parameter shapes), relay op `node`, `NodeRead` keeps the node's error code; `-node`, `-rpccookiefile`, the per-run credential file and the cookie copy are gone from the engine's command line and directory; `backend_wallet_warning` / `warn_backend_wallet` (printed by the binary at start). `yugen/docs/node-interface.md` lists `yugen_getanchor`, which the engine does not call (it reads `getblockhash`): not in the allow-list. Tests: façade `the_engines_node_calls_are_an_allow_list` (`sendtoaddress`, `stop`, `dumpprivkey`, `backupwallet`, `dumpwallet`, `z_exportwallet`, `invalidateblock`, `setban`, `getwalletinfo`, `z_sendmany`, `generate` and ten wrong parameter shapes refused before the node is asked; the nine pass; the node's error code kept; the warning), engine `tests/relayed_node.rs` |
+| Second review, 3. Seed adoption, queued payments | done (9640fc9) | §5.7. `yewd-proto` `YugenAdopt::Plain.passphrase` (additive); signer `sign.rs` `yugen_adopt` (a plain seed is stored in an encrypted wallet only past `export_gate`), `server.rs` (a path connection may send a plain adoption that carries a passphrase; refused for a wallet that is not encrypted), `operator.rs` `adopt` asks for the wallet passphrase; façade `migrate_in`'s message, `Relay::confined`, `intents_after_run(confined, ..)`. Tests: signer `tests/yugen_account.rs` `a_planted_seed_is_not_adopted_into_an_encrypted_wallet` (no passphrase, a wrong one, a sealed blob under another key: refused, account unchanged; the passphrase: stored; this wallet's own sealed blob: stored without); façade `a_forged_migration_record_ends_at_the_signers_refusal`, `an_unconfined_engine_gets_no_queued_payment_signed`. Not covered by one test end to end: `yewd-signer adopt` by the socket's path against an encrypted single-user wallet with the real binaries (the role rule and the core's check are each tested) |
+| Second review, 7 (part). | done | the engine's environment allow-list, its own session, the detached child (row 1); the bubblewrap launcher binds five files of `/etc` and states what `--share-net` leaves open; `harden_process` is the first statement of the signer's `main`, for every command (no test: attaching a debugger is not something the project's tests do) |
+| Second review, 8. Documents | done for 1 to 3 | `README.md` "The signer's trust model" (the node allow-list, the adoption rule and upgrade path, queued payments, engine items 8 to 11, the installs table with the node, the clipboard and outside-HOME reads, socket spoofing, the lock row split; every dump's `yugenseed=` line), this record §5.2, §5.3 (the "costs the wallet nothing" sentence corrected), §5.6, §5.7 (new), §6, §7, `docs/isolation/README.md`, the two launchers |
+| Second review, 4, 5, 6 and the rest of 7 | **not done** | listed as open in §5.7 and in the README: the counter stall (4), scan checkpoints (5), the passphrase tool's check of its peer (6); of 7: the 120 s client timeout, an `otag_report` hit above the tip, a count of `otag_report` calls, expiry and listing of queued payments, a failed queued signature reported, `encrypt` by a path connection |
