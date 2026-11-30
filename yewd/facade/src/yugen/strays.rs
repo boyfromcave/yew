@@ -131,7 +131,6 @@ fn parse_stat(st: &str) -> Option<(i32, u64)> {
 /// This user's processes.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn list() -> Vec<Proc> {
-    use std::os::unix::fs::MetadataExt;
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
     let mut out = Vec::new();
@@ -142,10 +141,15 @@ pub(crate) fn list() -> Vec<Proc> {
         let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
             continue;
         };
-        let Ok(md) = std::fs::metadata(format!("/proc/{pid}")) else {
+        // sixth review round, 8: the owner of `/proc/<pid>` is root for a process that is not
+        // dumpable (an engine can make itself so): the real uid is read from its status
+        let Some(puid) = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|t| status_uid(&t))
+        else {
             continue;
         };
-        if md.uid() != uid {
+        if puid != uid {
             continue;
         }
         let Some((ppid, start)) = stat(pid) else {
@@ -157,12 +161,24 @@ pub(crate) fn list() -> Vec<Proc> {
         out.push(Proc {
             pid,
             ppid,
-            uid: md.uid(),
+            uid: puid,
             exe,
             start,
         });
     }
     out
+}
+
+/// The real uid of a process from its `/proc/<pid>/status` ("Uid:\treal\teffective\t...").
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn status_uid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// A Linux `/proc/<pid>/exe` link of a file replaced since the process started ends in
@@ -404,6 +420,8 @@ fn sweep_rounds(
         let all = list();
         let picked = pick(&all);
         if picked.is_empty() {
+            // sixth review round, 8: what an earlier round picked is gone
+            left = Vec::new();
             empty += 1;
             if empty >= 2 {
                 return Vec::new();
@@ -595,6 +613,33 @@ mod tests {
         );
         assert_eq!(left, vec![12, 13]);
         assert_eq!(rounds, SWEEP_ROUNDS);
+        // sixth review round, 8: the bound reached on an empty listing after a pick answers
+        // none left, never the earlier round's pick
+        let mut n = 0;
+        let left = sweep_rounds(
+            || {
+                n += 1;
+                if n % 2 == 1 {
+                    vec![p(14, 1, "/e")]
+                } else {
+                    vec![]
+                }
+            },
+            |all| all.iter().map(|q| q.pid).collect(),
+            |_| {},
+            || {},
+        );
+        assert!(SWEEP_ROUNDS % 2 == 0);
+        assert_eq!(left, Vec::<i32>::new());
+    }
+
+    /// Sixth review round, 8: Linux reads a process's uid from its status, not from the owner
+    /// of `/proc/<pid>` (root for a process that is not dumpable).
+    #[test]
+    fn the_uid_is_the_status_lines_real_uid() {
+        let st = "Name:\tyewd-yugen\nState:\tS (sleeping)\nUid:\t501\t501\t501\t501\nGid:\t20\t20\t20\t20\n";
+        assert_eq!(status_uid(st), Some(501));
+        assert_eq!(status_uid("Name:\tx\n"), None);
     }
 
     /// The real listing and signals: orphaned processes of an engine (a copy of this test
