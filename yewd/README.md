@@ -565,22 +565,37 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
   that can pass (the wallet locked, the signer out of reach) is asked for again at the next
   sync, three times at most; any other refusal marks it failed with the reason. A record
   that yewd left half way through its signature (stopped or crashed) is reported
-  `interrupted` and never signed again (it may have been sent). A signed payment is
-  `submitted` until its transfer is seen mined (`mined`), or `unmined` once its expiry
-  height (anchor + 96) passes without it: the notes it would have spent are then spendable
-  again and the payment was not made. `yugen_listqueued` lists the façade's record with
-  what the user asked for and the transfer's txid, newest first; `yugen_listsubmitted` the
-  engine's transfers (submitted, mined, unmined; the node's last `gettransferstatus`
-  answer; a transfer the node lost while it can still be mined is submitted again, the same
-  bytes). Every submitted transfer, queued or not, is followed that way (decision record
-  §5.9, M4).
+  `interrupted` and never signed again (it may have been sent). **A signed payment is
+  followed on the façade's own node, not on the engine's word** (fifth review round, C): the
+  signer answers the transfer's nullifiers, the record keeps them with the anchor height,
+  and after each engine run the façade asks its node (`gettransferstatus`): `submitted`
+  while the transfer is in the mempool, `mined` at the node's height (followed for 100
+  blocks more, so a reorganisation corrects it), `unmined` only once the tip is past the
+  anchor + 96 (the expiry height) + 100 blocks without it; the engine's report decides only
+  for a record whose nullifiers are not known (an `interrupted` one, an earlier yewd's). A
+  record still followed is never pruned. The `z_sendmany` operation of a queued payment
+  reads this record, not the engine's files. **An identical payment is refused while one
+  signed earlier can still be mined** (in the node's mempool, or unknown to it inside its
+  window); one the node found mined passes with a warning. The engine records a transfer
+  (its notes pending, its bytes kept) before it submits it, so an accepted submission whose
+  answer was lost is followed too, and it releases the notes only past the expiry height
+  plus the same 100 blocks. `yugen_listqueued` lists the façade's record with what the user
+  asked for and the transfer's txid, newest first; `yugen_listsubmitted` the engine's
+  transfers (submitted, mined, unmined; the node's last `gettransferstatus` answer; a
+  transfer the node lost while it can still be mined is submitted again, the same bytes)
+  (decision record §5.9, M4; §5.10).
 - **Reorganisations.** The engine's chain scan keeps the hashes of its last 100 blocks
   (above the node's deepest reorganisation, 99), checks the last one at the start of every
   scan, and on a reorganisation goes back to the fork point (the note tree, the notes found
   and spent above it, the scan's tag hits, a host session past it) and reads the new branch;
-  deeper than the window it scans again from activation. `yugen_rescan` (and yewd's
-  `-rescan`, at the first Yugen call) scans again from activation on request; no file needs
-  to be deleted by hand.
+  deeper than the window it scans again from activation. A node whose tip is below the
+  wallet's last scanned block is **behind**: the scan says so and changes nothing (it never
+  rewinds on such a node's word). `yugen_rescan` (and yewd's `-rescan`, at the first Yugen
+  call, asked for again only when that call failed before the engine started) scans again
+  from activation on request, keeping the spends it submitted pending until it finds their
+  notes again; no file needs to be deleted by hand. The engine writes `summary.json` beside
+  its state (notes, queued payments, submitted transfers, no note tree), which is what the
+  façade reads for the account's rows, so the state file may grow past any read limit.
 - **The engine has no authority at the node.** It is given neither the node's address nor
   its cookie or password. Its node calls go to the façade on the same inherited line, and
   the façade makes only these on its own connection, each with exactly the parameters it
@@ -602,7 +617,7 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
 - **A deposit** (`sign_yugen_deposit`): the signer checks the recipient's note and package,
   that `rseed` and the KEM coins are the seed's PRFs, that own change with value is recoverable
   from the seed (its outgoing tag is the account's at a counter below 4,096, which yewd's
-  restore tries; the deposit's counters are not on the signer's record: item 12 below), and that transparent change is
+  restore tries, and is at or below the signer's record for the epoch, none skipped), and that transparent change is
   a seed key below a fixed index bound. The engine's two dummy spends are signed by a throw-away
   key; the value is authorized by the transparent inputs, which the signer signs.
 - **Every Yugen account seed is the signer's** (`yugen_adopt_seed`,
@@ -633,7 +648,12 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
    anywhere;
 2. refuse or delay service, build transfers the node rejects, leave a signed transfer
    unsubmitted (the signature is good for that transfer only, within its anchor's window);
-3. show a wrong *receiving* address to the user;
+3. not show a wrong *receiving* address through yewd: an address it makes reaches the user
+   (`yugen_getaddress`, `yugen_newaddress`, `z_getnewaddress "yugen"`), and the address
+   list in its directory is trusted for a send, only once the signer confirms from its own
+   keys that it is the account's (encapsulation key, hosts and payment request included;
+   fifth review round, I). What the engine prints elsewhere (its own command line, a log)
+   is not checked;
 4. delete or replace this wallet's address record at the mailbox hosts (payers then fail to
    resolve it: denial, not misdirection, since a short address commits to its record);
 5. publish the wallet's future dummy nullifiers, or leave signed transfers unsubmitted
@@ -657,9 +677,10 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
    the gap (review finding G: decision record §5.3);
 8. lock the wallet (`lock` by the socket's path) where it can reach a Unix socket (not under
    the macOS sandbox): denial;
-9. **hide a success**: answer an error for a payment it did submit. The user's retry is then
-   a second payment, signed as a new request (the signer cannot know the first went out).
-   Check `yugen_status`, the balance or the recipient before repeating a payment that failed;
+9. **hide a success**: answer an error for a payment it did submit. Since the fifth review
+   round the user's identical retry is refused while the first can still be mined (the
+   façade's own signature log and node; decision record §5.10); a retry after the window,
+   or one that differs (another amount, a memo), is a second payment;
 10. with a leaked viewing key (`ovk_view`; a past engine compromise for instance), **pay for
    deposits carrying the account's own tags**: the signer's record follows them up to its
    ceiling (4,096), and the wallet's counters are then taken from between them (the engine's
@@ -670,9 +691,9 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
    chain scan writes its state every 500 blocks (atomically), so the next call or scheduled
    sync goes on from the last checkpoint (third review round, item 2; before, a wallet far
    behind on a slow node never caught up);
-12. in a deposit, put this wallet's change at an outgoing-tag counter up to 4,095 that is
-   not on the signer's record: yewd's restore finds it, a restore by the specification's gap
-   of 20 may not (the deposit check is the stateless bound of §5.3; not changed this round);
+12. in a deposit, put this wallet's change at an internal address index the signer does not
+   track (it checks a fixed bound only); its outgoing-tag counters are on the signer's record
+   and, since the fifth review round, skip none, as a transfer's;
 13. **during a run**, do what its sandbox allows, with up to 256 processes more than the user
    had when the run started (macOS; 2,048 threads on Linux, where the limit counts threads:
    `RLIMIT_NPROC`, per user, so for the run's length those slots are taken from the user's

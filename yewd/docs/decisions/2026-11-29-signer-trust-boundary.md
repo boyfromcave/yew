@@ -3,7 +3,8 @@
 Date: 2026-11-29. Status: **chosen and implemented**, then **corrected after two independent
 reviews** the same day (§5.6, the review rows of the log; what is still open is said there),
 and **again after a second review round** (§5.7: the sandbox as an allow-list, the node behind
-the façade, seed adoption decided by the signer; its open items are listed there).
+the façade, seed adoption decided by the signer; its open items are listed there), and
+after the third, fourth and fifth rounds (§5.8, §5.9, §5.10).
 The log at the end says what is built, what was tested and what was not. Ruling behind it: the lead architect ruled that the gap
 between the signer and the
 façade/engine is fixed in beta5, not documented as a residual. Supersedes the "Planned before
@@ -933,6 +934,107 @@ server's synthetic input, a session D-Bus to `systemd-run --user`) and the harde
 is possible (run the engine headless under the service user; a network namespace with a
 route to the hosts only is the operator's to build); the two stale "open" items of the
 guide (the counter stall, the catch-up) removed.
+
+### 5.10 Fifth review round: two independent reviews of the fourth round
+
+Both reviews of `60f63ed..bfddb56` asked for fixes before a cut. Each fix is a commit of its
+own with a test that fails before it where one could be written (said otherwise below).
+
+**A. Whom the operator's tool takes to be the signer's user.** With `-socket` alone the tool
+took the owner of a socket directory closed to other users. Another local user could make
+`/tmp/yewd-<uid>/` (the documented fallback) first and receive the passphrase. Now the owner
+is taken only for an absolute path whose every ancestor, real paths followed, is root's and
+writable by nobody else (no sticky exception); this user's own directory is this user;
+anything else is refused until `-signeruid` names the user. `signer/src/operator.rs`
+`expected_uid`; tests `a_sticky_or_open_ancestor_names_nobody`,
+`the_signers_user_is_the_owner_of_a_closed_socket_directory` (safe as root).
+
+**B. The counter record could be emptied.** `OtagBook::set` inserted a zero entry before its
+no-op return, so empty reports for epochs far ahead pushed the real epochs out of the eight
+kept; the top fell to 0 and a counter could be signed twice (tag reuse, linkability). Now a
+no-op inserts nothing; past the bound the epoch being set is never dropped, a zero-top epoch
+goes first, then the lowest. The epochs a caller can name are bounded too: the relay signs
+only an anchor at or below its own node's tip and still minable there
+(`yewd_proto::yugen_anchor_current`), refuses an `otag_report` for an epoch past the tip's,
+and the wallet refuses a deposit whose expiry names such an anchor. Options weighed: a bound
+by the highest recorded epoch + 1 in the signer (refuses a legitimate signature after a wallet
+was idle for more than an epoch) against the façade's node tip (chosen: the façade is the
+party that reads the chain). Tests: `yugenotag` `the_record_is_per_account_never_lowered_and_written`,
+façade `the_anchor_and_the_reported_epoch_are_bounded_by_the_nodes_tip`, `yewd-proto`
+`an_anchor_is_current_at_or_below_the_tip_within_the_window`.
+
+**C. Double payment around expiry and reorganisation, lost submissions.** (1) The engine
+declared a transfer unmined at its expiry height, where a one-block reorganisation can still
+mine it after its notes were spent again; now only at expiry + `REORG_WINDOW` (100), and a
+rewind reopens transfers decided above the fork (`Submitted.decided`). (2) The engine recorded
+a transfer only after the node acknowledged it; now before (`submit_tracked`): an accepted
+submission whose answer was lost is followed, resubmitted, expired; a refusal the node states
+releases it. (3) The façade took `unmined`/`failed` on the engine's word. Now the signer
+answers the transfer's nullifiers (`YugenTransferSigned.nullifiers`, additive), the queued
+payment's record keeps them and the anchor, and the façade decides from its own node
+(`node_decides`: mempool, mined at the node's height with the txid from its block, unmined only
+past anchor + 96 + 100; a mined record followed for 100 blocks more). The engine's
+`sent`/`submitted`/`mined` for a record never signed is ignored; its `failed` decides only for
+a record without nullifiers. Followed records are never pruned. The `z_sendmany` operation
+of a queued payment reads the façade's record. (4) Every signature goes to a log beside the
+record (`yugen-intents.signed.json`); a payment identical to one whose transfer can still be
+mined is refused before the engine runs, one found mined passes with a warning (refuse
+rather than warn while undecided: the user can wait the window out, a double payment cannot
+be undone). (5) A stray left after a run no longer discards the run's output (F3 below). Not
+unit-tested: the record-before-submit order, which needs a proved transfer (the end-to-end
+run covers the path). Tests: engine `tests/submitted.rs` (three), façade
+`a_signed_payment_is_decided_by_the_facades_node_not_the_engine`.
+
+**D. The sandbox showed other processes.** Under the profile `KERN_PROCARGS2` of other
+processes was readable (a mnemonic on a command line). The profile denies `process-info*`
+but for the engine itself and allows `sysctl-read` of `hw.` names only; `process-fork` stays
+(the provers are started with `posix_spawn`, which the sandbox checks as a fork); the
+signer's `-mnemonic=` is erased from its arguments with a warning, and `-mnemonic=-` reads
+it from standard input. §5.7(c) and §5.9 M2 are corrected. Test:
+`the_built_in_sandbox_hides_other_processes_and_keeps_the_processor_count`.
+
+**E. Process limits.** `RLIMIT_NPROC` and `RLIMIT_FSIZE` are set as hard limits too; test
+`the_engine_cannot_raise_its_process_or_file_size_limit`.
+
+**F. Strays.** (1) A sweep at yewd's start, then stop-all, kill-all, until two listings in a
+row are empty (at most 100 rounds), each signal after a start-time check. (2) Linux: yewd is
+a child subreaper, a stray is any descendant outside the trees of the processes it started
+(whatever its program or dumpability), signalled through a pidfd; the path rule stays on
+macOS and for an earlier yewd's leftovers. (3) A stray left after a run gives the output and
+a warning; the next run is refused. **Not closed**: a process that forks without pause can
+slip between a listing and its signals while it keeps that up, bounded by the run's process
+limit; Linux code compiles and is lint-clean but was not run on Linux.
+
+**G. Scan robustness.** A node whose tip is below the last scanned block answers "node
+behind" and nothing changes; the reorganisation check uses the highest kept hash at or below
+the last scanned block, so a missing hash no longer rewinds one block per scan; `-rescan` is
+asked for again only when the run failed before the engine started; rescan and rewind keep
+pending spends until their notes are found again (`held_pending`; L8); a transfer's mined
+height is its spending block's. Tests: `tests/reorg.rs`
+`a_node_behind_the_wallet_changes_nothing_and_a_missing_last_hash_rewinds_nothing`,
+`tests/submitted.rs` `a_rescan_keeps_pending_spends_until_their_notes_are_found_again`,
+façade `a_rescan_is_asked_again_only_when_the_engine_never_started`.
+
+**H. The façade's read limit.** At about 2.6 million leaves the state file passes 256 MiB and
+the façade's whole-file read failed. The engine writes `summary.json` (no note tree) at every
+save, which the account's rows come from; the seed fields are read by a streaming parse
+(`wallet_head`). Test: `a_state_file_past_the_read_cap_is_still_read_for_its_seed_fields`.
+
+**I. Own addresses.** A new signer request, `YugenOwnAddress`, says from the signer's keys
+whether an address is static address 0 (the whole full address recomputed: encapsulation
+key, hosts) with an optional payment request of the account's. The façade asks before it
+hands an engine's address to the user or records it, and before `is_own` trusts the
+engine-writable list for a send (a read while locked takes the list's word: it only decides
+which address the account's own balance is shown for). Test:
+`the_signer_confirms_the_accounts_own_addresses_only`.
+
+**J. Smaller items.** The argv scrub's `.init_array` capture on glibc only, every form of the
+password option erased; a mailbox host on yewd's or the node's RPC port refused
+(`mailbox_port_clash`); the address text checked before it is written; a deposit's counters
+skip none (as a transfer's); tests for a reorganisation with spent notes and for a node tip
+below the window (G). **Left documented**: a deposit's own change at an internal address
+index the signer does not track (it checks a fixed bound; tracking the index would be a
+second record).
 
 ## 6. What each install protects
 
