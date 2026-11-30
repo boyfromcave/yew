@@ -130,6 +130,23 @@ pub fn init(cfg: &Config) {
         dir: ydir,
         limits: EngineLimits {
             timeout: std::time::Duration::from_secs(cfg.yugen_timeout),
+            own_session: {
+                let env = std::env::var(ENGINE_IN_GROUP_ENV).ok();
+                let own = engine_own_session(
+                    matches!(cfg.network, crate::config::Network::Regtest),
+                    env.as_deref(),
+                );
+                if env.is_some() && own {
+                    eprintln!(
+                        "yewd: {ENGINE_IN_GROUP_ENV} is for regtest only: the Yugen engine leads its own session"
+                    );
+                } else if !own {
+                    eprintln!(
+                        "yewd: regtest, {ENGINE_IN_GROUP_ENV}=1: the Yugen engine stays in yewd's process group"
+                    );
+                }
+                own
+            },
             ..EngineLimits::default()
         },
     });
@@ -1081,6 +1098,22 @@ pub struct EngineLimits {
     pub timeout: std::time::Duration,
     pub stdout_max: usize,
     pub stderr_max: usize,
+    /// The engine leads a session and process group of its own (the default, always outside
+    /// regtest). `false` only on regtest with `YEWD_REGTEST_ENGINE_IN_GROUP=1` in yewd's
+    /// environment: the engine and its provers then stay in yewd's process group, so that a
+    /// test harness that bounds memory by process group still counts them (the run's end
+    /// still stops every process under the engine).
+    pub own_session: bool,
+}
+
+/// The environment variable that keeps the engine in yewd's process group on regtest
+/// ([`EngineLimits::own_session`]); ignored, with a warning, on any other network.
+pub const ENGINE_IN_GROUP_ENV: &str = "YEWD_REGTEST_ENGINE_IN_GROUP";
+
+/// Whether this run's engines lead their own session: always, unless `regtest` and
+/// [`ENGINE_IN_GROUP_ENV`] is `1`.
+pub fn engine_own_session(regtest: bool, env: Option<&str>) -> bool {
+    !(regtest && env == Some("1"))
 }
 
 /// The engine's chain-scan checkpoint (blocks; `yewd_yugen::engine::SCAN_CHECKPOINT_BLOCKS`,
@@ -1097,6 +1130,7 @@ impl Default for EngineLimits {
             // the largest answer is a sync's or a listing's: well under this
             stdout_max: 64 << 20,
             stderr_max: 1 << 20,
+            own_session: true,
         }
     }
 }
@@ -1273,6 +1307,7 @@ fn run_engine_limited(
         f.write_all(keys)?;
     }
     let (kfd, sfd) = (kr.as_raw_fd(), theirs.as_raw_fd());
+    let own_session = limits.own_session;
     let mut cmd = std::process::Command::new(bin);
     cmd.args(args)
         .env_clear()
@@ -1292,8 +1327,8 @@ fn run_engine_limited(
         cmd.pre_exec(move || {
             // a session and a process group of its own: no controlling terminal (nothing to
             // push input into), and no group shared with yewd (a signal to "its group" stays
-            // among the engine and its provers)
-            if libc::setsid() < 0 {
+            // among the engine and its provers); not on regtest with ENGINE_IN_GROUP_ENV
+            if own_session && libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             if libc::dup2(kfd, 3) < 0 || libc::dup2(sfd, 4) < 0 {
@@ -2058,6 +2093,47 @@ where
 #[cfg(test)]
 mod amount_tests {
     use super::*;
+
+    #[test]
+    fn the_engine_stays_in_yewds_group_on_regtest_only_and_only_when_asked() {
+        assert!(
+            engine_own_session(false, Some("1")),
+            "never outside regtest"
+        );
+        assert!(engine_own_session(true, None));
+        assert!(engine_own_session(true, Some("0")));
+        assert!(!engine_own_session(true, Some("1")));
+        assert!(EngineLimits::default().own_session);
+        // the run itself: its own group by default, yewd's when asked (regtest)
+        // SAFETY: getpgrp has no preconditions.
+        let ours = unsafe { libc::getpgrp() };
+        for own in [true, false] {
+            let limits = EngineLimits {
+                own_session: own,
+                ..EngineLimits::default()
+            };
+            let out = run_engine_limited(
+                std::path::Path::new("/bin/sh"),
+                &["-c".into(), "echo $$ $(ps -o pgid= -p $$)".into()],
+                b"{}\n",
+                limits,
+                None,
+                |_| json!({"ok": null}),
+            )
+            .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            let v: Vec<i32> = text
+                .split_whitespace()
+                .map(|x| x.parse().unwrap())
+                .collect();
+            if own {
+                assert_eq!(v[1], v[0], "the engine leads its group: {text}");
+                assert_ne!(v[1], ours);
+            } else {
+                assert_eq!(v[1], ours, "the engine is in yewd's group: {text}");
+            }
+        }
+    }
 
     #[test]
     fn amounts_are_exact() {
