@@ -2,10 +2,11 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
-//! The wallet file: `<datadir>/wallet.json`. It never holds the seed (decision record
-//! `docs/yugen-seed-at-rest.md`): the seed reaches the engine per call on an inherited file
-//! descriptor (`-seedfd=N`), and the file keeps only a fingerprint of it. A file written before
-//! that rule (a `seed` field) is read once, and rewritten without it, its old content overwritten.
+//! The wallet file: `<datadir>/wallet.json`. It never holds the seed, and the engine never
+//! has one (yewd decision record Y-W13): the account's viewing keys reach the engine per call
+//! on an inherited file descriptor (`-keysfd=N`), and the file keeps only the seed's
+//! fingerprint. A file that still holds a `seed` field (written by an earlier yewd) is refused
+//! and left untouched; yewd moves that seed into its signer and rewrites the file.
 //! Written atomically (temporary file, fsync, rename, directory fsync) with mode 0600.
 
 use std::collections::BTreeMap;
@@ -134,8 +135,10 @@ pub struct Store {
     #[serde(default)]
     pub resolved: BTreeMap<String, String>,
     /// `rkh_d` by address identifier (7 bytes hex -> 32 bytes hex), as yewd's signer answered
-    /// them (decision record Y-W13 §5.1): public once an address is spent from (the witness
-    /// holds it), never a key.
+    /// them (decision record Y-W13 §5.1). Not a key: `rkh_d` is the hash of the recovery key,
+    /// spends nothing, and is one input of the address's `auth_d`. It is not public either:
+    /// it appears in the proof's witness only, which is private, so this table is viewing
+    /// material like the rest of the file.
     #[serde(default)]
     pub rkh: std::cell::RefCell<BTreeMap<String, String>>,
 }

@@ -76,15 +76,19 @@ the W-RPC calls, which both serve with one shape.
   `"pending"` until the scheduled sync), transparent (withdrawal), Sapling (withdrawal to a fresh
   address of this wallet, then the stock Sapling send); the fixed fee 0.002556; one operation id,
   listed with the wallet's by `z_getoperationstatus`, `z_getoperationresult`, `z_listoperationids`.
-- `z_sendmany <taddr|zaddr|ANY_TADDR> [{yq recipient}]` (Y-9b): **differs from ycashd**, which builds
-  one transaction (`yugen-sendbuild`); yewd funds the engine's deposit address from the source with
-  `z_sendmany` (amount + fee) and the engine shields that deposit to the recipient: two
-  transactions, one operation id, the result's `txid` is the shield and `deposit_txid` the funding.
+- `z_sendmany <taddr|zaddr|ANY_TADDR> [{yq recipient}]` (Y-9b): one transaction, as ycashd's
+  (`yugen-sendbuild`): a transparent -> Yugen deposit over the wallet's own coins, built by yewd
+  and signed by its signer (`sign_yugen_deposit`, YW-1). The engine holds no deposit key and no
+  deposit address (Y-W4 is retired, decision record Y-W13). `yugen_shield` is two transactions:
+  a send to a fresh transparent address of the wallet, then that coin's deposit.
 - Backup: the phrase restores the account (N-A2); `z_exportwallet`/`dumpwallet` write ycashd's
-  Yugen section (`# Yugen account`, then `yugenseed=<hex> # yugenaddr=<first address>`, ycash6
-  N-A4) when the account exists, and `z_importwallet` restores a `yugenseed=` line with ycashd's
-  `RestoreSeed` rules and refusals (the phrase's own seed: nothing to do; another seed: sealed in
-  `legacy-seed.sealed`; refused when the wallet has an account of another seed). So a ycashd dump
+  Yugen section (`# Yugen account`, then `yugenseed=<hex> # yugenaddr=<address>`, ycash6 N-A4)
+  from the signer's data: the account seed it holds and the account's first static address in
+  its full form as the signer derives it (not the short address the wallet lists, which also
+  commits to the mailbox hosts). `z_importwallet` restores a `yugenseed=` line with ycashd's
+  `RestoreSeed` rules and refusals (the phrase's own seed: nothing to do; another seed: the
+  signer adopts it, `yugen-account.json` in the signer's directory, sealed with the wallet;
+  refused when the wallet has an account of another seed). So a ycashd dump
   imports into yewd and a yewd dump into ycashd (test `yugenseed_line_is_ycashds_and_imports_both_ways`,
   N-A2 vector). An earlier yewd's `yugensealed=` line still imports; it is no longer written.
 

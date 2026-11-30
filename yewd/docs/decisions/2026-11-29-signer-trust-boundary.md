@@ -1,7 +1,8 @@
 # Decision record: the signer's trust boundary for Yugen (Y-W13)
 
-Date: 2026-11-29. Status: **chosen and implemented** (the log at the end says what is built,
-what was tested and what was not). Ruling behind it: the lead architect ruled that the gap
+Date: 2026-11-29. Status: **chosen and implemented**, then **corrected after two independent
+reviews** the same day (§5.6, the review rows of the log; what is still open is said there).
+The log at the end says what is built, what was tested and what was not. Ruling behind it: the lead architect ruled that the gap
 between the signer and the
 façade/engine is fixed in beta5, not documented as a residual. Supersedes the "Planned before
 mainnet" item of yewd/README.md "The signer's trust model", Y-W4 (the deposit key) and the
@@ -36,7 +37,7 @@ phrase and any imported seed.
 |---|---|---|
 | RPC client with the RPC password | bounded by the signer's policy; exports need the passphrase | unchanged |
 | Compromised **engine** (it parses chain data and mailbox-host answers, and talks to hosts) | holds the seed: spends and views everything | views the account; cannot spend, burn or misdirect; cannot learn the passphrase |
-| Compromised **façade** (it parses RPC input and node answers) | reaches the seed through `YugenEngineSeed`, the signer's files and every passphrase | isolated install: cannot read signer files, cannot spend other than through the signer's checked requests, sees no passphrase when the direct path is used. Single-user install: still same-UID (see §6) |
+| Compromised **façade** (it parses RPC input and node answers) | reaches the seed through `YugenEngineSeed`, the signer's files and every passphrase | isolated install: cannot read signer files, sees no passphrase and makes no administrative request when the direct path is used. **It can still spend while the wallet is unlocked or not encrypted** (it supplies the intent, preview and cap the signer checks against; §3, §6): not closed here. Single-user install: also same-UID (see §6) |
 | Other local users | kept out by modes 0700/0600 and the peer-UID check | unchanged |
 | Root, the kernel, physical access | out of scope | out of scope |
 
@@ -93,11 +94,20 @@ It cannot: sign a spend, run the hash-only exit, spend in mode 1, change a recip
 memo, fee or withdrawal script the signer was given by the façade, keep value in a note this
 wallet's seed does not restore, or learn the seed, phrase or passphrase.
 
-**Residual, stated plainly.** What the user typed reaches the signer through the façade. A
-compromised *façade* that substitutes the recipient and amount before the signer sees them is
-not detected by any check here; only a display the façade does not control (a hardware signer, a
-confirmation in the signer's own terminal) closes that, and it is not built. A compromised
-*engine* alone cannot do it: the façade, not the engine, states the intent to the signer.
+**Residual, stated plainly** (corrected after review: the first text named intent
+substitution only). What the user asked for reaches the signer through the façade, for every
+kind of funds. The façade role keeps `sign`, `sapling_build`, `sign_act`/`sign_set`,
+`sign_yugen_deposit`, `sign_attestation` and `sign_yugen_transfer`; the preview and outflow cap
+of the first four, and the intent of the last, are **supplied by the façade itself**. The
+signer's checks make a request self-consistent (it signs what it is shown, never a blind
+digest); they do not know what the user asked. So a compromised *façade* can spend
+transparent, Sapling, post-quantum, vault and Yugen funds to recipients of its choice
+**whenever the wallet is unlocked or is not encrypted, with no user request at all**, in
+every install. Closing it needs the user's confirmation on a display the façade does not
+control (a hardware signer, a prompt in the signer's own terminal: O6); it is **not built**.
+A compromised *engine* alone cannot do it through the signer's interfaces: the façade, not
+the engine, states the intent, and the engine cannot ask the signer itself (§5.6). What the
+engine can do through the *user's files* in an install without a sandbox is in §5.6.
 
 ## 4. Options considered
 
@@ -178,8 +188,15 @@ changed as stated; **Original** = the Ycash developers, 2026.
 - The engine reaches the signer **only through the façade**: the façade gives the engine a
   second inherited descriptor (fd 4, a socket pair); the engine writes its request there, the
   façade adds the intent from the RPC call it is serving (or from its own record of a queued
-  payment) and forwards it. The engine never holds the signer's socket. So an engine
-  compromised alone cannot name a recipient.
+  payment) and forwards it. So an engine compromised alone cannot name a recipient. (As first
+  written this bullet said "the engine never holds the signer's socket"; it could open it by
+  path, as the façade's user. §5.6 is the correction: the signer signs on the façade's channel
+  only.)
+- The record of queued payments (review finding C): an entry is written only when the call's
+  own intent is **still unused** after the engine's run (a run that was given the call's
+  signature and also reports a queued payment gets no second payment out of one request); an
+  id on record is never overwritten; entries of payments the engine's sync reports as sent or
+  invalid, or no longer lists, are removed; at most 256 entries.
 - `sign_yugen_deposit` keeps its rules; its own-change tag check moves to the same bound.
 
 ### 5.2 Legacy and imported Yugen seeds (D)
@@ -191,9 +208,29 @@ account seed when it is not the phrase's. New request **`yugen_adopt_seed`**: `p
 `yugenseed=` line's seed) or `sealed` (an earlier yewd's `legacy-seed.sealed` blob or
 `yugensealed=` line, which the signer opens itself under `BLAKE2b-256("Ycash_YugenWrap_", derived
 seed)`: the façade no longer needs the derived seed for it). Equal to the phrase's seed: nothing
-stored. Another seed already adopted: refused (ycashd's text). The façade migrates
-`legacy-seed.sealed` (and a plain seed in an old `wallet.json`) at the first engine call after
-unlock, then removes its copy. `yugen_seed` (the export) and everything in §5.1 use the account
+stored. Another seed already adopted: refused (ycashd's text). The façade moves
+`legacy-seed.sealed` (or a plain seed in an old `wallet.json`) at the first engine call after
+unlock, then removes its copy. **Once, by record** (review finding B; as first built the
+façade looked in the engine's directory before every call and adopted whatever seed was
+there, so an engine confined to its own directory could switch the account to a seed it
+chose). Options: (M1) keep looking every call: rejected, the finding; (M2) never migrate
+automatically, operator command only: rejected, an upgrade would stop every Yugen call of a
+desktop wallet until a command is typed; **(M3, chosen)** a record beside the engine's
+directory (`<netdir>/yugen-migration.json`), written the first time this version sees the
+wallet, at start and before it has run an engine: `none`, `pending:<digest of that seed>` or
+`done`. Only the recorded seed is moved, once; a seed that appears in the engine's directory
+later is never handed to the signer, and one swapped in before the move is refused. Trade-off:
+the record is the façade's file, so it protects against an engine confined to its directory
+(sandbox, or the isolated install's launcher) and not against one with the user's files
+(§5.6). Otherwise adoption is an explicit act: `z_importwallet` of a `yugenseed=` line (its
+fingerprint check), or the operator's **`yewd-signer adopt [-from=<file>]`**, which is also
+how an isolated install with `-norpcpassphrase` moves a real legacy seed (the façade is
+refused adoption there, may only confirm a seed the signer already holds, and then removes
+its copy). The copy is removed name first, its old blocks overwritten afterwards, the record
+closed last, so a move that stops half way is repeated (finding E). The move runs under the
+engine lock, from the façade; the wallet's mutex is taken inside it and never the other way
+round (finding D: one lock order). A dump's `yugenseed=` line and address comment are written
+from the signer's answers alone (finding F). `yugen_seed` (the export) and everything in §5.1 use the account
 seed, so `account_not_phrase` disappears: rules 10 and 11 of the deposit check hold for every
 account.
 
@@ -206,6 +243,15 @@ account.
   wallet restored here sees at least what a spec-following wallet sees. A hit also advances the
   wallet's next counter for the epoch, so a restored wallet continues after the last tag on
   chain instead of reusing counters.
+- **Open after review (finding G).** The bound below lets a hostile engine put every change
+  note at a counter such as 4095. yewd's restore finds it; a wallet of another implementation
+  restoring the same seed with the spec's gap of 20 does **not**, so "recoverable by
+  construction" below holds for yewd's restore only, and the sentence about other
+  implementations in the last bullet is true only for an engine that counts honestly. The
+  fix (the signer tracks the highest counter it has signed per epoch, persisted and rebuilt by
+  a restore scan, and accepts only counters within the spec's gap of it, 4,096 staying the
+  ceiling) is **not built yet**; the "restarts at 0" objection below is answered by having the
+  engine report the restored top to the signer, which can check each reported tag itself.
 - **Signer bound** (**Original**): the signer signs own change that holds value only with
   counters below `OTAG_SIGN_BOUND = 4096` per epoch (8,064 blocks), stateless. Every counter the
   signer ever signs is inside the table a yewd restore always builds, whatever gaps unmined
@@ -256,7 +302,7 @@ interface; here the monitor holds keys instead of root).
 `yewd-signer -datadir=<dir> unlock [-timeout=<s>] | lock | encrypt` connects to the signer's
 socket as the operator, reads the passphrase from the controlling terminal with echo off (or
 from standard input when it is not a terminal) and sends the existing `unlock` / `lock` /
-`encrypt` request. `walletpassphrase`, `encryptwallet`, `walletpassphrasechange` and the export
+`encrypt` request. `walletpassphrase`, `encryptwallet` (yewd has no `walletpassphrasechange`: `-32601`) and the export
 passphrase stay on the RPC for ycashd-compatible clients; there the passphrase crosses the
 façade, which is the documented weaker guarantee, and `-norpcpassphrase` turns that form off.
 
@@ -339,12 +385,19 @@ privilege-separated daemons, Provos et al. 2003).**
 
 ## 6. What each install protects
 
-| | Single-user default (desktop) | Isolated (operator-activated) |
-|---|---|---|
-| Engine compromised | no spend authority in the engine (key split); same UID, so it could still open the signer socket and read signer files unless sandboxed with `-yugenwrap` | no spend, no socket, no files |
-| Façade compromised | same UID: can read `seed.json` (sealed if encrypted), wait for an unlock, see RPC passphrases, substitute intents | cannot read signer files; can substitute intents and ask for checked signatures while unlocked; sees a passphrase only if the RPC form is used |
-| RPC client | signer policy, export passphrase | same |
-| Other local users | file modes, peer UID | file modes, allow-list |
+After the review fixes. "Sandbox" is the engine under a `-yugenwrap` launcher that confines
+it to its own directory.
+
+| | Single-user default (desktop) | Single-user + sandbox | Isolated (operator-activated; launcher required) |
+|---|---|---|---|
+| Engine compromised: through the signer | no signature, key, export, import or adoption on any path (relay: the façade's intent; socket: not the channel, §5.6) | same | same |
+| Engine compromised: through files | **same user: it reads the signer's files (the phrase in the clear when the wallet is not encrypted), can forge the façade's record of queued payments (signed at the next sync while unlocked) and the migration record, and replace user-writable binaries** | none outside its directory | none: the signer's files are another user's; the façade's are outside the launcher |
+| Engine compromised: otherwise | views the account, denies service, locks the wallet, picks change counters below 4,096 (finding G, open) | same, without the lock (no Unix socket) | same |
+| Façade compromised: spending | **spends transparent, Sapling, post-quantum, vault and Yugen funds whenever the wallet is unlocked or not encrypted, with no user request** (§3) | same | same |
+| Façade compromised: keys and files | reads `seed.json` (sealed if encrypted), replaces signer files, sees RPC passphrases, exports with a passphrase it saw | same | cannot read or replace signer files; with `-norpcpassphrase`: sees no passphrase, cannot unlock, export, import, adopt a seed or clear the sign-once record |
+| RPC client | signer policy, export passphrase | same | same |
+| Other local users | file modes, peer user | same | file modes, allow-list |
+| Same-user process attaching to the signer or façade | refused by the process itself (§5.6, residual 3; not exercised) | same | same |
 
 Operator steps for the isolated install are in `yewd/docs/isolation/README.md` (written with
 commit 4): create the signer user, create its directory outside the façade's tree, run
@@ -363,14 +416,19 @@ commit 4): create the signer user, create its directory outside the façade's tr
   the wallet and deposits that coin as a YW-1 deposit (two transactions, as before; the second
   is now signed by the signer instead of the engine's deposit key).
 - The isolated install is not the default and costs the operator real steps; the single-user
-  default keeps same-UID exposure of the signer's files and socket.
+  default keeps same-UID exposure of the signer's files (not of its socket any more, §5.6).
+- §5.6: a signer someone else starts serves one façade per run, so the two restart together
+  and the wallet is locked again after a restart; with `-signer=<socket>` Yugen is off
+  without a launcher.
 - Wire change: `YugenEngineSeed` and `account_not_phrase` are removed, so `PROTO_VERSION`
-  becomes 2 with the commit that removes them.
+  becomes 2 with the commit that removes them; 3 with the channel (§5.6).
 
 ## 8. What would reverse it
 
 - A display the façade does not control (O6): the intent then comes from the user, and the
-  façade-substitution residual closes.
+  façade's spending residual closes.
+- A sandbox profile proven with the provers on both platforms: it becomes the default (C6) and
+  the first row of §5.6's table goes.
 - yugen-spec gives a viewing key that scans without `rsk`/`saltm`, or a statement that takes
   `auth_d` without `rkh_d`: the bundle shrinks accordingly.
 - yugen-spec changes the restore rule or `OTAG_GAP`: §5.3's bound follows it.
@@ -408,3 +466,11 @@ isolation and documents. Each line is updated by the commit that does the work.
 | 4. Roles, allow-list, exchange directory, passphrase tool, isolation guide | done (mechanism and tests; operator-activated) | **Signer**: `server.rs` `Access {allow, admin, no_rpc_passphrase}`, `Role`, `role_of(peer, own)` (no lists: own user = operator, nobody else; lists: only listed users, `-adminuid` operator, `-allowuid` façade; the signer's own user is not special), `administrative()` (encrypt, unlock, import_key, import_pq, import_dump, yugen_adopt_seed, dump_key, dump, backup, yugen_seed), `permits()` (façade role + `-norpcpassphrase` + administrative = refused with code `role`, `yewd_proto::REFUSE_ROLE`, before the signer reads the request), `serve_connection` (the kernel's peer user) over `serve_peer` (the user stated: the tests' entry); the socket is 0666 when roles are on (the allow-list is the gate), 0600 otherwise. Reading of §5.4/§5.5 taken: without `-norpcpassphrase` the façade role keeps the administrative requests (ycashd's RPC forms, Q1), with it they are the operator's alone (Q3). `sign.rs` `Exchange {Anywhere, Dir, Refused}` and `walletio.rs`: `dump`, `backup`, `import_dump` resolve the request's path through it (an absolute path whose parent is the exchange directory itself, opened `O_NOFOLLOW`, a regular file for reads; files written 0660 less the umask); `-exchangedir` sets `Dir`, an isolated signer without it `Refused`. `main.rs`: `-allowuid`, `-adminuid`, `-norpcpassphrase` (needs `-allowuid`), `-exchangedir`, and `unlock [-timeout]`, `lock`, `encrypt [-pq]` (`operator.rs`: a client of the socket by `-socket` or `-datadir`; the passphrase from the terminal with `ECHO` off via termios, or one line of standard input; never argv or the environment). **Façade**: `-signerdir=<dir>` (the child signer's directory; the `wallet.dat` stand-in is then off), `-yugenwrap=<command>` (`yugen.rs` `command_line`: the wrapper's words, then the engine's command line), and with `-signer=<socket>` a backup named by `-wallet` is refused with the operator's `yewd-signer restore` command (the façade ran neither `init` nor `restore` for a socket signer before; a pending restore was skipped silently). **Documents**: `docs/isolation/README.md` (the operator's steps, checks after setup, what it does not do, what was exercised), example units `yewd-signer.service` and `yewd.service`, launchers `yewd-yugen-sandbox.bwrap.sh` and `yewd-yugen-sandbox.macos.sh` with `yewd-yugen.sb`; `README.md` "The signer's trust model" rewritten (what holds in every install, what a compromised engine and a compromised façade can still do, what the single-user default does not protect, the isolated install, the options). **Tests**: `signer/src/server.rs` (`a_peers_role_follows_its_user` with stated UIDs; the administrative set under `-norpcpassphrase`), `signer/tests/roles.rs` (connections over a socket pair with the peer's user stated: served by role, strangers and the signer's own user closed out of an isolated signer, the façade's unlock refused by role; the exchange directory for write and read, outside, below, above, relative, the signer's own files, links not followed; the real binary: `encrypt`, `lock`, `unlock` from standard input, wrong and empty passphrases, façade role refused and operator role served under `-norpcpassphrase`, the socket's mode, `-norpcpassphrase` alone refused at start), `facade/src/yugen.rs` `the_engine_runs_under_a_wrapper_with_its_descriptors`, `facade/tests/isolation.rs` (the backup refusal). **Not done, and why**: no second OS user exists on the build machine, so two real users, the systemd units and the bubblewrap launcher were not run; the macOS profile was run with a shell only (write inside the data directory allowed, read and write elsewhere under the home directory denied, descriptor 3 still readable; with a symbolic link in a parameter the profile denies nothing, which the profile and its launcher now say), never with the provers; the terminal branch of the passphrase prompt (termios) has no automated test (the tests use standard input). The engine is not sandboxed by default (a wrong profile breaks proving), and the single-user default stays same-UID, as §6 says |
 | 5. End to end with the real provers | done (2026-11-29) | Built: the engine with the `provers` feature (release) and yewd, yewd-signer (release). Ran, each as one job of the machine's heavy-job slot: `cargo test --test proofs` (3 passed: both wallet proofs verify), the engine's whole test suite with provers (all passed), and a regtest devnet flow against a ycashd with Yugen (the developers' local devnet launcher: two ycashd, two yewd pairs, a pool; Vault at 105, Yugen at 112): **deposit** `yugen_shield 10.0` (balance 9.997444 after one block), **send** `yugen_send 1.0` to the second wallet's address (credited 1.0 when mined), **withdrawal** `yugen_withdraw 2.0` to a transparent address of the second wallet (received 2.0; the first wallet's Yugen balance 8.994888 -> 6.992332), all with real proofs accepted by the node, the signer at protocol 2, and each engine's `wallet.json` holding the seed's fingerprint and the `rkh` table and no seed. `facade/tests/regtest.rs` passed against the same ycashd (`YEWD_TEST_YCASHD`). The run found one defect, fixed before this row: `yugen_shield` as a single deposit over `ANY_TADDR` found no coin in a wallet that holds only coinbase coins (a deposit's coin selection leaves coinbase out, as ycashd's does); it now funds a fresh address first, as it did before Y-W13. **Not run**: `yugen/wallet/tests/e2e_regtest.rs` as such (it reads a running devnet from `YUGEN_E2E_*`; the flow above makes the same calls and adds the withdrawal); the mailbox-host flow (a queued payment signed at the scheduled sync from the façade's record: unit and relay tests only, no host pair was started); Yugen -> Sapling; an encrypted wallet end to end; kogany as the backend. A release build in a target directory shared with other checkouts failed in `signer/src/sapling.rs` with "two different versions of crate `sapling_crypto`" while `cargo tree` shows one: an artefact of that shared directory (the same commit builds clean in a target directory of its own, which is what the run used) |
 | Pin check: `yugen/deps/yugen-spec` | noted | the checkout is at `77af005`; `yugen/PINS` and `signer/Cargo.toml` name `e93f977`, whose object is not in that local clone (`git diff e93f977 HEAD` there: "bad object"), so the checkout could not be moved to the pin offline and was left as it is. The signer builds yugen-ref from the git rev `e93f977` (Cargo's own fetch) and the engine from the path checkout. Since 3b-ii the fixture test shows directly that the two build byte-identical transfers for the four shapes yewd makes (the engine's bytes from the path checkout are in the fixture; the signer's rebuild from the git rev must equal them). To align the checkout itself: fetch `e93f977` into the clone and check `git diff --stat e93f977 77af005 -- yugen-ref` is empty before moving it |
+| Review A. The façade's channel | done (2026-11-29, after two independent reviews) | §5.6. `yewd-proto`: `open_channel` / `Channel`, `PROTO_VERSION` 3, `client.rs` `SocketClient::{new, channel, inherited}` (the request line and the answer text are wiped). Signer `server.rs`: `Role::{Operator, Facade, Local, Waiting}`, `ChannelGate`, `Access::open_channel` (first asker, resume by a 256-bit secret, never with `-channelfd`), `serve_channel`, `harden_process`; `main.rs` `-channelfd`, a user in both lists refused. Façade `wallet.rs` `SocketSigner::spawn` (socket pair, close-on-exec, the child's descriptor 3), `connect` (opens the channel); `yugen.rs` `unconfined_refusal` (with `-signer=` the engine needs `-yugenwrap`), `main.rs` `harden_process`. `docs/isolation/yewd-yugen.sb` denies every Unix-socket connect (a probe showed all three of home, data directory and elsewhere connecting under the old profile, none under the new), the bubblewrap launcher names the mainnet directory, the units bind the two services. Tests: `signer/src/server.rs` `the_channel_is_the_first_askers_and_resumes_by_its_secret_only`, `signer/tests/roles.rs` `a_same_user_connection_by_path_gets_no_key_and_no_signature` (real binary) and the rewritten role test, `facade/tests/isolation.rs` `the_macos_profile_denies_unix_socket_connects_and_the_users_files` (macOS, `sandbox-exec`, with an unsandboxed control), `facade/src/yugen.rs` `with_a_signer_someone_else_runs_the_engine_needs_a_launcher`. **Not met in full**: the requirement "no signature in any install without a sandbox" holds for the signer's interfaces; in the single-user default without a sandbox the engine still has the user's files (§5.6 table, residual 1). Not exercised: the anti-attach calls, the launcher on Linux, proving inside the macOS profile |
+| Review B, D, E, F. Seed migration, lock order, dump | done | `facade/src/yugen.rs`: `migration_load` / `migrate_in` / `legacy_remove` / `migrate_now` / `migration_pending` replace `legacy*`; `engine_as` takes the engine lock, then moves the seed, then asks for the keys; `wallet/src/admin.rs` `YugenSealed {pending, import_check}`, `yugen_migrate` only refuses while a move is pending, the dump line comes from `yugen_seed` and `yugen_view_keys.first_address` (signer `yugen.rs`); `signer/src/operator.rs` `adopt`, `server.rs` the façade's confirm-only adoption under `-norpcpassphrase` (`SignerCore::yugen_holds`). Tests: `facade/src/yugen.rs` `a_seed_the_engine_plants_later_is_never_adopted`, `a_move_that_stops_half_way_is_repeated`, `nothing_called_under_the_wallets_mutex_waits_for_the_engine_lock`; `signer/tests/roles.rs` `adoption_is_the_operators_under_norpcpassphrase`; `signer/tests/yugen_view_keys.rs` (the first address parses back to the reference wallet's). Not covered by one test end to end: the wallet service between the façade's move and a real signer (each side is) |
+| Review C. Queued payments | done | `facade/src/yugen.rs` `intents_after_run`, `intents_put` (no overwrite, 256 entries), `Relay::unused`. Test `a_queued_payment_is_recorded_only_for_an_unused_intent_and_cleared_when_over`. The engine's word removes entries (denial only); entries are still the façade's file (§5.6 residual 1) |
+| Review H. Roles, exchange files | done | `server.rs` `administrative` adds `acknowledge_restore`, `import_signed`; `walletio.rs` `write_new`: in an exchange directory always a new file, `O_NOFOLLOW`, `O_NONBLOCK`, regular single-link check. Test `signer/tests/roles.rs` (a planted hard link and a FIFO refused at once) |
+| Review J. Documents | done for A to F and H | `README.md` "The signer's trust model" (the three installs as a table; the façade's spending residual in full), this record §2, §3, §5.1, §5.2, §5.3 (G marked open), §5.6, §6, `docs/isolation/README.md`, `yugen/docs/node-interface.md`, `yugen/wallet/src/store.rs` |
+| Review G. Change-counter bound | **not done** | §5.3 says what is open and the intended rule; the two `OTAG_SIGN_BOUND` constants are still tied by comment only |
+| Review I. Smaller items | partly | done: the client's request line and answer text wiped (`proto/src/client.rs`). **Not done**: `run_engine`'s `shutdown()` on a raw descriptor number, an engine timeout and bounded stdout, a cap on relay `address_keys` volume, terminal echo restored on Ctrl-C in the passphrase prompt, `yugen_shield` reporting the funding txid and fee |
+| Review: re-run | partly | yewd workspace: fmt, clippy `-D warnings`, tests (all pass; `facade/tests/table.rs` shares process-wide state between its tests and fails one of them in about one run in five, before and after these changes as far as was seen: not investigated). Engine workspace without provers: 50 tests pass (`tests/proofs.rs` needs the provers). **Not re-run**: the end-to-end regtest flow with real proofs of step 5, and an encrypted-wallet leg: the binaries of this change have not sent a payment with real proofs yet |
