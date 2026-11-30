@@ -838,8 +838,8 @@ fn own_change_is_recoverable_from_the_seed() {
     k.recipient_full = None;
     assert!(gate(&k).1.contains("change index"));
     // review finding C: past OTAG_GAP (20) counters are signed, more than ten transfers an
-    // epoch; finding G: only within the gap of the highest counter this signer has signed
-    // in the epoch (a restore by the spec's gap walks them), and never far above it
+    // epoch; finding G: only from the highest counter this signer has signed in the epoch (a
+    // restore by the spec's gap walks them), and never far above it
     let at = |n: u32| {
         let k = to_self(Tweak {
             counter: Some([n, 0]),
@@ -851,7 +851,13 @@ fn own_change_is_recoverable_from_the_seed() {
         matches!(at(bound - 1), Response::Refused(_)),
         "a hostile engine's counter just below the bound"
     );
-    for n in [19, 38, 57] {
+    // fifth review round, J: as for a transfer, no counter is skipped (before: 19, 38, 57,
+    // each within the gap of the last, were signed)
+    assert!(
+        matches!(at(19), Response::Refused(_)),
+        "a counter past the top"
+    );
+    for n in 0..5 {
         assert!(matches!(at(n), Response::Signed(_)), "counter {n}");
     }
     let Response::Refused(why) = at(500) else {

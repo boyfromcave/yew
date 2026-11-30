@@ -75,8 +75,7 @@ use yew_core::build::hybrid as hybrid_sign;
 use yew_core::params::{SIGHASH_ALL, YUGEN_VERSION_GROUP_ID};
 use yew_core::tx::{blake2b_256, Transaction};
 use yewd_proto::{
-    refuse, KeyRef, Prevout, Signed, YugenDepositRequest, OTAG_GAP, OTAG_SIGN_BOUND,
-    YUGEN_LEAF_FEE_ZAT,
+    refuse, KeyRef, Prevout, Signed, YugenDepositRequest, OTAG_SIGN_BOUND, YUGEN_LEAF_FEE_ZAT,
 };
 
 use yugen_ref::address::FullAddress;
@@ -1329,7 +1328,9 @@ impl SignerCore {
         let top = book.top(&account, epoch)?;
         let mut new_top = top;
         for (i, tag) in t.otag.iter().enumerate() {
-            let upto = new_top.saturating_add(OTAG_GAP).min(OTAG_SIGN_BOUND);
+            // fifth review round, J: no counter skipped, as for a transfer
+            // ([`crate::yugenotag::admit`]): at most the top, moved past each one found
+            let upto = new_top.saturating_add(1).min(OTAG_SIGN_BOUND);
             let c = (0..upto).find(|&c| otag(&ovk, epoch, c) == *tag).ok_or_else(|| {
                 (
                     refuse::GATE,
