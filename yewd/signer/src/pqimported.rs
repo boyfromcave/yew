@@ -77,7 +77,7 @@ fn pub_of(e: &Entry) -> Result<PubEntry, String> {
     })
 }
 
-fn open_old(path: &Path) -> Option<std::fs::File> {
+pub(crate) fn open_old(path: &Path) -> Option<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true);
     #[cfg(unix)]

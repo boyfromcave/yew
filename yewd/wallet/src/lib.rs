@@ -44,6 +44,7 @@ pub mod state;
 pub mod vaultrpc;
 pub mod watch;
 pub mod yed;
+pub mod yugendeposit;
 pub mod zfund;
 pub mod zsend;
 
@@ -778,6 +779,8 @@ impl Wallet {
         w.rebuild();
         // review M1: a fund scope the last process left open (stopped inside a vault RPC call)
         w.end_stale_fund_scope();
+        // review M-2: a Yugen deposit the last process left between its plan and its signature
+        w.end_stale_deposit_scope();
         Ok(w)
     }
 

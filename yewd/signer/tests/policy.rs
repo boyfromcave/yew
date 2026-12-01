@@ -460,7 +460,7 @@ fn the_socket_checks_and_answers() {
     let path = d.join("s.sock");
     let c = core(&d);
     let p2 = path.clone();
-    std::thread::spawn(move || yewd_signer::server::serve(c, p2, false));
+    std::thread::spawn(move || yewd_signer::server::serve(c, p2, false, Default::default(), None));
     for _ in 0..100 {
         if path.exists() {
             break;

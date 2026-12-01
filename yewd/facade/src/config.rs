@@ -85,9 +85,13 @@ pub const KNOWN: &[&str] = &[
     "stopbackend",
     "signer",
     "signerbin",
+    "signerdir",
+    "yugenwrap",
     "yugenbin",
     "yugenhosts",
     "yugensyncdelay",
+    "yugentimeout",
+    "yugensandbox",
     "walletpoll",
     "initwallet",
     "exportdir",
@@ -140,11 +144,22 @@ pub struct Config {
     pub signer_bin: Option<PathBuf>,
     /// The Yugen wallet engine `yewd-yugen` (`-yugenbin`; default: beside `yewd`, then `yewd/yugen/target`).
     pub yugen_bin: Option<PathBuf>,
+    /// `-yugenwrap=<command>`: a command the engine is run under (a sandbox launcher that
+    /// execs its arguments in place), split at spaces; the engine's command line follows it
+    /// (decision record Y-W13 §5.4).
+    pub yugen_wrap: Vec<String>,
     /// The Yugen mailbox host pair (`-yugenhosts=h1:port,h2:port`, spec §17; M3): the short address.
     pub yugen_hosts: Option<String>,
     /// The upper bound of the scheduled Yugen sync's delay after a 16-block boundary, seconds
     /// (`-yugensyncdelay`; spec §17.8 item 1: 60).
     pub yugen_sync_delay: u64,
+    /// The longest one engine run may take, seconds (`-yugentimeout`; default
+    /// `yugen::ENGINE_TIMEOUT_S`): a run past it is stopped with its provers.
+    pub yugen_timeout: u64,
+    /// `-yugensandbox=0|1`: the engine under yewd's built-in sandbox (macOS `sandbox-exec`
+    /// with `docs/isolation/yewd-yugen.sb`; decision record Y-W13 §5.6, C6). `None`: the
+    /// platform's default (on for macOS, off elsewhere). A `-yugenwrap` launcher replaces it.
+    pub yugen_sandbox: Option<bool>,
     /// The wallet's poll interval in milliseconds (the fallback wake-up; 0 = barrier only).
     pub wallet_poll_ms: u64,
     pub debug: bool,
@@ -440,12 +455,32 @@ impl Config {
             signer: a.get("signer").map(PathBuf::from),
             signer_bin: a.get("signerbin").map(PathBuf::from),
             yugen_bin: a.get("yugenbin").map(PathBuf::from),
+            yugen_wrap: a
+                .get("yugenwrap")
+                .map(|w| w.split_whitespace().map(String::from).collect())
+                .unwrap_or_default(),
             yugen_hosts: a.get("yugenhosts").map(String::from),
             yugen_sync_delay: a
                 .get("yugensyncdelay")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(60)
                 .min(60),
+            yugen_sandbox: match a.get("yugensandbox") {
+                None => None,
+                Some("0") => Some(false),
+                Some("1") | Some("") => Some(true),
+                Some(v) => {
+                    return Err(ConfigError(format!("yewd: -yugensandbox={v}: 0 or 1")));
+                }
+            },
+            yugen_timeout: match a.get("yugentimeout") {
+                Some(v) => v.parse().ok().filter(|&t| t > 0).ok_or_else(|| {
+                    ConfigError(format!(
+                        "yewd: -yugentimeout={v} is not a number of seconds above 0"
+                    ))
+                })?,
+                None => crate::yugen::ENGINE_TIMEOUT_S,
+            },
             wallet_poll_ms: match a.get("walletpoll") {
                 Some(v) => v.parse().map_err(|_| {
                     ConfigError(format!(
@@ -475,6 +510,7 @@ impl Config {
                     params_dir: a.get("paramsdir").map(PathBuf::from),
                 },
                 wallet_file: a.get("wallet").map(PathBuf::from),
+                signer_dir: a.get("signerdir").map(PathBuf::from),
                 rescan: a.flag("rescan"),
                 salvage: a.flag("salvagewallet"),
                 mnemonic_file: a.get("mnemonicfile").map(PathBuf::from),

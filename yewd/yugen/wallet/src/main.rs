@@ -5,27 +5,35 @@
 //! `yewd-yugen`: the Yugen wallet engine yewd runs for its `yugen_*` RPCs.
 //!
 //!   yewd-yugen [-datadir=D] [-node=host:port] [-rpcuser=U -rpcpassword=P | -rpccookiefile=F]
-//!              [-network=regtest|testnet|main] [-seedfd=N] [-yugenhosts=h1:port,h2:port] <method> [json params array]
+//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M]] [-yugenhosts=h1:port,h2:port] [-mustspend=nf[,nf]] <method> [json params array]
 //!   yewd-yugen prove a|b      statement JSON {public, witness} on stdin; proof hex on stdout
 //!   yewd-yugen verify a|b     {public, proof} JSON on stdin; exit 0 iff the proof verifies
 //!
 //! Methods: getaddress [{onetime?}] (the Yugen address: short by default, ruling 15), newaddress (= getaddress onetime), debug: newrequest,
-//! staticaddress, depositaddress; shield [fund_txid, static_to?, memo?], send [to, amount, memo?]
+//! staticaddress; send [to, amount, memo?]
 //! (to: a Yugen address; also a payment request string or a static full address in hex), withdraw [taddr, amount, memo?] (memo refused),
+//! depositbuild [to?, amount, memo?, vin, vout] (YW-1: a deposit over the caller's coins, built and proved, inputs unsigned),
 //! getbalance, getbalances, listreceived, listnotes, sync (scheduled, §17.8), syncstatus, status [nf1]. The result is one JSON value on stdout;
 //! an error is `{"error": message}` on stdout with exit status 1.
 //!
-//! The account seed is never on the command line, in the environment or in a file: the caller
-//! writes it (hex, one line) into a pipe whose read end this process inherits as fd N
-//! (`-seedfd=N`). Without it every wallet method is refused (the caller's wallet is locked).
+//! The engine holds no seed and no signing key (decision record Y-W13,
+//! `yewd/docs/decisions/2026-11-29-signer-trust-boundary.md`). The caller writes the account's
+//! **viewing keys** (yewd's signer's `yugen_view_keys` answer, JSON, one line) into a pipe whose
+//! read end this process inherits as fd N (`-keysfd=N`): never the command line, the
+//! environment or a file. Without it every wallet method is refused (the caller's wallet is
+//! locked). `-relayfd=M` is an inherited socket to the caller, which relays two requests to the
+//! signer: `rkh_d` of address identifiers, and the signature of a transfer this engine states
+//! by its parts (the caller adds the user's intent). `-seedfd` and `-seed` are refused.
 
+#[cfg(feature = "provers")]
 use std::io::Read;
 
 use serde_json::{json, Value};
 use yewd_yugen::engine::Engine;
 use yewd_yugen::node::Rpc;
-use yewd_yugen::zats;
+use yewd_yugen::parse_amount;
 
+#[cfg(feature = "provers")]
 fn stdin_json() -> Value {
     let mut s = String::new();
     std::io::stdin().read_to_string(&mut s).unwrap();
@@ -95,11 +103,27 @@ fn main() {
     }
 }
 
+/// Overwrites every string of a parsed key bundle before it is dropped.
+fn wipe_json(v: &mut Value) {
+    match v {
+        Value::String(s) => zeroize::Zeroize::zeroize(s),
+        Value::Array(a) => a.iter_mut().for_each(wipe_json),
+        Value::Object(o) => o.values_mut().for_each(wipe_json),
+        _ => {}
+    }
+}
+
 fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) -> Result<Value, String> {
+    let relay = match o.get("relayfd") {
+        Some(n) => Some(yewd_yugen::account::Relay::from_fd(n.parse().map_err(|_| "-relayfd: a descriptor number")?)?),
+        None => None,
+    };
     let node_addr = o.get("node").cloned().unwrap_or_else(|| "127.0.0.1:18232".into());
-    let node = match o.get("rpccookiefile") {
-        Some(c) => Rpc::from_cookie(&node_addr, c).map_err(|e| e.to_string())?,
-        None => Rpc::new(&node_addr, o.get("rpcuser").map(String::as_str).unwrap_or(""), o.get("rpcpassword").map(String::as_str).unwrap_or("")),
+    // under yewd (no -node): the node's calls go through the relay; the engine has no credential
+    let node = match (&relay, o.get("node"), o.get("rpccookiefile")) {
+        (Some(r), None, _) => Rpc::relayed(r.another()?, o.get("nodelocal").map(String::as_str) == Some("1")),
+        (_, _, Some(c)) => Rpc::from_cookie(&node_addr, c).map_err(|e| e.to_string())?,
+        _ => Rpc::new(&node_addr, o.get("rpcuser").map(String::as_str).unwrap_or(""), o.get("rpcpassword").map(String::as_str).unwrap_or("")),
     };
     let network = match o.get("network").map(String::as_str) {
         Some("main") => 0,
@@ -107,19 +131,34 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
         _ => 2,
     };
     let dir = std::path::PathBuf::from(o.get("datadir").cloned().unwrap_or_else(|| ".".into()));
-    if o.contains_key("seed") {
-        return Err("-seed= is refused: pass the seed on an inherited descriptor (-seedfd=N)".into());
+    if o.contains_key("seed") || o.contains_key("seedfd") {
+        return Err("-seed and -seedfd are refused: this engine takes viewing keys only (-keysfd=N), never a seed".into());
     }
-    let seed = match o.get("seedfd") {
-        Some(n) => Some(yewd_yugen::store::read_seed_fd(n.parse().map_err(|_| "-seedfd: a descriptor number")?)?),
-        None => None,
-    };
-    let mut e = Engine::open(&dir, node, network, seed)?;
+    // decision record Y-W13 §5.1: the viewing keys on -keysfd, the line to the signer (through
+    // the façade) on -relayfd; the engine holds no seed
+    let n = o.get("keysfd").ok_or("the account's viewing keys were not supplied (-keysfd=N): the wallet is locked")?;
+    let line = yewd_yugen::store::read_line_fd(n.parse().map_err(|_| "-keysfd: a descriptor number")?, 1 << 14)?;
+    let mut v: Value = serde_json::from_slice(&line).map_err(|_| "-keysfd: not a key bundle".to_string())?;
+    let view = yewd_yugen::account::ViewKeys::from_json(&v);
+    wipe_json(&mut v);
+    let mut e = Engine::open_view(&dir, node, network, &view?, relay)?;
     if let Some(hs) = o.get("yugenhosts").filter(|s| !s.is_empty()) {
         e.set_hosts(yewd_yugen::hosts::Pair::new(hs)?);
     }
+    // yewd's -mustspend: this run's payment replaces earlier ones (it spends these notes)
+    if let Some(m) = o.get("mustspend").filter(|s| !s.is_empty()) {
+        e.must_spend = m.split(',').map(|x| x.trim().to_lowercase()).collect();
+        if e.must_spend.len() > 2 || e.must_spend.iter().any(|x| x.len() != 64 || !x.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err("-mustspend: one or two nullifiers (64 hex characters each)".into());
+        }
+    }
+    // yewd's -rescan: the scan starts again from activation before this call
+    if o.get("rescan").map(String::as_str) == Some("1") {
+        e.rescan();
+        e.save()?;
+    }
     let s = |i: usize| p.get(i).and_then(Value::as_str).map(String::from);
-    let amt = |i: usize| p.get(i).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+    let amt = |i: usize| p.get(i).ok_or_else(|| "amount".to_string()).and_then(parse_amount);
     match method {
         // UX-1: the one Yugen address; [{"reusable": true}] for the static part only
         // ruling 15: the short address by default; [{"onetime": true}] adds a fresh payment request
@@ -129,11 +168,22 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
         "newaddress" => e.get_address(true),
         // internal/debug forms, never shown to users (addendum ruling 9(a))
         "newrequest" => e.new_request().map(Value::from),
-        "depositaddress" => Ok(e.deposit_address().into()),
         // the scheduled sync (§17.8): run by yewd's scheduler, a session at most once per boundary
         "sync" => e.sync(),
         // what a user's "sync" gets: the chain scan and the schedule, never a host session
         "syncstatus" => e.sync_status(),
+        // the chain scan again from activation (after a reorganisation deeper than the kept
+        // window, or on the user's request)
+        "rescan" => {
+            e.rescan();
+            e.save()?;
+            e.sync_status()
+        }
+        // the transfers this wallet submitted, followed until mined or past their expiry
+        "listsubmitted" => {
+            e.chain_scan()?;
+            Ok(e.submitted_json())
+        }
         "getbalance" => {
             e.chain_scan()?;
             Ok(json!(e.balance()))
@@ -143,9 +193,13 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
             e.chain_scan()?;
             Ok(e.list_received())
         }
-        "shield" => e.shield_to(&s(0).ok_or("shield [fund_txid, static_to?, memo?]")?, s(1).as_deref(), s(2).as_deref()),
-        "send" => e.send(&s(0).ok_or("send [to, amount, memo?]")?, zats(amt(1).ok_or("amount")?), s(2).as_deref()),
-        "withdraw" => e.withdraw(&s(0).ok_or("withdraw [taddr, amount, memo?]")?, zats(amt(1).ok_or("amount")?), s(2).as_deref()),
+        "send" => e.send(&s(0).ok_or("send [to, amount, memo?]")?, amt(1)?, s(2).as_deref()),
+        "withdraw" => e.withdraw(&s(0).ok_or("withdraw [taddr, amount, memo?]")?, amt(1)?, s(2).as_deref()),
+        // YW-1: [to | null, amount, memo | null, [{txid, n, valueZat, script}], [{valueZat, script}]]
+        "depositbuild" => {
+            let (vin, vout) = yewd_yugen::engine::deposit_coins(p.get(3).unwrap_or(&Value::Null), p.get(4).unwrap_or(&Value::Null))?;
+            e.deposit_build(s(0).as_deref(), amt(1)?, s(2).as_deref(), vin, vout)
+        }
         "staticaddress" => Ok(e.static_address()),
         "status" => e.node.call("gettransferstatus", json!([s(0).unwrap_or_default()])).map_err(|e| e.to_string()),
         _ => Err(format!("unknown method {method}")),

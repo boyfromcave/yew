@@ -36,14 +36,48 @@ Usage: yewd [options]
 
 Other options are reported and ignored (ycashd wallet options are accepted for the harness).";
 
+/// As `yewd-signer`'s: no attach or memory read by another process of this user, as far as
+/// the platform lets a process arrange that for itself (decision record Y-W13 §5.6). This
+/// process holds the signer's channel and, with the RPC passphrase forms, sees passphrases.
+fn harden_process() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl with integer arguments only.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: ptrace(PT_DENY_ATTACH) takes no pointer it reads.
+    unsafe {
+        libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0);
+    }
+}
+
 fn main() {
+    harden_process();
+    // Linux: an orphan of the Yugen engine is adopted by yewd, where the stray sweep finds
+    // it (fifth review round, F); before yewd starts any process
+    yewd_facade::yugen::become_subreaper();
     let cli = match Args::from_cli(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
+            // a password given in a form the parser refuses (its value as a word of its own)
+            // is erased too before the message
+            let _ = yewd_facade::argv::scrub_secrets();
             eprintln!("{e}\n\n{USAGE}");
             std::process::exit(1);
         }
     };
+    // a password on the command line (decision record Y-W13 §5.9, M2): erased from the
+    // argument area other processes read, now that it is parsed, and said loudly
+    let secrets: Vec<&str> = yewd_facade::argv::SECRET_OPTIONS
+        .iter()
+        .copied()
+        .filter(|n| cli.get(n).is_some())
+        .collect();
+    let scrubbed = yewd_facade::argv::scrub_secrets().is_some();
+    if !secrets.is_empty() {
+        eprintln!("{}", yewd_facade::argv::warning(&secrets, scrubbed));
+    }
     if cli.has("help") || cli.has("?") {
         println!("{USAGE}");
         return;
@@ -73,6 +107,7 @@ fn main() {
                 bin,
                 mnemonic.as_deref(),
                 a.has("wallet"),
+                a.get("signerdir").map(std::path::Path::new),
             )
             .map_err(yewd_facade::config::ConfigError)
         }) {
@@ -127,6 +162,8 @@ fn main() {
                 "cookie"
             }
         );
+        // said once, loudly, when the node has a wallet of its own (yewd expects none)
+        tokio::spawn(yewd_facade::yugen::warn_backend_wallet());
         let facade = running.facade.clone();
         tokio::spawn(async move {
             wait_for_signal().await;

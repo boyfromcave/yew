@@ -6,6 +6,12 @@
 //! and answered by the façade (the wallet, or ycashd's arity check), the raw helpers are answered
 //! locally, and no wallet method ever reaches the backend by name; node RPCs are forwarded byte for
 //! byte, batches, `help` (ycashd's listing and texts), `stop`, auth, warm-up.
+//!
+//! The test that calls every wallet method is in `table_wallet.rs`, a binary of its own: the
+//! Yugen account's methods reach the node through process-wide statics (`yugen_account`'s
+//! backend, set once by the first façade a process starts; one façade a process in yewd itself),
+//! so in a shared binary its calls landed on another test's fake node and failed that test's
+//! count of what its backend saw (about two runs in eight).
 
 mod common;
 
@@ -14,58 +20,6 @@ use common::*;
 use hyper::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use yewd_facade::methods;
-
-#[tokio::test]
-async fn every_wallet_method_answers_32601() {
-    let dir = scratch("table");
-    let node = fake_node(&dir).await;
-    let f = facade(
-        &dir,
-        node.addr,
-        &node.cookie,
-        &["-rpcuser=u", "-rpcpassword=p"],
-    )
-    .await;
-    let c = client(&f, "u", "p");
-    let mut n = 0;
-    for (m, _, _) in methods::wallet_methods() {
-        n += 1;
-        assert!(yewd_wallet::rpc::served(m), "{m} is not served");
-        // answered by the façade (an error here: the fake node is no chain, or ycashd's arity
-        // check), never forwarded and never "not yet implemented"
-        let (_, v, _) = call(&c, m, "[]").await;
-        let msg = v["error"]["message"].as_str().unwrap_or("");
-        assert!(!msg.starts_with("yewd: not yet implemented"), "{m}: {msg}");
-        if let Some(e) = yewd_facade::ycashd::arity_error(m, 0, false) {
-            assert_eq!(v["error"]["code"], -32602, "{m}");
-            assert_eq!(msg, e, "{m}");
-        }
-    }
-    assert_eq!(
-        n,
-        22 + 25 + 1 + 30 + 4 + 5 + 2 + 7,
-        "+ 2: K-25 amended for beta2, + 7 for beta3 (item 14, the watch-only imports among them)"
-    );
-    for m in methods::OUT_OF_SCOPE {
-        let (status, v, _) = call(&c, m, "[]").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{m}");
-        assert_eq!(v["error"]["code"], -32601, "{m}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("yewd: not served"),
-            "{m}"
-        );
-    }
-    let seen = node.seen.lock().unwrap().clone();
-    for (m, _, _) in methods::wallet_methods() {
-        assert!(!seen.iter().any(|s| s == m), "{m} reached the backend");
-    }
-    for m in methods::OUT_OF_SCOPE {
-        assert!(!seen.iter().any(|s| s == m), "{m} reached the backend");
-    }
-}
 
 /// The beta2 arity decision: a wrong argument count to a node
 /// method the façade forwards, or to an augmented read, answers ycashd's `-32602` with the help

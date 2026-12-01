@@ -10,7 +10,7 @@
 //! derived from the Yugen seed (decision Y-W4).
 
 use blake2b_simd::Params;
-use secp256k1::{Message, PublicKey, SecretKey, SECP256K1};
+use secp256k1::{PublicKey, SecretKey, SECP256K1};
 use sha2::{Digest, Sha256};
 
 pub const YUGEN_VERSION_GROUP_ID: u32 = 0x5947_4e47;
@@ -141,23 +141,6 @@ impl YugenTx {
         b2(&personal, &m)
     }
 
-    /// Signs every input with `key` (all inputs are P2PKH of that key).
-    pub fn sign_all(&mut self, key: &SecretKey, branch_id: u32) {
-        let pk = PublicKey::from_secret_key(SECP256K1, key).serialize();
-        for n in 0..self.vin.len() {
-            let h = self.sighash(n, branch_id);
-            let sig = SECP256K1.sign_ecdsa(&Message::from_digest(h), key);
-            let mut der = sig.serialize_der().to_vec();
-            der.push(1);
-            let mut ss = Vec::new();
-            ss.push(der.len() as u8);
-            ss.extend(der);
-            ss.push(33);
-            ss.extend(pk);
-            self.vin[n].script_sig = ss;
-        }
-    }
-
     /// The txid (RPC byte order) of the serialisation with proofs (W-TX keeps proofs inline).
     /// The txid: SHA256d of the serialization with both proof fields empty (ycash6 decision
     /// N-D7: the txid does not cover the leaf proofs).
@@ -172,11 +155,6 @@ impl YugenTx {
     }
 }
 
-/// The deposit key: `SHA256("Yugen/yewd/deposit-key/v1" || seed)` (Y-W4).
-pub fn deposit_key(seed: &[u8]) -> SecretKey {
-    let d = Sha256::new().chain_update(b"Yugen/yewd/deposit-key/v1").chain_update(seed).finalize();
-    SecretKey::from_slice(&d).expect("valid scalar")
-}
 pub fn p2pkh_script(key: &SecretKey) -> Vec<u8> {
     let pk = PublicKey::from_secret_key(SECP256K1, key).serialize();
     let h = ripemd::Ripemd160::digest(Sha256::digest(pk));
@@ -192,4 +170,29 @@ pub fn taddr(key: &SecretKey, network: u8) -> String {
     let mut p = if network == 0 { vec![0x1c, 0x28] } else { vec![0x1c, 0x95] };
     p.extend(h);
     bs58::encode(p).with_check().into_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ZIP-243 + hashYugen digest pinned: yewd's signer (`yewd/signer/src/yugen.rs`
+    /// `engine_digest_vector`) pins the same value for the same transaction, so the two
+    /// implementations agree byte for byte.
+    #[test]
+    fn sighash_vector() {
+        let t = YugenTx {
+            vin: vec![
+                TxIn { prev: [1; 32], vout: 0, value: 400_000, script_pubkey: vec![0x51], script_sig: vec![] },
+                TxIn { prev: [2; 32], vout: 7, value: 100_000, script_pubkey: vec![0x52], script_sig: vec![] },
+            ],
+            vout: vec![TxOut { value: 244_400, script: vec![0x53, 0x54] }],
+            expiry: 1234,
+            transfer: (0u8..240).collect(),
+            proof_a: vec![0xaa; 3],
+            proof_b: vec![0xbb; 2],
+        };
+        let h = t.sighash(1, 0x6d5b_7a31);
+        assert_eq!(hex::encode(h), "d70781605bb810487cc808f60c8b764cf775395a088be9d2a367c417193c7520");
+    }
 }

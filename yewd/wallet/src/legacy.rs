@@ -209,6 +209,9 @@ impl Wallet {
             "status",
             J::Str(self.status(px.tx.expiry_height, depth).into()),
         );
+        if let Some(n) = self.yugen_deposit_note(px.tx.shielded.yugen, px.tx.expiry_height, depth) {
+            o.push("yugen_deposit", n);
+        }
         o.push("txid", J::Str(txid.to_string()));
         o.push("walletconflicts", J::Arr(vec![]));
         o.push("time", J::Int(w.time_received));

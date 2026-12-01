@@ -21,13 +21,12 @@ use yugen_ref::wallet::{BuildParams, Built, Output, Spend};
 use zeroize::Zeroizing;
 
 use crate::account::Account;
-use crate::build::BuildExt;
+use crate::coins;
 use crate::node::Rpc;
 use crate::scan::{apply_block, BlockData};
-use crate::store::{h, NoteRec, PendingSend, Store};
+use crate::store::{h, NoteRec, PendingSend, Store, Submitted};
 use crate::tx::{self, TxIn, TxOut, YugenTx};
 use crate::yaddr::{self, Choice, Static, YugenAddress};
-use crate::{coins, zats};
 
 /// Pads a memo to 512 bytes (§10.1); empty for none.
 fn memo_pad(memo: Option<&str>) -> Result<Vec<u8>, String> {
@@ -48,14 +47,31 @@ pub struct Engine {
     pub dir: PathBuf,
     pub node: Rpc,
     pub st: Store,
+    /// The account on viewing keys ([`Engine::open_view`]): the engine holds no seed and no
+    /// signing key (decision record Y-W13 §5.1).
     pub acct: Account,
-    /// The account seed of this call (never stored; wiped on drop).
-    seed: Zeroizing<Vec<u8>>,
+    /// The queued payment (its id) this run is sending, named to the façade with the signing
+    /// request so that it states the intent from its own record.
+    pub queued: Option<u32>,
     /// The prover binary (this executable), run as `prove a|b`.
     pub prover: PathBuf,
     /// The mailbox host pair (M3), from `-yugenhosts`.
     pub hosts: Option<crate::hosts::Pair>,
+    /// The chain scan writes its state every this many blocks ([`SCAN_CHECKPOINT_BLOCKS`]).
+    pub checkpoint_every: u32,
+    /// yewd's `-mustspend=<nf>[,<nf>]` (decision record Y-W13, seventh review round, A2): the
+    /// payment of this run REPLACES earlier signed transfers that yewd's node has not shown:
+    /// it must spend the notes with these nullifiers (hex), whatever spend is pending on
+    /// them, so that at most one of the replaced transfers and this one can be mined. yewd
+    /// puts the same nullifiers into the signing request and its signer refuses a transfer
+    /// that does not spend them; a payment that cannot spend them is refused here.
+    pub must_spend: Vec<String>,
 }
+
+/// How often a chain scan writes its state (blocks): a catch-up that a run's time limit
+/// (yewd's `-yugentimeout`) stops keeps what it read, and the next run goes on from there
+/// (decision record Y-W13, third review round, item 2).
+pub const SCAN_CHECKPOINT_BLOCKS: u32 = 500;
 
 pub struct Info {
     pub activation: u32,
@@ -63,39 +79,58 @@ pub struct Info {
     pub tip: u32,
 }
 
+/// The scanned blocks whose hashes are kept: above the node's deepest reorganisation
+/// (`MAX_REORG_LENGTH`, 99 blocks).
+pub const REORG_WINDOW: u32 = 100;
+
+/// Attempts at a queued payment before it fails for good (third review round, M4).
+pub const QUEUED_TRIES: u32 = 3;
+
+/// Finished submitted transfers kept in the state.
+const SUBMITTED_DONE_KEPT: usize = 64;
+
+/// The engine directory's folder of submitted transfers' bytes (removed when each is over).
+pub const PENDING_TX_DIR: &str = "pending-tx";
+
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
 impl Engine {
-    /// Opens `dir` with the account seed, creating the wallet state on first use. The seed is
-    /// never written: the state keeps its fingerprint and a call with another seed is refused. A
-    /// state file from before that rule (a `seed` field) opens only with that same seed, and the
-    /// next save rewrites it without the seed (the caller has stored the seed safely first).
-    pub fn open(dir: &Path, node: Rpc, network: u8, seed: Option<Zeroizing<Vec<u8>>>) -> Result<Self, String> {
-        let seed = seed.ok_or("the Yugen account seed was not supplied (the wallet is locked)")?;
-        let fp = crate::store::seed_fingerprint(&seed);
+    /// Opens `dir` on the account's viewing keys (decision record Y-W13 §5.1): the engine can
+    /// scan and build, and signs no spend. `relay` is its line to the signer through the façade
+    /// (`rkh_d` of new addresses, the signature of a transfer). The state keeps the account
+    /// seed's fingerprint, so a bundle of another account is refused. A state file that
+    /// still holds a seed (an earlier yewd) is refused here: the façade moves that seed into the
+    /// signer and rewrites the file without it first.
+    pub fn open_view(dir: &Path, node: Rpc, network: u8, view: &crate::account::ViewKeys, relay: Option<crate::account::Relay>) -> Result<Self, String> {
+        if view.network != network {
+            return Err("the key bundle is of another network".into());
+        }
         let mut st = match Store::load(dir) {
             Some(s) => s,
             None => Store { network, ..Default::default() },
         };
         if !st.legacy_seed.is_empty() {
-            let legacy = Zeroizing::new(hex::decode(&st.legacy_seed.0).map_err(|_| "the wallet state holds a malformed seed".to_string())?);
-            if !crate::store::ct_eq(legacy.as_slice(), seed.as_slice()) {
-                return Err("the wallet state holds another seed".into());
-            }
+            return Err("the wallet state still holds a seed of an earlier yewd: it moves into the signer first".into());
         }
         if st.seed_fp.is_empty() {
-            st.seed_fp = fp;
-        } else if st.seed_fp != fp {
-            return Err("the supplied seed is not this Yugen account's seed".into());
+            st.seed_fp = view.seed_fp.clone();
+        } else if st.seed_fp != view.seed_fp {
+            return Err("the key bundle is not this Yugen account's".into());
         }
-        let migrate = !st.legacy_seed.is_empty() || !Store::path(dir).exists();
-        let acct = Account::from_seed(&seed, st.network).ok_or("seed refused (spec §4)")?;
-        let mut e = Engine { dir: dir.into(), node, st, acct, seed, prover: std::env::current_exe().map_err(err)?, hosts: None };
-        if migrate {
+        let mut table = std::collections::BTreeMap::new();
+        for (d, r) in st.rkh.borrow().iter() {
+            if let (Some(d), Some(r)) = (hex::decode(d).ok().and_then(|b| <[u8; 7]>::try_from(b).ok()), hex::decode(r).ok().and_then(|b| <[u8; 32]>::try_from(b).ok())) {
+                table.insert(d, r);
+            }
+        }
+        let fresh = !Store::path(dir).exists();
+        let acct = Account::from_view(view, table, relay);
+        acct.ensure(&[AddrId::stat(0)])?;
+        let e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS, must_spend: Vec::new() };
+        if fresh {
             e.save()?;
-            e.st.legacy_seed.clear();
         }
         Ok(e)
     }
@@ -122,6 +157,9 @@ impl Engine {
         self.cached(flags, sa).ok_or_else(|| "this Yugen address is resolved at the next scheduled sync (spec §17.8): send it with yugen_send, which queues it".into())
     }
     pub fn save(&self) -> Result<(), String> {
+        if self.acct.is_view() {
+            *self.st.rkh.borrow_mut() = self.acct.rkh_table().iter().map(|(d, r)| (hex::encode(d), hex::encode(r))).collect();
+        }
         self.st.save(&self.dir).map_err(err)
     }
 
@@ -136,16 +174,339 @@ impl Engine {
 
     /// Scans the node's blocks from activation (or the last scanned) to the tip: the wallet's own
     /// node, not a host, so this runs on every call (on-chain request payments, change, spends).
+    /// The state is written (atomically: a new file renamed over the old) every
+    /// `checkpoint_every` blocks and at the end, so a scan that is stopped or fails keeps every
+    /// block up to its last checkpoint and the next one goes on from there; a block that failed
+    /// half way is never written.
     pub fn chain_scan(&mut self) -> Result<Info, String> {
         let i = self.info()?;
+        self.check_reorg(&i)?;
         let from = self.st.scanned.map(|h| h + 1).unwrap_or(i.activation);
+        let every = self.checkpoint_every.max(1);
         for hgt in from..=i.tip {
             let v = self.node.call("yugen_getblockdata", json!([hgt])).map_err(err)?;
             let b = BlockData::from_json(&v)?;
-            apply_block(&mut self.st, &self.acct, &b, i.activation, i.branch_id)?;
+            if let Err(e) = apply_block(&mut self.st, &self.acct, &b, i.activation, i.branch_id) {
+                self.keep_address_keys();
+                return Err(e);
+            }
+            // (a node that names no hash leaves the block unchecked)
+            if let Some(hash) = b.hash.or_else(|| self.block_hash(hgt).ok()) {
+                self.st.hashes.insert(hgt, hash);
+            }
+            let keep = hgt.saturating_sub(REORG_WINDOW);
+            self.st.hashes.retain(|h, _| *h > keep);
+            if (hgt - from + 1).is_multiple_of(every) && hgt < i.tip {
+                self.save()?;
+            }
         }
+        self.follow_submitted(i.tip);
         self.save()?;
         Ok(i)
+    }
+
+    /// Eighth review round, 5: a scan that stops on a block (the façade's relay answers only so
+    /// many address identifiers in one run, and outputs planted with the account's outgoing
+    /// tags make a view account ask for one each) writes the address keys it has fetched into
+    /// the last checkpoint's state, and nothing else of the half-applied block. The next run
+    /// starts with them and asks only for the rest, so the stop is not permanent: every run
+    /// gets as many identifiers further as the relay allows. A failure here changes nothing
+    /// (the scan's own error is what the caller sees).
+    fn keep_address_keys(&self) {
+        if !self.acct.is_view() {
+            return;
+        }
+        if let Some(saved) = Store::load(&self.dir) {
+            *saved.rkh.borrow_mut() = self.acct.rkh_table().iter().map(|(d, r)| (hex::encode(d), hex::encode(r))).collect();
+            let _ = saved.save(&self.dir);
+        }
+    }
+
+    /// The node's hash of block `h` (display hex).
+    fn block_hash(&self, h: u32) -> Result<String, String> {
+        let v = self.node.call("getblockhash", json!([h])).map_err(err)?;
+        v.as_str().map(String::from).ok_or_else(|| "getblockhash".to_string())
+    }
+
+    /// Reorg handling (third review round): the last scanned block's hash is checked against
+    /// the node's; when it differs (or the node's chain is now shorter) the scan goes back to
+    /// the highest block of the kept window (`REORG_WINDOW`, above the node's deepest reorg)
+    /// whose hash still matches and rewinds the state to it; with no match in the window it
+    /// starts again from activation ([`Engine::rescan`]). A state of an earlier engine (no
+    /// hashes kept) is not checked until it has scanned a block with this one.
+    fn check_reorg(&mut self, i: &Info) -> Result<(), String> {
+        let Some(s) = self.st.scanned else { return Ok(()) };
+        if self.st.hashes.is_empty() {
+            return Ok(());
+        }
+        // fifth review round, G: a node whose tip is below what this wallet has scanned is
+        // behind (still syncing, or another node): nothing is rewound on its word
+        // Sixth review round, 10: unless its chain differs from the one scanned at a kept
+        // height at or below its tip (a reorganisation to a shorter, heavier chain), which is
+        // rewound as any other.
+        if i.tip < s {
+            let below = self.st.hashes.range(..=i.tip).next_back().map(|(h, x)| (*h, x.clone()));
+            match below {
+                Some((h, kept)) if self.block_hash(h)? != kept => {}
+                _ => return Err(format!("the node is behind this wallet: its tip {} is below the last scanned block {s}; nothing was changed (wait for the node to catch up)", i.tip)),
+            }
+        } else if let Some((h, kept)) = self.st.hashes.range(..=s).next_back().map(|(h, x)| (*h, x.clone())) {
+            // the last scanned block's hash, else (a block the node named no hash for) the
+            // highest one kept: a match means no reorganisation, never a rewind of one block
+            // per scan
+            if self.block_hash(h)? == kept {
+                return Ok(());
+            }
+        }
+        let mut fork = None;
+        let kept: Vec<(u32, String)> = self.st.hashes.iter().rev().map(|(h, x)| (*h, x.clone())).collect();
+        for (h, x) in kept {
+            if h > i.tip {
+                continue;
+            }
+            if self.block_hash(h)? == x {
+                fork = Some(h);
+                break;
+            }
+        }
+        match fork {
+            Some(f) => {
+                eprintln!("yewd-yugen: the chain was reorganised above block {f}: the wallet goes back to it");
+                self.rewind(f, i.activation);
+            }
+            None => {
+                eprintln!("yewd-yugen: the chain was reorganised below the kept window: the wallet scans again from activation");
+                self.rescan();
+            }
+        }
+        self.save()
+    }
+
+    /// Takes the state back to the end of block `f`: the note tree, the blocks' sizes and
+    /// hashes, the notes found above it (found again if still on the chain), the spends
+    /// above it (spendable again, or pending on this wallet's own transfer), the scan's tag
+    /// hits above it, and a host session past it (the next one fetches from there).
+    pub fn rewind(&mut self, f: u32, activation: u32) {
+        let size = self.st.size_at(f) as usize;
+        let last = self.st.scanned.unwrap_or(f);
+        // pending spends of notes found above the fork are held until those notes are found again
+        for n in self.st.notes.iter().filter(|n| !(n.height <= f && (n.pos as usize) < size) && n.pending.is_some() && n.spent_in.is_none()) {
+            if !self.st.held_pending.iter().any(|x| x.0 == n.nf) {
+                self.st.held_pending.push((n.nf.clone(), n.pending.clone().unwrap_or_default(), Some(held_expiry(n.pending_expiry, last))));
+            }
+        }
+        self.st.leaves.truncate(size);
+        self.st.sizes.retain(|h, _| *h <= f);
+        self.st.hashes.retain(|h, _| *h <= f);
+        self.st.notes.retain(|n| n.height <= f && (n.pos as usize) < size);
+        for n in self.st.notes.iter_mut().filter(|n| n.spent_height.is_some_and(|h| h > f)) {
+            n.spent_in = None;
+            n.spent_height = None;
+        }
+        for v in self.st.otag_hits.values_mut() {
+            v.retain(|x| x.height <= f);
+        }
+        self.unmine(Some(f));
+        if self.st.host_synced.is_some_and(|h| h > f) {
+            let b = crate::schedule::boundary(f);
+            self.st.host_synced = (b >= activation).then_some(b);
+        }
+        self.st.scanned = Some(f);
+    }
+
+    /// Forgets everything the scan derived from the chain, so the next scan starts again from
+    /// activation (`yugen_rescan`, yewd's `-rescan`): the note tree, the notes, the blocks'
+    /// sizes and hashes, the tag hits and the host sessions. What the wallet issued or chose
+    /// (requests, counters, queued payments, resolved addresses) stays.
+    pub fn rescan(&mut self) {
+        let last = self.st.scanned.unwrap_or(0);
+        // fifth review round, G (L8): the spends this wallet has submitted and not seen mined
+        // stay pending through the rescan (an earlier engine's ones too, which no submitted
+        // record names): the notes are found again and put back on them
+        for n in self.st.notes.iter().filter(|n| n.pending.is_some() && n.spent_in.is_none()) {
+            if !self.st.held_pending.iter().any(|x| x.0 == n.nf) {
+                self.st.held_pending.push((n.nf.clone(), n.pending.clone().unwrap_or_default(), Some(held_expiry(n.pending_expiry, last))));
+            }
+        }
+        self.st.leaves.clear();
+        self.st.sizes.clear();
+        self.st.hashes.clear();
+        self.st.notes.clear();
+        self.st.otag_hits.clear();
+        self.unmine(None);
+        self.st.host_synced = None;
+        self.st.scanned = None;
+    }
+
+    /// Transfers seen mined above `f`, and those found unmined by a scan above `f` (all with
+    /// `None`), are open again: a later scan decides them again (fifth review round, C).
+    fn unmine(&mut self, f: Option<u32>) {
+        let above = |h: Option<u32>| f.is_none_or(|f| h.is_some_and(|h| h > f));
+        for s in self.st.submitted.iter_mut().filter(|s| (s.state == "mined" && above(s.height)) || (s.state == "unmined" && above(s.decided))) {
+            s.state = "submitted".into();
+            s.height = None;
+            s.decided = None;
+            for p in self.st.pending_sends.iter_mut().filter(|p| p.txid.as_deref() == Some(s.txid.as_str())) {
+                p.state = "submitted".into();
+            }
+        }
+    }
+
+    /// Follows the transfers this wallet submitted (third review round, M4), after a scan:
+    /// one whose note a scanned block spends is `mined`; one whose expiry height is scanned
+    /// without that is `unmined`, and the notes it would have spent are spendable again; one
+    /// still open is looked up on the node (`gettransferstatus` of its first nullifier) and,
+    /// when the node no longer knows it and it can still be mined, submitted again from the
+    /// copy kept at submission (the same bytes: the node takes a copy it holds as accepted).
+    /// A queued payment's record follows its transfer. A spend of an earlier engine's file
+    /// (no expiry kept) is released once the node no longer knows its nullifier.
+    pub fn follow_submitted(&mut self, tip: u32) {
+        let Some(scanned) = self.st.scanned else { return };
+        // spends held through a rescan go back on their notes once the scan finds them again;
+        // one whose expiry has passed with the margin is dropped
+        let mut held = std::mem::take(&mut self.st.held_pending);
+        held.retain(|(nf, txid, exp)| {
+            if exp.is_some_and(|e| scanned >= e.saturating_add(REORG_WINDOW)) {
+                return false;
+            }
+            match self.st.notes.iter_mut().find(|n| &n.nf == nf) {
+                Some(n) => {
+                    if n.spent_in.is_none() && n.pending.is_none() {
+                        n.pending = Some(txid.clone());
+                        n.pending_expiry = *exp;
+                    }
+                    false
+                }
+                None => true,
+            }
+        });
+        self.st.held_pending = held;
+        // a note an open transfer spends is pending on it (again, after a rewind or a rescan)
+        for s in self.st.submitted.iter().filter(|s| s.state == "submitted") {
+            for n in self.st.notes.iter_mut().filter(|n| n.spent_in.is_none() && n.pending.is_none() && s.nfs.contains(&n.nf)) {
+                n.pending = Some(s.txid.clone());
+                n.pending_expiry = Some(s.expiry);
+            }
+        }
+        let mut changed = Vec::new();
+        for k in 0..self.st.submitted.len() {
+            let s = self.st.submitted[k].clone();
+            if s.state != "submitted" {
+                continue;
+            }
+            // mined at the height of the block that spent its notes (not the scan's end)
+            let mined = self.st.notes.iter().filter(|n| n.spent_in.as_deref() == Some(s.txid.as_str())).map(|n| n.spent_height.unwrap_or(scanned)).min();
+            let e = &mut self.st.submitted[k];
+            if let Some(h) = mined {
+                e.state = "mined".into();
+                e.height = Some(h);
+            } else if scanned >= s.expiry.saturating_add(REORG_WINDOW) {
+                // fifth review round, C: not at the expiry height itself, where a reorganisation
+                // of a block or two could still mine it after its notes were released
+                e.state = "unmined".into();
+                e.decided = Some(scanned);
+            } else {
+                let st = s.nfs.first().and_then(|nf| self.node.call("gettransferstatus", json!([nf])).ok());
+                let ns = st.as_ref().and_then(|v| v["state"].as_str()).map(String::from);
+                if ns.as_deref() == Some("unknown") && tip.saturating_add(4) <= s.expiry {
+                    if let Some(hexs) = self.pending_tx(&s.txid) {
+                        if self.node.call("submittransfer", json!([{"tx": hexs, "route": "leaf"}])).is_ok() {
+                            self.st.submitted[k].resubmitted += 1;
+                        }
+                    }
+                }
+                self.st.submitted[k].node_state = ns;
+                continue;
+            }
+            changed.push(k);
+        }
+        for k in changed {
+            let s = self.st.submitted[k].clone();
+            let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{}.hex", s.txid)));
+            if s.state == "unmined" {
+                for n in self.st.notes.iter_mut().filter(|n| n.pending.as_deref() == Some(s.txid.as_str()) && n.spent_in.is_none()) {
+                    n.pending = None;
+                    n.pending_expiry = None;
+                }
+            }
+            for p in self.st.pending_sends.iter_mut().filter(|p| p.txid.as_deref() == Some(s.txid.as_str())) {
+                p.state = s.state.clone();
+                if s.state == "unmined" {
+                    p.error = Some(format!("its transfer {} was not mined by its expiry height {} ({} blocks later it is still not on chain): it was not paid, and its notes are spendable again; send it again", s.txid, s.expiry, REORG_WINDOW));
+                }
+            }
+        }
+        // spends whose transfer is past its expiry, or (an earlier engine's) unknown to the node
+        let mut legacy = Vec::new();
+        for n in self.st.notes.iter_mut().filter(|n| n.pending.is_some() && n.spent_in.is_none()) {
+            match n.pending_expiry {
+                Some(e) if scanned >= e.saturating_add(REORG_WINDOW) => {
+                    n.pending = None;
+                    n.pending_expiry = None;
+                }
+                Some(_) => {}
+                None => legacy.push(n.nf.clone()),
+            }
+        }
+        for nf in legacy {
+            let unknown = self.node.call("gettransferstatus", json!([nf])).ok().is_some_and(|v| v["state"].as_str() == Some("unknown"));
+            if unknown {
+                if let Some(n) = self.st.notes.iter_mut().find(|n| n.nf == nf) {
+                    n.pending = None;
+                }
+            }
+        }
+        // the most recent finished records only
+        let done = self.st.submitted.iter().filter(|s| s.state != "submitted").count();
+        let mut drop_n = done.saturating_sub(SUBMITTED_DONE_KEPT);
+        self.st.submitted.retain(|s| {
+            if drop_n > 0 && s.state != "submitted" {
+                drop_n -= 1;
+                return false;
+            }
+            true
+        });
+    }
+
+    /// The transfers this wallet submitted and their state (`yugen_listsubmitted` in the
+    /// engine's interface; also in a sync's answer).
+    pub fn submitted_json(&self) -> Value {
+        json!(self.st.submitted.iter().map(|s| json!({"txid": s.txid, "state": s.state, "expiry": s.expiry, "height": s.height,
+            "queued": s.queued, "node_state": s.node_state, "resubmitted": s.resubmitted})).collect::<Vec<_>>())
+    }
+
+    /// Records a submitted transfer (and keeps its bytes, for a resubmission while it can
+    /// still be mined).
+    fn track(&mut self, tx_hex: &str, txid: &str, nfs: Vec<String>, expiry: u32) {
+        if txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let _ = crate::store::write_private(&self.dir.join(PENDING_TX_DIR), &format!("{txid}.hex"), tx_hex.as_bytes(), false);
+        }
+        self.st.submitted.push(Submitted {
+            txid: txid.to_string(),
+            nfs,
+            expiry,
+            state: "submitted".into(),
+            height: None,
+            queued: self.queued,
+            node_state: None,
+            resubmitted: 0,
+            decided: None,
+        });
+    }
+
+    /// The bytes of submitted transfer `txid`, as kept by [`Engine::track`].
+    fn pending_tx(&self, txid: &str) -> Option<String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !(txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return None;
+        }
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(self.dir.join(PENDING_TX_DIR).join(format!("{txid}.hex"))).ok()?;
+        if !f.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::Read::take(f, 8 << 20), &mut s).ok()?;
+        (s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
     }
 
     /// The status of the fixed sync schedule and the balances (no host session).
@@ -153,7 +514,7 @@ impl Engine {
         let i = self.chain_scan()?;
         Ok(json!({"tip": i.tip, "scanned": self.st.scanned, "hosts": self.hosts.is_some(),
                   "last_sync": self.st.host_synced, "next_sync": crate::schedule::next_boundary(i.tip.max(self.st.host_synced.unwrap_or(0))),
-                  "pending_sends": self.pending_json()}))
+                  "pending_sends": self.pending_json(), "submitted": self.submitted_json()}))
     }
 
     /// The scheduled sync (spec §17.8; ruling 16). Run by yewd's scheduler only, never on a
@@ -229,28 +590,53 @@ impl Engine {
             .collect();
         let mut sent = Vec::new();
         for ps in ready {
+            self.queued = Some(ps.id);
             let r = self.send(&ps.to, ps.amount, ps.memo.as_deref());
+            self.queued = None;
+            // a transfer recorded before its submission whose answer was lost: it is followed
+            let followed = self.st.submitted.iter().find(|s| s.queued == Some(ps.id) && s.state == "submitted").map(|s| (s.txid.clone(), s.expiry));
             let e = self.st.pending_sends.iter_mut().find(|x| x.id == ps.id).expect("queued");
             match r {
                 Ok(v) => {
-                    e.state = "sent".into();
+                    // submitted, not paid: the record follows the transfer until it is mined
+                    // or expires (`follow_submitted`)
+                    e.state = "submitted".into();
                     e.txid = v["txid"].as_str().map(String::from);
+                    e.expiry = v["expiry"].as_u64().map(|x| x as u32);
+                    e.error = None;
                     sent.push(v);
                 }
+                Err(m) if followed.is_some() => {
+                    let (t, x) = followed.expect("some");
+                    e.state = "submitted".into();
+                    e.txid = Some(t);
+                    e.expiry = Some(x);
+                    e.error = Some(m);
+                }
                 Err(m) => {
-                    e.state = "failed".into();
+                    // a refusal that can pass (a locked wallet, the signer or the node out of
+                    // reach, notes still pending) is tried again at the next session; the
+                    // payment fails for good after QUEUED_TRIES, or at once when yewd has no
+                    // record of it to sign from
+                    // yewd holding the queue while a signed payment is undecided is no try
+                    if !m.contains("is not signed yet:") {
+                        e.tries += 1;
+                    }
+                    if e.tries >= QUEUED_TRIES || m.contains("no intent is recorded") {
+                        e.state = "failed".into();
+                    }
                     e.error = Some(m);
                 }
             }
             self.save()?;
         }
         Ok(json!({"tip": i.tip, "session": true, "boundary": target, "via_hosts": via_hosts, "sent": sent,
-                  "pending_sends": self.pending_json()}))
+                  "pending_sends": self.pending_json(), "submitted": self.submitted_json()}))
     }
 
     fn pending_json(&self) -> Value {
         json!(self.st.pending_sends.iter().map(|p| json!({"id": p.id, "to": p.to, "amount": coins(p.amount), "state": p.state,
-            "queued": p.queued, "txid": p.txid, "error": p.error})).collect::<Vec<_>>())
+            "queued": p.queued, "txid": p.txid, "expiry": p.expiry, "tries": p.tries, "error": p.error})).collect::<Vec<_>>())
     }
 
     /// The full address of a short Yugen address this wallet has resolved before.
@@ -292,13 +678,10 @@ impl Engine {
         let tip = self.node.call("getblockcount", json!([])).map_err(err)?.as_u64().unwrap_or(0) as u32;
         let day = issue_day(tip);
         let c = self.st.requests.iter().filter(|(d, _)| *d == day).count() as u16;
+        self.acct.ensure(&[AddrId::req(day, c)])?;
         self.st.requests.push((day, c));
         self.save()?;
         Ok(self.acct.request(day, c).to_string())
-    }
-
-    pub fn deposit_address(&self) -> String {
-        tx::taddr(&tx::deposit_key(&self.seed), self.st.network)
     }
 
     pub fn balance(&self) -> f64 {
@@ -350,14 +733,16 @@ impl Engine {
             None if probe => 0,
             None => random_dummy_start(),
         };
-        while probe {
-            let dx = yugen_ref::note::dummy_preimage(&self.acct.wallet.keys.rsk, &self.acct.wallet.keys.nk, ha, c);
-            let nf = yugen_ref::note::nullifier_dummy(&dx);
-            let st = self.node.call("gettransferstatus", json!([hex::encode(nf)])).map_err(err)?;
-            if st["state"].as_str() == Some("unknown") {
-                break;
+        if probe {
+            loop {
+                let dx = yugen_ref::note::dummy_preimage(&self.acct.wallet.keys.rsk, &self.acct.wallet.keys.nk, ha, c);
+                let nf = yugen_ref::note::nullifier_dummy(&dx);
+                let st = self.node.call("gettransferstatus", json!([hex::encode(nf)])).map_err(err)?;
+                if st["state"].as_str() == Some("unknown") {
+                    break;
+                }
+                c = c.checked_add(1).ok_or("dummy counter exhausted")?;
             }
-            c = c.checked_add(1).ok_or("dummy counter exhausted")?;
         }
         self.st.dummy_next.insert(ha, c.checked_add(1).ok_or("dummy counter exhausted")?);
         // anchors leave the window: keep the record of the recent ones only
@@ -367,10 +752,13 @@ impl Engine {
     }
 
     /// Builds, proves (both systems, in two child processes) and returns the transaction.
+    /// Transparent inputs (a deposit's, the caller's coins) are left unsigned: yewd's signer
+    /// signs them (`SignYugenDeposit`).
+    #[allow(clippy::too_many_arguments)]
     fn make(&mut self, i: &Info, spends: [Spend; 2], outputs: [Output; 2], ha: u32, abh: [u8; 32], vb: i64, vout: Vec<TxOut>, vin: Vec<TxIn>) -> Result<(Built, YugenTx), String> {
         let tree = self.st.tree_at(ha);
         let epoch = transfer::otag_epoch(ha);
-        let oc = [self.st.next_otag(epoch), self.st.next_otag(epoch)];
+        let oc = self.otag_pair(epoch)?;
         let bp = BuildParams {
             branch_id: i.branch_id,
             fee_class: 0,
@@ -383,98 +771,277 @@ impl Engine {
             auth_mode: 0,
             registry: Registry::default(),
         };
-        let built = self.acct.wallet.build_flags(&mut self.acct.signer, &spends, &outputs, &bp, FLAG_LEAFFEE);
+        check_leaf_balance(vb, &vin, &vout)?;
+        // rkh_d of every address this transfer touches (a view account: the signer's table)
+        let mut ids = Vec::new();
+        for sp in &spends {
+            if let Spend::Note { d, .. } = sp {
+                ids.push(*d);
+            }
+        }
+        for o in &outputs {
+            if let Output::Change { n, .. } = o {
+                ids.push(AddrId::internal(*n));
+            }
+        }
+        self.acct.ensure(&ids)?;
+        let view = self.acct.is_view();
+        let real = spends.iter().any(|sp| matches!(sp, Spend::Note { .. }));
+        // The builder's signer. A view account has no account key: a throw-away key of this
+        // call signs here. For a transfer with two dummy spends (a deposit) that is the
+        // signature ("signed by any key", spec §11.5; its value is authorized by the transparent
+        // inputs, which yewd's signer signs). For a spend it is replaced below by the signer's.
+        let mut signer = if view {
+            let mut r = Zeroizing::new([0u8; 32]);
+            getrandom::getrandom(&mut r[..]).map_err(err)?;
+            yugen_ref::falcon::Signer::from_seed(&r)
+        } else {
+            yugen_ref::falcon::Signer::from_seed(&self.acct.wallet.keys.falcon_seed)
+        };
+        let acct = &self.acct;
+        let mut built = crate::build::Keyed { w: &acct.wallet, rkh: &|d| acct.rkh(d) }.build_flags(&mut signer, &spends, &outputs, &bp, FLAG_LEAFFEE);
+        if view && real {
+            // decision record Y-W13 §5.1: the signer rebuilds this transfer from its parts with
+            // its own keys, checks it against the user's intent (which the façade adds) and
+            // signs its own bytes; they must be the bytes built here
+            let ans = acct.relay(&json!({"op": "sign_transfer", "queued": self.queued, "body": transfer_parts(&spends, &outputs, &bp)}))?;
+            if ans["transfer"].as_str() != Some(hex::encode(built.transfer.encode()).as_str()) || ans["transfer_hash"].as_str() != Some(hex::encode(built.transfer_hash).as_str()) {
+                return Err("the signer's transfer is not the one built here".into());
+            }
+            let sig = ans["sig"].as_str().and_then(|s| hex::decode(s).ok()).ok_or("the signer's answer has no signature")?;
+            if !yugen_ref::falcon::FalconVerifier::verify(&yugen_ref::falcon::YugenFalconVerifier, &acct.wallet.pk, &built.public.sig_digest, &sig) {
+                return Err("the signer's signature does not verify under the account key".into());
+            }
+            built.witness.sig = yugen_ref::falcon::sig_decode(&sig).ok_or("the signer's signature does not decode")?;
+        } else if view {
+            use yugen_ref::falcon::FalconSigner;
+            built.witness.pk_h = yugen_ref::falcon::pk_decode_raw(&signer.public_key()).ok_or("throw-away key")?;
+        }
         yugen_ref::statement::check_statement(&built.public, &built.witness).map_err(|v| format!("statement refused: {v:?}"))?;
         let stmt = json!({"public": public_json(&built.public), "witness": witness_json(&built.witness)});
         let (pa, pb) = prove_both(&self.prover, &stmt)?;
-        let mut t = YugenTx { vin, vout, expiry: transfer::expiry_height(ha), transfer: built.transfer.encode(), proof_a: pa, proof_b: pb };
-        if !t.vin.is_empty() {
-            t.sign_all(&tx::deposit_key(&self.seed), i.branch_id);
-        }
+        let t = YugenTx { vin, vout, expiry: transfer::expiry_height(ha), transfer: built.transfer.encode(), proof_a: pa, proof_b: pb };
         Ok((built, t))
     }
 
-    fn submit(&self, t: &YugenTx) -> Result<String, String> {
-        let hexs = hex::encode(t.serialize());
-        match self.node.call("submittransfer", json!([{"tx": hexs, "route": "leaf"}])) {
-            Ok(v) => Ok(v["txid"].as_str().map(String::from).unwrap_or_else(|| t.txid())),
-            Err(e) if e.code == -32601 => self.node.call("sendrawtransaction", json!([hexs])).map(|v| v.as_str().unwrap_or("").to_string()).map_err(err),
-            Err(e) => Err(err(e)),
+    /// The outgoing-tag counters of a transfer's two outputs in `epoch` (spec §7.5; output 1
+    /// first). yewd's signer signs exactly the epoch's next counter (none skipped, none twice)
+    /// and below `OTAG_SIGN_BOUND` (decision record Y-W13 §5.3, finding G): the engine asks it
+    /// for that top first, reports the account's tags its scan found at or above it (a restored
+    /// signer's record is behind the chain), and the pair is the top and the one after
+    /// ([`otag_choice`]).
+    ///
+    /// Seventh review round, B: the signer answers whether its record of the epoch is complete
+    /// (every counter it signed there is on record; it then does not follow reports). In a
+    /// complete epoch a tag of the account on chain at the pair's counters is not this
+    /// signer's (a deposit someone holding the outgoing viewing key paid for): the pair goes
+    /// on, so such deposits no longer stall the wallet. In an epoch that is not complete (a
+    /// restore, or a record that began in it) a pair the chain already holds is refused as
+    /// before: it may be a counter this account signed. An earlier façade's bare number counts
+    /// as not complete. A full account (fixtures) counts on its own.
+    pub fn otag_pair(&mut self, epoch: u32) -> Result<[u32; 2], String> {
+        if !self.acct.is_view() {
+            return Ok([self.st.next_otag(epoch), self.st.next_otag(epoch)]);
+        }
+        let ask = |hits: Vec<Value>| -> Result<(u32, bool), String> {
+            let v = self.acct.relay(&json!({"op": "otag_report", "epoch": epoch, "hits": hits}))?;
+            otag_state(&v).ok_or_else(|| "relay: otag_report: not a counter".to_string())
+        };
+        let (mut top, mut complete) = ask(Vec::new())?;
+        let above: Vec<Value> = self.st.otag_hits.get(&epoch).map(|v| v.iter().filter(|h| h.c >= top).map(|h| json!({"height": h.height, "txid": h.txid, "j": h.j, "c": h.c})).collect()).unwrap_or_default();
+        if !above.is_empty() && !complete {
+            if let Ok((t, c)) = ask(above) {
+                top = top.max(t);
+                complete = c;
+            }
+        }
+        let on_chain: std::collections::BTreeSet<u32> = self.st.otag_hits.get(&epoch).map(|v| v.iter().map(|h| h.c).collect()).unwrap_or_default();
+        let assigned = self.st.otag_assigned.get(&epoch).cloned().unwrap_or_default();
+        let own = self.st.otag_counters.get(&epoch).copied().unwrap_or(0);
+        let pair = otag_choice(top, own, &on_chain, &assigned);
+        if pair[1] >= crate::scan::OTAG_SIGN_BOUND {
+            let next = epoch.saturating_add(1).saturating_mul(yugen_ref::params::OTAG_EPOCH_BLOCKS);
+            return Err(format!("outgoing-tag counters of epoch {epoch} are used up ({top} signed): nothing is sent until the next epoch, which starts with anchors at height {next}"));
+        }
+        if !complete && pair.iter().any(|c| on_chain.contains(c)) {
+            return Err(format!("the signer's counter record for epoch {epoch} ({top}) is behind this account's tags on chain and did not accept them: not sent (a repeated tag would link the transfers)"));
+        }
+        if pair[0] >= top {
+            self.st.otag_counters.insert(epoch, pair[1] + 1);
+        }
+        self.st.otag_assign(epoch, &pair);
+        Ok(pair)
+    }
+
+    /// Records the signed transfer (its notes pending, its bytes kept, the state written)
+    /// **before** it is submitted (fifth review round, C), then submits it: a submission the
+    /// node took but whose answer was lost is then followed (resubmitted while it can be mined,
+    /// unmined after its expiry and the reorganisation window) instead of forgotten with its
+    /// notes free. A refusal the node states (its own error code) releases the record: the
+    /// transfer is not in its mempool. Answers the transfer's txid.
+    fn submit_tracked(&mut self, t: &YugenTx, built: &Built, picked: &[NoteRec]) -> Result<String, String> {
+        self.submit_recorded(&hex::encode(t.serialize()), &t.txid(), built.transfer.nf.iter().map(hex::encode).collect(), t.expiry, picked)
+    }
+
+    /// [`Engine::submit_tracked`] on the transaction's bytes (hex), its txid, its nullifiers
+    /// and its expiry height.
+    pub fn submit_recorded(&mut self, tx_hex: &str, txid: &str, nfs: Vec<String>, expiry: u32, picked: &[NoteRec]) -> Result<String, String> {
+        let txid = txid.to_string();
+        self.mark_pending(picked, &txid, expiry);
+        self.track(tx_hex, &txid, nfs, expiry);
+        self.save()?;
+        match self.submit(tx_hex) {
+            Ok(_) => Ok(txid),
+            Err((code, m)) if node_refused(code) => {
+                // stated by the node: not taken (sixth review round, 2: only these codes; any
+                // other answer, a transport failure the relay reports among them, is followed)
+                for n in self.st.notes.iter_mut().filter(|n| n.pending.as_deref() == Some(txid.as_str()) && n.spent_in.is_none()) {
+                    n.pending = None;
+                    n.pending_expiry = None;
+                }
+                if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
+                    s.state = "failed".into();
+                }
+                let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{txid}.hex")));
+                self.save()?;
+                Err(m)
+            }
+            // the answer was lost (the relay or the connection): followed as submitted
+            Err((_, m)) => Err(format!("{m}: the transfer {txid} may have reached the node; it is followed until it is mined or expires")),
         }
     }
 
-    /// Deposit: spends the outputs of `fund_txid` that pay the deposit address into a change
-    /// note of this wallet (`vb_in = amount`; the note holds amount minus the transfer fee).
-    pub fn shield(&mut self, fund_txid: &str) -> Result<Value, String> {
-        self.shield_to(fund_txid, None, None)
+    fn submit(&self, hexs: &str) -> Result<String, (i64, String)> {
+        let e2 = |e: crate::node::RpcError| (e.code, err(&e));
+        match self.node.call("submittransfer", json!([{"tx": hexs, "route": "leaf"}])) {
+            Ok(v) => Ok(v["txid"].as_str().map(String::from).unwrap_or_default()),
+            Err(e) if e.code == -32601 => self.node.call("sendrawtransaction", json!([hexs])).map(|v| v.as_str().unwrap_or("").to_string()).map_err(e2),
+            Err(e) => Err(e2(e)),
+        }
     }
 
-    /// Deposit to a static full address (hex, §12.1) with an optional memo, or with `to = None`
-    /// to this wallet's change. The note goes straight to the recipient's static address in the
-    /// deposit transfer (shape: dummy + dummy, negative value balance).
-    pub fn shield_to(&mut self, fund_txid: &str, to: Option<&str>, memo: Option<&str>) -> Result<Value, String> {
-        let dest = match to {
-            None => {
-                if memo.map_or(false, |m| !m.is_empty()) {
+    /// A deposit's recipient: `None` for this wallet's change (no address, or its own address or
+    /// a request), else the static address with the padded memo.
+    fn deposit_dest(&self, to: Option<&str>, memo: Option<&str>) -> Result<Option<(FullAddress, Vec<u8>)>, String> {
+        match to {
+            Some(a) if !self.is_own(a) => Ok(Some(self.static_output(a, memo)?)),
+            _ => {
+                if memo.is_some_and(|m| !m.is_empty()) {
                     return Err("memo refused: a deposit to this wallet's change carries no memo; give a static address".into());
                 }
-                None
+                Ok(None)
             }
-            // this wallet's own Yugen address (or a request): own change, as `None`
-            Some(a) if self.is_own(a) => {
-                if memo.map_or(false, |m| !m.is_empty()) {
-                    return Err("memo refused: a deposit to this wallet's change carries no memo; give a static address".into());
-                }
-                None
-            }
-            Some(a) => Some(self.static_output(a, memo)?),
-        };
-        self.chain_scan()?;
-        let i = self.info()?;
-        let key = tx::deposit_key(&self.seed);
-        let script = tx::p2pkh_script(&key);
-        let raw = self.node.call("getrawtransaction", json!([fund_txid, 1])).map_err(err)?;
-        let mut vin = Vec::new();
-        let mut total = 0u64;
-        let mut prev: [u8; 32] = h(fund_txid);
-        prev.reverse();
-        for o in raw["vout"].as_array().cloned().unwrap_or_default() {
-            let spk = hex::decode(o["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default();
-            if spk == script {
-                let value = o["valueZat"].as_u64().unwrap_or_else(|| zats(o["value"].as_f64().unwrap_or(0.0)));
-                total += value;
-                vin.push(TxIn { prev, vout: o["n"].as_u64().unwrap_or(0) as u32, value, script_pubkey: script.clone(), script_sig: vec![] });
-            }
+        }
+    }
+
+    /// YW-1 (ycashd `YugenSendMany`, ycash6 doc/yugen-sendmany.md): a deposit of `amount` to
+    /// `to` (or this wallet's change) as ONE transaction over the caller's coins: `vin` are the
+    /// caller's (unsigned), `vout` the caller's change. The deposit shape of spec 0.5.2 §7.1 (two
+    /// dummy spends, `value_balance = -(amount + fee)`, FLAG_LEAFFEE), output 1 pays `amount`,
+    /// output 2 is a zero note; `Σ vin = Σ vout + amount + fee` exactly (SPEC-220, checked in
+    /// `make` before proving). Built and proved here; the inputs stay unsigned for the caller's
+    /// signer (yewd's `SignYugenDeposit`: ZIP-243 + hashYugen). Not submitted.
+    pub fn deposit_build(&mut self, to: Option<&str>, amount: u64, memo: Option<&str>, vin: Vec<TxIn>, vout: Vec<TxOut>) -> Result<Value, String> {
+        let dest = self.deposit_dest(to, memo)?;
+        if amount == 0 {
+            return Err("amount must be positive".into());
         }
         if vin.is_empty() {
-            return Err(format!("{fund_txid} pays nothing to the deposit address"));
+            return Err("a deposit spends at least one coin".into());
         }
-        let fee = (BASE_FEE) + LEAF_PROOF_FEE;
-        if total <= fee {
-            return Err("deposit below the transfer fee".into());
-        }
+        let fee = BASE_FEE + LEAF_PROOF_FEE;
+        let total = amount.checked_add(fee).filter(|t| *t <= MAX_MONEY).ok_or("amount out of range")?;
+        self.chain_scan()?;
+        let i = self.info()?;
         let (ha, abh) = self.anchor(&i)?;
         let n0 = self.st.next_change;
         self.st.next_change += 2;
         let spends = [self.dummy(ha)?, self.dummy(ha)?];
         let first = match dest {
-            None => Output::Change { n: n0, v: total - fee },
-            Some((addr, memo)) => Output::Static { addr, v: total - fee, memo },
+            None => Output::Change { n: n0, v: amount },
+            Some((addr, memo)) => Output::Static { addr, v: amount, memo },
         };
         let outputs = [first, Output::Change { n: n0 + 1, v: 0 }];
-        let (built, t) = self.make(&i, spends, outputs, ha, abh, -(total as i64), vec![], vin)?;
-        let txid = self.submit(&t)?;
+        // this wallet's own address typed: its full address too, which the signer checks a short
+        // form against (yewd's SignYugenDeposit: own change only for this wallet's own address)
+        let recipient_full = match &outputs[0] {
+            Output::Static { addr, .. } => Some(hex::encode(addr.to_bytes())),
+            _ if to.is_some() => Some(hex::encode(self.my_static().to_bytes())),
+            _ => None,
+        };
+        let opened = outputs.clone();
+        let (built, t) = self.make(&i, spends, outputs, ha, abh, -(total as i64), vout, vin)?;
+        let openings = self.openings(&opened, &built, i.branch_id);
         self.save()?;
-        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "amount": coins(total - fee), "fee": coins(fee)}))
+        Ok(json!({"tx": hex::encode(t.serialize()), "txid": t.txid(), "nf1": hex::encode(built.transfer.nf[0]),
+                  "amount": coins(amount), "fee": coins(fee), "branch_id": i.branch_id, "expiry": t.expiry,
+                  "recipient_full": recipient_full, "outputs": openings}))
+    }
+
+    /// The openings of a deposit's two notes for yewd's signer (its recipient check, review
+    /// H-1; `yewd_proto::YugenOpening`): value, `rseed`, the address's `auth_d` and `nkc_d`, the
+    /// change index of an own note, and for a packaged note its memo and KEM coins, recomputed
+    /// as `yugen_ref::wallet::Wallet::build` derives them (spec §5.4, §10.2).
+    fn openings(&self, outputs: &[Output; 2], built: &Built, branch_id: u32) -> Value {
+        use yugen_ref::{note, package};
+        let w = &self.acct.wallet;
+        let nf1 = built.transfer.nf[0];
+        let net = self.st.network;
+        let rows: Vec<Value> = outputs
+            .iter()
+            .enumerate()
+            .map(|(idx, o)| {
+                let j = idx as u8 + 1;
+                let rho = note::rho_out(&nf1, j);
+                match o {
+                    Output::Static { addr, v, memo } => {
+                        let rid = note::rid(&addr.auth, &addr.nkc);
+                        let rseed = note::rseed(&w.keys.rsk, &nf1, j, *v, &rid, &note::memo_hash(memo));
+                        let plain = package::Plain { v: *v, rho, rseed, memo: memo.clone() };
+                        let ad = package::associated_data(&built.transfer.cm[idx], j, branch_id, net);
+                        let coins = package::kem_coins(&w.keys.rsk, &ad, &plain.encode());
+                        json!({"v": v, "rseed": hex::encode(rseed), "auth": hex::encode(addr.auth), "nkc": hex::encode(addr.nkc),
+                               "memo": hex::encode(memo), "kem_coins": hex::encode(coins)})
+                    }
+                    Output::Change { n, v } => {
+                        let d = AddrId::internal(*n);
+                        let (auth, nkc) = (self.acct.auth(d), w.address_keys(d).nkc_d);
+                        let rseed = note::rseed(&w.keys.rsk, &nf1, j, *v, &note::rid(&auth, &nkc), &note::memo_hash(&[]));
+                        json!({"v": v, "rseed": hex::encode(rseed), "auth": hex::encode(auth), "nkc": hex::encode(nkc), "change": n})
+                    }
+                    Output::Request { .. } => json!(null),
+                }
+            })
+            .collect();
+        Value::Array(rows)
     }
 
     /// Picks up to two applied notes at anchor `ha` covering `need`. Returns (notes, sum).
-    fn select(&self, ha: u32, need: u64) -> Result<(Vec<NoteRec>, u64), String> {
+    pub fn select(&self, ha: u32, need: u64) -> Result<(Vec<NoteRec>, u64), String> {
         let size = self.st.size_at(ha);
-        let mut cand: Vec<_> = self.st.spendable().into_iter().filter(|n| n.pos < size).cloned().collect();
-        cand.sort_by(|a, b| b.v.cmp(&a.v));
         let mut picked = Vec::new();
         let mut sum = 0;
+        // a replacement (`-mustspend`): the named notes first, pending or not; the rest of the
+        // amount from the notes no transfer is pending on
+        for nf in &self.must_spend {
+            let n = self.st.notes.iter().find(|n| n.nf.eq_ignore_ascii_case(nf)).ok_or_else(|| format!("cannot replace: this wallet has no note with nullifier {nf}"))?;
+            if n.spent_in.is_some() {
+                return Err(format!("cannot replace: the note with nullifier {nf} is spent on chain (the earlier payment, or another, was mined)"));
+            }
+            if !n.applied || n.pos >= size || n.v == 0 {
+                return Err(format!("cannot replace: the note with nullifier {nf} is not in the note tree at anchor {ha}"));
+            }
+            if picked.iter().any(|p: &NoteRec| p.nf == n.nf) {
+                continue;
+            }
+            sum += n.v;
+            picked.push(n.clone());
+        }
+        if picked.len() > 2 {
+            return Err("cannot replace: a transfer spends two notes".into());
+        }
+        let mut cand: Vec<_> = self.st.spendable().into_iter().filter(|n| n.pos < size && !picked.iter().any(|p| p.nf == n.nf)).cloned().collect();
+        cand.sort_by_key(|n| std::cmp::Reverse(n.v));
         for n in cand {
             if sum >= need || picked.len() == 2 {
                 break;
@@ -501,10 +1068,22 @@ impl Engine {
         Ok(sp.try_into().unwrap_or_else(|_| unreachable!()))
     }
 
-    fn mark_pending(&mut self, picked: &[NoteRec], txid: &str) {
+    fn mark_pending(&mut self, picked: &[NoteRec], txid: &str, expiry: u32) {
+        // a replacement: the transfers it replaces (they spend one of its notes) are no longer
+        // followed or submitted again by this wallet; at most one of them and this one is mined
+        let nfs: Vec<&String> = picked.iter().map(|p| &p.nf).collect();
+        let mut gone = Vec::new();
+        for s in self.st.submitted.iter_mut().filter(|s| s.state == "submitted" && s.txid != txid && s.nfs.iter().any(|n| nfs.contains(&n))) {
+            s.state = "replaced".into();
+            gone.push(s.txid.clone());
+        }
+        for t in gone {
+            let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{t}.hex")));
+        }
         for p in picked {
             if let Some(n) = self.st.notes.iter_mut().find(|x| x.nf == p.nf) {
                 n.pending = Some(txid.to_string());
+                n.pending_expiry = Some(expiry);
             }
         }
     }
@@ -553,7 +1132,7 @@ impl Engine {
             // M3 (ruling 11): the short form, its record published at both hosts
             Some(p) => {
                 let a = self.my_static();
-                p.publish(&a, &crate::hosts::Pair::del_token(&self.seed))?;
+                p.publish(&a, &self.acct.del_token)?;
                 Static::Short(a.flags, a.short())
             }
             None => Static::Full(self.my_static()),
@@ -564,6 +1143,7 @@ impl Engine {
             let tip = self.node.call("getblockcount", json!([])).map_err(err)?.as_u64().unwrap_or(0) as u32;
             let day = issue_day(tip);
             let c = self.st.requests.iter().filter(|(d, _)| *d == day).count() as u16;
+            self.acct.ensure(&[AddrId::req(day, c)])?;
             self.st.requests.push((day, c));
             self.save()?;
             Some(self.acct.request(day, c))
@@ -632,13 +1212,12 @@ impl Engine {
         };
         let outputs = [first, Output::Change { n: n0, v: sum - amount - fee }];
         let (built, t) = self.make(&i, spends, outputs, ha, abh, 0, vec![], vec![])?;
-        let txid = self.submit(&t)?;
-        self.mark_pending(&picked, &txid);
+        let txid = self.submit_tracked(&t, &built, &picked)?;
         if let Some(k) = paid_k {
             self.st.paid_requests.push(k);
         }
         self.save()?;
-        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "route": route}))
+        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "route": route, "expiry": t.expiry}))
     }
 
     /// Queues a payment to a short address until the scheduled sync that resolves it (ruling
@@ -662,9 +1241,12 @@ impl Engine {
             state: "waiting".into(),
             txid: None,
             error: None,
+            expiry: None,
+            tries: 0,
         });
         self.save()?;
-        let next = crate::schedule::next_boundary(tip);
+        // the session that sends it: an overdue boundary's when one is due now, else the next
+        let next = self.info().ok().and_then(|i| crate::schedule::due(self.st.host_synced, tip, i.activation)).unwrap_or_else(|| crate::schedule::next_boundary(tip));
         Ok(json!({"txid": null, "status": "pending", "id": id, "next_sync": next,
                   "message": format!("queued: the address is resolved at the next scheduled sync (block {next}), then paid")}))
     }
@@ -676,7 +1258,7 @@ impl Engine {
     /// Yugen transaction has no Sapling part (W-TX), so Yugen to Sapling is two steps through a
     /// transparent address.
     pub fn withdraw(&mut self, to: &str, amount: u64, memo: Option<&str>) -> Result<Value, String> {
-        if memo.map_or(false, |m| !m.is_empty()) {
+        if memo.is_some_and(|m| !m.is_empty()) {
             return Err("memo refused: a transparent output carries no memo (a memo needs a static Yugen address or a Sapling address)".into());
         }
         let va = self.node.call("validateaddress", json!([to])).map_err(err)?;
@@ -704,10 +1286,82 @@ impl Engine {
         let outputs = [Output::Change { n: n0, v: sum - amount - fee }, Output::Change { n: n0 + 1, v: 0 }];
         let vout = vec![TxOut { value: amount, script }];
         let (built, t) = self.make(&i, spends, outputs, ha, abh, amount as i64, vout, vec![])?;
-        let txid = self.submit(&t)?;
-        self.mark_pending(&picked, &txid);
+        let txid = self.submit_tracked(&t, &built, &picked)?;
         self.save()?;
-        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "script": hex::encode(&t.vout[0].script)}))
+        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "script": hex::encode(&t.vout[0].script), "expiry": t.expiry}))
+    }
+}
+
+/// The parts of a transfer as yewd's signer takes them (`yewd_proto::YugenTransferRequest`
+/// without its intent, which the façade adds): the signer rebuilds the transfer from these.
+pub fn transfer_parts(spends: &[Spend; 2], outputs: &[Output; 2], bp: &BuildParams) -> Value {
+    let sp: Vec<Value> = spends
+        .iter()
+        .map(|s| match s {
+            Spend::Dummy { c } => json!({"kind": "dummy", "c": c}),
+            Spend::Note { d, note, .. } => json!({"kind": "note", "d": {"kind": d.kind, "a": d.a, "b": d.b}, "v": note.v,
+                                                    "rho": hex::encode(note.rho), "rcm": hex::encode(note.rcm)}),
+        })
+        .collect();
+    let out: Vec<Value> = outputs
+        .iter()
+        .map(|o| match o {
+            Output::Static { addr, v, memo } => json!({"kind": "static", "addr": hex::encode(addr.to_bytes()), "v": v, "memo": hex::encode(memo)}),
+            Output::Request { req, v } => json!({"kind": "request", "req": hex::encode(req.to_bytes()), "v": v}),
+            Output::Change { n, v } => json!({"kind": "change", "n": n, "v": v}),
+        })
+        .collect();
+    json!({"branch_id": bp.branch_id, "spends": sp, "outputs": out, "anchor_height": bp.anchor_height,
+           "anchor_root": hex::encode(bp.anchor_root), "anchor_block_hash": hex::encode(bp.anchor_block_hash),
+           "value_balance": bp.value_balance, "vout": hex::encode(&bp.vout), "otag_counters": bp.otag_counter})
+}
+
+/// The caller's coins and change of a `depositbuild` (YW-1): `vin` as `[{txid, n, valueZat,
+/// script}]` (display txid, the spent output's script hex), `vout` as `[{valueZat, script}]`.
+/// Integers only (never a float `value`): SPEC-220 is an exact equation over these values.
+pub fn deposit_coins(vin: &Value, vout: &Value) -> Result<(Vec<TxIn>, Vec<TxOut>), String> {
+    let zat = |o: &Value, what: &str| -> Result<u64, String> {
+        o["valueZat"].as_u64().filter(|v| *v > 0 && *v <= MAX_MONEY).ok_or_else(|| format!("{what}: valueZat, an integer in (0, MAX_MONEY]"))
+    };
+    let script = |o: &Value, what: &str| -> Result<Vec<u8>, String> {
+        hex::decode(o["script"].as_str().ok_or_else(|| format!("{what}: script"))?).map_err(|e| format!("{what}: script: {e}"))
+    };
+    let mut ins = Vec::new();
+    for (k, o) in vin.as_array().ok_or("vin: an array")?.iter().enumerate() {
+        let what = format!("vin {k}");
+        let t = o["txid"].as_str().ok_or_else(|| format!("{what}: txid"))?;
+        let b = hex::decode(t).ok().filter(|b| b.len() == 32).ok_or_else(|| format!("{what}: txid, 32 bytes hex"))?;
+        let mut prev = [0u8; 32];
+        prev.copy_from_slice(&b);
+        prev.reverse();
+        let n = o["n"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("{what}: n"))?;
+        ins.push(TxIn { prev, vout: n, value: zat(o, &what)?, script_pubkey: script(o, &what)?, script_sig: vec![] });
+    }
+    let mut outs = Vec::new();
+    for (k, o) in vout.as_array().ok_or("vout: an array")?.iter().enumerate() {
+        let what = format!("vout {k}");
+        outs.push(TxOut { value: zat(o, &what)?, script: script(o, &what)? });
+    }
+    Ok((ins, outs))
+}
+
+/// The transparent side of a leaf transaction (spec §7.9 rules 1a-1c), checked before proving:
+/// a pool-internal transfer (`vb = 0`) has no transparent input or output; a withdrawal
+/// (`vb > 0`, SPEC-219) has no transparent input and outputs summing to exactly `vb`; a deposit
+/// (`vb < 0`, SPEC-220) has `Σ vin = Σ vout + vb_in` exactly (`vb_in = -vb`). The transaction fee
+/// is then exactly the transfer's declared fee, paid from the pool.
+pub fn check_leaf_balance(vb: i64, vin: &[TxIn], vout: &[TxOut]) -> Result<(), String> {
+    let sin: u128 = vin.iter().map(|i| i.value as u128).sum();
+    let sout: u128 = vout.iter().map(|o| o.value as u128).sum();
+    let ok = match vb {
+        0 => vin.is_empty() && vout.is_empty(),
+        v if v > 0 => vin.is_empty() && !vout.is_empty() && sout == v as u128,
+        v => sin == sout + v.unsigned_abs() as u128,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("leaf balance refused (spec §7.9 rule 1, SPEC-219/220): value_balance {vb}, {} input(s) of {sin}, {} output(s) of {sout} zatoshi", vin.len(), vout.len()))
     }
 }
 
@@ -752,3 +1406,124 @@ fn random_dummy_start() -> u32 {
     getrandom::getrandom(&mut b).expect("the system random source");
     (1u32 << 31) + u32::from_le_bytes(b) % ((1u32 << 31) - (1u32 << 20))
 }
+
+/// The expiry a held pending spend keeps (sixth review round, 10): its transfer's, else (an
+/// earlier engine's spend, no expiry kept) the latest any transfer built by then can have,
+/// the last scanned block plus the anchor window. Every held entry is dropped once the scan
+/// passes it with the reorganisation margin.
+pub fn held_expiry(pending_expiry: Option<u32>, last_scanned: u32) -> u32 {
+    pending_expiry.unwrap_or_else(|| last_scanned.saturating_add(ANCHOR_WINDOW))
+}
+
+/// The node's codes that state a transfer was not taken (sixth review round, 2):
+/// `RPC_VERIFY_ERROR` (-25), `RPC_VERIFY_REJECTED` (-26), `RPC_DESERIALIZATION_ERROR` (-22).
+/// Both nodes use exactly these for a refused `submittransfer` (seventh round, D): ycashd's
+/// `sendrawtransaction` path, and kogany's, which answers ycashd's codes for its mempool's
+/// rejections (its `ycash_reject`: -26 "<code>: <reason>", -25 "Missing inputs", -22 for
+/// bytes that do not decode). Not among them, on either node: -27 "transaction already in
+/// block chain" (it was mined), -1 (kogany's service errors, after which the transaction may
+/// be queued) and -8 (a malformed request this engine does not make).
+/// Only these release a submitted transfer's notes; every other failure (the node warming up,
+/// the façade's relay or the connection losing the answer) may hide an accepted submission,
+/// so the transfer is followed until it is mined or expires.
+pub const NODE_NOT_TAKEN: [i64; 3] = [-25, -26, -22];
+
+/// True when a submission's error `code` states that the node did not take the transfer.
+pub fn node_refused(code: i64) -> bool {
+    NODE_NOT_TAKEN.contains(&code)
+}
+
+/// The signer's answer to an `otag_report`, as the façade relays it: `{"top": t, "complete":
+/// b}` (seventh review round, B), or an earlier façade's bare top (not complete).
+pub fn otag_state(v: &Value) -> Option<(u32, bool)> {
+    if let Some(t) = v.as_u64() {
+        return u32::try_from(t).ok().map(|t| (t, false));
+    }
+    let t = u32::try_from(v["top"].as_u64()?).ok()?;
+    Some((t, v["complete"].as_bool().unwrap_or(false)))
+}
+
+/// The counter pair for a transfer, given the signer's `top` for the epoch (decision record
+/// Y-W13 §5.3): the top and the one after it, the only pair the signer signs (sixth review
+/// round, 7: each counter exactly the epoch's next, never one it signed before). `own`,
+/// `on_chain` and `assigned` are no longer used; [`Engine::otag_pair`] refuses a pair past the
+/// ceiling, and in an epoch the signer's record does not hold completely one the chain already
+/// holds (a report the signer did not accept), instead of reusing a counter: two outputs with
+/// one tag would be linked publicly. In a complete epoch the signer does not follow the chain,
+/// so deposits at the account's tags no longer use the epoch up (seventh review round, B).
+pub fn otag_choice(top: u32, own: u32, on_chain: &std::collections::BTreeSet<u32>, assigned: &std::collections::BTreeSet<u32>) -> [u32; 2] {
+    // the signer signs each counter once, exactly the epoch's next (sixth review round, 7):
+    // the pair is its top and the one after, whatever this engine's own next counter, the
+    // chain or the earlier assignments say; [`Engine::otag_pair`] refuses a pair the chain
+    // already holds or one past the ceiling rather than ask for a counter that would repeat
+    let _ = (own, on_chain, assigned);
+    [top, top.saturating_add(1)]
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPK: [u8; 3] = [0x76, 0xa9, 0x14];
+
+    fn tin(value: u64) -> TxIn {
+        TxIn { prev: [0; 32], vout: 0, value, script_pubkey: SPK.to_vec(), script_sig: vec![] }
+    }
+    fn tout(value: u64) -> TxOut {
+        TxOut { value, script: SPK.to_vec() }
+    }
+
+    /// SPEC-220: Σ vin = Σ vout + vb_in, the shape of a deposit without change (no vout, vb = -total).
+    #[test]
+    fn deposit_coins_read_integers_only() {
+        let t = "11".repeat(32);
+        let (vin, vout) = deposit_coins(
+            &json!([{"txid": t, "n": 3, "valueZat": 500_000, "script": "76a9"}]),
+            &json!([{"valueZat": 244_400, "script": "51"}]),
+        )
+        .unwrap();
+        assert_eq!((vin[0].vout, vin[0].value, vin[0].prev[0]), (3, 500_000, 0x11));
+        assert_eq!((vout[0].value, vout[0].script.clone()), (244_400, vec![0x51]));
+        // a float, a zero, a missing script, a short txid: refused
+        for bad in [
+            json!([{"txid": t, "n": 0, "valueZat": 1.5, "script": "51"}]),
+            json!([{"txid": t, "n": 0, "valueZat": 0, "script": "51"}]),
+            json!([{"txid": t, "n": 0, "valueZat": 5}]),
+            json!([{"txid": "11", "n": 0, "valueZat": 5, "script": "51"}]),
+        ] {
+            assert!(deposit_coins(&bad, &json!([])).is_err(), "{bad}");
+        }
+        // the deposit over them must balance (SPEC-220): 500,000 = 244,400 + 255,600
+        assert!(check_leaf_balance(-255_600, &vin, &vout).is_ok());
+        assert!(check_leaf_balance(-255_599, &vin, &vout).is_err());
+    }
+
+    #[test]
+    fn deposit_balance_is_exact() {
+        let vin = [tin(70_000), tin(30_000)];
+        assert!(check_leaf_balance(-100_000, &vin, &[]).is_ok());
+        assert!(check_leaf_balance(-60_000, &vin, &[tout(40_000)]).is_ok());
+        // a surplus to the miner or a fee taken back into change: refused
+        assert!(check_leaf_balance(-99_999, &vin, &[]).is_err());
+        assert!(check_leaf_balance(-100_001, &vin, &[]).is_err());
+        assert!(check_leaf_balance(-60_000, &vin, &[tout(39_999)]).is_err());
+        assert!(check_leaf_balance(-1, &[], &[]).is_err());
+    }
+
+    /// SPEC-219: no transparent input and Σ vout = vb exactly, the shape `withdraw` builds.
+    #[test]
+    fn withdrawal_balance_is_exact() {
+        assert!(check_leaf_balance(50_000, &[], &[tout(50_000)]).is_ok());
+        assert!(check_leaf_balance(50_000, &[], &[tout(20_000), tout(30_000)]).is_ok());
+        assert!(check_leaf_balance(50_000, &[], &[tout(49_999)]).is_err());
+        assert!(check_leaf_balance(50_000, &[], &[tout(50_001)]).is_err());
+        assert!(check_leaf_balance(50_000, &[tin(1)], &[tout(50_001)]).is_err());
+        assert!(check_leaf_balance(50_000, &[], &[]).is_err());
+        // rule 1a: a pool-internal transfer has no transparent side
+        assert!(check_leaf_balance(0, &[], &[]).is_ok());
+        assert!(check_leaf_balance(0, &[], &[tout(1)]).is_err());
+        assert!(check_leaf_balance(0, &[tin(1)], &[]).is_err());
+    }
+}
+

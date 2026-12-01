@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 use yewd_proto::{
     refuse, BackupRequest, DumpLine, DumpRequest, EncryptRequest, ImportDumpRequest, KeyRef,
-    PqImportRequest, PqPublic, Request, Response, UnlockRequest, IMPORTED_PQ_BASE,
+    PqImportRequest, PqPublic, Request, Response, Secret, UnlockRequest, IMPORTED_PQ_BASE,
 };
 
 use crate::build::signer_error;
@@ -136,6 +136,20 @@ impl Default for Opts {
     }
 }
 
+/// The passphrase a key export takes as its optional last argument (yewd's extension of
+/// `dumpprivkey`, `z_exportwallet` and `backupwallet`; the lead architect's ruling of 2026-11-29):
+/// handed to the signer with that one request, which verifies it and keeps nothing.
+pub(crate) fn export_passphrase(p: &[Value], i: usize) -> Result<Option<Secret>, RpcError> {
+    match p.get(i) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(Secret::new(s.clone()))),
+        Some(_) => Err(RpcError::new(
+            code::MISC_ERROR,
+            "JSON value is not a string as expected",
+        )),
+    }
+}
+
 fn str_arg(p: &[Value], i: usize) -> Result<&str, RpcError> {
     p.get(i)
         .and_then(|v| v.as_str())
@@ -148,16 +162,35 @@ fn sanitize(s: &str) -> String {
 }
 
 /// `EncodeDumpTime`: `%Y-%m-%dT%H:%M:%SZ`.
-/// The Yugen account seed of an earlier yewd (its own random seed, not the phrase's), sealed under
-/// the phrase's derived seed: the façade's `yugen` module answers these, so a dump carries it as a
-/// `yugensealed=<hex>` line and an import restores it (decision record Y-W12).
+/// The Yugen account's backup line, answered by the façade's `yugen` module (decision records
+/// Y-W12 and ycash6 N-A4): a dump carries ycashd's `yugenseed=<hex> # yugenaddr=<address>` line,
+/// which either wallet imports; an import also restores an earlier yewd's `yugensealed=<hex>`
+/// line (its own random seed, sealed under the phrase's derived seed). The seed itself is the
+/// signer's to hold (decision record Y-W13 §5.2); the façade's module answers only what its
+/// own files say.
 pub struct YugenSealed {
-    /// `derived seed hex` -> the sealed blob (hex), if this wallet has one.
-    pub export: fn(&str) -> Result<Option<String>, String>,
-    /// `(derived seed hex, sealed blob hex)`: restore it.
-    pub import: fn(&str, &str) -> Result<(), String>,
+    /// True while a Yugen seed an earlier yewd left in the façade's Yugen directory is still
+    /// to be moved into the signer (decision record Y-W13 §5.2; the façade moves it, once,
+    /// before an engine run). It must take no lock the engine's run holds: it is called with
+    /// the wallet's mutex held.
+    pub pending: fn() -> Result<bool, String>,
+    /// `(the account seed's fingerprint now, yugenseed hex)`: whether the signer has to adopt the dump's seed
+    /// (`false`: it is the account's already); an error when the wallet's Yugen state was made
+    /// with another seed.
+    pub import_check: fn(&str, &str) -> Result<bool, String>,
 }
 pub static YUGEN_SEALED: std::sync::OnceLock<YugenSealed> = std::sync::OnceLock::new();
+
+/// The seed of a dump's `yugenseed=<hex> # yugenaddr=<address>` line (ycashd `importwallet`:
+/// the first word of the line).
+pub fn yugenseed_line(dump: &str) -> Option<&str> {
+    dump.lines().find_map(|l| {
+        l.trim_end_matches('\r')
+            .split(' ')
+            .next()
+            .and_then(|w| w.strip_prefix("yugenseed="))
+    })
+}
 
 pub fn dump_time(t: i64) -> String {
     let days = t.div_euclid(86_400);
@@ -231,10 +264,107 @@ impl Wallet {
         }
     }
 
-    /// The Yugen account seed (hex, decision N-A2) from the signer; `-13` while locked.
-    pub fn yugen_seed(&self) -> Result<yew_core::keys::SecretString, RpcError> {
+    /// The Yugen account's keys without spend authority, from the signer, for one Yugen engine
+    /// run (decision record Y-W13 §5.1); `-13` while locked. A seed an earlier yewd left in the
+    /// façade's directory is moved into the signer by the façade before it asks (once).
+    pub fn yugen_view_keys(&self) -> Result<yewd_proto::YugenViewKeys, RpcError> {
         self.ensure_unlocked()?;
-        match self.signer.request(Request::YugenSeed) {
+        match self.signer.request(Request::YugenViewKeys) {
+            Ok(Response::YugenViewKeys(v)) => Ok(v),
+            other => Err(signer_error(other)),
+        }
+    }
+
+    /// Is `address` (with the full address `full` of a short form, hex) one of the Yugen
+    /// account's? The signer answers from its own keys (fifth review round, I).
+    pub fn yugen_own_address(
+        &self,
+        address: &str,
+        full: Option<String>,
+        hosts: Vec<String>,
+    ) -> Result<bool, RpcError> {
+        self.ensure_unlocked()?;
+        match self
+            .signer
+            .request(Request::YugenOwnAddress(yewd_proto::YugenOwnAddress {
+                address: address.to_string(),
+                full,
+                hosts: Some(hosts),
+            })) {
+            Ok(Response::YugenOwnAddress(b)) => Ok(b),
+            other => Err(signer_error(other)),
+        }
+    }
+
+    /// The canonical recipient key of a typed Yugen address, by the signer
+    /// ([`Request::YugenRecipientKey`]); `None` when the signer does not read it as one.
+    pub fn yugen_recipient(&self, typed: &str) -> Option<yewd_proto::YugenRecipient> {
+        match self
+            .signer
+            .request(Request::YugenRecipientKey(typed.to_string()))
+        {
+            Ok(Response::YugenRecipientKey(k)) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// The three requests the façade's relay makes for a running Yugen engine (Y-W13 §5.1,
+    /// §5.3): `rkh_d` of address identifiers, the signature of a transfer with the intent the
+    /// façade states, and the account's tags on chain as the façade read them (the counter
+    /// record). Any other request is refused here: the relay is not a general line to
+    /// the signer.
+    pub fn yugen_relay(&self, r: Request) -> Result<Response, String> {
+        match r {
+            Request::YugenAddressKeys(_)
+            | Request::SignYugenTransfer(_)
+            | Request::YugenOtagReport(_) => self.signer.request(r),
+            _ => Err("not a request of the Yugen engine's relay".into()),
+        }
+    }
+
+    /// Asks the signer to take a Yugen account seed into its custody (Y-W13 §5.2).
+    pub fn yugen_adopt(&self, a: yewd_proto::YugenAdopt) -> Result<(), RpcError> {
+        match self.signer.request(Request::YugenAdoptSeed(a)) {
+            Ok(Response::YugenAdopted(_)) => Ok(()),
+            Ok(Response::Refused(r)) if r.code == refuse::FAILED || r.code == refuse::MALFORMED => {
+                Err(RpcError::new(
+                    code::WALLET_ERROR,
+                    format!("Yugen account: {}", r.reason),
+                ))
+            }
+            other => Err(signer_error(other)),
+        }
+    }
+
+    /// A dump or an import while a seed an earlier yewd left is still outside the signer would
+    /// write, or compare with, the wrong account: refused until the façade has moved it.
+    pub fn yugen_migrate(&self) -> Result<(), RpcError> {
+        let Some(h) = YUGEN_SEALED.get() else {
+            return Ok(());
+        };
+        let werr = |e: String| RpcError::new(code::WALLET_ERROR, format!("Yugen account: {e}"));
+        if (h.pending)().map_err(werr)? {
+            return Err(werr(
+                "a Yugen seed an earlier yewd left is still to be moved into the signer: unlock the wallet, \
+                 make a Yugen call (yugen_getbalance), then repeat this"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The Yugen account seed as an export (a dump's `yugenseed=` line): an encrypted wallet's
+    /// passphrase comes with the request; `-13` while locked, `-14` for a wrong passphrase.
+    pub fn yugen_seed_export(
+        &self,
+        passphrase: Option<Secret>,
+    ) -> Result<yew_core::keys::SecretString, RpcError> {
+        self.ensure_unlocked()?;
+        match self
+            .signer
+            .request(Request::YugenSeed(yewd_proto::YugenSeedExport {
+                passphrase,
+            })) {
             Ok(Response::Dumped(h)) => Ok(yew_core::keys::SecretString::new(h.to_string())),
             other => Err(signer_error(other)),
         }
@@ -293,7 +423,7 @@ impl Wallet {
             }
         }
         self.state_call(Request::Encrypt(EncryptRequest {
-            passphrase: pass.to_string(),
+            passphrase: Secret::new(pass.to_string()),
             pq: ranges,
         }))
         .map_err(|e| {
@@ -328,7 +458,7 @@ impl Wallet {
             RpcError::new(code::MISC_ERROR, "JSON value is not an integer as expected")
         })?;
         self.state_call(Request::Unlock(UnlockRequest {
-            passphrase: pass.to_string(),
+            passphrase: Secret::new(pass.to_string()),
             timeout,
         }))?;
         // the keypool top-up a locked wallet could not do
@@ -393,6 +523,7 @@ impl Wallet {
         match self.signer.request(Request::Backup(BackupRequest {
             path: path.display().to_string(),
             facade,
+            passphrase: export_passphrase(p, 1)?,
         })) {
             Ok(Response::Written(p)) => Ok(J::Str(p)),
             Ok(Response::Refused(r)) if r.code == refuse::FAILED => {
@@ -435,15 +566,19 @@ impl Wallet {
             text("# - language=English".into()),
             text(format!("# - fingerprint={}", self.st.public.seed_fp)),
         ];
-        if let Some(h) = YUGEN_SEALED.get() {
-            let derived = self.yugen_seed()?;
-            let sealed = (h.export)(&derived)
-                .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("Yugen account: {e}")))?;
-            if let Some(x) = sealed {
-                lines.push(text("# - Yugen account of an earlier yewd: its seed is NOT derived from the phrase; sealed under it:".into()));
-                lines.push(text(format!("yugensealed={x}")));
+        // before the file exists: a Yugen account whose seed is not available refuses the dump
+        // (ycashd `WriteWalletDumpToFile`, never a dump without it)
+        let yugen = match YUGEN_SEALED.get() {
+            // the line is the signer's word alone (finding F): the account seed it holds (the
+            // phrase's, or the one it adopted) and that account's first address as the signer
+            // derives it. Nothing here is read from the Yugen engine's directory.
+            Some(_) => {
+                self.yugen_migrate()?;
+                let seed = self.yugen_seed_export(export_passphrase(p, 1)?)?;
+                Some((seed, self.yugen_view_keys()?.first_address))
             }
-        }
+            None => None,
+        };
         if !self.st.public.imported.is_empty() {
             for t in [
                 "#",
@@ -575,10 +710,18 @@ impl Wallet {
             }
         }
         lines.push(text(String::new()));
+        // ycashd's Yugen section (doc/yugen-node.md N-A4): the account's seed, so that a restore
+        // into a wallet with another phrase still finds the notes, and its first address
+        if let Some((seed, addr)) = yugen {
+            lines.push(text("# Yugen account".into()));
+            lines.push(text(format!("yugenseed={} # yugenaddr={addr}", &*seed)));
+            lines.push(text(String::new()));
+        }
         lines.push(text("# End of dump".into()));
         match self.signer.request(Request::Dump(DumpRequest {
             path: path.display().to_string(),
             lines,
+            passphrase: export_passphrase(p, 1)?,
         })) {
             Ok(Response::Written(p)) => Ok(J::Str(p)),
             Ok(Response::Refused(r)) if r.code == refuse::FAILED => {
@@ -598,16 +741,36 @@ impl Wallet {
     ) -> Result<J, RpcError> {
         self.ensure_unlocked()?;
         let path = str_arg(p, 0)?;
-        // a Yugen account of an earlier yewd (yugensealed=): restored before the signer's import
+        // the Yugen account (ycashd's and yewd's `yugenseed=`, an earlier yewd's `yugensealed=`):
+        // restored before the signer's import (ycashd `importwallet` reads the line in order)
         if let Ok(t) = std::fs::read_to_string(path) {
+            if let Some(x) = yugenseed_line(&t) {
+                let h = YUGEN_SEALED.get().ok_or_else(|| RpcError::new(code::WALLET_ERROR, "Yugen account: this yewd has no Yugen engine; the dump's yugenseed line cannot be restored"))?;
+                // the account's seed stays in the signer: its fingerprint says whether the
+                // dump's line is this account's already
+                self.ensure_unlocked()?;
+                self.yugen_migrate()?;
+                let held = self.yugen_view_keys()?.seed_fp;
+                let adopt = (h.import_check)(&held, x).map_err(|e| {
+                    RpcError::new(code::WALLET_ERROR, format!("Yugen account: {e}"))
+                })?;
+                if adopt {
+                    self.yugen_adopt(yewd_proto::YugenAdopt::Plain {
+                        seed: Secret::new(x.to_string()),
+                        passphrase: None,
+                    })?;
+                }
+            }
             if let Some(x) = t
                 .lines()
                 .find_map(|l| l.trim_end_matches('\r').strip_prefix("yugensealed="))
             {
-                let h = YUGEN_SEALED.get().ok_or_else(|| RpcError::new(code::WALLET_ERROR, "Yugen account: this yewd has no Yugen engine; the dump's yugensealed line cannot be restored"))?;
-                let derived = self.yugen_seed()?;
-                (h.import)(&derived, x.trim()).map_err(|e| {
-                    RpcError::new(code::WALLET_ERROR, format!("Yugen account: {e}"))
+                // an earlier yewd's line: the signer opens it and holds the seed (after a seed
+                // this wallet's own directory still held, so that one is never passed over)
+                self.ensure_unlocked()?;
+                self.yugen_migrate()?;
+                self.yugen_adopt(yewd_proto::YugenAdopt::Sealed {
+                    blob: x.trim().to_string(),
                 })?;
             }
         }

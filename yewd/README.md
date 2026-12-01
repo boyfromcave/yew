@@ -51,6 +51,10 @@ node and one wallet.
 
    Keep `yewd-signer` beside `yewd` (or name it with `-signerbin`): yewd starts it as its child,
    and it alone holds the seed.
+   If `CARGO_TARGET_DIR` is set on your machine, point it at a directory used by this
+   repository alone for these builds (`CARGO_TARGET_DIR=$PWD/yewd/target`): a target directory
+   shared with other workspaces can mix their artefacts and fail the release build with a
+   spurious "two different versions of crate `sapling_crypto`".
 2. **Configure koganyd** with its RPC on another loopback port and its cookie (on by default) in a
    directory you name. For the fast testnet, beside your `[network]` section:
 
@@ -84,7 +88,9 @@ node and one wallet.
    block extends, is at its header tip) and the scan has reached its tip
    (`getwalletinfo.restore_in_progress`).
 5. **Back up** with `backupwallet` (or `z_exportwallet`, with `-exportdir`), and keep the recovery
-   phrase (`z_exportwallet` writes it). Watched scripts are not derived from the phrase: after a
+   phrase (`z_exportwallet` writes it). On an encrypted wallet every key export (`dumpprivkey`,
+   `z_exportwallet`, `backupwallet`) takes the wallet passphrase again as its last argument, for
+   that one call: the signer verifies it and keeps nothing, and an unlock does not stand in for it. Watched scripts are not derived from the phrase: after a
    restore from it, import them again.
 6. **Mining to the wallet** (optional): `yewd -initwallet` creates the wallet and prints its
    coinbase address; give it to koganyd as `mining.miner_address`. Where Yellowback is live, quote
@@ -105,7 +111,7 @@ yewd/
 ├── wallet/        crate yewd-wallet: wallet state, sync and builders on yew-core (S1, S2)
 ├── signer/        crate yewd-signer, binary `yewd-signer`: the seed and the public bundle (S1); the
 │                  Unix-socket server, the signing policy, the sign-once records (S2)
-├── proto/         crate yewd-proto: the protocol (version 1): requests, responses, key references, the
+├── proto/         crate yewd-proto: the protocol (version 2): requests, responses, key references, the
 │                  preview both ends compute, the YV act codec and the set messages, the socket client
 ├── qa/s1_wallet_reads.py   the S1 exit gate on ycash6's functional framework (below)
 ├── qa/s2_wallet_builders.py   the S2 exit gate: every build RPC on yewd beside the same request on ycashd
@@ -199,16 +205,20 @@ ycashd's wallet arguments (`-keypool`, `-exportdir`, …) and a ycashd-format `y
 | `-testnetprofile=<profile>` | `fast` | with `-testnet` only, as ycashd's: `fast` (testnet-yb-fast: Vault at 510,400, the YED fast column) is the one profile yewd signs for; `slow` and `legacy` (shadow forks of mainnet under their own branch ids, for which librustzcash6 has no consensus parameters) are refused. The backend must report the same profile (`getblockchaininfo.testnetprofile`) and Vault height, or wallet calls fail. A `<datadir>/testnet/` of an older yewd stops the start until it is moved to `testnet-yb-fast/`. On testnet the signer's Sapling builds (a Sapling source or recipient) use librustzcash6's `TEST_NETWORK`, which is testnet-yb-fast; a build is refused only if those heights ever differ from the node's (`check_light_params`) |
 | `-rpcbind=<ip>[:port]` | `127.0.0.1` | listen address, repeatable |
 | `-rpcport=<port>` | 8832; 18832 on testnet and regtest | listen port (ycashd's defaults: the façade stands where ycashd stood) |
-| `-rpcuser=<u>` `-rpcpassword=<p>` | — | client credentials; without `-rpcpassword`, cookie authentication |
+| `-rpcuser=<u>` `-rpcpassword=<p>` | — | client credentials; without `-rpcpassword`, cookie authentication. **Put a password in `yewd.conf` (mode 0600), not on the command line**: a process's arguments can be read by other processes (the Yugen engine runs as yewd's user). Given there, yewd erases it from its own argument area at once and warns (decision record Y-W13 §5.9, M2) |
 | `-rpccookiefile=<file>` | `<datadir>/<net>/.cookie` | the cookie yewd writes (`__cookie__:<64 hex>`, mode 0600) and removes at exit; so `ycash-cli -datadir=<datadir>` finds it |
 | `-rpcallowip=<ip\|ip/n\|ip/mask>` | loopback only | allowed client subnets, repeatable; loopback is always allowed |
 | `-backendrpcconnect=<ip>` | `127.0.0.1` | the node's RPC address |
 | `-backendrpcport=<port>` | **required** | the node's RPC port |
 | `-backendrpccookiefile=<file>` | — | the node's `.cookie`; re-read when the node refuses it, so a node restart is followed: after a 401 (ycashd), or after a connection the node closed unanswered while the file on disk changed (koganyd up to beta3 answers a stale cookie that way; yewd up to beta3 then failed every call with "connection closed before message completed" until it was restarted itself) |
-| `-backendrpcuser=<u>` `-backendrpcpassword=<p>` | — | instead of the cookie (one of the two is required) |
+| `-backendrpcuser=<u>` `-backendrpcpassword=<p>` | — | instead of the cookie (one of the two is required); the password as `-rpcpassword`'s: in `yewd.conf`, or prefer the cookie |
 | `-stopbackend` | off | `stop` also sends `stop` to the node (the harness bundle: the pair is one node, H6) |
 | `-signer=<socket>` | — | a signer someone else runs (`yewd-signer serve`): its Unix socket; without it yewd starts its own |
 | `-signerbin=<file>` | `yewd-signer` beside `yewd` | the signer binary yewd runs: `init` (and `public` for `-initwallet`), then `serve -watchstdin` |
+| `-signerdir=<dir>` | `<datadir>/<net>/signer` | the directory of the signer yewd starts (it need not be inside yewd's tree; the `wallet.dat` stand-in is then off) |
+| `-yugenwrap=<command>` | — | run the Yugen engine under this command, split at spaces (a sandbox launcher; "The signer's trust model", `docs/isolation/`) |
+| `-yugensandbox=0\|1` | 1 on macOS, 0 elsewhere | run the Yugen engine under yewd's built-in sandbox (macOS `sandbox-exec` with `docs/isolation/yewd-yugen.sb`, an allow-list: the system's libraries, the engine's binary and directory, the mailbox hosts' TCP ports, nothing else); a `-yugenwrap` launcher replaces it; where it cannot be applied the engine is not run. Without a sandbox or a launcher, payments that wait for the mailbox hosts are refused |
+| `-yugentimeout=<s>` | 1800 | the longest one Yugen engine run may take; a run past it, or one that writes more than 64 MiB of answer, is stopped with every process under it (its provers) and answers an error; a chain scan keeps its progress every 500 blocks, so the next call goes on |
 | `-walletpoll=<ms>` | 1000 | how often the wallet follows the node between calls (the poll fallback); 0 = only at calls (every wallet RPC syncs first anyway: the barrier, H1) |
 | `-initwallet` | | create the wallet (the seed in `<datadir>/<net>/signer/`, birthday 0), print `{"mineaddress": "<s…>"}` and exit; needs no backend (H8, below) |
 | `-exportdir=<dir>` | — | where `z_exportwallet` and `backupwallet` write (ycashd's) |
@@ -515,6 +525,17 @@ records that refusal and moves the rewards with `z_sendmany` instead.
 **Do not use a YEW address as a mining payout.** Pay post-quantum rewards to an address held in a
 yewd or ycashd wallet, which knows coinbase and shields it.
 
+### A deposit a bundle skipped
+
+A Yugen deposit (`yugen_shield`, `z_sendmany` from a transparent or Sapling source) may be
+bundled by a miner, and a mined bundle may **skip** it (the pool at its cap, or its coin not
+yet spendable: rules S2/S3). It has not failed: anyone holding its signed record can bundle it
+again until its expiry height (anchor + 96). yewd's `gettransaction` and `listtransactions`
+show an unmined deposit, skipped or not (the node's `yugen_getblockdata` names only applied
+records), with `yugen_deposit: {"state": "pending", "pending_until": N, "note": …}` until
+block N. yewd never retries it by itself. To cancel it early, spend one of its input coins
+(any send from that coin); after block N it is `expired` and its coins are free.
+
 ## The signer (S2)
 
 K-24 (a): the façade builds, the signer signs. `yewd` starts `yewd-signer -datadir=<datadir>/<net>/signer
@@ -523,10 +544,400 @@ child's standard input open; the signer exits when the façade does. The socket 
 `<datadir>/<net>/signer/signer.sock`, or `/tmp/yewd-<uid>/<16 hex of SHA-256(signer dir)>.sock` when
 that path is longer than a Unix socket address takes (macOS: 104 bytes; F-S2-1); both ends compute it
 with `yewd_proto::client::socket_path`. Mode 0600, the directory 0700 and the caller's own, and the
-signer checks every connection's peer UID (`getpeereid`, `SO_PEERCRED`) against its own.
+signer checks every connection's peer UID (`getpeereid`, `SO_PEERCRED`) against its own, or,
+started with `-allowuid`/`-adminuid`, against those lists (the isolated install, below).
 
-**Protocol version 1** (`yewd-proto`). One JSON object per line each way, in order:
-`{"version": 1, "op": <op>, "body": <body>}` → `{"result": <kind>, "body": <body>}`. A request of
+**The signer's trust model.** Stated plainly, because a split into processes can read as more
+than it is. Design and reasons: decision record
+`docs/decisions/2026-11-29-signer-trust-boundary.md` (Y-W13). There are three processes: the
+**signer** (`yewd-signer`: every spending key, the recovery phrase), the **façade** (`yewd`: it
+parses RPC input and the node's answers) and the **Yugen engine** (`yewd-yugen`: it parses chain
+data and mailbox-host answers, talks to the hosts and runs the provers).
+
+*What holds in every install.*
+- **No spend authority leaves the signer.** The engine runs on the Yugen account's *viewing*
+  keys (`yugen_view_keys`: no Falcon signing seed, no recovery keys, no account key, no seed)
+  and holds no transparent key. It states a transfer by its parts; the signer rebuilds the
+  whole transfer with its own keys, checks it against what the user asked for, and signs only
+  its own bytes (`sign_yugen_transfer`). No request gives the Yugen seed, the recovery phrase
+  or any private key without the export passphrase.
+- **The engine cannot name a recipient, and cannot ask the signer itself.** Its only line to
+  the signer is a socket pair it inherits from the façade. The façade attaches the intent of
+  the RPC it is serving (the typed address, amount and memo, or the withdrawal address), one
+  signature a call; a payment queued for the next sync is signed from the façade's own record
+  (`<datadir>/<net>/yugen-intents.json`, outside the engine's directory), once, and a call
+  whose signature was used leaves no queued payment behind. **That record is kept, and signed
+  from, only when the engine runs confined** (the built-in sandbox on macOS, a `-yugenwrap`
+  launcher elsewhere): without one the engine is the façade's user and could write an entry
+  itself, so a payment that would have to wait for the mailbox hosts is refused with an
+  error that says so, and nothing queued is ever signed. A read call gets no signature.
+  A queued payment not sent within 1,152 blocks (about a day) **expires**: it is dropped,
+  reported in yewd's log, and never signed after that. A signature refused for a reason
+  that can pass (the wallet locked, the signer out of reach) is asked for again at the next
+  sync, three times at most; any other refusal marks it failed with the reason. **Every
+  signature is written ahead** (sixth review round, 1): the request goes to the façade's
+  signature log (`<netdir>/yugen-intents.signed.json`, fsynced) before the signer is asked,
+  and the signature reaches the engine only after the log (and a queued payment's record)
+  says `signed`; a write that fails withholds it, and a log that cannot be read, is too
+  large or is damaged stops every Yugen payment until it is repaired (never overwritten). A
+  record that yewd left half way through its signature was therefore never handed out: it
+  is reported `interrupted` (not paid) and never signed again. **A signed payment is
+  followed on the façade's own node, never on the engine's word**: the record keeps the
+  transfer's nullifiers, anchor and the digest of its bytes, and after each engine run the
+  façade asks its node (`gettransferstatus`): `submitted` while the transfer is in the
+  mempool, `mined` at the node's height only when the transfer the node mined is the signed
+  one (another transfer spending the same note is `conflicted`: not paid), each followed for
+  100 blocks more so a reorganisation corrects it, `unmined` only once the tip is past the
+  anchor + 96 (the expiry height) + 100 blocks without it. A record still followed is never
+  pruned. The `z_sendmany` operation of a queued payment reads this record, not the engine's
+  files, and ends at `submitted` or `mined`. **No payment twice** (seventh review round,
+  A; eighth, 1 and 2). yewd keeps its own log of every transfer it had signed
+  (`yugen_listsigned`) and decides each on its own node, never on the engine's word.
+  **The rule**: a signed transfer holds later payments back until it is **mined** (a
+  block's transfer with exactly the signed bytes) or **six blocks past its last minable
+  height** (`anchor + 96`; for a `conflicted` one, six blocks past the block whose
+  transfer spent its note). Nothing else ends the hold. Meanwhile it is **sent** for as
+  long as yewd's node shows it in its mempool (the txid is the node's; a txid the engine
+  answers proves nothing, and a transfer the mempool dropped is undecided again: "was
+  sent …, no longer in the node's mempool"), **replaced** for as long as a transfer that
+  had to spend one of its notes is sent or mined, and otherwise **open**. A call whose
+  signature was handed out and whose transfer the node does not show is answered -4 "this
+  payment was SIGNED … UNDECIDED …" (or "CONFLICTED … NOT paid"), whatever the engine
+  reported. Then:
+  - **while a signed transfer is open, every new payment** (`yugen_send`,
+    `yugen_withdraw`, the Yugen account's `z_sendmany`, Yugen -> Sapling) **is refused**
+    (-4, the earlier payment named), unless the call carries
+    **`pay_while_undecided: true`** (in `yugen_send`'s options object, `yugen_withdraw`'s
+    third or fourth parameter, or the `z_sendmany` recipient object), which means
+    **replace**: the new transfer must spend a note of every open transfer, and of every
+    transfer one of those had replaced that could still be mined (a replacement of a
+    replacement still conflicts with the original). yewd names the nullifiers (from its
+    log) in the signing request, tells the engine which notes to spend (`-mustspend`),
+    and the signer signs only a transfer that spends them as notes of the account;
+    consensus then admits **at most one** of the replaced transfers and the new one. The
+    answer carries a `warning` saying so (`yugen_send` and `yugen_withdraw` then answer
+    the object, not the bare txid). No waiting window: a user can replace at once, and
+    while yewd's node shows the replacement the replaced transfer holds nothing back; if
+    the replacement leaves the mempool unmined, the replaced one is open again. The
+    refusal names the option only when it would work. Not replaceable: more open
+    transfers over different notes than one transfer's two spends cover, and an entry
+    signed by an earlier yewd (which did not record which nullifier is a note's): the
+    refusal then says so and names the block their holds end at. yewd signs no transfer
+    whose anchor leaves fewer than 16 blocks to be mined in (the engine's own anchor
+    always leaves 78 or more). The replacement set is computed again when the engine
+    asks for the signature: if a transfer became open in between (its replacement left the
+    mempool) and the new one does not replace it, nothing is signed;
+  - **the same payment again**, when an earlier copy was signed, never sent, and is now
+    replaced by another transfer, is made as a replacement of that copy: the new copy
+    spends its note (the copy conflicts only with its replacement, which may still leave
+    the mempool);
+  - **the same payment again** (the same canonical recipient, amount and memo; for Yugen
+    -> Sapling the same Sapling address, amount and memo) while the first copy is sent, or
+    was mined less than 100 blocks ago, is refused: "already sent, txid …" (a client that
+    timed out and retries does not pay twice). **`pay_again: true`** pays a further time
+    on purpose and replaces none of the copies; without it `pay_while_undecided: true`
+    replaces every copy that is sent and not mined (a mined one stays paid; with only a
+    mined copy the call is still refused). With both options `pay_again` decides the same
+    payment and `pay_while_undecided` what is open. yewd's node refuses a transfer that
+    conflicts with one in its mempool, so a replacement of a copy that is still **sent**
+    stays undecided until the first is mined: the option is of use once the first copy
+    has left the mempool. A different payment is not held back;
+  - **a queued payment still waiting** (and not past its expiry) holds back a payment to
+    the same canonical recipient (the short hash of the static address, read by the
+    signer: full or short form, a payment request stripped, any letter case), whatever
+    the options; **`yugen_cancelqueued <id>`** removes it (it is then never signed), so a
+    mailbox host that withholds a record cannot keep the user from paying. A recipient
+    the signer does not read is refused. A queued payment that was signed is on the same
+    log, held like a direct one, and the scheduled sync signs no queued payment while any
+    transfer is open.
+
+  The engine records a transfer
+  (its notes pending, its bytes kept) before it submits it, so an accepted submission whose
+  answer was lost is followed too, and it releases the notes only past the expiry height
+  plus the same 100 blocks. `yugen_listqueued` lists the façade's record with what the user
+  asked for and the transfer's txid, newest first; `yugen_listsigned` the façade's log of
+  signed transfers, each decided by its node (`sent`, `mined`, `conflicted`, `undecided`,
+  `replaced`, `expired`, `requested`, `refused`; `detail`, a sentence where the word alone
+  would mislead; `holds`, true when it holds a payment back now; the nullifiers; what it
+  replaced). **A payment call is answered by yewd, not by the engine**: a success is
+  yewd's own object (the node's txid, anchor, expiry, fee, and `route` when it is
+  `request` or `static`); a call that ended without a signature is the engine's error,
+  marked as such, or a queued payment as exactly `{status: "pending", id, message}`, or
+  -4 "nothing was signed: not paid". **What a read passes on from the engine**
+  (`yugen_status`, `yugen_sync`, `yugen_getbalance`, `yugen_getbalances`,
+  `yugen_listreceived`, `yugen_rescan`, and `yugen_listsubmitted`, the engine's own list:
+  submitted, mined, unmined, replaced; a transfer the node lost while it can still be
+  mined is submitted again, the same bytes) is marked: `source: "engine output (not
+  verified by yewd)"` on an object and on each row, the same words before a text. Text of
+  the engine's that reaches a user (an error of a call that signed nothing, a queued
+  payment's failure) carries that prefix
+  (decision record §5.9, M4; §5.10; §5.12).
+- **Reorganisations.** The engine's chain scan keeps the hashes of its last 100 blocks
+  (above the node's deepest reorganisation, 99), checks the last one at the start of every
+  scan, and on a reorganisation goes back to the fork point (the note tree, the notes found
+  and spent above it, the scan's tag hits, a host session past it) and reads the new branch;
+  deeper than the window it scans again from activation. A node whose tip is below the
+  wallet's last scanned block is **behind**: the scan says so and changes nothing (it never
+  rewinds on such a node's word), unless the node's chain differs from the kept hash at or
+  below its tip: that is a reorganisation to a shorter, heavier chain and is rewound (sixth
+  review round, 10). `yugen_rescan` (and yewd's `-rescan`, at the first Yugen
+  call, asked for again only when that call failed before the engine started) scans again
+  from activation on request, keeping the spends it submitted pending until it finds their
+  notes again; no file needs to be deleted by hand. The engine writes `summary.json` beside
+  its state (notes, queued payments, submitted transfers, no note tree), which is what the
+  façade reads for the account's rows, so the state file may grow past any read limit.
+- **The engine has no authority at the node.** It is given neither the node's address nor
+  its cookie or password. Its node calls go to the façade on the same inherited line, and
+  the façade makes only these on its own connection, each with exactly the parameters it
+  takes: `yugen_getinfo`, `yugen_getblockdata <height>`, `getblockcount`,
+  `getblockhash <height>`, `gettransferstatus <hex>`, `validateaddress <address>`,
+  `z_validateaddress <address>`, `submittransfer {tx, route: "leaf"}` and
+  `sendrawtransaction <hex>`. Every other call (a node wallet's `sendtoaddress` or
+  `dumpprivkey`, `backupwallet`, `stop`, `invalidateblock`, `setban`) is refused before the
+  node is asked. **yewd is made for a node without a wallet** (koganyd, or
+  `ycashd -disablewallet`); it prints a warning at start when its node answers
+  `getwalletinfo`, because that wallet's keys are outside the signer and every RPC client
+  of yewd reaches them through the calls yewd forwards.
+  The engine runs as the façade's user and can open the signer's socket by its path; that
+  gets it nothing: **the signer signs, answers keys, exports and imports on the façade's
+  channel only** (a socket pair the signer inherits from the yewd that starts it; for a
+  signer someone else starts, the first connection that asks after its start, later only by
+  a secret that connection was given). A connection by path may `lock`, and in the
+  single-user default `unlock` and `encrypt` (the operator's commands).
+- **A deposit** (`sign_yugen_deposit`): the signer checks the recipient's note and package,
+  that `rseed` and the KEM coins are the seed's PRFs, that own change with value is recoverable
+  from the seed (its outgoing tag is the account's at a counter below 4,096, which yewd's
+  restore tries, and is at or below the signer's record for the epoch, none skipped), and that transparent change is
+  a seed key below a fixed index bound. The engine's two dummy spends are signed by a throw-away
+  key; the value is authorized by the transparent inputs, which the signer signs.
+- **Every Yugen account seed is the signer's** (`yugen_adopt_seed`,
+  `<signer dir>/yugen-account.json`, sealed with the wallet): the phrase's, an earlier yewd's
+  own, or an imported `yugenseed=` line's. **Which seed is adopted is the signer's decision,
+  not a file's.** An earlier yewd's *sealed* seed (`legacy-seed.sealed`, a dump's
+  `yugensealed=` line) opens only under a key made from this wallet's own phrase, so it
+  vouches for itself; the façade moves it once (it records what was in the engine's
+  directory when this version first starts, `<datadir>/<net>/yugen-migration.json`, and
+  never again takes a seed from there). A *plain* seed (an old state file's `seed`, a
+  `yugenseed=` line of another account) is stored in an **encrypted** wallet only with the
+  wallet passphrase in the same request: the operator's `yewd-signer adopt -from=<file>`,
+  typed at the terminal. So a wallet on its phrase's seed never changes account because of
+  a file someone planted, and the façade says so when it meets one ("remove that file").
+  **Upgrade path**: a wallet with a sealed legacy seed needs nothing; an encrypted wallet
+  whose earlier yewd left a *plain* seed answers every Yugen call with the `adopt` command
+  until the operator has run it once; `z_importwallet` of a dump whose `yugenseed=` line is
+  another account's into an encrypted wallet is refused with the same command. In a wallet
+  that is **not encrypted** there is no passphrase to ask for: the façade's one-time move
+  and `z_importwallet` adopt a plain seed as before (whoever can forge the record there can
+  read the recovery phrase itself: encrypt the wallet). A dump's `yugenseed=` line and its
+  address comment are the signer's own data; **every dump of a wallet now carries a
+  `yugenseed=` line** (the account seed the signer holds, the phrase's own too), so a dump
+  is a full copy of the Yugen account's spend authority, as it is of every other key.
+
+*What a compromised engine can still do* (it holds the viewing keys and a network connection):
+1. read everything the account does (balances, notes, counterparties, memos) and send it
+   anywhere;
+2. refuse or delay service, build transfers the node rejects, leave a signed transfer
+   unsubmitted (the signature is good for that transfer only, within its anchor's window);
+3. not show a wrong *receiving* address through yewd: an address it makes reaches the user
+   (`yugen_getaddress`, `yugen_newaddress`, `z_getnewaddress "yugen"`) only once the signer
+   confirms from its own keys and yewd's configured mailbox hosts that it is the account's
+   (encapsulation key, hosts, flags and payment request included). The façade's list
+   (`<netdir>/yugen-addresses.json`, outside the engine's directory) holds the confirmed
+   **static** addresses only and alone feeds `z_listaddresses` and the rows; an address
+   with a payment request (a one-time address) is confirmed by the signer each time it is
+   asked about and never listed, so one-time addresses cannot fill the list. A list that
+   cannot be read is an error, never an empty list; an earlier yewd's list is migrated a
+   few lines per call, every line, and counts as migrated only when each line was
+   confirmed or refused by the signer (sixth review round, 5; seventh, C). What the engine
+   prints elsewhere (its own command line, a log) is not checked;
+4. delete or replace this wallet's address record at the mailbox hosts (payers then fail to
+   resolve it: denial, not misdirection, since a short address commits to its record);
+5. publish the wallet's future dummy nullifiers, or leave signed transfers unsubmitted
+   (denial). Since the third review round the signer skips no counter (below), so a restore
+   by the specification's gap of 20 still finds every counter the signer signs unless 20
+   consecutive signed counters of an epoch (ten transfers in a row) went unmined. Before,
+   one unmined transfer signed at `top + 18, top + 19` and a retry at `top + 38, top + 39`
+   were enough to put the change past such a restore (yewd's own restore, which tries every
+   counter below 4,096, finds it either way);
+6. in a deposit, choose what the signer does not check: the package bucket (a wrong one hides
+   the payment from the recipient's normal sync until a full restore), the expiry beyond the
+   anchor rule, the zero note's fields.
+
+7. not choose where change goes in the counter space: **the signer keeps a record of
+   outgoing-tag counters** (`<signer dir>/yugen-otag.json`, per epoch one past the highest
+   counter it has signed) and signs each output's counter only when it is exactly the
+   epoch's next (none skipped, **none signed twice**: sixth review round, 7; a retry after a
+   failed submission takes the next ones), below 4,096 in any case. After a restore of the signer the
+   engine reports the account's tags its scan found; the façade reads each named transfer
+   from its own node, and the signer accepts a tag only when it is its own at that counter in
+   the transfer's anchor epoch, and only along a chain from its record with no step above
+   the gap (review finding G: decision record §5.3);
+8. lock the wallet (`lock` by the socket's path) where it can reach a Unix socket (not under
+   the macOS sandbox): denial;
+9. **hide a success, withhold a signed transfer, or claim a success it never asked a
+   signature for**: answer an error, or a made-up txid, for a payment, submit it later, or
+   never. The user is told by yewd, not the engine: SENT with the node's txid while
+   yewd's node shows the transfer, SIGNED and UNDECIDED (or CONFLICTED) otherwise, and
+   "nothing was signed: not paid" for a "success" of a call that had no signature (a
+   payment call passes on nothing of the engine's but its error text, marked, and whether
+   the recipient was paid by request or static address). While a signed transfer is open
+   a new payment must replace it (`pay_while_undecided`: it spends a note of every open
+   transfer and of those they replaced), so the engine cannot get two mined, also not by
+   a replacement built to expire or a transfer the mempool drops (decision record §5.12,
+   A; §5.13). Left: it can make a payment fail; after a replacement **which** of the two
+   is mined is not the user's choice (a miner's, or the engine's if it reaches a miner
+   first); and what the engine prints in a **read** (`yugen_status`, `yugen_sync`, the
+   balances, `yugen_listsubmitted`) is its own, marked `source: engine output (not
+   verified by yewd)`, never checked;
+10. with a leaked viewing key (`ovk_view`; a past engine compromise for instance), **pay for
+   deposits carrying the account's own tags**. Since the seventh review round this no
+   longer stalls an intact signer: its counter record is complete for every epoch after
+   the one it was begun in (`born_epoch`: the epoch of yewd's node's tip + 95 at the
+   record's first contact, or of its first signature's anchor + 95; since the eighth
+   round a record that never signed has one too), and there the signer follows only its
+   own signatures; chain reports are ignored. The
+   planted tag is then on chain twice (the planted output and, later, the wallet's own at
+   that counter), which shows the public that the two transactions belong together: only
+   what the key's holder knows and could publish anyway. **A leaked viewing key cannot be
+   revoked: move the funds to a wallet of a new seed.** In the epoch the record was begun
+   in (and before: a restored signer, a lost `yugen-otag.json`) reports are still followed
+   and about **103** such deposits (two tags each, steps of 20: 40 counters per deposit)
+   use up the 4,096 counters: the wallet cannot send until the next epoch (8,064 blocks,
+   about a week), once. **Capacity**: two counters per signature, so 2,048 signatures per
+   epoch; past that every payment is refused until the next epoch starts. **Lost
+   record**: counters signed before the loss whose tags the engine leaves out of its
+   report can be signed again (linked outputs, no loss of funds); when restoring the
+   signer's directory from a backup, delete `yugen-otag.json` so the record is rebuilt
+   from the chain. A restore made just after a reorganisation of more than 95 blocks across
+   an epoch boundary can set `born_epoch` one too low (the same linking). Two signers on
+   one seed keep two records and sign the same counters: never run two. No counter is
+   signed twice by one record, and none is skipped;
+11. slow a long catch-up: a run past `-yugentimeout` (1,800 s) is still stopped, but the
+   chain scan writes its state every 500 blocks (atomically), so the next call or scheduled
+   sync goes on from the last checkpoint (third review round, item 2; before, a wallet far
+   behind on a slow node never caught up);
+12. in a deposit, put this wallet's change at an internal address index the signer does not
+   track (it checks a fixed bound only); its outgoing-tag counters are on the signer's record
+   and, since the fifth review round, skip none, as a transfer's;
+13. **during a run**, do what its sandbox allows, with up to 256 processes more than the user
+   had when the run started (macOS; 2,048 threads on Linux, where the limit counts threads:
+   `RLIMIT_NPROC`, per user, so for the run's length those slots are taken from the user's
+   other programs) and files of at most 8 GiB (both hard limits too since the fifth review
+   round: the engine cannot raise them). **After the run** what it left is killed: when
+   yewd starts, before each run and after it, every stray is stopped and then killed, round
+   after round until two listings in a row find none; a run does not start while one is
+   left (one left after a run does not undo that run's answer: a warning, and the next run
+   is refused), and the façade never waits for a pipe such a process holds (decision record
+   §5.9, M1, and the fifth round). **macOS**: a stray is a process of the user whose
+   program is the engine's and that was orphaned (adopted by `launchd`); one whose starter
+   is alive (another yewd, a node using the same binary as its prover, a shell) is left
+   alone; the profile lets the engine run no other program. **Linux**: the yewd program is
+   a child subreaper, so an orphan of the engine is adopted by yewd, and a stray is every
+   descendant of yewd outside the trees of the processes yewd started (the signer, a live
+   run), whatever its program and whether its executable can be read; each signal goes
+   through a pidfd after its start time is checked, never to a recycled number. The path
+   rule stays there for what an earlier yewd left (a process that runs another program or
+   hides its executable escapes that one). Under a Linux launcher with a PID namespace (the
+   bubblewrap example) the namespace ends with the run as well. A process that forks
+   without pause can slip between a listing and its signals for as long as it keeps that
+   up, bounded by the run's process limit;
+14. **when it runs without a sandbox** (`-yugensandbox=0`, or Linux without a launcher),
+   read what the system shows of other processes of its user: their arguments and
+   environment. Under the macOS profile it cannot (since the fifth review round it reads
+   facts of itself only and no `sysctl` but the `hw.` names, §5.7 (c)), nor under the
+   bubblewrap launcher (a PID namespace and a `/proc` of its own). yewd erases a password
+   given on its own command line at once and warns, and `yewd-signer` a recovery phrase
+   (`-mnemonic=<words>`; `-mnemonic=-` reads it from standard input); without a sandbox **a
+   node started with `-rpcpassword=` on its command line exposes that password**: give it
+   in the node's configuration file or use its cookie. Passwords in `yewd.conf` and cookies
+   are files the sandbox does not let the engine read.
+
+It cannot sign a spend, use the hash-only exit or mode 1, change a recipient, amount, memo,
+fee or withdrawal script, get a signature, a key or an export from the signer on any path, or
+make the signer adopt a seed. **Beyond the signer's interfaces it can do what its OS user and
+its sandbox allow**: see the three installs below.
+
+*What a compromised façade can still do*, in every install. All of the above (it can ask for
+the viewing keys), and, **whenever the wallet is unlocked or is not encrypted, spend the
+wallet's funds with no request from the user**. The façade is the party that tells the signer
+what the user wants, for every kind of funds:
+
+- Yugen: it states the intent of `sign_yugen_transfer` (recipient, amount) itself;
+- transparent, post-quantum and vault funds: `sign`, `sign_act`, `sign_set` are checked
+  against a preview and an outflow cap that **the façade supplies** with the request;
+- Sapling: `sapling_build` builds and signs the transaction the façade describes;
+- deposits and attestations: `sign_yugen_deposit` (to a Yugen address the façade names) and
+  `sign_attestation`.
+
+The signer's checks make each request self-consistent (it signs what it is shown, never a
+blind digest, and a Yugen transfer only as it rebuilds it); they do not know what the user
+asked. So the split does not bound a compromised façade's spending. Closing that needs the
+user's confirmation on a display the façade does not control (a hardware signer, a prompt in
+the signer's own terminal); **that is not built**. What an install can still take from a
+compromised façade is listed per install below. It also sees every passphrase typed over
+the RPC (`walletpassphrase`, `encryptwallet`, the export passphrase).
+
+*The three installs, after a compromise of the engine or of the façade.*
+
+| | Single-user, no sandbox (Linux default; macOS with `-yugensandbox=0`) | Single-user, engine in a sandbox (**macOS default**: built in; Linux: `-yugenwrap`) | Isolated (`-signer=<socket>`; sandbox required) |
+|---|---|---|---|
+| **Engine**: a signature, key or export from the signer | no (not on the relay, not by the socket's path) | no | no |
+| **Engine**: the signer's files | **yes, it is the same user**: `seed.json` is the recovery phrase in the clear when the wallet is **not encrypted**, sealed when it is; it can also replace them | no | no (another user's, mode 0700) |
+| **Engine**: the façade's files | **yes**. It reads yewd's RPC cookie (or the password in `yewd.conf`) and is then **an RPC client: while the wallet is unlocked or not encrypted it spends like one**. A forged entry in `yugen-intents.json` is not signed (queued payments are off without a sandbox). A forged migration record gets a planted seed adopted only in a wallet that is **not encrypted** (an encrypted one asks the operator for the passphrase). It can replace a binary the user can write | no (its own directory only) | no with the guide's launchers; if the operator's launcher confines nothing, yes |
+| **Engine**: the node | the nine calls of the allow-list through the façade; plus whatever the node's own cookie file allows if this user can read it (a ycashd of the same user: **its whole RPC, its wallet included**) | the nine calls only (no file, no route to the node) | the nine calls only with the guide's launchers |
+| **Engine**: other Unix sockets, other programs, the clipboard, the user's other files, files outside the home directory | yes | **no** on macOS: an allow-list profile (no file but the system's libraries, its binary and its directory; no program but itself; no Mach service, so no LaunchServices and no pasteboard; no Unix socket; TCP to the mailbox hosts' ports only; tested with real proving). It still sees whether a path exists. Linux bubblewrap launcher: an example not run by the tests; it shares the host's network namespace (every local TCP port, abstract Unix sockets) | as the column to the left |
+| **Engine**: capture the passphrase by serving a socket of its own where `yewd-signer unlock\|encrypt` connects | **yes** if it can replace the socket file (same user). The tool checks whom it talks to before it prompts (the socket's directories and file are the signer user's and writable by nobody else, the connected process is that user's and, on macOS, runs the same `yewd-signer`), which stops another user, not the same one: that user can run a changed copy or replace the binary. The executable check is made on macOS only (Linux does not show another process's program for a signer that is not dumpable), and a program file replaced since the signer started (an upgrade) is not compared. Type passphrases only when you started the signer yourself | no (it can make no socket) | no (the socket's directory is the signer user's) |
+| **Engine**: view the account, deny service (items 1 to 11 above) | yes | yes | yes |
+| **Engine**: lock the wallet, or `encrypt` a wallet that is not encrypted with a passphrase of its own (by the socket's path) | yes: denial, until the phrase is restored from its backup | **no** (no Unix socket) | only if its launcher lets it reach the socket, and then `lock` only |
+| **Façade**: spend while the wallet is unlocked or not encrypted | yes | yes | yes |
+| **Façade**: the signer's files (the phrase when not encrypted; replace, `init`, `restore`) | yes | yes | no |
+| **Façade**: the wallet passphrase | when typed over the RPC | when typed over the RPC | never, with `-norpcpassphrase` and `yewd-signer unlock` |
+| **Façade**: unlock, export keys, import keys, adopt a seed, clear the sign-once record | yes | yes | no, with `-norpcpassphrase` (the operator's) |
+| Another process of the user attaching to the signer or the façade | refused as far as a process can arrange it (Linux: not dumpable; macOS: `PT_DENY_ATTACH`); not exercised by a test | same | same |
+| **Residual**: a reorganisation deeper than 100 blocks | a payment the façade decided (`unmined`, `conflicted`, `mined`) or a refusal that ended can be wrong afterwards; the engine scans again from activation | same | same |
+| **Residual**: a malicious node, alone or with the engine | yewd decides `sent`, `mined`, `conflicted` and the tip on its own node's word. **What holds whatever the node says**: a payment made as a replacement (`pay_while_undecided`) shares a note with the transfers it replaces, so at most one of them is mined; and no signature is given without the log entry. **What a lying node can still do**: hide or delay a transfer it took (the user sees `sent` and waits), refuse one (the user sees `undecided` and may replace), and, by inventing a block that spends the note, a height past the expiry or a mempool entry (for as long as it keeps saying so), make yewd take a transfer for decided or sent when it is not: a later payment is then not a replacement, and both can be mined | same | same |
+| **Residual**: a second payment | not while a signed one is open: neither mined, nor in the node's mempool now, nor replaced by one that is, and not yet six blocks past its expiry (it must be a replacement, which also spends a note of what the open ones replaced); and not the same payment again while the first is sent or was mined less than 100 blocks ago, unless the user says `pay_again`. Left: `pay_again` after a lying node's "sent"; a reorganisation deeper than six blocks that brings back an expired or conflicted transfer, or deeper than 100 that removes a mined one; an entry of an earlier yewd, and more open transfers than one replacement covers, which hold payments back until their holds end instead of being replaceable. A node that loses its mempool makes the payments it held undecided until they are mined or replaced | same | same |
+| **Residual**: the disk the engine writes | the signature log is on the same volume: an engine that fills it stops every Yugen payment (denial, never a double payment) | same | the log is the façade's; the launcher decides the engine's volume |
+| **Residual**: what the sandbox cannot hide | n/a (no sandbox) | macOS: whether a path outside its rules exists (the error tells: the existence oracle); System V semaphores and shared-memory segment creation, which macOS's sandbox does not mediate (a narrow channel to another process of the user; POSIX named shared memory and semaphores are refused, tested) | as the column to the left |
+| **Residual**: network reach on the mailbox ports | any host, any port | TCP to the mailbox hosts' **ports** on any host (the profile filters by port, and by host only for this machine), plus the resolver when a host is a name: what the engine sees can leave through those ports | as the launcher allows |
+| **Residual**: strays | a process of the engine that forks without pause can slip between a listing and its signals while it keeps that up (bounded by the run's process limit) | same | same |
+| **Residual**: Linux | the subreaper stray sweep, the `/proc` uid reading and the bubblewrap launcher are lint-clean for Linux and **have never been run on Linux**: the Linux columns are unproven | same | same |
+
+So: the **single-user install without a sandbox** (Linux by default) is defence in depth
+against bugs and against RPC callers, plus a signer that no longer answers the engine; it is
+**not** a boundary against code running as the wallet's user, because that code has the
+user's files (the RPC cookie among them). On macOS yewd runs the engine in its built-in
+sandbox by default, which makes the engine column hold there; on Linux give
+`-yugenwrap=<launcher>` (payments that wait for the mailbox hosts need it). Encrypt the wallet (the
+files are then sealed and nothing is signed while it is locked). The **isolated install** additionally takes the signer's
+files, the passphrase and every administrative request away from a compromised façade; it
+does not stop that façade from spending while the wallet is unlocked. Keep unlock windows
+short. Root, the kernel and physical access are out of scope everywhere.
+
+*The isolated install* (operator-activated; `docs/isolation/README.md` has the steps and
+example units). The signer runs as its own OS user with its directory outside the façade's
+tree, `-allowuid=<façade uid>` and `-adminuid=<operator uid>` (two different users) instead of
+"its own user", `-exchangedir` for the files it exchanges, and the façade is started with
+`-signer=<socket>` and `-yugenwrap=<launcher>`: with `-signer=` yewd does not run the engine
+without a launcher. The signer gives its channel to the first connection that asks after its
+start, so the two services are started and restarted together (the example units do that;
+the wallet is locked again after a restart).
+
+| Option | Where | Meaning |
+|---|---|---|
+| `-allowuid=<uid>` (repeatable) | `yewd-signer serve` | users in the façade role; with it or `-adminuid`, only listed users connect |
+| `-adminuid=<uid>` (repeatable) | `yewd-signer serve` | users in the operator role (every request) |
+| `-norpcpassphrase` | `yewd-signer serve` | the façade role makes no request that carries a passphrase, imports or exports a key, adopts a seed, or changes the sign-once record (refused with code `role`) |
+| `-exchangedir=<dir>` | `yewd-signer serve` | `dump`, `backup`, `import_dump` name regular files directly inside this directory only; a dump or backup is always a new file (a name that exists is refused); an isolated signer without it refuses the three |
+| `unlock [-timeout=<s>]`, `lock`, `encrypt` | `yewd-signer` | the operator's commands, on the signer's socket (`-socket` or `-datadir`); passphrase from the terminal (echo off) or standard input, asked for only after the tool has checked the signer (its user: `-signeruid=<uid>`, else the tool's own user, never one taken from a path; with `-signeruid` a symbolic link on the socket's path is refused unless it sits in a directory of root's that no other user can write; decision record §5.11, 6). An isolated install's operator always gives `-signeruid=$(id -u yewd-signer)` |
+| `adopt [-from=<file>]` | `yewd-signer` | the operator hands the signer a Yugen account seed that is not the phrase's (an earlier yewd's `legacy-seed.sealed` or state file, or a hex line on standard input). A plain seed: the wallet passphrase is asked for (an empty line for a wallet that is not encrypted) and the signer checks it. Operator role; in a single-user install also by the socket's path, for an encrypted wallet, with the passphrase |
+| `-channelfd=<n>` | `yewd-signer serve` | set by the yewd that starts the signer: descriptor `n` is the façade's channel, and no connection by the socket's path is |
+| `-signer=<socket>` | `yewd` | a signer someone else runs; the façade then never runs `init` or `restore`, and refuses a backup named with `-wallet` with the command to run |
+| `-signerdir=<dir>` | `yewd` | the directory of the signer the façade starts itself, instead of `<datadir>/<net>/signer` |
+| `-yugenwrap=<command>` | `yewd` | run the engine under this command (a sandbox launcher that execs its arguments and keeps descriptors 3 and 4 open); examples in `docs/isolation/`; with `-signer=<socket>` a launcher is required: on macOS the built-in sandbox (`-yugensandbox`) is one |
+
+**Protocol version 3** (`yewd-proto`; version 2 removed `yugen_engine_seed`, version 3 added the façade's channel, `open_channel`: decision record Y-W13). One JSON object per line each way, in order:
+`{"version": 3, "op": <op>, "body": <body>}` → `{"result": <kind>, "body": <body>}`. A request of
 another version is refused (`bad-version`) before it is read further.
 
 | `op` | body | answer `result` |
@@ -598,7 +1009,7 @@ The public bundle gains `imported` (the imported keys' public keys, in store ord
 | `op` | body | answer `result` |
 |---|---|---|
 | `encrypt` | `{passphrase, pq: [[scheme, from, count], …]}` | `wallet_state` `{encrypted, unlocked_until}` |
-| `unlock` | `{passphrase, timeout}` | `wallet_state` |
+| `unlock` | `{passphrase, timeout}` (the timeout clamped to 0 … 100,000,000 s, Bitcoin Core's limit; ycashd has none) | `wallet_state` |
 | `lock` | — | `wallet_state` |
 | `dump` | `{path, lines: [DumpLine]}` | `written` (the path) |
 | `import_dump` | `{path, zkeys}` | `imported_dump` `{keys, pq, builds, recipients, records, skipped_zkeys}` |
@@ -606,6 +1017,12 @@ The public bundle gains `imported` (the imported keys' public keys, in store ord
 | `backup` | `{path, facade}` | `written` |
 | `sapling_build` | `SaplingBuildRequest` (`z_sendmany`) | `built` (the transaction, hex) |
 | `sign` | `SignRequest` with `sapling: SaplingPart` (a YED builder's Sapling part) | `signed` |
+| `yugen_adopt_seed` | `{form: "plain", seed}` \| `{form: "sealed", blob}` (Y-W13 §5.2: a Yugen account seed that is not the phrase's) | `yugen_adopted` `{stored, seed_fp}` |
+| `yugen_view_keys` | — (Y-W13 §5.1: the Yugen account's keys without the Falcon signing seed, `rkm`, `sk_a`, `delm`; what the engine runs on) | `yugen_view_keys` `{network, account, nk, ovk_view, rsk, ivk_req, dkm, saltm, falcon_pk, seed_fp, host_del_token}` |
+| `yugen_address_keys` | `[{kind, a, b}]` (at most 4,096 address identifiers) | `yugen_address_keys` `[rkh_d hex]` |
+| `sign_yugen_transfer` | `{branch_id, spends, outputs, anchor_height, anchor_root, anchor_block_hash, value_balance, vout, otag_counters, intent, must_spend_nfs?}` (Y-W13 §5.1: the parts of a transfer that spends the account's notes, and the user's intent, which the façade states; §5.12: `must_spend_nfs`, at most two nullifiers the transfer must spend as notes of the account, set by the façade for a replacement) | `yugen_transfer_signed` `{transfer, transfer_hash, sig}` (the signer's own rebuild and its signature) |
+| `yugen_otag_report` | `{epoch, activation, hits: [{height, transfer, j, c}]}` (Y-W13 §5.3: the account's outgoing tags on chain, the transfers as the façade's node holds them; no hits: the record only) | `yugen_otag_state` `{top, complete}` (one past the highest counter of the epoch on record; `complete`: the epoch is after the record's `born_epoch`, the hits were not followed) |
+| `yugen_recipient_key` | the address text (Y-W13 §5.12: no key is used) | `yugen_recipient_key` `{key, request}`: the short hash of the static address the text names, and whether it carries a payment request |
 
 `hello` gains `encrypted` and `unlocked_until`. The encrypted store (`signer/src/seal.rs`): the phrase,
 and the imported keys, sealed with ChaCha20-Poly1305 under PBKDF2-HMAC-SHA256 (100,000 iterations) of

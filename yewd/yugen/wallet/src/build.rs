@@ -24,14 +24,38 @@ pub trait BuildExt {
 
 impl BuildExt for Wallet {
     fn build_flags(&self, signer: &mut dyn FalconSigner, spends: &[Spend; 2], outputs: &[Output; 2], bp: &BuildParams, aux_flags: u16) -> Built {
-        let network = self.keys.network;
+        Keyed { w: self, rkh: &|d| self.address_keys(d).rkh_d }.build_flags(signer, spends, outputs, bp, aux_flags)
+    }
+}
+
+/// The builder over an account's keys and a source of `rkh_d` (decision record Y-W13 §5.1): a
+/// full wallet derives it from `rkm`; the engine's view account reads the signer's table
+/// (`account.rs`), and builds in mode 0 only.
+pub struct Keyed<'a> {
+    pub w: &'a Wallet,
+    pub rkh: &'a dyn Fn(AddrId) -> yugen_ref::B32,
+}
+
+impl Keyed<'_> {
+    fn address_keys(&self, d: AddrId) -> yugen_ref::keys::AddressKeys {
+        let mut a = self.w.address_keys(d);
+        a.rkh_d = (self.rkh)(d);
+        a
+    }
+    fn auth(&self, d: AddrId) -> yugen_ref::B32 {
+        let a = self.address_keys(d);
+        yugen_ref::keys::auth(&a.rkh_d, &yugen_ref::keys::sigd(&self.w.pk, &a.salt_d))
+    }
+    pub fn build_flags(&self, signer: &mut dyn FalconSigner, spends: &[Spend; 2], outputs: &[Output; 2], bp: &BuildParams, aux_flags: u16) -> Built {
+        let (keys, pk) = (&self.w.keys, &self.w.pk);
+        let network = keys.network;
         let zero_path = [[[0u8; 48]; 3]; TREE_DEPTH];
         let mut nf = [[0u8; 32]; 2];
         let mut sw = Vec::new();
         for (i, s) in spends.iter().enumerate() {
             match s {
                 Spend::Dummy { c } => {
-                    let dx = note::dummy_preimage(&self.keys.rsk, &self.keys.nk, bp.anchor_height, *c);
+                    let dx = note::dummy_preimage(&keys.rsk, &keys.nk, bp.anchor_height, *c);
                     nf[i] = note::nullifier_dummy(&dx);
                     sw.push(SpendWitness {
                         is_dummy: 1,
@@ -87,7 +111,7 @@ impl BuildExt for Wallet {
         for (idx, o) in outputs.iter().enumerate() {
             let j = idx as u8 + 1;
             let rho = note::rho_out(&nf[0], j);
-            let (fi, fa) = transfer::incoming_fill(&self.keys.rsk, &nf[0], j);
+            let (fi, fa) = transfer::incoming_fill(&keys.rsk, &nf[0], j);
             itag[idx] = fi;
             iamt[idx] = fa;
             let (n, info) = match o {
@@ -100,10 +124,10 @@ impl BuildExt for Wallet {
                 }
                 Output::Static { addr, v, memo } => {
                     let rid = note::rid(&addr.auth, &addr.nkc);
-                    let rseed = note::rseed(&self.keys.rsk, &nf[0], j, *v, &rid, &note::memo_hash(memo));
+                    let rseed = note::rseed(&keys.rsk, &nf[0], j, *v, &rid, &note::memo_hash(memo));
                     let n = Note { asset: ASSET_YEC, v: *v, auth: addr.auth, nkc: addr.nkc, rho, rcm: note::rcm_static(&rseed) };
                     let plain = Plain { v: *v, rho, rseed, memo: memo.clone() };
-                    let sealed = package::seal(&self.keys.rsk, &addr.ek, &n.cm(), j, bp.branch_id, network, &plain).expect("valid encapsulation key");
+                    let sealed = package::seal(&keys.rsk, &addr.ek, &n.cm(), j, bp.branch_id, network, &plain).expect("valid encapsulation key");
                     let bucket = yugen_ref::address::pkg_bucket(&addr.ek, bp.anchor_height / MAILBOX_EPOCH_BLOCKS);
                     pkg[idx] = Some([&bucket.to_le_bytes()[..], &sealed].concat());
                     (n, OREC_NOT_OWN)
@@ -111,13 +135,13 @@ impl BuildExt for Wallet {
                 Output::Change { n: idx_n, v } => {
                     let d = AddrId::internal(*idx_n);
                     let (auth, nkc) = (self.auth(d), self.address_keys(d).nkc_d);
-                    let rseed = note::rseed(&self.keys.rsk, &nf[0], j, *v, &note::rid(&auth, &nkc), &note::memo_hash(&[]));
+                    let rseed = note::rseed(&keys.rsk, &nf[0], j, *v, &note::rid(&auth, &nkc), &note::memo_hash(&[]));
                     (Note { asset: ASSET_YEC, v: *v, auth, nkc, rho, rcm: note::rcm_static(&rseed) }, *idx_n)
                 }
             };
             cm[idx] = n.cm();
-            otag[idx] = transfer::otag(&self.keys.ovk_view, epoch, bp.otag_counter[idx]);
-            orec[idx] = transfer::orec_xor(&self.keys.ovk_view, &cm[idx], &transfer::orec_plain(n.v, info));
+            otag[idx] = transfer::otag(&keys.ovk_view, epoch, bp.otag_counter[idx]);
+            orec[idx] = transfer::orec_xor(&keys.ovk_view, &cm[idx], &transfer::orec_plain(n.v, info));
             ow.push(OutputWitness { v: n.v as u128, auth: n.auth, nkc: n.nkc, rcm: n.rcm });
             notes.push(n);
         }
@@ -165,7 +189,7 @@ impl BuildExt for Wallet {
         let witness = Witness {
             spends: [sw[0].clone(), sw[1].clone()],
             outputs: [ow[0].clone(), ow[1].clone()],
-            pk_h: falcon::pk_decode_raw(&self.pk).expect("897-byte public key"),
+            pk_h: falcon::pk_decode_raw(pk).expect("897-byte public key"),
             sig,
         };
         Built { transfer: t, ctx, transfer_hash: th, public, witness, out_notes: [notes[0].clone(), notes[1].clone()] }

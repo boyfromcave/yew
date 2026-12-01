@@ -1528,11 +1528,17 @@ impl Wallet {
         }
     }
 
-    /// `dumpprivkey "t-addr"`: the WIF, from the signer.
+    /// `dumpprivkey "t-addr" ( "passphrase" )`: the WIF, from the signer; an encrypted wallet's
+    /// passphrase comes with the request (yewd's extension, the lead architect's ruling of
+    /// 2026-11-29).
     fn dumpprivkey(&mut self, p: &[Value]) -> Result<J, RpcError> {
-        if p.len() != 1 {
-            return Err(RpcError::new(code::MISC_ERROR, "dumpprivkey \"t-addr\""));
+        if p.is_empty() || p.len() > 2 {
+            return Err(RpcError::new(
+                code::MISC_ERROR,
+                "dumpprivkey \"t-addr\" ( \"passphrase\" )",
+            ));
         }
+        let passphrase = crate::admin::export_passphrase(p, 1)?;
         let addr = p[0].as_str().ok_or_else(|| {
             RpcError::new(code::MISC_ERROR, "JSON value is not a string as expected")
         })?;
@@ -1549,7 +1555,12 @@ impl Wallet {
                     format!("Private key for address {addr} is not known"),
                 )
             })?;
-        match self.signer.request(Request::DumpKey(key)) {
+        match self
+            .signer
+            .request(Request::DumpKey(yewd_proto::DumpKeyRequest {
+                key,
+                passphrase,
+            })) {
             Ok(Response::Dumped(w)) => Ok(J::Str(w.to_string())),
             other => Err(signer_error(other)),
         }

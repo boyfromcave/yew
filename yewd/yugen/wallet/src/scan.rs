@@ -23,6 +23,8 @@ use crate::B48;
 #[derive(Clone, Debug)]
 pub struct BlockData {
     pub height: u32,
+    /// The block's hash (display hex), if the node reports it.
+    pub hash: Option<String>,
     pub transfers: Vec<(String, Transfer)>,
     /// The node's note-tree root after the block, if it reports one.
     pub root_after: Option<B48>,
@@ -41,7 +43,8 @@ impl BlockData {
         }
         let root_after = v["root_after"].as_str().map(h::<48>);
         let tree_size_before = v["tree_size_before"].as_u64();
-        Ok(BlockData { height, transfers, root_after, tree_size_before })
+        let hash = v["hash"].as_str().map(String::from);
+        Ok(BlockData { height, hash, transfers, root_after, tree_size_before })
     }
 }
 
@@ -59,6 +62,49 @@ pub fn resolve_anchor(slot: u8, h: u32, activation: u32) -> Option<u32> {
     None
 }
 
+/// The largest outgoing-tag counter (exclusive) yewd's signer signs for a note that holds this
+/// wallet's value, per epoch (decision record Y-W13 §5.3; the same constant as
+/// `yewd_proto::OTAG_SIGN_BOUND`, which lives in yewd's other workspace). A restore tries every
+/// counter below it in every epoch, so such a note is found whatever counters went unused.
+pub const OTAG_SIGN_BOUND: u32 = 4096;
+
+/// One epoch's outgoing tags by counter: `otag(ovk_view, epoch, c) -> c` for `c < upto`.
+#[derive(Clone, Debug, Default)]
+struct OtagTable {
+    upto: u32,
+    by_tag: std::collections::HashMap<[u8; 8], Vec<u32>>,
+}
+
+/// The outgoing-tag tables of the epochs a scan has met (memory only; rebuilt per run).
+#[derive(Clone, Debug, Default)]
+pub struct OtagTables {
+    ovk: Option<crate::B32>,
+    epochs: std::collections::BTreeMap<u32, OtagTable>,
+}
+
+impl OtagTables {
+    /// The counters whose tag in `epoch` is `tag`, among `c < max(OTAG_SIGN_BOUND, top +
+    /// OTAG_GAP)`; `top` is one past the highest counter known used in the epoch (spec §7.5's
+    /// restore rule, widened: the spec's window is a subset of this one).
+    pub fn candidates(&mut self, ovk: &crate::B32, epoch: u32, top: u32, tag: &[u8; 8]) -> Vec<u32> {
+        if self.ovk.as_ref() != Some(ovk) {
+            self.ovk = Some(*ovk);
+            self.epochs.clear();
+        }
+        // a scan moves forward: tables of epochs well behind are dropped
+        if self.epochs.len() > 4 && !self.epochs.contains_key(&epoch) {
+            self.epochs.clear();
+        }
+        let want = OTAG_SIGN_BOUND.max(top.saturating_add(OTAG_GAP));
+        let t = self.epochs.entry(epoch).or_default();
+        for c in t.upto..want {
+            t.by_tag.entry(transfer::otag(ovk, epoch, c)).or_default().push(c);
+        }
+        t.upto = t.upto.max(want);
+        t.by_tag.get(tag).cloned().unwrap_or_default()
+    }
+}
+
 /// Applies one block to the store. Returns the number of notes credited.
 pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u32, branch_id: u32) -> Result<usize, String> {
     if let Some(n) = b.tree_size_before {
@@ -71,12 +117,18 @@ pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u3
         st.leaves.push(hx(&yugen_ref::tree::canary_nullifier().1));
     }
     let w = &acct.wallet;
+    // a view account: rkh_d of static address 0 and of every issued request (one request to
+    // the signer, the first time; then the state file's table)
+    let mut ids = vec![AddrId::stat(0)];
+    ids.extend(st.requests.iter().map(|&(day, c)| AddrId::req(day, c)));
+    acct.ensure(&ids)?;
     let mut found = Vec::new();
     for (txid, t) in &b.transfers {
         for nf in &t.nf {
             let nfh = hx(nf);
             for n in st.notes.iter_mut().filter(|n| n.nf == nfh) {
                 n.spent_in = Some(txid.clone());
+                n.spent_height = Some(b.height);
                 n.pending = None;
             }
         }
@@ -88,23 +140,29 @@ pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u3
             st.leaves.push(hx(&t.cm[i]));
             let mut hit: Option<(AddrId, note::Note)> = None;
             let mut memo = None;
-            let top = st.otag_counters.get(&epoch).copied().unwrap_or(0) + OTAG_GAP;
-            for c in 0..top {
-                if let Some((n, nt)) = w.recover_change(t, j, epoch, c) {
+            // decision record Y-W13 §5.3: the tag is looked up in the epoch's table (every counter
+            // below OTAG_SIGN_BOUND, and OTAG_GAP past the highest one matched), which widens on a
+            // hit; a hit also moves the wallet's next counter past it
+            let top = st.otag_counters.get(&epoch).copied().unwrap_or(0);
+            for c in st.otag_tables.candidates(&w.keys.ovk_view, epoch, top, &t.otag[i]) {
+                if let Some((n, nt)) = acct.recover_change(t, j, epoch, c)? {
                     hit = Some((AddrId::internal(n), nt));
+                    let next = st.otag_counters.entry(epoch).or_insert(0);
+                    *next = (*next).max(c.saturating_add(1));
+                    st.otag_hit(epoch, crate::store::OtagHit { c, height: b.height, txid: txid.clone(), j });
                     break;
                 }
             }
             if hit.is_none() {
                 for &(day, c) in &st.requests {
-                    if let Some(nt) = w.request(day, c).recover(t, j) {
+                    if let Some(nt) = acct.request(day, c).recover(t, j) {
                         hit = Some((AddrId::req(day, c), nt));
                         break;
                     }
                 }
             }
             if hit.is_none() && t.pkg[i].is_some() && !acct.by_hosts {
-                if let Some((nt, m)) = w.recover_static(t, j, 0, branch_id) {
+                if let Some((nt, m)) = acct.recover_static(t, j, 0, branch_id) {
                     hit = Some((AddrId::stat(0), nt));
                     memo = (!m.is_empty()).then(|| hx(&m));
                 }
@@ -123,7 +181,9 @@ pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u3
                     txid: txid.clone(),
                     nf: hx(&nf),
                     spent_in: None,
+                    spent_height: None,
                     pending: None,
+                    pending_expiry: None,
                     applied: false,
                     memo,
                 });

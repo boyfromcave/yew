@@ -2,10 +2,11 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
-//! The wallet file: `<datadir>/wallet.json`. It never holds the seed (decision record
-//! `docs/yugen-seed-at-rest.md`): the seed reaches the engine per call on an inherited file
-//! descriptor (`-seedfd=N`), and the file keeps only a fingerprint of it. A file written before
-//! that rule (a `seed` field) is read once, and rewritten without it, its old content overwritten.
+//! The wallet file: `<datadir>/wallet.json`. It never holds the seed, and the engine never
+//! has one (yewd decision record Y-W13): the account's viewing keys reach the engine per call
+//! on an inherited file descriptor (`-keysfd=N`), and the file keeps only the seed's
+//! fingerprint. A file that still holds a `seed` field (written by an earlier yewd) is refused
+//! and left untouched; yewd moves that seed into its signer and rewrites the file.
 //! Written atomically (temporary file, fsync, rename, directory fsync) with mode 0600.
 
 use std::collections::BTreeMap;
@@ -22,6 +23,41 @@ pub fn h<const N: usize>(s: &str) -> [u8; N] {
     hex::decode(s).ok().and_then(|v| v.try_into().ok()).unwrap_or_else(|| panic!("hex of {N} bytes: {s}"))
 }
 
+/// One own outgoing tag the scan matched: the block, the transaction, the output and the counter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtagHit {
+    pub c: u32,
+    pub height: u32,
+    pub txid: String,
+    pub j: u8,
+}
+
+/// Epochs whose hits a state file keeps (an anchor is at most a few hundred blocks old; an
+/// epoch is 8,064 blocks).
+pub const OTAG_HIT_EPOCHS: usize = 8;
+
+impl Store {
+    /// Records a hit of the scan (once; the oldest epochs drop out).
+    pub fn otag_hit(&mut self, epoch: u32, hit: OtagHit) {
+        let v = self.otag_hits.entry(epoch).or_default();
+        if !v.contains(&hit) {
+            v.push(hit);
+        }
+        while self.otag_hits.len() > OTAG_HIT_EPOCHS {
+            let oldest = *self.otag_hits.keys().next().expect("non-empty");
+            self.otag_hits.remove(&oldest);
+        }
+    }
+    /// Records counters this engine put in a transfer (the oldest epochs drop out).
+    pub fn otag_assign(&mut self, epoch: u32, cs: &[u32]) {
+        self.otag_assigned.entry(epoch).or_default().extend(cs.iter().copied());
+        while self.otag_assigned.len() > OTAG_HIT_EPOCHS {
+            let oldest = *self.otag_assigned.keys().next().expect("non-empty");
+            self.otag_assigned.remove(&oldest);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NoteRec {
     /// AddrId as 7 bytes hex (kind, LE32 a, LE16 b).
@@ -36,8 +72,17 @@ pub struct NoteRec {
     pub txid: String,
     pub nf: String,
     pub spent_in: Option<String>,
-    /// Pending spend submitted (txid), cleared if the transfer expires.
+    /// The height of the block that spent it (absent in an earlier engine's file: such a
+    /// spend is kept through a rewind).
+    #[serde(default)]
+    pub spent_height: Option<u32>,
+    /// Pending spend submitted (txid): cleared when the transfer is mined (the note is then
+    /// `spent_in`) or when its expiry height is scanned without it ([`NoteRec::pending_expiry`]).
     pub pending: Option<String>,
+    /// The expiry height of the transfer named by `pending` (absent in an earlier engine's
+    /// file: such a spend is released once the node no longer knows its nullifier).
+    #[serde(default)]
+    pub pending_expiry: Option<u32>,
     /// The membership path recomputed to the root after the block matched (spec §7.7).
     pub applied: bool,
     /// The 512-byte memo of a note package (§10.1), hex; absent for no memo.
@@ -100,16 +145,40 @@ pub struct Store {
     /// `seed_fingerprint` of the account seed: refuses a call with another seed.
     #[serde(default)]
     pub seed_fp: String,
+    /// A fresh random value at every [`Store::save`], written here (before the note tree) and
+    /// into the summary beside it (decision record Y-W13, seventh review round, D): yewd's
+    /// façade takes a summary only when it carries the stamp of the state file it stands
+    /// for, so a summary left from an earlier state is never read as the current one,
+    /// whatever the two files' times say.
+    #[serde(default)]
+    pub stamp: std::cell::RefCell<String>,
     pub network: u8,
     /// Last block height applied (None: nothing scanned).
     pub scanned: Option<u32>,
     /// Note-tree leaves (cm) in position order, and the tree size after each scanned height.
     pub leaves: Vec<String>,
     pub sizes: BTreeMap<u32, u64>,
+    /// The hash of each of the last `REORG_WINDOW` scanned blocks (display hex): a scan first
+    /// checks the last one against the node, and rewinds to the fork point on a reorg.
+    #[serde(default)]
+    pub hashes: BTreeMap<u32, String>,
     /// Issued payment requests (day, c).
     pub requests: Vec<(u32, u16)>,
     pub next_change: u32,
     pub otag_counters: BTreeMap<u32, u32>,
+    /// Where the scan found this account's own outgoing tags, per epoch: what the engine
+    /// reports to the signer when the signer's counter record is behind the chain (a restore;
+    /// decision record Y-W13 §5.3, finding G). The most recent epochs only.
+    #[serde(default)]
+    pub otag_hits: BTreeMap<u32, Vec<OtagHit>>,
+    /// The counters this engine has put in transfers it built, per epoch (the most recent
+    /// epochs only): a counter chosen below the signer's top is one neither the chain nor an
+    /// earlier build of this wallet holds (decision record Y-W13 §5.3, the counter stall).
+    #[serde(default)]
+    pub otag_assigned: BTreeMap<u32, std::collections::BTreeSet<u32>>,
+    /// The scan's outgoing-tag tables (memory only, never written).
+    #[serde(skip)]
+    pub otag_tables: crate::scan::OtagTables,
     /// Unused since the dummy rule reads the chain (spec §5.6); kept so older files load.
     #[serde(default, skip_serializing)]
     pub dummy_counter: u32,
@@ -127,9 +196,54 @@ pub struct Store {
     /// Payments to short addresses waiting for the sync session that resolves them (ruling 16).
     #[serde(default)]
     pub pending_sends: Vec<PendingSend>,
+    /// The transfers this wallet submitted, followed until they are mined or expire (third
+    /// review round, M4); the most recent finished ones are kept for the listing.
+    #[serde(default)]
+    pub submitted: Vec<Submitted>,
+    /// Pending spends kept through a rescan (nullifier, the spending txid, its expiry when
+    /// known) until the scan finds their notes again (fifth review round, G).
+    #[serde(default)]
+    pub held_pending: Vec<(String, String, Option<u32>)>,
     /// Short addresses already resolved (hex `flags || short` -> full address hex, §12.2/§12.3).
     #[serde(default)]
     pub resolved: BTreeMap<String, String>,
+    /// `rkh_d` by address identifier (7 bytes hex -> 32 bytes hex), as yewd's signer answered
+    /// them (decision record Y-W13 §5.1). Not a key: `rkh_d` is the hash of the recovery key,
+    /// spends nothing, and is one input of the address's `auth_d`. It is not public either:
+    /// it appears in the proof's witness only, which is private, so this table is viewing
+    /// material like the rest of the file.
+    #[serde(default)]
+    pub rkh: std::cell::RefCell<BTreeMap<String, String>>,
+}
+
+/// A transfer this wallet submitted (third review round, M4): `submitted` until a scanned
+/// block spends one of its notes (`mined`), or `unmined` once its expiry height plus the
+/// reorganisation window is scanned without that (its notes are spendable again; fifth review
+/// round, C: at the expiry height itself a one-block reorganisation could still mine it). It
+/// is recorded before it is submitted, so a submission whose answer is lost is followed too.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Submitted {
+    pub txid: String,
+    /// Both nullifiers, hex (the first is the one `gettransferstatus` is asked about).
+    pub nfs: Vec<String>,
+    pub expiry: u32,
+    /// "submitted" | "mined" | "unmined"
+    pub state: String,
+    /// The scanned height at which it was seen mined.
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// The queued payment it pays, if any.
+    #[serde(default)]
+    pub queued: Option<u32>,
+    /// The node's last answer to `gettransferstatus` ("mempool", "mined", "unknown").
+    #[serde(default)]
+    pub node_state: Option<String>,
+    /// How often it was submitted again after the node had lost it.
+    #[serde(default)]
+    pub resubmitted: u32,
+    /// The scanned height at which it was found `unmined` (a rewind below it opens it again).
+    #[serde(default)]
+    pub decided: Option<u32>,
 }
 
 /// A payment to a short Yugen address queued until a scheduled sync resolves it.
@@ -141,11 +255,23 @@ pub struct PendingSend {
     pub memo: Option<String>,
     /// Tip height when queued.
     pub queued: u32,
-    /// "waiting" | "sent" | "failed" | "invalid-record"
+    /// "waiting" | "submitted" | "mined" | "unmined" | "failed" | "invalid-record" ("sent": an
+    /// earlier engine's, for "submitted")
     pub state: String,
     pub txid: Option<String>,
     pub error: Option<String>,
+    /// The expiry height of the submitted transfer.
+    #[serde(default)]
+    pub expiry: Option<u32>,
+    /// Failed attempts so far (a payment fails for good after `QUEUED_TRIES`).
+    #[serde(default)]
+    pub tries: u32,
 }
+
+/// The façade's view of the state (fifth review round, H): [`Store::save`] writes it beside
+/// `wallet.json`.
+pub const SUMMARY_FILE: &str = "summary.json";
+pub const SUMMARY_FORMAT: &str = "yewd-yugen-summary-1";
 
 impl Store {
     pub fn path(dir: &Path) -> PathBuf {
@@ -157,8 +283,17 @@ impl Store {
         serde_json::from_slice(&b).ok()
     }
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let mut r = [0u8; 16];
+        getrandom::getrandom(&mut r).map_err(|e| std::io::Error::other(e.to_string()))?;
+        *self.stamp.borrow_mut() = hex::encode(r);
         // a file with the old `seed` field is overwritten in place before it is replaced
-        write_private(dir, "wallet.json", &serde_json::to_vec_pretty(self)?, !self.legacy_seed.is_empty())
+        write_private(dir, "wallet.json", &serde_json::to_vec_pretty(self)?, !self.legacy_seed.is_empty())?;
+        // fifth review round, H: what yewd's façade reads for its balances, listings and
+        // queued payments, without the note tree's leaves (wallet.json passes 256 MiB at about
+        // 2.6 million leaves); written after the state, from the same values
+        let summary = serde_json::json!({"format": SUMMARY_FORMAT, "stamp": *self.stamp.borrow(), "network": self.network, "scanned": self.scanned,
+            "host_synced": self.host_synced, "notes": self.notes, "pending_sends": self.pending_sends, "submitted": self.submitted});
+        write_private(dir, SUMMARY_FILE, &serde_json::to_vec(&summary)?, false)
     }
     pub fn leaf(&self, i: usize) -> B48 {
         h(&self.leaves[i])
@@ -265,37 +400,26 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// Reads the seed from inherited descriptor `fd` and closes it: hex (64 to 128 characters) ended by
-/// `'\n'`, read byte by byte into a fixed buffer that is zeroed on drop; never read to end of file, so
-/// a writer that keeps the pipe open cannot stall the engine and nothing past the newline is consumed.
-pub fn read_seed_fd(fd: i32) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+/// Reads one line (to the newline, at most `max` bytes) from the inherited descriptor `fd` and
+/// closes it: the key bundle of `-keysfd` (decision record Y-W13 §5.1). The buffer is wiped
+/// when dropped.
+pub fn read_line_fd(fd: i32, max: usize) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
     use std::os::fd::FromRawFd;
     if fd < 3 {
-        return Err("-seedfd: a descriptor above 2".into());
+        return Err("-keysfd: a descriptor above 2".into());
     }
     // SAFETY: the descriptor is inherited for this purpose and owned (and closed) here alone.
     let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut buf = zeroize::Zeroizing::new([0u8; 128]);
-    let mut n = 0usize;
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(max));
     let mut b = zeroize::Zeroizing::new([0u8; 1]);
     loop {
         match std::io::Read::read(&mut f, &mut b[..]) {
-            Ok(0) => return Err("-seedfd: the seed must end with a newline".into()),
-            Ok(_) if b[0] == b'\n' => break,
-            Ok(_) if n < buf.len() => {
-                buf[n] = b[0];
-                n += 1;
-            }
-            Ok(_) => return Err("-seedfd: the seed must be 32 to 64 bytes".into()),
+            Ok(0) => return Err("-keysfd: the key bundle must end with a newline".into()),
+            Ok(_) if b[0] == b'\n' => return Ok(buf),
+            Ok(_) if buf.len() < max => buf.push(b[0]),
+            Ok(_) => return Err("-keysfd: the key bundle is too long".into()),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("-seedfd: {e}")),
+            Err(e) => return Err(format!("-keysfd: {e}")),
         }
     }
-    if n < 64 || n % 2 != 0 {
-        return Err("-seedfd: the seed must be 32 to 64 bytes".into());
-    }
-    let mut out = zeroize::Zeroizing::new(vec![0u8; n / 2]);
-    hex::decode_to_slice(&buf[..n], &mut out[..]).map_err(|_| "-seedfd: the seed is not hex")?;
-    Ok(out)
 }
-

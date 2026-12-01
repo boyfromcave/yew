@@ -341,6 +341,11 @@ check also runs without the file).
   non-member import makes yewd ask for `set_acknowledgerestore` where ycashd would not.
 - **F-S3-4** (record): `dumpprivkey` returns a WIF, so the secret passes through the façade's memory
   on its way to the caller; the signer produces it (§4.3 rule 2), the façade never stores it.
+  Since the lead architect's ruling of 2026-11-29 every key export of an encrypted wallet
+  (`dumpprivkey`, `z_exportwallet`, `backupwallet`, the Yugen seed's `yugenseed=` line) carries the
+  wallet passphrase with its one request (an extra last argument), verified by the signer against
+  the sealed phrase and never kept. The Yugen engine's per-run seed is not an export and stays
+  unlock-gated: the engine holds the Yugen spending keys for its run, outside the signer.
 - **F-S3-5** (record): `yed_getvault` reports no claim intent's `claimRefHeight`; yewd reads the
   claim's `REDEEM` payload `refHeight` from the claim transaction (`getrawtransaction`, its intent
   unspent), which is what the index records and what ycashd's mempool path reads.

@@ -1,0 +1,5 @@
+{
+  "about": "Constants yewd's two Cargo workspaces must agree on (decision record Y-W13 §5.3): yewd-proto (signer, façade) and yewd-yugen (the engine). Each side's test compares its own constants with this file.",
+  "OTAG_SIGN_BOUND": 4096,
+  "OTAG_GAP": 20
+}

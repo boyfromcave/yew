@@ -660,6 +660,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
+ "rand_core 0.6.4",
  "typenum",
 ]
 
@@ -907,6 +908,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "fn-dsa-comm"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28104bba227c79bff8ffe34dff7c5a5631fd790dfd4d4f0a84b01952ef7c6f46"
+dependencies = [
+ "cpufeatures",
+ "rand_core 0.6.4",
+]
+
+[[package]]
+name = "fn-dsa-vrfy"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc96b904b213160c8804cc2642ccd15cb968318a64648fc5ca3edab9153cda2b"
+dependencies = [
+ "fn-dsa-comm",
 ]
 
 [[package]]
@@ -1541,6 +1561,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kem"
+version = "0.3.0-pre.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b8645470337db67b01a7f966decf7d0bafedbae74147d33e641c67a91df239f"
+dependencies = [
+ "rand_core 0.6.4",
+ "zeroize",
+]
+
+[[package]]
 name = "known-folders"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1673,6 +1703,18 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ml-kem"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8de49b3df74c35498c0232031bb7e85f9389f913e2796169c8ab47a53993a18f"
+dependencies = [
+ "hybrid-array",
+ "kem",
+ "rand_core 0.6.4",
+ "sha3",
 ]
 
 [[package]]
@@ -3635,7 +3677,6 @@ dependencies = [
  "base64 0.22.1",
  "blake2b_simd",
  "bytes",
- "chacha20poly1305",
  "getrandom 0.2.17",
  "hex",
  "http-body-util",
@@ -3660,6 +3701,7 @@ name = "yewd-proto"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "libc",
  "secp256k1 0.33.1",
  "serde",
  "serde_json",
@@ -3691,6 +3733,7 @@ dependencies = [
  "sha2 0.11.0-pre.4",
  "yew-core",
  "yewd-proto",
+ "yugen-ref",
  "zcash_keys",
  "zcash_primitives",
  "zcash_proofs",
@@ -3722,6 +3765,51 @@ dependencies = [
  "zcash_protocol",
  "zcash_transparent",
  "zip32",
+]
+
+[[package]]
+name = "yugen-falcon"
+version = "0.1.0"
+source = "git+https://github.com/boyfromcave/yugen-falcon.git?rev=874438b9f6c119ae917b1121fe32da45e09b99a4#874438b9f6c119ae917b1121fe32da45e09b99a4"
+dependencies = [
+ "fn-dsa-comm",
+ "fn-dsa-vrfy",
+ "yugen-fn-dsa-kgen",
+ "yugen-fn-dsa-sign",
+ "zeroize",
+]
+
+[[package]]
+name = "yugen-fn-dsa-kgen"
+version = "0.3.0"
+source = "git+https://github.com/boyfromcave/yugen-falcon.git?rev=874438b9f6c119ae917b1121fe32da45e09b99a4#874438b9f6c119ae917b1121fe32da45e09b99a4"
+dependencies = [
+ "fn-dsa-comm",
+ "zeroize",
+]
+
+[[package]]
+name = "yugen-fn-dsa-sign"
+version = "0.3.0"
+source = "git+https://github.com/boyfromcave/yugen-falcon.git?rev=874438b9f6c119ae917b1121fe32da45e09b99a4#874438b9f6c119ae917b1121fe32da45e09b99a4"
+dependencies = [
+ "fn-dsa-comm",
+ "zeroize",
+]
+
+[[package]]
+name = "yugen-ref"
+version = "0.0.0"
+source = "git+https://github.com/boyfromcave/yugen-spec.git?rev=e93f9775c017bd359e90866c3fea3e0718e6119c#e93f9775c017bd359e90866c3fea3e0718e6119c"
+dependencies = [
+ "bech32",
+ "chacha20poly1305",
+ "hex",
+ "ml-kem",
+ "serde",
+ "serde_json",
+ "sha3",
+ "yugen-falcon",
 ]
 
 [[package]]

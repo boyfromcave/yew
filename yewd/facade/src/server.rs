@@ -256,6 +256,19 @@ impl Facade {
                 Err((c, m)) => error_reply(c, &m, id),
             };
         }
+        // the ycashd wallet's Yugen account shapes (kogany Yugen M5 Y12, M5-Q9): answered or
+        // merged before the table's arity check, which is the beta3 table's (z_getnewaddress
+        // "yugen" {"onetime": true} has two arguments on the Yugen line)
+        if !self.wallet.disabled && crate::yugen_account::handles(&method) {
+            if let Ok(p) = params_of(env.params) {
+                if let Some(r) = crate::yugen_account::call(&method, p).await {
+                    return match r {
+                        Ok(text) => raw_result_reply(&text, id),
+                        Err((c, m)) => error_reply(c, &m, id),
+                    };
+                }
+            }
+        }
         let class = methods::classify(&method);
         if self.wallet.disabled {
             // -disablewallet: ycashd registers no wallet method, so each is "Method not found";

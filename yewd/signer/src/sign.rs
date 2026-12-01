@@ -51,6 +51,9 @@ use crate::Keystore;
 /// The largest amount (`MAX_MONEY`).
 pub const MAX_MONEY: i64 = 21_000_000 * 100_000_000;
 const ANYONECANPAY: u32 = 0x80;
+/// The longest `walletpassphrase` timeout, in seconds (Bitcoin Core's `walletpassphrase`
+/// `MAX_SLEEP_TIME`, about 3 years; ycashd sets no limit): a longer one is clamped to it.
+pub const MAX_UNLOCK_SECS: i64 = 100_000_000;
 
 // review YEW-PORT-5 R1: moved to yew-core, re-exported (no logic change)
 pub(crate) use yew_core::refuse::{no, Refused};
@@ -79,11 +82,68 @@ pub struct SignerCore {
     pub(crate) imported: Mutex<Imported>,
     /// The imported post-quantum keys (S4, `z_importpqkey`, `pqseed=` lines).
     pub(crate) pq_imported: Mutex<crate::pqimported::PqImported>,
+    /// The Yugen account seed when it is not the phrase's (Y-W13 §5.2).
+    pub(crate) yugen_acct: Mutex<crate::yugenacct::YugenAccount>,
+    /// The outgoing-tag counters signed or seen on chain, per epoch (Y-W13 §5.3, finding G).
+    pub(crate) otag: Mutex<crate::yugenotag::OtagBook>,
     pub(crate) ks: Mutex<Keystore>,
     /// Unix time an unlock lasts until (0: locked, or never encrypted).
     unlocked_until: Mutex<i64>,
     /// The signer's directory.
     pub(crate) dir: std::path::PathBuf,
+    /// Where `dump`, `backup` and `import_dump` may write and read (Y-W13 §5.4).
+    pub exchange: Exchange,
+}
+
+/// Where the signer reads and writes the files a request names (`dump`, `backup`,
+/// `import_dump`; decision record Y-W13 §5.4). A signer that runs as its own user must not be
+/// a way for the façade to read or overwrite that user's files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Exchange {
+    /// Any path the signer's user can reach (the single-user default: the façade is that user).
+    #[default]
+    Anywhere,
+    /// Regular files directly inside this directory only (`-exchangedir`), no symbolic link
+    /// followed.
+    Dir(std::path::PathBuf),
+    /// None: an isolated signer started without `-exchangedir`.
+    Refused,
+}
+
+impl Exchange {
+    /// The path the signer opens for the request's `path`, and whether it must not follow a
+    /// link there; `Err` with the reason when the path is outside what this signer exchanges.
+    pub fn resolve(&self, path: &str) -> Result<(std::path::PathBuf, bool), String> {
+        use std::path::{Component, Path};
+        match self {
+            Exchange::Anywhere => Ok((Path::new(path).to_path_buf(), false)),
+            Exchange::Refused => Err(
+                "this signer exchanges no files (it runs isolated without -exchangedir=<dir>)"
+                    .into(),
+            ),
+            Exchange::Dir(d) => {
+                let p = Path::new(path);
+                let outside = || {
+                    format!(
+                        "{path}: this signer reads and writes files directly inside {} only (-exchangedir)",
+                        d.display()
+                    )
+                };
+                let name = match p.components().next_back() {
+                    Some(Component::Normal(n)) if p.is_absolute() => n,
+                    _ => return Err(outside()),
+                };
+                let (parent, dir) = (
+                    p.parent().and_then(|q| q.canonicalize().ok()),
+                    d.canonicalize().ok(),
+                );
+                if parent.is_none() || parent != dir {
+                    return Err(outside());
+                }
+                Ok((dir.expect("checked").join(name), true))
+            }
+        }
+    }
 }
 
 fn now() -> i64 {
@@ -116,7 +176,7 @@ impl std::fmt::Debug for SignerCore {
 }
 
 /// A key derived for one request.
-enum Derived {
+pub(crate) enum Derived {
     T(SecretKey, [u8; 33]),
     Pq(PqKey),
 }
@@ -142,6 +202,7 @@ impl SignerCore {
         let guard = Guard::load(dir)?;
         let imported = Imported::load(dir)?;
         let pq_imported = crate::pqimported::PqImported::load(dir)?;
+        let yugen_acct = crate::yugenacct::YugenAccount::load(dir)?;
         Ok(SignerCore {
             network: ks.network(),
             seed_fp,
@@ -152,7 +213,10 @@ impl SignerCore {
             ks: Mutex::new(ks),
             unlocked_until: Mutex::new(0),
             pq_imported: Mutex::new(pq_imported),
+            yugen_acct: Mutex::new(yugen_acct),
+            otag: Mutex::new(crate::yugenotag::OtagBook::new(dir)),
             dir: dir.to_path_buf(),
+            exchange: Exchange::default(),
         })
     }
 
@@ -184,6 +248,7 @@ impl SignerCore {
         self.keystore().lock();
         self.imports().lock();
         self.pq_imports().lock();
+        self.yugen_account().lock();
         *self
             .unlocked_until
             .lock()
@@ -233,6 +298,12 @@ impl SignerCore {
                 format!("Error: Failed to encrypt the wallet. {e}"),
             )
         })?;
+        self.yugen_account().encrypt(&r.passphrase).map_err(|e| {
+            (
+                refuse::FAILED,
+                format!("Error: Failed to encrypt the wallet. {e}"),
+            )
+        })?;
         self.keystore()
             .encrypt(&r.passphrase, &cache)
             .map_err(|e| {
@@ -248,7 +319,8 @@ impl SignerCore {
         })
     }
 
-    /// `walletpassphrase`.
+    /// `walletpassphrase`: unlocked for `timeout` seconds, at most [`MAX_UNLOCK_SECS`] (a
+    /// negative timeout is 0).
     fn unlock(&self, r: &yewd_proto::UnlockRequest) -> Result<yewd_proto::WalletState, Refused> {
         if !self.keystore().encrypted() {
             return no(
@@ -288,9 +360,20 @@ impl SignerCore {
             }
             Err(e) => return no(refuse::FAILED, e),
         }
+        match self.yugen_account().unlock(&r.passphrase, true) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.do_lock();
+                return no(
+                    refuse::BAD_PASSPHRASE,
+                    "Error: The wallet passphrase entered was incorrect.",
+                );
+            }
+            Err(e) => return no(refuse::FAILED, e),
+        }
         let (k, _) = derive_keys(&phrase).map_err(|e| (refuse::FAILED, e))?;
         *self.keys.write().unwrap_or_else(|e| e.into_inner()) = Some(k);
-        let until = now().saturating_add(r.timeout.max(0));
+        let until = now().saturating_add(r.timeout.clamp(0, MAX_UNLOCK_SECS));
         *self
             .unlocked_until
             .lock()
@@ -341,10 +424,16 @@ impl SignerCore {
             Request::Encrypt(e) => self.encrypt(e).map(Response::WalletState),
             Request::Unlock(u) => self.unlock(u).map(Response::WalletState),
             Request::Lock => self.wallet_lock().map(Response::WalletState),
-            Request::Dump(d) => self.dump(d).map(Response::Written),
+            Request::Dump(d) => self
+                .export_gate(d.passphrase.as_deref())
+                .and_then(|_| self.dump(d))
+                .map(Response::Written),
             Request::ImportDump(d) => self.import_dump(d).map(Response::ImportedDump),
             Request::ImportPq(q) => self.import_pq(q).map(Response::ImportedPq),
-            Request::Backup(b) => self.backup(b).map(Response::Written),
+            Request::Backup(b) => self
+                .export_gate(b.passphrase.as_deref())
+                .and_then(|_| self.backup(b))
+                .map(Response::Written),
             Request::SaplingBuild(b) => self.sapling_build(b).map(Response::Built),
             Request::Public(p) => {
                 let _ = self.enc_state();
@@ -397,10 +486,32 @@ impl SignerCore {
                     .map(|_| Response::Acknowledged(o.list()))
                     .map_err(|e| (refuse::FAILED, e))
             }
-            Request::DumpKey(k) => self.dump_key(k).map(|w| Response::Dumped(w.into())),
-            Request::YugenSeed => self
-                .yugen_seed()
+            Request::DumpKey(k) => self
+                .export_gate(k.passphrase.as_deref())
+                .and_then(|_| self.dump_key(&k.key))
+                .map(|w| Response::Dumped(w.into())),
+            Request::SignYugenDeposit(y) => self.sign_yugen_deposit(y).map(Response::Signed),
+            Request::YugenSeed(x) => self
+                .export_gate(x.passphrase.as_deref())
+                .and_then(|_| self.yugen_seed())
                 .map(|h| Response::Dumped(yewd_proto::Secret::new(h.to_string()))),
+            Request::YugenAdoptSeed(a) => self.yugen_adopt(a).map(Response::YugenAdopted),
+            Request::OpenChannel(_) => no(
+                refuse::MALFORMED,
+                "open_channel is answered by the signer's socket server",
+            ),
+            Request::YugenViewKeys => self.yugen_view_keys().map(Response::YugenViewKeys),
+            Request::YugenAddressKeys(ids) => {
+                self.yugen_address_keys(ids).map(Response::YugenAddressKeys)
+            }
+            Request::SignYugenTransfer(t) => self
+                .sign_yugen_transfer(t)
+                .map(Response::YugenTransferSigned),
+            Request::YugenOtagReport(r) => self.yugen_otag_report(r).map(Response::YugenOtagState),
+            Request::YugenOwnAddress(a) => self.yugen_own_address(a).map(Response::YugenOwnAddress),
+            Request::YugenRecipientKey(t) => {
+                self.yugen_recipient_key(t).map(Response::YugenRecipientKey)
+            }
         };
         r.unwrap_or_else(|(c, m)| Response::refused(c, m))
     }
@@ -411,6 +522,12 @@ impl SignerCore {
 
     pub(crate) fn pq_imports(&self) -> std::sync::MutexGuard<'_, crate::pqimported::PqImported> {
         self.pq_imported.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn yugen_account(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::yugenacct::YugenAccount> {
+        self.yugen_acct.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn imports(&self) -> std::sync::MutexGuard<'_, Imported> {
@@ -454,7 +571,7 @@ impl SignerCore {
         Ok((x.key, pk))
     }
 
-    fn derive(&self, k: &KeyRef) -> Result<Option<Derived>, Refused> {
+    pub(crate) fn derive(&self, k: &KeyRef) -> Result<Option<Derived>, Refused> {
         match *k {
             KeyRef::None => Ok(None),
             KeyRef::Bip32 { chain, index }
@@ -1195,9 +1312,33 @@ impl SignerCore {
         })
     }
 
-    /// `dumpprivkey`: the WIF of a transparent key.
-    /// The Yugen account seed, hex (decision N-A2); refused while locked.
-    pub fn yugen_seed(&self) -> Result<yew_core::keys::SecretString, Refused> {
+    /// A key export's gate (the lead architect's ruling of 2026-11-29: `dumpprivkey`,
+    /// `z_exportwallet`, `backupwallet` and the Yugen seed's export): an encrypted wallet's
+    /// passphrase must come with this one request, and is verified against the sealed phrase here
+    /// and never kept (an unlock does not stand in for it); the wallet must be unlocked as well
+    /// for the exports that read keys. An unencrypted wallet has no passphrase to ask for.
+    pub(crate) fn export_gate(&self, passphrase: Option<&str>) -> Result<(), Refused> {
+        let ks = self.keystore();
+        if !ks.encrypted() {
+            return Ok(());
+        }
+        let Some(pass) = passphrase.filter(|p| !p.is_empty()) else {
+            return no(
+                refuse::BAD_PASSPHRASE,
+                "Error: a key export of an encrypted wallet needs the wallet passphrase with the request.",
+            );
+        };
+        if !ks.verify_passphrase(pass) {
+            return no(
+                refuse::BAD_PASSPHRASE,
+                "Error: The wallet passphrase entered was incorrect.",
+            );
+        }
+        Ok(())
+    }
+
+    /// The phrase's own Yugen seed, hex (decision N-A2); refused while locked.
+    fn yugen_derived_seed(&self) -> Result<yew_core::keys::SecretString, Refused> {
         drop(self.keys()?);
         self.keystore().yugen_seed_hex().ok_or_else(|| {
             (
@@ -1207,6 +1348,137 @@ impl SignerCore {
         })
     }
 
+    /// The Yugen account seed, hex: the adopted one (Y-W13 §5.2: an earlier yewd's own seed or
+    /// an imported `yugenseed=` line's), else the phrase's (decision N-A2); refused while locked.
+    pub fn yugen_seed(&self) -> Result<yew_core::keys::SecretString, Refused> {
+        let derived = self.yugen_derived_seed()?;
+        let acct = self.yugen_account();
+        if acct.locked() {
+            return no_guard();
+        }
+        Ok(match acct.seed() {
+            Some(s) => yew_core::keys::SecretString::new(s.to_string()),
+            None => derived,
+        })
+    }
+
+    /// Whether the seed `a` names is the account seed this signer holds already (the adopted
+    /// one, or the phrase's when none was adopted): the answer [`Self::yugen_adopt`] would
+    /// give without storing anything. `None`: it is another seed, or the wallet is locked.
+    pub fn yugen_holds(&self, a: &yewd_proto::YugenAdopt) -> Option<yewd_proto::YugenAdopted> {
+        let given = self.yugen_adopt_given(a).ok()?;
+        let held = self.yugen_seed().ok()?;
+        let same = held.len() == given.len()
+            && held
+                .bytes()
+                .zip(given.bytes())
+                .fold(0u8, |d, (p, q)| d | (p ^ q))
+                == 0;
+        same.then(|| {
+            let b = zeroize::Zeroizing::new(hex::decode(&given[..]).unwrap_or_default());
+            yewd_proto::YugenAdopted {
+                stored: false,
+                seed_fp: crate::yugen::yugen_seed_fp(&b),
+            }
+        })
+    }
+
+    /// The seed (hex) a [`yewd_proto::YugenAdopt`] names.
+    fn yugen_adopt_given(
+        &self,
+        a: &yewd_proto::YugenAdopt,
+    ) -> Result<yew_core::keys::SecretString, Refused> {
+        use yew_core::keys::SecretString;
+        let derived = self.yugen_derived_seed()?;
+        Ok(match a {
+            yewd_proto::YugenAdopt::Plain { seed, .. } => {
+                crate::yugenacct::seed_from_hex(seed).map_err(|e| (refuse::MALFORMED, e))?
+            }
+            yewd_proto::YugenAdopt::Sealed { blob } => SecretString::new(hex::encode(
+                &crate::yugen::open_legacy_sealed(&derived, blob)?[..],
+            )),
+        })
+    }
+
+    /// [`Request::YugenAdoptSeed`]: the account seed moves into the signer's custody.
+    ///
+    /// Which seed, and whether, is decided here and not by a record of the façade's (second
+    /// review round, item 3: a process that could write the façade's directory forged the
+    /// migration record and had its own seed adopted at the next call, in an encrypted wallet
+    /// too). A seed is stored only when
+    /// - it is an earlier yewd's **sealed** seed: the blob opens under a key made from this
+    ///   wallet's own phrase, so only a yewd that held this wallet's seed can have written
+    ///   it (the engine of this version never holds that key); or
+    /// - it is a **plain** seed and the wallet is encrypted and the request carries the
+    ///   wallet passphrase (the operator's `yewd-signer adopt`, at the terminal); or
+    /// - it is a plain seed and the wallet is **not encrypted**: there is no secret to ask
+    ///   for, and whoever can forge the façade's record there reads the phrase itself.
+    ///
+    /// A wallet on the phrase's seed, with no sealed seed of an earlier yewd, therefore never
+    /// changes account without the passphrase.
+    pub fn yugen_adopt(
+        &self,
+        a: &yewd_proto::YugenAdopt,
+    ) -> Result<yewd_proto::YugenAdopted, Refused> {
+        use yew_core::keys::SecretString;
+        let derived = self.yugen_derived_seed()?;
+        let given = match a {
+            yewd_proto::YugenAdopt::Plain { seed, .. } => {
+                crate::yugenacct::seed_from_hex(seed).map_err(|e| (refuse::MALFORMED, e))?
+            }
+            yewd_proto::YugenAdopt::Sealed { blob } => SecretString::new(hex::encode(
+                &crate::yugen::open_legacy_sealed(&derived, blob)?[..],
+            )),
+        };
+        let fp = |h: &str| -> String {
+            let b = zeroize::Zeroizing::new(hex::decode(h).unwrap_or_default());
+            crate::yugen::yugen_seed_fp(&b)
+        };
+        let mut acct = self.yugen_account();
+        if acct.locked() {
+            return no_guard();
+        }
+        let same = |x: &str, y: &str| {
+            x.len() == y.len() && x.bytes().zip(y.bytes()).fold(0u8, |d, (p, q)| d | (p ^ q)) == 0
+        };
+        let seed_fp = fp(&given);
+        match acct.seed() {
+            Some(held) if same(held, &given) => Ok(yewd_proto::YugenAdopted {
+                stored: false,
+                seed_fp,
+            }),
+            // ycashd's refusal (`yugenwallet::RestoreSeed`), word for word
+            Some(_) => no(
+                refuse::FAILED,
+                "a Yugen account with another seed exists in this wallet",
+            ),
+            None if same(&derived, &given) => Ok(yewd_proto::YugenAdopted {
+                stored: false,
+                seed_fp,
+            }),
+            None => {
+                if let yewd_proto::YugenAdopt::Plain { passphrase, .. } = a {
+                    self.export_gate(passphrase.as_deref())
+                        .map_err(|(code, _)| {
+                            (
+                                code,
+                                "a plain Yugen seed is taken into an encrypted wallet only with the wallet \
+                                 passphrase, from the operator: run `yewd-signer -datadir=<dir> adopt \
+                                 -from=<file>` (or -socket=<socket>) and type the passphrase there"
+                                    .to_string(),
+                            )
+                        })?;
+                }
+                acct.adopt(given).map_err(|e| (refuse::FAILED, e))?;
+                Ok(yewd_proto::YugenAdopted {
+                    stored: true,
+                    seed_fp,
+                })
+            }
+        }
+    }
+
+    /// `dumpprivkey`: the WIF of a transparent key (the request's gate is [`Self::export_gate`]).
     pub fn dump_key(&self, k: &KeyRef) -> Result<String, Refused> {
         match *k {
             KeyRef::Bip32 { chain, index } => {
@@ -1224,7 +1496,7 @@ impl SignerCore {
 }
 
 /// Every input bound to its prevout; returns the scripts.
-fn bind_inputs<'a>(
+pub(crate) fn bind_inputs<'a>(
     tx: &Transaction,
     prevouts: impl ExactSizeIterator<Item = &'a Prevout>,
 ) -> Result<Vec<Vec<u8>>, Refused> {
@@ -1277,7 +1549,12 @@ fn carrier_bundle(h: Option<&str>) -> Result<Vec<u8>, Refused> {
 }
 
 /// Whether the derived key owns the script it is to sign.
-fn owns_input(k: &KeyRef, d: &Derived, script: &[u8], bundle: Option<&str>) -> Result<(), String> {
+pub(crate) fn owns_input(
+    k: &KeyRef,
+    d: &Derived,
+    script: &[u8],
+    bundle: Option<&str>,
+) -> Result<(), String> {
     match (k, d) {
         (KeyRef::Carrier { .. }, Derived::T(_, pk)) => {
             let b = hex::decode(bundle.ok_or("a carrier input carries its bundle")?)

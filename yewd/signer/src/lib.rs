@@ -15,6 +15,7 @@
 
 pub mod attest;
 pub mod imported;
+pub mod operator;
 pub mod pqimported;
 pub mod sapling;
 pub mod seal;
@@ -22,6 +23,10 @@ pub mod server;
 pub mod sign;
 pub mod signonce;
 pub mod walletio;
+pub mod yugen;
+pub mod yugenacct;
+pub mod yugenotag;
+pub mod yugentransfer;
 
 use std::path::{Path, PathBuf};
 
@@ -318,6 +323,22 @@ impl Keystore {
         match seal::open(pass, s).and_then(|b| String::from_utf8(b).ok()) {
             Some(m) => {
                 self.mnemonic = Some(SecretString::new(m));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `pass` opens the sealed phrase (a key export's passphrase, the lead architect's
+    /// ruling of 2026-11-29): the opened bytes are wiped at once and nothing is kept. Always
+    /// true on an unencrypted wallet (it has no passphrase).
+    pub fn verify_passphrase(&self, pass: &str) -> bool {
+        let Some(s) = &self.sealed else {
+            return true;
+        };
+        match seal::open(pass, s) {
+            Some(mut b) => {
+                keys::wipe(&mut b);
                 true
             }
             None => false,

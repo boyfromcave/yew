@@ -63,3 +63,111 @@ fn activation_block_appends_canary_leaf() {
     let b2 = BlockData::from_json(&json!({"height": 113, "tree_size_before": 1, "transfers": []})).unwrap();
     apply_block(&mut st, &payee, &b2, 112, yugen_ref::params::BRANCH_ID).unwrap();
 }
+
+/// One block per transfer: a deposit-shaped transfer (two dummies) whose two outputs are this
+/// wallet's change at outgoing-tag counters `c, c + 1` of epoch 0.
+fn change_blocks(acct: &mut yewd_yugen::account::Account, counters: &[u32]) -> Vec<serde_json::Value> {
+    use yewd_yugen::build::BuildExt;
+    use yugen_ref::wallet::{BuildParams, Output, Spend};
+    counters
+        .iter()
+        .enumerate()
+        .map(|(k, &c)| {
+            let k = k as u32;
+            let bp = BuildParams {
+                branch_id: yugen_ref::params::BRANCH_ID,
+                fee_class: 0,
+                anchor_height: 208,
+                anchor_root: [0; 48],
+                anchor_block_hash: [5; 32],
+                value_balance: -1_000_000,
+                vout: vec![],
+                otag_counter: [c, c + 1],
+                auth_mode: 0,
+                registry: yugen_ref::registry::Registry::default(),
+            };
+            let spends = [Spend::Dummy { c: 2 * k }, Spend::Dummy { c: 2 * k + 1 }];
+            let outputs = [Output::Change { n: 2 * k, v: 1000 + k as u64 }, Output::Change { n: 2 * k + 1, v: 7 }];
+            let b = acct.wallet.build_flags(&mut acct.signer, &spends, &outputs, &bp, yugen_ref::transfer::FLAG_LEAFFEE);
+            json!({"height": 210 + k, "transfers": [{"txid": format!("{k:02x}"), "transfer": hex::encode(b.transfer.encode())}]})
+        })
+        .collect()
+}
+
+fn restore(acct: &yewd_yugen::account::Account, blocks: &[serde_json::Value]) -> Store {
+    // a restore: no counter record, nothing known
+    let mut st = Store { network: 2, ..Default::default() };
+    for b in blocks {
+        apply_block(&mut st, acct, &BlockData::from_json(b).unwrap(), 200, yugen_ref::params::BRANCH_ID).unwrap();
+    }
+    st
+}
+
+/// Y-W13 §5.3 (review finding C): a restore from the seed alone finds change at every counter
+/// an honest wallet used, well past OTAG_GAP, and continues after the last one.
+#[test]
+fn restore_finds_change_past_the_gap_and_moves_the_counter() {
+    let mut acct = yewd_yugen::account::Account::from_seed(&[7u8; 32], 2).unwrap();
+    let counters: Vec<u32> = (0..30).map(|k| 2 * k).collect(); // tags 0..59, in order
+    let blocks = change_blocks(&mut acct, &counters);
+    let st = restore(&acct, &blocks);
+    assert_eq!(st.notes.len(), 60, "every change note is found, not only counters below OTAG_GAP");
+    assert_eq!(st.otag_counters.get(&0), Some(&60), "the next counter follows the last one on chain");
+}
+
+/// Change at any counter the signer signs (below OTAG_SIGN_BOUND) is found whatever counters
+/// went unused before it (transfers signed and never mined), and a hit widens the window by
+/// OTAG_GAP past the bound.
+#[test]
+fn restore_finds_change_after_a_gap_and_widens_past_the_bound() {
+    use yewd_yugen::scan::OTAG_SIGN_BOUND;
+    let mut acct = yewd_yugen::account::Account::from_seed(&[7u8; 32], 2).unwrap();
+    let last = OTAG_SIGN_BOUND - 2;
+    // 0,1 then a gap of hundreds, then the last pair below the bound, then pairs past it
+    // within OTAG_GAP of the previous hit, then one beyond every window
+    let blocks = change_blocks(&mut acct, &[0, 700, last, last + 10, last + 26, last + 200]);
+    let st = restore(&acct, &blocks);
+    assert_eq!(st.notes.len(), 10, "all but the pair beyond the window");
+    assert_eq!(st.otag_counters.get(&0), Some(&(last + 28)));
+    // another account's seed finds none of them
+    let other = yewd_yugen::account::Account::from_seed(&[8u8; 32], 2).unwrap();
+    assert!(restore(&other, &blocks).notes.is_empty());
+}
+
+/// Seventh review round, B: a tag of the account can be on chain twice (a deposit someone who
+/// holds the outgoing viewing key paid for, and the wallet's own output at the same counter,
+/// which the signer signs in an epoch it holds completely). A restore tries every output that
+/// carries a tag of the account: one that does not open (the planted one) neither hides, marks
+/// as found nor stops the wallet's own, before it or after it.
+#[test]
+fn restore_opens_every_output_under_one_tag() {
+    let mut acct = yewd_yugen::account::Account::from_seed(&[7u8; 32], 2).unwrap();
+    let mut blocks = change_blocks(&mut acct, &[0, 2, 4]);
+    // another account's deposit carrying this account's tags at counters 2 and 3, and one at
+    // 4 and 5: not openable by this account
+    let mut other = yewd_yugen::account::Account::from_seed(&[8u8; 32], 2).unwrap();
+    let ovk = acct.wallet.keys.ovk_view;
+    let planted = |b: &serde_json::Value, cs: [u32; 2], height: u32| {
+        let hexs = b["transfers"][0]["transfer"].as_str().unwrap();
+        let mut t = yugen_ref::transfer::Transfer::decode(&hex::decode(hexs).unwrap()).unwrap();
+        for (i, c) in cs.into_iter().enumerate() {
+            t.otag[i] = yugen_ref::transfer::otag(&ovk, 0, c);
+        }
+        json!({"height": height, "transfers": [{"txid": format!("p{height}"), "transfer": hex::encode(t.encode())}]})
+    };
+    let theirs = change_blocks(&mut other, &[40, 50]);
+    // block order: own 0,1 | planted 2,3 | own 2,3 | own 4,5 | planted 4,5
+    let p1 = planted(&theirs[0], [2, 3], 211);
+    let p2 = planted(&theirs[1], [4, 5], 214);
+    for (k, b) in blocks.iter_mut().enumerate() {
+        b["height"] = json!(match k { 0 => 210, 1 => 212, _ => 213 });
+    }
+    let chain = vec![blocks[0].clone(), p1, blocks[1].clone(), blocks[2].clone(), p2];
+    let st = restore(&acct, &chain);
+    assert_eq!(st.notes.len(), 6, "every own output is found, the planted ones are not");
+    assert!(st.notes.iter().all(|n| !n.txid.starts_with('p')));
+    assert_eq!(st.otag_counters.get(&0), Some(&6));
+    // only the outputs that opened are recorded as the account's tags on chain
+    assert_eq!(st.otag_hits[&0].iter().filter(|h| h.txid.starts_with('p')).count(), 0);
+    assert_eq!(st.otag_hits[&0].len(), 6);
+}

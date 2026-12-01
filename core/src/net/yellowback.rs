@@ -63,7 +63,10 @@ use crate::tx::{txid_from_hex, OutPoint};
 /// `payoutScheme` and every payee may be a plain post-quantum address; the one thing this build
 /// does with a payee is pay it, and a post-quantum payee is paid to its TX_PQPKH script
 /// ([`crate::build::mint`]'s `payee_script_of_address`). Additive again: 9 to 11 are accepted.
-pub const KNOWN_RPCVERSION: i64 = 11;
+/// `12` is the Yugen line (the `yugen_*` RPCs; no `yed_*` shape change) and `13` its free-movement
+/// release (`yugen_getinfo.pool_cap_zat` / `pool_cap_next_zat`, `getcoinbasetemplatefor.yugenrun` /
+/// `yugenwithheld`); neither changes a `YellowbackStreamer` answer this build reads: 9 to 13 are accepted.
+pub const KNOWN_RPCVERSION: i64 = 13;
 
 /// The oldest node `rpcversion` this build still accepts (9: an 8 node prints the pre-D-9
 /// post-quantum form this build refuses).
@@ -936,10 +939,10 @@ mod tests {
 
     #[test]
     fn rpcversion_window() {
-        // beta3 (R-1, B3-D5) and beta4 (tag v2): a beta2 (9), beta3 (10) and beta4 (11) node.
-        assert_eq!((MIN_RPCVERSION, KNOWN_RPCVERSION), (9, 11));
-        assert!(rpcversion_accepted(9) && rpcversion_accepted(10) && rpcversion_accepted(11));
-        for v in [0, 5, 7, 8, 12] {
+        // beta3 (R-1, B3-D5), beta4 (tag v2) and the Yugen line: 9 to 13 (12 and 13 the Yugen nodes).
+        assert_eq!((MIN_RPCVERSION, KNOWN_RPCVERSION), (9, 13));
+        assert!((9..=13).all(rpcversion_accepted));
+        for v in [0, 5, 7, 8, 14] {
             assert!(!rpcversion_accepted(v), "rpcversion {v} must be refused");
         }
     }

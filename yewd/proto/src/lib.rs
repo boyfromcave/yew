@@ -21,6 +21,7 @@
 //! public material only (K-24, plan §4.3 rule 2).
 
 pub mod act;
+pub mod argv;
 pub mod attest;
 pub mod client;
 pub mod preview;
@@ -33,8 +34,17 @@ pub use yew_core::refuse;
 pub use yew_core::sapling_part::{SaplingOut, SaplingPart, SaplingSpend};
 
 /// The protocol version every request names; a signer refuses any other (S1 was version 0: the
-/// child-process `init`/`public` commands, which version 1 keeps).
-pub const PROTO_VERSION: u32 = 1;
+/// child-process `init`/`public` commands, which every version keeps). Version 2 (decision
+/// record Y-W13): `yugen_engine_seed` is gone, so no request hands the Yugen account seed or a
+/// Yugen signing key out without the export passphrase; the Yugen engine works with
+/// `yugen_view_keys`, `yugen_address_keys` and `sign_yugen_transfer`. Version 3 (Y-W13 §5.6):
+/// the signer signs on the façade's channel only (`open_channel`, or the inherited descriptor
+/// of a signer the façade started); a façade of version 2 would be refused request by request.
+pub const PROTO_VERSION: u32 = 3;
+
+/// The refusal code of a request the peer's role may not make (decision record Y-W13 §5.4:
+/// a signer started with `-allowuid`/`-adminuid` gives each peer a role by its user).
+pub const REFUSE_ROLE: &str = "role";
 
 /// One spent output, as the signer needs it to recompute the ZIP-243 digest and the outflow.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +207,115 @@ pub struct SignRequest {
     /// transparent digest covers it (ZIP-243's `hashShieldedSpends` / `hashShieldedOutputs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sapling: Option<SaplingPart>,
+}
+
+/// The fee of a leaf transfer: `BASE_FEE + LEAF_PROOF_FEE` (yugen-spec 0.5.2 §2, §16.1; ycashd
+/// `YUGEN_LEAF_TRANSFER_FEE`), the only fee a [`YugenDepositRequest`] is signed with.
+pub const YUGEN_LEAF_FEE_ZAT: i64 = 100_000 + 155_600;
+
+/// The largest outgoing-tag counter (exclusive) the signer signs for a note that holds this
+/// wallet's own value, per outgoing-tag epoch (decision record Y-W13 §5.3,
+/// `yewd/docs/decisions/2026-11-29-signer-trust-boundary.md`). The Yugen engine's restore scan
+/// tries every counter below it in every epoch (`yewd/yugen/wallet/src/scan.rs`, the same
+/// constant), so such a note is found from the seed whatever counters went unused before it.
+pub const OTAG_SIGN_BOUND: u32 = 4096;
+
+/// yugen-spec's restore gap for outgoing tags (§7.5, `OTAG_GAP`): a restore that follows the
+/// spec stops after this many consecutive counters without a tag on chain. The signer signs a
+/// counter only below the highest counter it has signed or seen on chain in that epoch plus
+/// this gap (decision record Y-W13 §5.3, finding G), so a spec restore finds every one whose
+/// predecessors were mined.
+pub const OTAG_GAP: u32 = 20;
+
+/// Yugen's anchor window (spec §8, `ANCHOR_WINDOW`): a transfer anchored at `ha` may be mined
+/// up to block `ha + YUGEN_ANCHOR_WINDOW` (its expiry height).
+pub const YUGEN_ANCHOR_WINDOW: u32 = 96;
+/// Blocks per outgoing-tag epoch (spec §7.5, `OTAG_EPOCH_BLOCKS`).
+pub const YUGEN_OTAG_EPOCH_BLOCKS: u32 = 8064;
+/// Blocks past a transfer's expiry height before yewd takes "not on chain" as final: above
+/// the node's deepest reorganisation (`MAX_REORG_LENGTH`, 99 blocks), the engine's
+/// `REORG_WINDOW` (decision record Y-W13, fifth review round, C).
+pub const YUGEN_REORG_MARGIN: u32 = 100;
+
+/// True when a transfer anchored at `anchor` may be signed with the façade's node at `tip`
+/// (decision record Y-W13, fifth review round, B): the anchor is not above the tip (an epoch
+/// ahead of the chain cannot be named), and it is recent enough to still be mined (one far
+/// below cannot be named either). Both bound the epochs the signer's counter record holds.
+///
+/// Strict at the top (sixth review round, 4(c)): the transfer enters the block after `tip` at
+/// the earliest, so at `tip = anchor + YUGEN_ANCHOR_WINDOW` it could no longer be mined and is
+/// not signed (it would only hold the wallet's later payments back).
+pub fn yugen_anchor_current(anchor: u32, tip: u32) -> bool {
+    anchor <= tip && anchor.saturating_add(YUGEN_ANCHOR_WINDOW) > tip
+}
+
+/// A transparent → Yugen payment as ONE transaction (kogany Yugen M5 YW-1, ycashd `YugenSendMany`):
+/// a version-group `0x59474e47` transaction whose `vin` are the wallet's own coins (P2PKH or
+/// `TX_PQPKH`), whose `vout` are only the wallet's own change, and whose Yugen field is a leaf
+/// deposit (`value_balance = -(amount_zat + fee_zat)`, `FLAG_LEAFFEE`). The signer parses the
+/// whole transaction and the transfer itself, checks spec §7.9 rule 1c (SPEC-220:
+/// `Σ vin = Σ vout + vb_in` exactly), the amount and the fee, recomputes the preview
+/// ([`preview::yugen_deposit`]) and signs every input ZIP-243 + `hashYugen` under `branch_id`.
+/// The recipient inside the pool is checked too (review H-1): the request opens both notes of
+/// the transfer ([`YugenOpening`]); the signer recomputes each note commitment and re-seals the
+/// recipient's package, so output 1 pays the amount to [`YugenDepositRequest::recipient`] (or to
+/// this wallet's own change address, derived from the signer's seed) and output 2 is a zero note
+/// or this wallet's own. The amount is the opened note's value, never a bound the caller sets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenDepositRequest {
+    /// The Yugen transaction, hex, every scriptSig empty.
+    pub tx: String,
+    /// The consensus branch ID of the next block (the transfer and every digest bind it).
+    pub branch_id: u32,
+    /// Exactly one per input, in input order; every one a [`KeyRef::Bip32`] or [`KeyRef::Pq`].
+    pub inputs: Vec<SignInput>,
+    /// Every output (each is the wallet's change).
+    pub own_outputs: Vec<OwnOutput>,
+    /// What the recipient's note holds, in zatoshi.
+    pub amount_zat: i64,
+    /// The transfer fee: [`YUGEN_LEAF_FEE_ZAT`].
+    pub fee_zat: i64,
+    /// The largest net outflow the caller allows (at least `amount_zat + fee_zat`).
+    pub outflow_cap_zat: i64,
+    pub preview: Preview,
+    /// The recipient exactly as the user gave it to `z_sendmany` (a Yugen address in its text
+    /// form, or a full address as hex); `None` for a deposit to this wallet's own change. The
+    /// façade passes it: the signer has no other path to what the user typed (the residual risk
+    /// of a compromised façade that substitutes it before the request is made).
+    #[serde(default)]
+    pub recipient: Option<String>,
+    /// The recipient's full address (spec §12.1 bytes, hex) the deposit's package is sealed to:
+    /// the typed address itself, or the record a short address resolved to (the signer checks
+    /// that it hashes to that short address). `None` with [`Self::recipient`] `None`.
+    #[serde(default)]
+    pub recipient_full: Option<String>,
+    /// The openings of the transfer's two output notes, in output order (exactly two).
+    #[serde(default)]
+    pub outputs: Vec<YugenOpening>,
+}
+
+/// One output note of a Yugen deposit's transfer, opened (spec 0.5.2 §5, §10): enough for the
+/// signer to recompute `cm_j = H_cm(LE32(asset 0) || LE64(v) || auth_d || nkc_d || rho_j || rcm)`
+/// with `rho_j = H_rho(nf_1 || j)` and `rcm = H_rcm(rseed)`, and, for a packaged output, the
+/// package `seal_with_coins(ek, kem_coins, cm_j || j || LE32(branch) || network, plaintext)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenOpening {
+    /// The note's value, in zatoshi.
+    pub v: u64,
+    /// `rseed`, 32 bytes hex.
+    pub rseed: String,
+    /// `auth_d` (32 bytes) and `nkc_d` (48 bytes) of the note's address, hex.
+    pub auth: String,
+    pub nkc: String,
+    /// The engine's internal (change) address index the note is to, when it claims the note is
+    /// this wallet's own (the signer derives that address from its seed and compares).
+    #[serde(default)]
+    pub change: Option<u32>,
+    /// A packaged output: the memo (hex, empty or 512 bytes) and the KEM coins (32 bytes hex).
+    #[serde(default)]
+    pub memo: String,
+    #[serde(default)]
+    pub kem_coins: Option<String>,
 }
 
 /// The whole transaction signed. Never half-signed (H10): every input with a key is signed, or
@@ -406,7 +525,271 @@ pub enum DumpLine {
 pub struct DumpRequest {
     pub path: String,
     pub lines: Vec<DumpLine>,
+    /// The wallet passphrase, given again with this one export (lead architect's ruling,
+    /// 2026-11-29: every key export of an encrypted wallet): verified by the signer, never kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Secret>,
 }
+
+/// `dumpprivkey`: the WIF of one transparent key, with the passphrase of an encrypted wallet
+/// (as [`DumpRequest::passphrase`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DumpKeyRequest {
+    pub key: KeyRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Secret>,
+}
+
+/// The Yugen account seed as an export (a dump's `yugenseed=` line), with the passphrase of an
+/// encrypted wallet (as [`DumpRequest::passphrase`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenSeedExport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Secret>,
+}
+
+/// A Yugen account seed the signer takes into its custody (decision record Y-W13 §5.2): the
+/// account's seed when it is not the recovery phrase's. Equal to the phrase's own Yugen seed:
+/// nothing is stored. Another seed already adopted: refused. Refused while locked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "form", rename_all = "snake_case")]
+pub enum YugenAdopt {
+    /// The seed itself, hex (64 to 128 characters): a dump's `yugenseed=` line, or the seed an
+    /// earlier yewd left in its Yugen state file. Nothing vouches for such a seed, so an
+    /// encrypted wallet stores one only with its `passphrase` in the same request (second
+    /// review round, item 3): the operator's `yewd-signer adopt`, never the façade's own move.
+    Plain {
+        seed: Secret,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<Secret>,
+    },
+    /// An earlier yewd's `legacy-seed.sealed` content (or a dump's `yugensealed=` line), hex:
+    /// `nonce (12) || ChaCha20-Poly1305 ciphertext` under `BLAKE2b-256("Ycash_YugenWrap_",
+    /// the phrase's Yugen seed)`. The signer opens it itself.
+    Sealed { blob: String },
+}
+
+/// What [`Request::YugenAdoptSeed`] did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenAdopted {
+    /// The seed was stored now (false: it is the phrase's own seed, or it was held already).
+    pub stored: bool,
+    /// The account seed's fingerprint as the Yugen engine keeps it
+    /// (`BLAKE2b-256("Ycash_YugenSd_FP", seed)`, hex).
+    pub seed_fp: String,
+}
+
+/// The Yugen account's keys without spend authority (decision record Y-W13 §5.1; yugen-spec
+/// §4.2, §4.5): what the Yugen engine scans and builds with. Not among them: the Falcon signing
+/// seed, the recovery-key master `rkm` (its `rk_d` spends through the hash-only exit and in mode
+/// 1), the account key `sk_a` (it derives `rkm`) and `delm`. Each key is 32 bytes, hex. The
+/// holder sees everything the account does and can sign nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenViewKeys {
+    /// The Yugen network byte (spec §2) and the account number.
+    pub network: u8,
+    pub account: u32,
+    pub nk: Secret,
+    pub ovk_view: Secret,
+    pub rsk: Secret,
+    pub ivk_req: Secret,
+    pub dkm: Secret,
+    pub saltm: Secret,
+    /// The account's Falcon-512 public key (897 bytes, hex): witness material, never on chain.
+    pub falcon_pk: String,
+    /// The account seed's fingerprint as the engine's state file keeps it
+    /// (`BLAKE2b-256("Ycash_YugenSd_FP", seed)`, hex).
+    pub seed_fp: String,
+    /// The engine's mailbox-host deletion token (`BLAKE2b-256("YugenDelToken", seed)`, hex):
+    /// it replaces or deletes this wallet's address records at the hosts, nothing else.
+    pub host_del_token: Secret,
+    /// The account's first static address in its full text form, with the on-chain package
+    /// flag and no mailbox host (a dump's `# yugenaddr=` comment is this, the signer's own
+    /// derivation; the wallet's listed short address also commits to its hosts).
+    #[serde(default)]
+    pub first_address: String,
+}
+
+/// A Yugen address identifier `d` (spec §4.3): `kind` 0 static, 1 request, 2 internal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenAddrId {
+    pub kind: u8,
+    pub a: u32,
+    #[serde(default)]
+    pub b: u16,
+}
+
+/// One spend of a [`YugenTransferRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum YugenSpend {
+    /// A note of this account's address `d`: its value and `rho` (48 bytes) and `rcm` (32
+    /// bytes), hex. The signer computes the commitment and the nullifier with its own keys for
+    /// `d`, so a note of another account cannot be named.
+    Note {
+        d: YugenAddrId,
+        v: u64,
+        rho: String,
+        rcm: String,
+    },
+    /// A dummy spend with counter `c` (spec §5.6).
+    Dummy { c: u32 },
+}
+
+/// One output of a [`YugenTransferRequest`], as yugen-ref `wallet::Output`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum YugenOut {
+    /// To a static address (its full form, spec §12.1 bytes, hex) with the note package on
+    /// chain; `memo` is empty or 512 bytes, hex.
+    Static {
+        addr: String,
+        v: u64,
+        #[serde(default)]
+        memo: String,
+    },
+    /// To a payment request (spec §9.1, 122 bytes, hex).
+    Request { req: String, v: u64 },
+    /// To this account's internal (change) address `n`.
+    Change { n: u32, v: u64 },
+}
+
+/// What the user asked for, as the façade has it from the RPC call (or from its own record of
+/// a queued payment): the signer checks the transfer it rebuilds against it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum YugenIntent {
+    /// Pay `amount_zat` to the Yugen address `to` exactly as typed (its text form, or a full
+    /// address as hex), with `memo` (the text typed; empty for none).
+    Send {
+        to: String,
+        amount_zat: u64,
+        #[serde(default)]
+        memo: String,
+    },
+    /// Withdraw `amount_zat` to the transparent address `to` exactly as typed.
+    Withdraw { to: String, amount_zat: u64 },
+}
+
+/// A Yugen transfer that spends this account's notes (decision record Y-W13 §5.1; spec §7.7's
+/// signer rule): the signer rebuilds the whole transfer from these parts with its own keys,
+/// checks it against [`Self::intent`], signs the digest of its own bytes and answers them
+/// ([`YugenTransferSigned`]). No field is a digest or a commitment for the signer to trust.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenTransferRequest {
+    /// The consensus branch (the Yugen branch only).
+    pub branch_id: u32,
+    /// Exactly two; at least one a note.
+    pub spends: Vec<YugenSpend>,
+    /// Exactly two, in output order.
+    pub outputs: Vec<YugenOut>,
+    /// The anchor: its height (on the anchor grid), the note-tree root (48 bytes hex) and the
+    /// hash of that block (32 bytes hex, internal byte order).
+    pub anchor_height: u32,
+    pub anchor_root: String,
+    pub anchor_block_hash: String,
+    /// Positive for a withdrawal, zero for a payment inside the pool.
+    pub value_balance: i64,
+    /// The transaction's `vout` in its consensus serialisation (what the transfer hash binds,
+    /// spec §7.3), hex: `00` for none.
+    pub vout: String,
+    /// The outgoing-tag counters of outputs 1 and 2 within the anchor's epoch.
+    pub otag_counters: [u32; 2],
+    pub intent: YugenIntent,
+    /// Nullifiers (32 bytes each, hex; at most two) the transfer MUST spend as notes of this
+    /// account (seventh review round, A2). The façade sets it, from its own signature log,
+    /// when the payment replaces earlier signed transfers that are not decided: the signer
+    /// signs only if each named nullifier is the nullifier it computes itself for one of the
+    /// request's note spends, so consensus admits at most one of the replaced transfer and
+    /// this one. Empty: no such condition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub must_spend_nfs: Vec<String>,
+}
+
+/// [`Request::YugenOwnAddress`]: the address as text, and for a short form the full address
+/// it names (hex), which the signer recomputes from its own keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenOwnAddress {
+    pub address: String,
+    #[serde(default)]
+    pub full: Option<String>,
+    /// The mailbox hosts the façade is configured with (`-yugenhosts`; empty: none). The
+    /// signer recomputes the address with these, never with the candidate's own (sixth review
+    /// round, 5). `None` (an earlier façade): the candidate's hosts.
+    #[serde(default)]
+    pub hosts: Option<Vec<String>>,
+}
+
+/// [`Response::YugenRecipientKey`]: the short hash (hex) of the static address a typed Yugen
+/// address names, and whether the text carries a payment request (a one-time address).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenRecipient {
+    pub key: String,
+    #[serde(default)]
+    pub request: bool,
+}
+
+/// A transfer the signer built and signed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenTransferSigned {
+    /// The transfer's bytes (spec §7.1), hex.
+    pub transfer: String,
+    /// The transfer hash (spec §7.3, 48 bytes), hex.
+    pub transfer_hash: String,
+    /// The Falcon-512 signature on the digest of that hash (spec §7.4, 666 bytes), hex.
+    pub sig: String,
+    /// The transfer's two nullifiers (spec §7.1), hex: the façade follows the signed transfer
+    /// on its own node by them (fifth review round, C). Empty from an earlier signer.
+    #[serde(default)]
+    pub nullifiers: Vec<String>,
+}
+
+/// One outgoing tag of this account found on chain, as the façade read it from the node
+/// (decision record Y-W13 §5.3): the block's height, the transfer's bytes as the block holds
+/// them, the output (`j`, 1 or 2) and the counter the engine says the tag is of. The signer
+/// recomputes the epoch from the transfer's anchor slot and the tag from its own keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenOtagEvidence {
+    pub height: u32,
+    /// The transfer (spec §7.1), hex.
+    pub transfer: String,
+    pub j: u8,
+    pub c: u32,
+}
+
+/// [`Request::YugenOtagReport`]: the account's outgoing tags on chain in `epoch`, to bring the
+/// signer's counter record up to the chain after a restore, and the Yugen activation height
+/// of the network (the node's `yugen_getinfo`), which the anchor slot is resolved with. With no
+/// `hits` it only asks for the record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenOtagReport {
+    pub epoch: u32,
+    pub activation: u32,
+    #[serde(default)]
+    pub hits: Vec<YugenOtagEvidence>,
+    /// The tip of the façade's own node when it passed the report on (eighth review round,
+    /// 4), never the engine's word: a record without `born_epoch` takes it from this at its
+    /// first contact. None from an earlier façade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<u32>,
+}
+
+/// [`Response::YugenOtagState`]: the epoch's top (one past the highest counter the signer has
+/// signed or accepted from the chain) and whether the signer's record of the epoch is complete
+/// (seventh review round, B): every counter it signed in the epoch is on record, so a report
+/// was not followed and the pair to sign is `[top, top + 1]` whatever tags of the account the
+/// chain holds above it (a deposit someone else paid for can carry them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenOtagState {
+    pub top: u32,
+    pub complete: bool,
+}
+
+/// The most hits one [`Request::YugenOtagReport`] carries.
+pub const YUGEN_OTAG_REPORT_MAX: usize = 4096;
+
+/// The most address identifiers one [`Request::YugenAddressKeys`] names.
+pub const YUGEN_ADDRESS_KEYS_MAX: usize = 4096;
 
 /// `importwallet` / `z_importwallet`: read the dump at `path`; the signer keeps its secrets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,6 +847,9 @@ pub struct BackupRequest {
     pub path: String,
     /// The façade's `wallet.json` text (public material).
     pub facade: String,
+    /// As [`DumpRequest::passphrase`]: a backup of an encrypted wallet is an export too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Secret>,
 }
 
 /// A transparent input of a Sapling-capable build: a wallet P2PKH coin.
@@ -532,7 +918,7 @@ pub struct Hello {
 /// keys the façade holds, which the signer caches so a locked signer can still answer `public`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptRequest {
-    pub passphrase: String,
+    pub passphrase: Secret,
     #[serde(default)]
     pub pq: Vec<(u8, u32, u32)>,
 }
@@ -540,7 +926,7 @@ pub struct EncryptRequest {
 /// `walletpassphrase` (S4): unlock for `timeout` seconds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnlockRequest {
-    pub passphrase: String,
+    pub passphrase: Secret,
     pub timeout: i64,
 }
 
@@ -568,7 +954,7 @@ pub enum Request {
     SignMessage(MessageRequest),
     ImportKey(ImportKeyRequest),
     /// `dumpprivkey`: the WIF of a transparent key (the dump is the signer's, §4.3 rule 2).
-    DumpKey(KeyRef),
+    DumpKey(DumpKeyRequest),
     /// `encryptwallet` (S4).
     Encrypt(EncryptRequest),
     /// `walletpassphrase` (S4).
@@ -589,10 +975,70 @@ pub enum Request {
     /// a pending imported key among them sets the restore marker (ycashd's `VaultCheckJoins`).
     /// Answered with [`Response::Acknowledged`].
     JoinsSeen(Vec<String>),
-    /// The Yugen account seed (decision N-A2: `BLAKE2b-256("Ycash_YugenSeed_", BIP 39 seed)`),
-    /// hex, answered with [`Response::Dumped`]; refused while an encrypted wallet is locked. The
-    /// façade hands it to the Yugen engine per call on a pipe and never stores it.
-    YugenSeed,
+    /// The Yugen account seed (the one the signer adopted, [`Request::YugenAdoptSeed`], else
+    /// decision N-A2's `BLAKE2b-256("Ycash_YugenSeed_", BIP 39 seed)`),
+    /// hex, as an **export** (a dump's `yugenseed=` line), answered with [`Response::Dumped`]:
+    /// refused while an encrypted wallet is locked, and without its passphrase.
+    YugenSeed(YugenSeedExport),
+    /// A transparent → Yugen deposit as one transaction (YW-1), answered with
+    /// [`Response::Signed`].
+    SignYugenDeposit(YugenDepositRequest),
+    /// Take a Yugen account seed that is not the phrase's into the signer's custody (Y-W13
+    /// §5.2), answered with [`Response::YugenAdopted`].
+    YugenAdoptSeed(YugenAdopt),
+    /// The Yugen account's keys without spend authority, for the engine (Y-W13 §5.1), answered
+    /// with [`Response::YugenViewKeys`]; refused while locked. Not an export of a spending key:
+    /// no passphrase is asked.
+    YugenViewKeys,
+    /// `rkh_d = H_rkh(rk_d)` (spec §4.3, 32 bytes hex) of each address identifier, in order (at
+    /// most [`YUGEN_ADDRESS_KEYS_MAX`]): the one part of `auth_d` the viewing keys do not give,
+    /// since it comes from the recovery key. Answered with [`Response::YugenAddressKeys`];
+    /// refused while locked.
+    YugenAddressKeys(Vec<YugenAddrId>),
+    /// A transfer that spends this account's notes (a payment inside the pool or a
+    /// withdrawal), rebuilt, checked against the caller's intent and signed by the signer
+    /// (Y-W13 §5.1), answered with [`Response::YugenTransferSigned`]; refused while locked.
+    SignYugenTransfer(YugenTransferRequest),
+    /// The account's outgoing tags on chain (Y-W13 §5.3, finding G), answered with
+    /// [`Response::YugenOtagState`]: one past the highest outgoing-tag counter of the epoch the
+    /// signer has signed or now accepts from the chain, and whether its record of the epoch is
+    /// complete (then the report is not followed: seventh review round, B); refused while
+    /// locked.
+    YugenOtagReport(YugenOtagReport),
+    /// Is this Yugen address text (with the full address of a short form, hex) one of this
+    /// account's (fifth review round, I)? Static address 0 in full or short form, with an
+    /// optional payment request of the account's. Answered with [`Response::YugenOwnAddress`];
+    /// refused while locked. The façade asks before it hands an address the engine made to the
+    /// user, and before it trusts the engine-writable address file.
+    YugenOwnAddress(YugenOwnAddress),
+    /// The canonical recipient of a typed Yugen address (seventh review round, A2): the
+    /// short hash (spec §12.2, 32 bytes, hex) of the static address the text names, whether it
+    /// is typed in full, as its short form or as hex, with or without a payment request and
+    /// in any letter case. Two texts with one answer pay the same recipient. No key is
+    /// used; answered with [`Response::YugenRecipientKey`], refused for text that is not a
+    /// Yugen address of this network.
+    YugenRecipientKey(String),
+    /// The façade's channel (decision record Y-W13 §5.6): the connection that asks first after
+    /// the signer's start becomes the one on which the signer signs, and is given a resume
+    /// secret; a later connection is the channel only with that secret. Answered by the server
+    /// (not the signing core) with [`Response::Channel`]. A signer started with an inherited
+    /// channel (`-channelfd`) refuses it on every socket connection.
+    OpenChannel(OpenChannel),
+}
+
+/// [`Request::OpenChannel`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenChannel {
+    /// The secret an earlier [`Response::Channel`] of this signer run gave (a reconnection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Secret>,
+}
+
+/// [`Response::Channel`]: this connection is the façade's channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelOpened {
+    /// To be kept in memory only, and presented when the connection has to be reopened.
+    pub resume: Secret,
 }
 
 /// A request with its protocol version.
@@ -647,6 +1093,22 @@ pub enum Response {
     ImportedPq(PqImported),
     /// A built transaction, hex (`sapling_build`).
     Built(String),
+    YugenAdopted(YugenAdopted),
+    YugenViewKeys(YugenViewKeys),
+    YugenAddressKeys(Vec<String>),
+    YugenTransferSigned(YugenTransferSigned),
+    /// An earlier signer's answer to [`Request::YugenOtagReport`]: the top only (not
+    /// complete).
+    YugenOtagTop(u32),
+    /// [`Request::YugenOtagReport`]: the epoch's top and whether the record of the epoch is
+    /// complete.
+    YugenOtagState(YugenOtagState),
+    /// [`Request::YugenOwnAddress`]: true when the address is this account's.
+    YugenOwnAddress(bool),
+    /// [`Request::YugenRecipientKey`].
+    YugenRecipientKey(YugenRecipient),
+    /// [`Request::OpenChannel`] was granted.
+    Channel(ChannelOpened),
     Refused(Refusal),
 }
 
@@ -720,6 +1182,19 @@ pub struct PublicBundle {
 mod tests {
     use super::*;
 
+    /// Fifth review round, B: a signature's anchor is at or below the façade's tip and still
+    /// minable there.
+    #[test]
+    fn an_anchor_is_current_at_or_below_the_tip_within_the_window() {
+        assert!(yugen_anchor_current(48, 60));
+        assert!(yugen_anchor_current(48, 48));
+        assert!(yugen_anchor_current(48, 47 + YUGEN_ANCHOR_WINDOW));
+        assert!(!yugen_anchor_current(48, 48 + YUGEN_ANCHOR_WINDOW));
+        assert!(!yugen_anchor_current(48, 49 + YUGEN_ANCHOR_WINDOW));
+        assert!(!yugen_anchor_current(64, 60));
+        assert!(!yugen_anchor_current(u32::MAX - 15, 60));
+    }
+
     #[test]
     fn response_round_trips() {
         let r = Response::refused(refuse::PREVIEW_MISMATCH, "output 0 amount");
@@ -735,13 +1210,13 @@ mod tests {
     fn envelope_carries_the_version() {
         let e = Envelope::new(Request::Hello);
         let s = serde_json::to_string(&e).unwrap();
-        assert_eq!(s, r#"{"version":1,"op":"hello"}"#);
+        assert_eq!(s, r#"{"version":3,"op":"hello"}"#);
         assert_eq!(serde_json::from_str::<Envelope>(&s).unwrap(), e);
         let e = Envelope::new(Request::Public(PublicRequest {
             pq: vec![(1, 0, 20)],
         }));
         let s = serde_json::to_string(&e).unwrap();
-        assert_eq!(s, r#"{"version":1,"op":"public","body":{"pq":[[1,0,20]]}}"#);
+        assert_eq!(s, r#"{"version":3,"op":"public","body":{"pq":[[1,0,20]]}}"#);
         assert_eq!(serde_json::from_str::<Envelope>(&s).unwrap(), e);
     }
 

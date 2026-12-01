@@ -1,0 +1,99 @@
+;; sandbox-exec profile for the Yugen engine (yewd/docs/isolation/README.md). yewd applies it
+;; itself on macOS unless -yugensandbox=0 or -yugenwrap=<launcher> is given (decision record
+;; Y-W13 §5.6, C6; the text is compiled into yewd from this file).
+;;
+;; An allow-list: everything is denied but what is named here (second review round: the
+;; first profile was a deny-list over "allow default", and a sandboxed process started an
+;; application outside the sandbox through /usr/bin/open).
+;;
+;; Parameters, all real paths (no symbolic link in them: the rules match the file's real
+;; path only):
+;;   ENGINE   the engine binary (it runs its provers as children of the same binary)
+;;   DATADIR  the engine's directory, <datadir>/<net>/yugen; yewd makes a private temporary
+;;            directory per run inside it and names it in TMPDIR
+;;   TCP0..TCP3  optional: the TCP destinations the engine may connect to, each
+;;            "localhost:<port>" or "*:<port>" (the profile language filters by port, and by
+;;            host only for this machine). yewd names the two mailbox hosts' ports here and
+;;            nothing else; with no host configured the engine has no network at all.
+;;   DNS      optional: set when a mailbox host is given by name; allows the system
+;;            resolver's socket.
+;;
+;; What the engine gets: read of the system's libraries and of its own binary; read and
+;; write inside DATADIR; exec of its own binary only; TCP to the named ports; a signal to
+;; itself only; the hw. sysctl names; facts of itself only. What it does not get, among the
+;; rest: any other process's arguments, environment, path or information, the process
+;; list, any other sysctl, any other file (the user's, the
+;; wallet's, the signer's, /tmp, /Users/Shared, other volumes, yewd's binaries), any other
+;; program (no shell, no /usr/bin/open, no pbpaste), any Mach service (LaunchServices, the
+;; pasteboard, the keychain's agent, the window server), any Unix socket (the signer's,
+;; another program's agent), any listening socket, the terminal. Its lines to yewd are the
+;; inherited descriptors 3 and 4, which need no rule.
+;;
+;; Checked by yewd's tests on macOS with the real sandbox-exec (facade/src/yugen.rs,
+;; "sandbox_tests"). Proving inside it: "What was exercised" in the guide.
+(version 1)
+(deny default)
+
+;; the engine and its provers: one binary. process-fork stays: the engine starts each prover
+;; as a child of its own binary (posix_spawn, which the profile checks as a fork; without
+;; the rule the start is refused). A child is sandboxed as its parent, and the run's
+;; RLIMIT_NPROC (set by yewd, hard limit too) bounds how many there are.
+(allow process-fork)
+(allow process-exec (literal (param "ENGINE")))
+(allow file-read* file-map-executable (literal (param "ENGINE")))
+
+;; the system's libraries (the dynamic loader's shared cache among them)
+(allow file-read* file-map-executable
+  (subpath "/usr/lib")
+  (subpath "/System/Library")
+  (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/private/var/db/dyld"))
+;; the loader lists the root directory at start (names only)
+(allow file-read* (literal "/"))
+;; the directories above the two paths must be traversable (their metadata, not their lists)
+(allow file-read-metadata
+  (path-ancestors (param "ENGINE"))
+  (path-ancestors (param "DATADIR")))
+
+;; the engine's own directory (its state, its per-run temporary directory)
+(allow file-read* file-write* (subpath (param "DATADIR")))
+
+(allow file-read* (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/null"))
+(allow file-write-data (literal "/dev/null"))
+
+;; processor count and features (the provers' thread pool): the hw. names only. Not the
+;; rest (fifth review round): the whole sysctl-read let the engine read KERN_PROCARGS2, the
+;; arguments and environment of every process of the user (a password or a recovery phrase
+;; on a command line), and KERN_PROC_ALL, the process table. Rust's thread count, thread
+;; start, allocator and process start need no other name (the tests run them under this
+;; profile).
+(allow sysctl-read (sysctl-name-prefix "hw."))
+
+;; no other process's facts (arguments, program path, BSD and task information, the process
+;; list), its own only; a child of the engine is a process of its own and reads its own
+(deny process-info*)
+(allow process-info* (target self))
+
+;; System V and POSIX IPC denied by name (sixth review round; "deny default" already covers
+;; what the sandbox mediates). macOS's sandbox mediates attaching a System V shared memory
+;; segment (refused here, tested) but NOT creating one (shmget) nor semaphores (semget,
+;; semop): no rule can refuse those, and they remain a narrow channel to another process of
+;; the same user (the guide's residuals). The engine can also tell whether a path outside its
+;; rules exists from the error a denied call gives (the existence oracle; also a residual).
+(deny ipc-sysv*)
+(deny ipc-posix*)
+
+;; no signal leaves the process: not to yewd, not to the signer
+(allow signal (target self))
+
+;; the mailbox hosts, by port
+(define (allow-tcp name)
+  (if (param name) (allow network-outbound (remote tcp (param name)))))
+(allow-tcp "TCP0") (allow-tcp "TCP1") (allow-tcp "TCP2") (allow-tcp "TCP3")
+
+;; host names: the system resolver's socket, the one Unix socket there is a rule for
+(if (param "DNS")
+  (begin
+    (allow file-read-metadata (literal "/var"))
+    (allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))))

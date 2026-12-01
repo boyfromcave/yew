@@ -8,9 +8,14 @@
 //! fallback the plan requires anyway; ycash6 has no indexer streams).
 //!
 //! **The signer process.** Unless `-signer=<socket>` names a signer someone else runs, the façade
-//! starts `yewd-signer serve -socket=<datadir>/<net>/signer/signer.sock -watchstdin` as its child
-//! (after `init`), keeps the child's standard input open, and so stops it by exiting: the signer
-//! exits when that pipe closes. Every signature is requested over the socket ([`SocketSigner`]).
+//! starts `yewd-signer serve -socket=<datadir>/<net>/signer/signer.sock -watchstdin -channelfd=3`
+//! as its child (after `init`), keeps the child's standard input open, and so stops it by
+//! exiting: the signer exits when that pipe closes. Every request goes over **the channel**
+//! (decision record Y-W13 §5.6, [`SocketSigner`]): one end of a socket pair the child inherits as
+//! descriptor 3, the other held here, close-on-exec, so the Yugen engine (which runs as this
+//! user and could open the socket by its path) never holds it. A signer named with
+//! `-signer=<socket>` gives its channel to the first connection that asks after its start,
+//! which is this process's when it opens the wallet, before any engine has run.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -101,21 +106,50 @@ impl Signer for ProcessSigner {
 
 /// The signer over its Unix socket (K-24 (a)): the protocol of `yewd-proto`.
 pub struct SocketSigner {
-    client: yewd_proto::client::SocketClient,
+    client: std::sync::Mutex<std::sync::Arc<yewd_proto::client::SocketClient>>,
     /// The signer process this façade started (killed with the façade).
-    _child: Option<std::sync::Mutex<std::process::Child>>,
+    child: std::sync::Mutex<Option<std::process::Child>>,
+    /// How to start it again when its channel is lost (`bin`, signer directory, network).
+    respawn: Option<(PathBuf, PathBuf, Network)>,
 }
 
 impl SocketSigner {
+    /// A signer someone else runs, at `path`: this process opens its channel (at the first
+    /// request, which opening the wallet makes).
     pub fn connect(path: PathBuf) -> SocketSigner {
         SocketSigner {
-            client: yewd_proto::client::SocketClient::new(path),
-            _child: None,
+            client: std::sync::Mutex::new(std::sync::Arc::new(
+                yewd_proto::client::SocketClient::channel(path),
+            )),
+            child: std::sync::Mutex::new(None),
+            respawn: None,
         }
     }
 
     /// Start `bin serve` for the signer directory `dir` and wait until it listens.
     pub fn spawn(bin: &Path, dir: &Path, network: Network) -> Result<SocketSigner, String> {
+        let (client, child) = Self::start(bin, dir, network)?;
+        Ok(SocketSigner {
+            client: std::sync::Mutex::new(std::sync::Arc::new(client)),
+            child: std::sync::Mutex::new(Some(child)),
+            respawn: Some((bin.into(), dir.into(), network)),
+        })
+    }
+
+    /// The PID of the signer this façade started (tests).
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|c| c.id())
+    }
+
+    fn start(
+        bin: &Path,
+        dir: &Path,
+        network: Network,
+    ) -> Result<(yewd_proto::client::SocketClient, std::process::Child), String> {
         use std::io::BufRead;
         use std::process::Stdio;
         let sock = yewd_proto::client::socket_path(dir, my_uid());
@@ -127,11 +161,27 @@ impl SocketSigner {
         cmd.arg("serve")
             .arg(format!("-socket={}", sock.display()))
             .arg("-watchstdin")
+            .arg("-channelfd=3")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        let mut child = crate::yugen::spawn_guarded(&mut cmd)
-            .map_err(|e| format!("cannot run the signer {}: {e}", bin.display()))?;
+        // the channel: a socket pair, both ends close-on-exec here; the child's copy on 3 is not
+        let (ours, theirs) = crate::yugen::socket_pair_cloexec()
+            .map_err(|e| format!("the signer's channel: {e}"))?;
+        let tfd = std::os::fd::AsRawFd::as_raw_fd(&theirs);
+        // SAFETY: dup2 is async-signal-safe; this runs in the child between fork and exec.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+                if libc::dup2(tfd, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = crate::yugen::spawn_guarded(&mut cmd);
+        drop(theirs);
+        let mut child =
+            child.map_err(|e| format!("cannot run the signer {}: {e}", bin.display()))?;
         let out = child.stdout.take().ok_or("the signer has no stdout")?;
         let mut line = String::new();
         std::io::BufReader::new(out)
@@ -139,19 +189,78 @@ impl SocketSigner {
             .map_err(|e| format!("the signer did not start: {e}"))?;
         if !line.contains("listening") {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(format!("the signer did not start: {}", line.trim()));
         }
-        Ok(SocketSigner {
-            client: yewd_proto::client::SocketClient::new(sock),
-            _child: Some(std::sync::Mutex::new(child)),
-        })
+        Ok((
+            yewd_proto::client::SocketClient::inherited(
+                std::os::unix::net::UnixStream::from(ours),
+                sock,
+            ),
+            child,
+        ))
+    }
+
+    /// The client requests go through now (for the tests of [`SocketSigner::restart_after`]).
+    #[doc(hidden)]
+    pub fn client_now(&self) -> std::sync::Arc<yewd_proto::client::SocketClient> {
+        self.client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The channel to the signer this façade started is lost (the signer ended): the old
+    /// process is ended and reaped and a new one started (third review round, item 4). Its
+    /// wallet is locked until the operator unlocks it again; the request that met the loss is
+    /// not sent again (it may have been acted on).
+    ///
+    /// `failed` is the client the caller's request failed on: when another caller has already
+    /// started the signer again (the current client is not that one), nothing is killed or
+    /// started (third review round, low item: two callers that fail at once must not end the
+    /// signer the first one has just started).
+    #[doc(hidden)]
+    pub fn restart_after(
+        &self,
+        failed: &std::sync::Arc<yewd_proto::client::SocketClient>,
+        why: &str,
+    ) -> String {
+        let Some((bin, dir, network)) = &self.respawn else {
+            return why.to_string();
+        };
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if !std::sync::Arc::ptr_eq(
+            failed,
+            &self.client.lock().unwrap_or_else(|e| e.into_inner()),
+        ) {
+            return format!(
+                "{why}; yewd has started the signer again for another request: the wallet is \
+                 locked until it is unlocked again, and this request was not sent again"
+            );
+        }
+        if let Some(mut c) = child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        match Self::start(bin, dir, *network) {
+            Ok((client, c)) => {
+                *child = Some(c);
+                *self.client.lock().unwrap_or_else(|e| e.into_inner()) =
+                    std::sync::Arc::new(client);
+                format!(
+                    "{why}; yewd started the signer again: the wallet is locked until it is \
+                     unlocked again, and this request was not sent again"
+                )
+            }
+            Err(e) => format!("{why}; yewd could not start the signer again: {e}"),
+        }
     }
 }
 
 impl Drop for SocketSigner {
     fn drop(&mut self) {
-        if let Some(c) = &self._child {
-            if let Ok(mut c) = c.lock() {
+        if let Ok(mut c) = self.child.lock() {
+            if let Some(mut c) = c.take() {
                 let _ = c.kill();
                 let _ = c.wait();
             }
@@ -161,7 +270,7 @@ impl Drop for SocketSigner {
 
 impl Signer for SocketSigner {
     fn public(&self, req: &PublicRequest) -> Result<PublicBundle, String> {
-        match self.client.call(yewd_proto::Request::Public(req.clone()))? {
+        match self.request(yewd_proto::Request::Public(req.clone()))? {
             yewd_proto::Response::Public(b) => Ok(b),
             yewd_proto::Response::Refused(r) => Err(format!("{}: {}", r.code, r.reason)),
             other => Err(format!("unexpected signer answer {other:?}")),
@@ -169,7 +278,15 @@ impl Signer for SocketSigner {
     }
 
     fn request(&self, r: yewd_proto::Request) -> Result<yewd_proto::Response, String> {
-        self.client.call(r)
+        let c = self
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match c.call(r) {
+            Err(e) if self.respawn.is_some() && c.lost() => Err(self.restart_after(&c, &e)),
+            other => other,
+        }
     }
 }
 
@@ -251,6 +368,11 @@ pub struct WalletArgs {
     /// `-wallet=<file>`: a `backupwallet` file to restore at open (relative to `<datadir>/<net>`;
     /// default `wallet.dat`).
     pub wallet_file: Option<PathBuf>,
+    /// `-signerdir=<dir>`: the directory of the signer this façade starts, instead of
+    /// `<datadir>/<net>/signer` (decision record Y-W13 §5.4: it need not be inside the façade's
+    /// tree). The wallet-file stand-in (`wallet.dat` removed = a new wallet) is then off: the
+    /// façade never moves a signer directory it was pointed at.
+    pub signer_dir: Option<PathBuf>,
     /// `-rescan`: read the chain again from the wallet's birthday at open.
     pub rescan: bool,
     /// `-salvagewallet`: a restored backup carries the sign-once restore marker (07/NEW-1).
@@ -370,7 +492,7 @@ impl WalletService {
     fn restore(&self, bin: &Path, from: &Path, digest: &str) -> Result<(), String> {
         let salvage = self.opts.lock().unwrap_or_else(|e| e.into_inner()).salvage;
         let mut cmd = Command::new(bin);
-        cmd.arg(format!("-datadir={}", self.dir.join("signer").display()));
+        cmd.arg(format!("-datadir={}", self.signer_dir().display()));
         if let Some(f) = net_flag(self.network) {
             cmd.arg(f);
         }
@@ -408,12 +530,75 @@ impl WalletService {
         slot.as_ref().map(|w| w.signer_state().0).unwrap_or(false)
     }
 
-    /// The Yugen account seed (hex, N-A2) from the signer, for one engine call; the -13 error
-    /// ("Please enter the wallet passphrase …") while an encrypted wallet is locked.
-    pub async fn yugen_seed(&self) -> Result<yew_core::keys::SecretString, RpcError> {
+    /// The Yugen account's viewing keys from the signer, for one engine call (decision record
+    /// Y-W13 §5.1); the -13 error ("Please enter the wallet passphrase …") while an encrypted
+    /// wallet is locked.
+    pub async fn yugen_view_keys(&self) -> Result<yewd_proto::YugenViewKeys, RpcError> {
         let mut slot = self.wallet.lock().await;
         self.ensure_open(&mut slot).await?;
-        slot.as_ref().expect("opened").yugen_seed()
+        slot.as_ref().expect("opened").yugen_view_keys()
+    }
+
+    /// Is `address` one of the Yugen account's, by the signer's own keys (fifth review round,
+    /// I)? `full`: the full address (hex) of a short form.
+    pub async fn yugen_own_address(
+        &self,
+        address: &str,
+        full: Option<String>,
+        hosts: Vec<String>,
+    ) -> Result<bool, RpcError> {
+        let mut slot = self.wallet.lock().await;
+        self.ensure_open(&mut slot).await?;
+        slot.as_ref()
+            .expect("opened")
+            .yugen_own_address(address, full, hosts)
+    }
+
+    /// The canonical recipient key of a typed Yugen address (the signer's short hash of the
+    /// static address it names); `None` for text the signer does not read as one.
+    pub async fn yugen_recipient_key(&self, typed: &str) -> Option<String> {
+        self.yugen_recipient(typed).await.map(|r| r.key)
+    }
+
+    /// [`Self::yugen_recipient_key`] with whether the text carries a payment request.
+    pub async fn yugen_recipient(&self, typed: &str) -> Option<yewd_proto::YugenRecipient> {
+        let mut slot = self.wallet.lock().await;
+        self.ensure_open(&mut slot).await.ok()?;
+        slot.as_ref().expect("opened").yugen_recipient(typed)
+    }
+
+    /// True when the signer answers Yugen requests now (the wallet is unlocked, or not
+    /// encrypted).
+    pub async fn yugen_unlocked(&self) -> bool {
+        self.yugen_ready().await.is_ok()
+    }
+
+    /// The wallet is open and its signer answers Yugen requests; `-13` while locked.
+    pub async fn yugen_ready(&self) -> Result<(), RpcError> {
+        let mut slot = self.wallet.lock().await;
+        self.ensure_open(&mut slot).await?;
+        slot.as_ref().expect("opened").ensure_unlocked()
+    }
+
+    /// Asks the signer to take a Yugen account seed into its custody (the façade's one-time
+    /// move of a seed an earlier yewd left, `crate::yugen::migrate_in`).
+    pub async fn yugen_adopt(&self, a: yewd_proto::YugenAdopt) -> Result<(), RpcError> {
+        let mut slot = self.wallet.lock().await;
+        self.ensure_open(&mut slot).await?;
+        slot.as_ref().expect("opened").yugen_adopt(a)
+    }
+
+    /// One request of a running Yugen engine's relay to the signer
+    /// ([`yewd_wallet::Wallet::yugen_relay`]).
+    pub async fn yugen_relay(
+        &self,
+        r: yewd_proto::Request,
+    ) -> Result<yewd_proto::Response, String> {
+        let mut slot = self.wallet.lock().await;
+        self.ensure_open(&mut slot)
+            .await
+            .map_err(|e| e.message.clone())?;
+        slot.as_ref().expect("opened").yugen_relay(r)
     }
 
     /// The raw-transaction helpers, served here (K-25): no wallet, the node's next height only.
@@ -446,6 +631,17 @@ impl WalletService {
         self.dir.join("yewd")
     }
 
+    /// The directory of the signer this façade starts: `-signerdir`, else `<netdir>/signer`.
+    fn signer_dir(&self) -> PathBuf {
+        let given = self
+            .opts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .signer_dir
+            .clone();
+        given.unwrap_or_else(|| self.dir.join("signer"))
+    }
+
     /// Create the wallet without a node (`-initwallet`): a new seed's birthday is 0, so a
     /// backend started afterwards with `-mineraddress=<the coinbase address>` pays it from its
     /// first block (H8). Returns the coinbase address.
@@ -455,16 +651,19 @@ impl WalletService {
         signer_bin: PathBuf,
         mnemonic_file: Option<&Path>,
         wallet_file_given: bool,
+        signer_dir: Option<&Path>,
     ) -> Result<(String, Option<String>, Option<PathBuf>), String> {
         let dir = datadir.join(network.subdir());
-        let moved = if wallet_file_given {
+        let moved = if wallet_file_given || signer_dir.is_some() {
             None
         } else {
             retire_wiped_wallet(&dir)?
         };
         let ps = ProcessSigner {
             bin: signer_bin,
-            dir: dir.join("signer"),
+            dir: signer_dir
+                .map(PathBuf::from)
+                .unwrap_or_else(|| dir.join("signer")),
             network,
         };
         let birthday = ps.init(0, mnemonic_file)?;
@@ -504,7 +703,9 @@ impl WalletService {
         };
         let args = self.opts.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // the wallet file stands in for a wallet whose seed this façade's own signer holds
-        let own_files = matches!(source, SignerSource::Process(_)) && args.wallet_file.is_none();
+        let own_files = matches!(source, SignerSource::Process(_))
+            && args.wallet_file.is_none()
+            && args.signer_dir.is_none();
         if own_files {
             match retire_wiped_wallet(&self.dir) {
                 Ok(Some(to)) => eprintln!(
@@ -517,6 +718,30 @@ impl WalletService {
                     *self.signer.lock().unwrap_or_else(|e| e.into_inner()) = Some(source);
                     return Err(RpcError::new(code::WALLET_ERROR, format!("yewd: {e}")));
                 }
+            }
+        }
+        // a signer someone else runs (-signer=<socket>): its files are not this process's to
+        // write. A backup named with -wallet is refused, with the command its operator runs
+        // (decision record Y-W13 §5.4); the façade never runs `init` or `restore` there.
+        if let (SignerSource::Socket(_), Some(file)) = (&source, &args.wallet_file) {
+            let file = if file.is_absolute() {
+                file.clone()
+            } else {
+                self.dir.join(file)
+            };
+            if yewd_proto::backup_digest(&file).is_some() {
+                *self.signer.lock().unwrap_or_else(|e| e.into_inner()) = Some(source);
+                return Err(RpcError::new(
+                    code::WALLET_ERROR,
+                    format!(
+                        "yewd: -wallet={} is a backup, and with -signer=<socket> the signer's files are its operator's: \
+                         as the signer's user run `yewd-signer -datadir=<signer dir> restore -from={}`, \
+                         install the state it prints as {}, and start yewd without -wallet",
+                        file.display(),
+                        file.display(),
+                        self.wallet_dir().join("wallet.json").display()
+                    ),
+                ));
             }
         }
         if let (SignerSource::Process(bin), Some((from, digest))) =
@@ -543,7 +768,7 @@ impl WalletService {
         };
         let (signer, birthday): (Box<dyn Signer>, u32) = match source {
             SignerSource::Process(bin) => {
-                let dir = self.dir.join("signer");
+                let dir = self.signer_dir();
                 let ps = ProcessSigner {
                     bin: bin.clone(),
                     dir: dir.clone(),
@@ -607,6 +832,15 @@ impl WalletService {
         };
         let waits = wait_at.is_some_and(|i| params.get(i).and_then(|v| v.as_bool()) != Some(false));
         let _slot = if waits { Some(self.wait_slot()?) } else { None };
+        // a dump or an import waits for a seed an earlier yewd left to be in the signer: moved
+        // here, before the wallet's mutex is taken (the engine lock is never waited for with
+        // it held); a failure shows as the dump's or the import's own refusal
+        if matches!(
+            method,
+            "z_exportwallet" | "dumpwallet" | "importwallet" | "z_importwallet" | "backupwallet"
+        ) {
+            let _ = crate::yugen::migrate_now().await;
+        }
         let mut slot = self.wallet.lock().await;
         self.ensure_open(&mut slot).await?;
         let w = slot.as_mut().expect("opened");
@@ -691,6 +925,56 @@ impl WalletService {
         let w = slot.as_mut().expect("opened");
         w.sync(&self.node).await?;
         w.yed_burn_guard(&self.node, params).await
+    }
+
+    /// YW-1: a transparent → Yugen payment as ONE transaction (`yewd_wallet::yugendeposit`,
+    /// ycashd `YugenSendMany`). The wallet plans and locks the coins of `from`, `build` (the
+    /// Yugen engine's `depositbuild` over the plan's `vin` and `vout`) builds and proves the
+    /// deposit without the wallet held, then the signer signs it and the wallet submits it.
+    /// `build` returns the engine's deposit ([`yewd_wallet::yugendeposit::EngineDeposit`]: the
+    /// unsigned transaction, its branch and the openings of its notes). `to` is the recipient as
+    /// the user gave it (`None`: the wallet's own change), which the signer checks the deposit's
+    /// note against.
+    pub async fn yugen_deposit<B, Fut>(
+        &self,
+        from: &str,
+        to: Option<&str>,
+        amount: i64,
+        minconf: i64,
+        build: B,
+    ) -> Result<String, RpcError>
+    where
+        B: FnOnce(Value, Value) -> Fut,
+        Fut: std::future::Future<
+            Output = Result<yewd_wallet::yugendeposit::EngineDeposit, RpcError>,
+        >,
+    {
+        let plan = {
+            let mut slot = self.wallet.lock().await;
+            self.ensure_open(&mut slot).await?;
+            let w = slot.as_mut().expect("opened");
+            w.sync(&self.node).await?;
+            w.yugen_deposit_plan(&self.node, from, to, amount, minconf)
+                .await?
+        };
+        let (vin, vout) = plan.engine_args();
+        let built = build(vin, vout).await;
+        let mut slot = self.wallet.lock().await;
+        if let Err(e) = self.ensure_open(&mut slot).await {
+            if let Some(w) = slot.as_mut() {
+                w.yugen_deposit_release(&plan);
+            }
+            return Err(e);
+        }
+        let w = slot.as_mut().expect("opened");
+        let built = match built {
+            Ok(b) => b,
+            Err(e) => {
+                w.yugen_deposit_release(&plan);
+                return Err(e);
+            }
+        };
+        w.yugen_deposit_commit(&self.node, &plan, &built).await
     }
 
     /// A read the wallet answers without forwarding (`z_validateaddress`).

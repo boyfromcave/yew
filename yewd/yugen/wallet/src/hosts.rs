@@ -192,6 +192,7 @@ impl Pair {
             }
         }
         let d = AddrId::stat(0);
+        acct.ensure(&[d])?;
         let ak = acct.wallet.address_keys(d);
         let (dk, ek) = keys::kem_keypair(&ak.kem_d, &ak.kem_z);
         let lists = |full: u16| -> Vec<u16> {
@@ -233,7 +234,7 @@ impl Pair {
                         }
                         let nf1: B32 = unhex(&it["nf1"])?;
                         let Some(plain) = package::open(&dk, &cm, j, branch_id, acct.network(), &entry[54..]) else { continue };
-                        let nt = Note { asset: ASSET_YEC, v: plain.v, auth: acct.wallet.auth(d), nkc: ak.nkc_d, rho: plain.rho, rcm: note::rcm_static(&plain.rseed) };
+                        let nt = Note { asset: ASSET_YEC, v: plain.v, auth: acct.auth(d), nkc: ak.nkc_d, rho: plain.rho, rcm: note::rcm_static(&plain.rseed) };
                         if plain.rho != note::rho_out(&nf1, j) || nt.cm() != cm {
                             continue;
                         }
@@ -250,7 +251,9 @@ impl Pair {
                             txid: it["txid"].as_str().unwrap_or("").to_string(),
                             nf: hx(&nf),
                             spent_in: None,
+                            spent_height: None,
                             pending: None,
+                            pending_expiry: None,
                             applied: true,
                             memo: (!plain.memo.is_empty()).then(|| hx(&plain.memo)),
                         });

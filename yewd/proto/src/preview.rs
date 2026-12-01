@@ -113,6 +113,14 @@ pub fn with_sapling(mut p: Preview, part: Option<&crate::SaplingPart>) -> Previe
     p
 }
 
+/// The preview of a Yugen deposit ([`crate::YugenDepositRequest`]): [`compute`]'s, with the
+/// deposit's `amount_zat` taken out of the inputs-minus-outputs, so `fee_zat` is the transfer fee
+/// and `outflow_zat` stays the signed inputs minus the change (`amount + fee`).
+pub fn yugen_deposit(mut p: Preview, amount_zat: i64) -> Preview {
+    p.fee_zat -= amount_zat;
+    p
+}
+
 /// The first difference between two previews, for the refusal's reason.
 pub fn difference(want: &Preview, got: &Preview) -> Option<String> {
     if want.sign != got.sign {

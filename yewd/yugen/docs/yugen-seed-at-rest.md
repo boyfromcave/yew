@@ -4,6 +4,19 @@ Supersedes Y-W5 ("seed in the clear, regtest/devnet only"). Provenance: Original
 developers, 2026), built on stock ycashd wallet encryption (`CCryptoKeyStore`) and yewd's existing
 signer sealing (`yewd/signer/src/seal.rs`); no paper is used.
 
+**Superseded in part (2026-11-29, decision record Y-W13,
+`yewd/docs/decisions/2026-11-29-signer-trust-boundary.md` §5.2):** in yewd an account seed that
+is not the phrase's is held by the signer (`yugen-account.json`, sealed with the wallet), not in
+`legacy-seed.sealed` in the engine's directory; item 5's yewd half and the `yugensealed=` export
+of item 8 describe the earlier layout, which is migrated at the first Yugen call after an unlock.
+
+**Superseded in yewd (2026-11-29, Y-W13 §5.1, step 3b-ii):** yewd's engine no longer takes the
+seed at all. Item 2 (`-seedfd`) and item 4's "given to the engine" describe ycashd's host and
+the earlier yewd: yewd's façade now hands the engine the account's **viewing keys** on the
+inherited pipe (`-keysfd=3`) and relays its signing requests to the signer (`-relayfd=4`);
+`-seedfd` and `-seed` are refused by the engine binary, and a state file that still holds a
+seed is refused until the façade has moved the seed into the signer and rewritten the file.
+
 ## Problem
 
 `yewd-yugen` kept the Yugen account seed in `<datadir>/wallet.json` in hex, written with default
@@ -61,10 +74,12 @@ a restore from the seed cannot recover, so a restored wallet could repeat a null
      closes every non-close-on-exec descriptor from 4 up. The engine lock is a std mutex held by the
      blocking task that owns the child, so a cancelled caller never releases it while the child runs.
      The backend password reaches the engine in a per-call 0600 cookie-format file, not argv.
-   - Backup of an earlier yewd's own seed (item 5): `z_exportwallet` writes `yugensealed=<hex>` (the
+   - Backup of an earlier yewd's own seed (item 5): `z_exportwallet` wrote `yugensealed=<hex>` (the
      `legacy-seed.sealed` blob, sealed under the phrase's derived seed) and `z_importwallet` restores it,
      so phrase + dump restore that account (test `earlier_yewd_seed_survives_dump_and_restore`). A
-     read error on the sealed file other than not-found is an error, never a fall-back.
+     read error on the sealed file other than not-found is an error, never a fall-back. Since kogany
+     M5 the dump writes ycashd's `yugenseed=<hex> # yugenaddr=` line instead (any account seed, so
+     the dump imports into ycashd too) and the import takes both lines.
    - Imported post-quantum key seeds (`pqimported.json`) are sealed under the wallet passphrase in an
      encrypted wallet as `imported.json` is; a plain file in an encrypted wallet is sealed at the next
      unlock (`signer/tests/pq_imported_sealed.rs`). Secrets in signer responses (`Response::Dumped`)

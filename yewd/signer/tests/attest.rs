@@ -38,6 +38,14 @@ fn core(d: &std::path::Path) -> SignerCore {
     SignerCore::open(Keystore::from_mnemonic(Network::Regtest, PHRASE), d).unwrap()
 }
 
+/// `dumpprivkey` of an unencrypted wallet: no passphrase to give.
+fn dump_key(key: KeyRef) -> Request {
+    Request::DumpKey(yewd_proto::DumpKeyRequest {
+        key,
+        passphrase: None,
+    })
+}
+
 fn ask(c: &SignerCore, r: Request) -> Response {
     c.handle(&Envelope::new(r))
 }
@@ -319,8 +327,7 @@ fn the_cancel_cosignature_locks_its_price() {
 fn imported_key_pending_until_join() {
     let d = dir("pending");
     let c = core(&d);
-    let Response::Dumped(wif) = ask(&c, Request::DumpKey(KeyRef::Bip32 { chain: 0, index: 7 }))
-    else {
+    let Response::Dumped(wif) = ask(&c, dump_key(KeyRef::Bip32 { chain: 0, index: 7 })) else {
         panic!()
     };
     let pk = c.bip32_pubkey(0, 7).unwrap();
@@ -368,10 +375,7 @@ fn imported_key_pending_until_join() {
         &dir("pending4"),
     )
     .unwrap();
-    let Response::Dumped(wif2) = ask(
-        &other,
-        Request::DumpKey(KeyRef::Bip32 { chain: 0, index: 1 }),
-    ) else {
+    let Response::Dumped(wif2) = ask(&other, dump_key(KeyRef::Bip32 { chain: 0, index: 1 })) else {
         panic!()
     };
     let h2 = hex::encode(keys::hash160(&other.bip32_pubkey(0, 1).unwrap()));
@@ -410,7 +414,7 @@ fn signmessage_dumpprivkey_and_import() {
         Some(pk)
     );
     // dump, then import into another signer: the same key, flagged restored
-    let Response::Dumped(wif) = ask(&c, Request::DumpKey(k)) else {
+    let Response::Dumped(wif) = ask(&c, dump_key(k)) else {
         panic!()
     };
     let d2 = dir("msg2");
@@ -474,7 +478,7 @@ fn signmessage_dumpprivkey_and_import() {
     assert_eq!(
         refused(ask(
             &c2,
-            Request::DumpKey(KeyRef::Bip32 {
+            dump_key(KeyRef::Bip32 {
                 chain: IMPORTED_CHAIN,
                 index: 5
             })

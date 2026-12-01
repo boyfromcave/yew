@@ -127,6 +127,11 @@ pub struct State {
     /// the next open. Empty outside a call.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub fund_scope: BTreeSet<String>,
+    /// The coins a Yugen deposit in progress locked (`txid:n`, review M-2): written with the
+    /// locks before the engine proves, cleared when the deposit is signed or released, so a
+    /// process stopped in between releases them at the next open. Empty outside a deposit.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub deposit_scope: BTreeSet<String>,
     /// A scan whose re-pass is not done (see [`ScanMark`]); absent when none is owed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan: Option<ScanMark>,
@@ -214,6 +219,7 @@ impl State {
             unknown: None,
             yed_held: false,
             fund_scope: BTreeSet::new(),
+            deposit_scope: BTreeSet::new(),
             watch: BTreeMap::new(),
             scan: None,
             restore_pending: false,
