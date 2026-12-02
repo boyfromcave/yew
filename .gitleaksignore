@@ -82,3 +82,8 @@ ab470481cb4f9b6b4da07fc42c234c003c96d42b:core/tests/vectors/pq_address_vectors.j
 ab470481cb4f9b6b4da07fc42c234c003c96d42b:core/tests/vectors/pq_address_vectors.json:generic-api-key:600
 ab470481cb4f9b6b4da07fc42c234c003c96d42b:core/tests/vectors/pq_address_vectors.json:generic-api-key:645
 ab470481cb4f9b6b4da07fc42c234c003c96d42b:core/tests/vectors/pq_address_vectors.json:generic-api-key:654
+#
+# yewd/yugen/bundler-client/tests/tls/leaf.key: the private key of a test-only TLS leaf
+# certificate (issued by the test CA beside it, for 127.0.0.1) that tests/https.rs serves on
+# loopback to prove the bundler client over https. It protects nothing. Accepted 2026-12-02.
+fcf32e7a7f798fb8009cb5498338d4d614149b80:yewd/yugen/bundler-client/tests/tls/leaf.key:private-key:1
