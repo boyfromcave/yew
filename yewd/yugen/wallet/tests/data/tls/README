@@ -1,0 +1,3 @@
+Test-only TLS material for tests/https.rs (never a real key): a CA (key discarded), a leaf for
+localhost/127.0.0.1 and one for other.example signed by it, and a self-signed localhost leaf.
+Regenerate with openssl; P-256, SHA-256, valid 100 years.
