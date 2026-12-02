@@ -40,6 +40,12 @@ fn bundlers() -> Option<&'static (Vec<yewd_bundler_client::Bundler>, u32)> {
     BUNDLERS.get().filter(|b| !b.0.is_empty())
 }
 
+/// True when deposits go to a bundler first (`-yugenbundler`): a hop-funded deposit then
+/// waits for its hop coin to confirm (ruling 1).
+pub fn bundlers_configured() -> bool {
+    bundlers().is_some()
+}
+
 /// Blocks past a bundled deposit's expiry before its coins are released (above the deepest
 /// reorganisation, as for a submission of unknown status).
 const UNKNOWN_MARGIN: u32 = yewd_proto::YUGEN_REORG_MARGIN;
@@ -93,6 +99,9 @@ pub struct DepositPlan {
     pub inputs: Vec<PlanCoin>,
     /// `(value, script)`: the change output, when there is change.
     pub change: Option<(i64, Vec<u8>)>,
+    /// A hop-funded deposit (Sapling or `yugen_shield`): through a bundler only, never a leaf
+    /// (lead architect's ruling 1, 2026-12-02, ycash6 `doc/yugen-bundler-first.md`).
+    pub no_leaf: bool,
 }
 
 impl DepositPlan {
@@ -340,6 +349,7 @@ impl Wallet {
             recipient: to.map(str::to_string),
             inputs: coins,
             change,
+            no_leaf: false,
         })
     }
 
@@ -467,6 +477,12 @@ impl Wallet {
                     return Err(RpcError::new(
                         code::WALLET_ERROR,
                         format!("SendTransaction: Transaction commit failed:: the bundler {url} refused the deposit for capacity (the Yugen pool's value cap or note tree; temporary): not sent, try again later"),
+                    ));
+                }
+                yewd_bundler_client::Outcome::Unavailable(m) if plan.no_leaf => {
+                    return Err(RpcError::new(
+                        code::WALLET_ERROR,
+                        format!("SendTransaction: Transaction commit failed:: no bundler took the deposit ({m}); a hop-funded deposit is not broadcast as a leaf: its coin stays at this wallet's hop address, send it again"),
                     ));
                 }
                 yewd_bundler_client::Outcome::Unavailable(m) => {
@@ -752,6 +768,7 @@ mod tests {
                 key: KeyRef::Bip32 { chain: 0, index: 1 },
             }],
             change: Some((43_400, vec![0x52])),
+            no_leaf: false,
         };
         let (vin, vout) = p.engine_args();
         assert_eq!(vin[0]["valueZat"], 300_000);

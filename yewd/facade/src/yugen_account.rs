@@ -923,11 +923,18 @@ async fn to_yugen_sendmany(p: Vec<Value>) -> RpcResult<J> {
     };
     let run = move |_id: String| async move {
         let (source, min) = if sapling {
-            (sapling_hop(&from, amount, minconf).await?, 0)
+            let hop = sapling_hop(&from, amount, minconf).await?;
+            // ruling 1 (2026-12-02): with a bundler, the hop coin confirms first, then the
+            // deposit goes through the bundler, never as a leaf
+            if bundler_first() {
+                wait_hop_confirmed(&hop).await?;
+                return deposit(hop, Some(to), amount, memo_text, 1, true).await;
+            }
+            (hop, 0)
         } else {
             (from, minconf)
         };
-        deposit(source, Some(to), amount, memo_text, min).await
+        deposit(source, Some(to), amount, memo_text, min, false).await
     };
     Ok(J::Str(start_op(ctx, run)))
 }
@@ -943,6 +950,7 @@ async fn deposit(
     amount: u64,
     memo_text: String,
     minconf: i64,
+    no_leaf: bool,
 ) -> RpcResult<Value> {
     let w = crate::yugen::wallet_service().ok_or((-1, "no wallet".to_string()))?;
     let memo = if memo_text.is_empty() {
@@ -960,6 +968,7 @@ async fn deposit(
             typed.as_deref(),
             amount as i64,
             minconf,
+            no_leaf,
             move |vin, vout| async move {
                 let r = crate::yugen::engine(
                     "depositbuild",
@@ -1028,7 +1037,22 @@ pub async fn shield(
         &[json!(hop), json!(crate::yugen::coins_str(amount))],
     )
     .await?;
-    let r = deposit(hop.clone(), to, amount - fee, memo, 0)
+    // ruling 1 (2026-12-02), as for a Sapling hop: with a bundler the funding coin confirms
+    // first and the deposit goes through the bundler only (a bundler's node refuses a
+    // mempool-only deposit input, deposit-unconfirmed)
+    let (min, no_leaf) = if bundler_first() {
+        let txid = funded.as_str().unwrap_or("").to_string();
+        wait_hop_confirmed(&hop).await.map_err(|(c, m)| {
+            (
+                c,
+                format!("{m} (the coin of {txid} stays at this wallet's address {hop})"),
+            )
+        })?;
+        (1, true)
+    } else {
+        (0, false)
+    };
+    let r = deposit(hop.clone(), to, amount - fee, memo, min, no_leaf)
         .await
         .map_err(|(c, m)| {
             (
@@ -1098,6 +1122,41 @@ async fn sapling_hop(from: &str, amount: u64, minconf: i64) -> RpcResult<String>
     let opid = opid.as_str().unwrap_or("").to_string();
     wait_hop(&opid, SAPLING_HOP_TIMEOUT).await?;
     Ok(hop)
+}
+
+/// True when deposits go to a bundler first (`-yugenbundler`).
+fn bundler_first() -> bool {
+    yewd_wallet::yugendeposit::bundlers_configured()
+}
+
+/// Blocks a hop coin is waited for before the deposit is given up (ruling 1; the bundler
+/// wait's default, `-yugenbundlerwait`).
+pub const HOP_CONFIRM_BLOCKS: u64 = yewd_bundler_client::DEFAULT_WAIT_BLOCKS as u64;
+
+/// Ruling 1 (2026-12-02): waits until the hop address holds a coin with one confirmation or
+/// more, up to [`HOP_CONFIRM_BLOCKS`] blocks.
+async fn wait_hop_confirmed(hop: &str) -> RpcResult<()> {
+    let start = node("getblockcount", json!([]))
+        .await?
+        .as_u64()
+        .unwrap_or(0);
+    loop {
+        let u = wallet_value("listunspent", &[json!(1), json!(9_999_999), json!([hop])]).await?;
+        if u.as_array().is_some_and(|a| !a.is_empty()) {
+            return Ok(());
+        }
+        let h = node("getblockcount", json!([]))
+            .await?
+            .as_u64()
+            .unwrap_or(0);
+        if h >= start + HOP_CONFIRM_BLOCKS {
+            return Err((
+                -4,
+                format!("Yugen: the hop coin at this wallet's address {hop} did not confirm within {HOP_CONFIRM_BLOCKS} blocks: the deposit was not sent (a hop-funded deposit goes through a bundler only); its coin stays there"),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
 }
 
 /// How long the Sapling leg of a Sapling → Yugen send is waited for (review L-4): a stock

@@ -941,6 +941,7 @@ impl WalletService {
         to: Option<&str>,
         amount: i64,
         minconf: i64,
+        no_leaf: bool,
         build: B,
     ) -> Result<yewd_wallet::yugendeposit::DepositSubmitted, RpcError>
     where
@@ -954,8 +955,11 @@ impl WalletService {
             self.ensure_open(&mut slot).await?;
             let w = slot.as_mut().expect("opened");
             w.sync(&self.node).await?;
-            w.yugen_deposit_plan(&self.node, from, to, amount, minconf)
-                .await?
+            let mut p = w
+                .yugen_deposit_plan(&self.node, from, to, amount, minconf)
+                .await?;
+            p.no_leaf = no_leaf;
+            p
         };
         let (vin, vout) = plan.engine_args();
         let built = build(vin, vout).await;
