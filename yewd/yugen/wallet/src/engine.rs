@@ -955,7 +955,7 @@ impl Engine {
             eprintln!("yewd-yugen: no bundler configured (-yugenbundler): transfer {txid} goes to the node as a leaf");
             "leaf"
         } else {
-            match yewd_bundler_client::submit_first(&self.bundlers, "leaf", tx_hex) {
+            match yewd_bundler_client::submit_first_waiting(&self.bundlers, "leaf", tx_hex, yewd_bundler_client::CAPACITY_ATTEMPTS, yewd_bundler_client::CAPACITY_RETRY) {
                 yewd_bundler_client::Outcome::Accepted { url, .. } => {
                     let since = self.st.scanned;
                     if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
@@ -970,6 +970,11 @@ impl Engine {
                 yewd_bundler_client::Outcome::Verdict { url, reason } => {
                     self.release_submitted(&txid)?;
                     return Err(format!("the bundler {url} refused the transfer: {reason}"));
+                }
+                yewd_bundler_client::Outcome::Capacity { url } => {
+                    // ruling 2: temporary; no leaf (the node refuses it for the same reason)
+                    self.release_submitted(&txid)?;
+                    return Err(format!("the bundler {url} refused the transfer for capacity (the Yugen pool's value cap or note tree; temporary): not sent, try again later"));
                 }
                 yewd_bundler_client::Outcome::Unavailable(m) => {
                     eprintln!("yewd-yugen: no bundler took transfer {txid} ({m}); broadcasting its leaf (route leaf-fallback)");

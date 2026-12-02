@@ -407,11 +407,19 @@ impl Wallet {
         if let (Some((list, _)), Some(btx), Some(nf1)) = (bundlers(), bundle_tx, built.nf1.clone())
         {
             let list = list.clone();
-            let out = blocking(move || yewd_bundler_client::submit_first(&list, "deposit", &btx))
-                .await
-                .unwrap_or_else(|| {
-                    yewd_bundler_client::Outcome::Unavailable("the bundler call stopped".into())
-                });
+            let out = blocking(move || {
+                yewd_bundler_client::submit_first_waiting(
+                    &list,
+                    "deposit",
+                    &btx,
+                    yewd_bundler_client::CAPACITY_ATTEMPTS,
+                    yewd_bundler_client::CAPACITY_RETRY,
+                )
+            })
+            .await
+            .unwrap_or_else(|| {
+                yewd_bundler_client::Outcome::Unavailable("the bundler call stopped".into())
+            });
             match out {
                 yewd_bundler_client::Outcome::Accepted { url, .. } => {
                     let (tx, txid) = hex::decode(&signed)
@@ -452,6 +460,13 @@ impl Wallet {
                     return Err(RpcError::new(
                         code::WALLET_ERROR,
                         format!("SendTransaction: Transaction commit failed:: the bundler {url} refused the deposit: {reason}"),
+                    ));
+                }
+                yewd_bundler_client::Outcome::Capacity { url } => {
+                    // ruling 2: temporary; no leaf (the node refuses it for the same reason)
+                    return Err(RpcError::new(
+                        code::WALLET_ERROR,
+                        format!("SendTransaction: Transaction commit failed:: the bundler {url} refused the deposit for capacity (the Yugen pool's value cap or note tree; temporary): not sent, try again later"),
                     ));
                 }
                 yewd_bundler_client::Outcome::Unavailable(m) => {

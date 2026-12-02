@@ -58,7 +58,17 @@ pub enum Outcome {
     /// Not reached, no answer, `busy`, not bundling or not serving this route: the next
     /// bundler is tried; when every one failed so, the leaf fallback is allowed.
     Unavailable(String),
+    /// `capacity` (the pool's value cap reached or its note tree full; ycash6
+    /// `doc/yugen-bundler-first.md` ruling 2): temporary, not a verdict. The wallet waits and
+    /// submits again ([`submit_first_waiting`]); no leaf fallback, the node would refuse it too.
+    Capacity { url: String },
 }
+
+/// Between two submissions of a transfer refused for `capacity` (ruling 2).
+pub const CAPACITY_RETRY: Duration = Duration::from_secs(30);
+/// Submissions of a transfer refused for `capacity` before the wallet gives up (about ten
+/// minutes, a few blocks).
+pub const CAPACITY_ATTEMPTS: u32 = 20;
 
 /// A bundler's `gettransferstatus`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,6 +272,8 @@ pub fn classify(url: String, v: &Value) -> Outcome {
         return Outcome::Accepted { url, nf1 };
     }
     match reason.as_str() {
+        // ruling 2: temporary, the pool's state; the wallet waits and submits again
+        "capacity" => Outcome::Capacity { url },
         // not a verdict on the transfer: this bundler cannot take it now (or not this route)
         "busy" | "wrong-route" | "" => Outcome::Unavailable(format!(
             "{url}: {}",
@@ -326,6 +338,28 @@ pub fn submit_first(list: &[Bundler], route: &str, tx_hex: &str) -> Outcome {
     Outcome::Unavailable(why.join("; "))
 }
 
+/// [`submit_first`], submitted again every `every` while the answer is [`Outcome::Capacity`],
+/// at most `attempts` times in all (ruling 2); the last answer otherwise.
+pub fn submit_first_waiting(
+    list: &[Bundler],
+    route: &str,
+    tx_hex: &str,
+    attempts: u32,
+    every: Duration,
+) -> Outcome {
+    let mut n = 0;
+    loop {
+        n += 1;
+        match submit_first(list, route, tx_hex) {
+            Outcome::Capacity { url } if n < attempts => {
+                eprintln!("yewd-yugen: the bundler {url} refused for capacity (temporary); submitting again in {} s", every.as_secs());
+                std::thread::sleep(every);
+            }
+            done => return done,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +396,10 @@ mod tests {
         assert!(matches!(
             classify(u(), &json!({"accepted": false, "reason": "busy"})),
             Outcome::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify(u(), &json!({"accepted": false, "reason": "capacity"})),
+            Outcome::Capacity { .. }
         ));
         assert!(matches!(
             classify(u(), &json!({"accepted": false, "reason": "bad-proof"})),
