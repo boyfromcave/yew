@@ -91,7 +91,7 @@ fn note(nf: &str, pending: Option<&str>, expiry: Option<u32>) -> NoteRec {
 }
 
 fn sub(txid: &str, expiry: u32, queued: Option<u32>) -> Submitted {
-    Submitted { txid: txid.into(), nfs: vec!["11".repeat(32)], expiry, state: "submitted".into(), height: None, queued, node_state: None, resubmitted: 0, decided: None }
+    Submitted { txid: txid.into(), nfs: vec!["11".repeat(32)], expiry, state: "submitted".into(), height: None, queued, node_state: None, resubmitted: 0, decided: None, route: None, bundler: None, since: None }
 }
 
 #[test]

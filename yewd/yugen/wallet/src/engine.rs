@@ -66,6 +66,15 @@ pub struct Engine {
     /// puts the same nullifiers into the signing request and its signer refuses a transfer
     /// that does not spend them; a payment that cannot spend them is refused here.
     pub must_spend: Vec<String>,
+    /// The bundlers a transfer goes to first (`-yugenbundler`, decision record
+    /// yugen-bundler-first, rule 4), tried in order; empty: the leaf goes to the node.
+    pub bundlers: Vec<yewd_bundler_client::Bundler>,
+    /// Blocks a bundler has to get an accepted transfer mined before the one leaf fallback
+    /// (`-yugenbundlerwait`, rule 5; default 8).
+    pub bundler_wait: u32,
+    /// How the last submission of this run left the wallet ("bundler", "leaf", "leaf-fallback")
+    /// and the bundler that took it, for the operation's answer.
+    pub last_route: Option<(String, Option<String>)>,
 }
 
 /// How often a chain scan writes its state (blocks): a catch-up that a run's time limit
@@ -128,7 +137,8 @@ impl Engine {
         let fresh = !Store::path(dir).exists();
         let acct = Account::from_view(view, table, relay);
         acct.ensure(&[AddrId::stat(0)])?;
-        let e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS, must_spend: Vec::new() };
+        let e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS, must_spend: Vec::new(),
+            bundlers: Vec::new(), bundler_wait: yewd_bundler_client::DEFAULT_WAIT_BLOCKS, last_route: None };
         if fresh {
             e.save()?;
         }
@@ -405,10 +415,15 @@ impl Engine {
                 // of a block or two could still mine it after its notes were released
                 e.state = "unmined".into();
                 e.decided = Some(scanned);
+            } else if s.route.as_deref() == Some("bundler") {
+                self.follow_bundled(k, tip);
+                continue;
             } else {
                 let st = s.nfs.first().and_then(|nf| self.node.call("gettransferstatus", json!([nf])).ok());
                 let ns = st.as_ref().and_then(|v| v["state"].as_str()).map(String::from);
-                if ns.as_deref() == Some("unknown") && tip.saturating_add(4) <= s.expiry {
+                // a leaf-fallback is sent once and never again (decision record
+                // yugen-bundler-first, rule 5 limits)
+                if ns.as_deref() == Some("unknown") && tip.saturating_add(4) <= s.expiry && s.route.as_deref() != Some("leaf-fallback") {
                     if let Some(hexs) = self.pending_tx(&s.txid) {
                         if self.node.call("submittransfer", json!([{"tx": hexs, "route": "leaf"}])).is_ok() {
                             self.st.submitted[k].resubmitted += 1;
@@ -468,11 +483,52 @@ impl Engine {
         });
     }
 
+    /// A transfer a bundler accepted (decision record yugen-bundler-first, rule 5): asks the
+    /// bundler for it; when the bundler dropped it (or no longer knows it), or it is not mined
+    /// `bundler_wait` blocks after the acceptance, and its anchor window still allows a leaf,
+    /// the leaf goes to the node once (route "leaf-fallback", logged). Its mining is seen by
+    /// the scan, as for a leaf.
+    fn follow_bundled(&mut self, k: usize, tip: u32) {
+        let s = self.st.submitted[k].clone();
+        let url = s.bundler.clone().unwrap_or_default();
+        let b = self.bundlers.iter().find(|b| b.url == url).cloned().or_else(|| yewd_bundler_client::Bundler::parse(&url).ok());
+        let status = match (&b, s.nfs.first()) {
+            (Some(b), Some(nf)) => b.status(nf),
+            _ => Err("no bundler recorded".into()),
+        };
+        use yewd_bundler_client::Status;
+        let why = match &status {
+            Ok(Status::Mined { .. }) => None,
+            Ok(Status::Dropped(r)) => Some(format!("the bundler dropped it ({r})")),
+            Ok(Status::Unknown) => Some("the bundler no longer knows it".to_string()),
+            _ if tip >= s.since.unwrap_or(0).saturating_add(self.bundler_wait) => Some(format!("not mined within {} blocks of the bundler's acceptance", self.bundler_wait)),
+            _ => None,
+        };
+        self.st.submitted[k].node_state = Some(match &status {
+            Ok(Status::Mined { .. }) => "bundler:mined".into(),
+            Ok(Status::Dropped(r)) => format!("bundler:dropped:{r}"),
+            Ok(Status::Pending) => "bundler:pending".into(),
+            Ok(Status::Unknown) => "bundler:unknown".into(),
+            Err(_) => "bundler:unreachable".into(),
+        });
+        let Some(why) = why else { return };
+        if tip.saturating_add(4) > s.expiry {
+            // past what a leaf can still make: it ends `unmined` at its expiry (rule 8)
+            return;
+        }
+        let Some(hexs) = self.pending_tx(&s.txid) else { return };
+        eprintln!("yewd-yugen: transfer {} at bundler {url}: {why}; broadcasting its leaf once (route leaf-fallback)", s.txid);
+        let e = &mut self.st.submitted[k];
+        e.route = Some("leaf-fallback".into());
+        let _ = self.node_leaf(&hexs);
+    }
+
     /// The transfers this wallet submitted and their state (`yugen_listsubmitted` in the
     /// engine's interface; also in a sync's answer).
     pub fn submitted_json(&self) -> Value {
         json!(self.st.submitted.iter().map(|s| json!({"txid": s.txid, "state": s.state, "expiry": s.expiry, "height": s.height,
-            "queued": s.queued, "node_state": s.node_state, "resubmitted": s.resubmitted})).collect::<Vec<_>>())
+            "queued": s.queued, "node_state": s.node_state, "resubmitted": s.resubmitted,
+            "submit_route": s.route.as_deref().unwrap_or("leaf"), "bundler": s.bundler})).collect::<Vec<_>>())
     }
 
     /// Records a submitted transfer (and keeps its bytes, for a resubmission while it can
@@ -491,6 +547,9 @@ impl Engine {
             node_state: None,
             resubmitted: 0,
             decided: None,
+            route: None,
+            bundler: None,
+            since: None,
         });
     }
 
@@ -890,25 +949,79 @@ impl Engine {
         self.mark_pending(picked, &txid, expiry);
         self.track(tx_hex, &txid, nfs, expiry);
         self.save()?;
+        // decision record yugen-bundler-first: a bundler first; the leaf only when none is
+        // configured or none could take it (transport, busy); a verdict is final
+        let route = if self.bundlers.is_empty() {
+            eprintln!("yewd-yugen: no bundler configured (-yugenbundler): transfer {txid} goes to the node as a leaf");
+            "leaf"
+        } else {
+            match yewd_bundler_client::submit_first(&self.bundlers, "leaf", tx_hex) {
+                yewd_bundler_client::Outcome::Accepted { url, .. } => {
+                    let since = self.st.scanned;
+                    if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
+                        s.route = Some("bundler".into());
+                        s.bundler = Some(url.clone());
+                        s.since = since;
+                    }
+                    self.last_route = Some(("bundler".into(), Some(url)));
+                    self.save()?;
+                    return Ok(txid);
+                }
+                yewd_bundler_client::Outcome::Verdict { url, reason } => {
+                    self.release_submitted(&txid)?;
+                    return Err(format!("the bundler {url} refused the transfer: {reason}"));
+                }
+                yewd_bundler_client::Outcome::Unavailable(m) => {
+                    eprintln!("yewd-yugen: no bundler took transfer {txid} ({m}); broadcasting its leaf (route leaf-fallback)");
+                    "leaf-fallback"
+                }
+            }
+        };
+        if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
+            s.route = Some(route.into());
+        }
+        self.last_route = Some((route.into(), None));
+        self.save()?;
         match self.submit(tx_hex) {
             Ok(_) => Ok(txid),
             Err((code, m)) if node_refused(code) => {
                 // stated by the node: not taken (sixth review round, 2: only these codes; any
                 // other answer, a transport failure the relay reports among them, is followed)
-                for n in self.st.notes.iter_mut().filter(|n| n.pending.as_deref() == Some(txid.as_str()) && n.spent_in.is_none()) {
-                    n.pending = None;
-                    n.pending_expiry = None;
-                }
-                if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
-                    s.state = "failed".into();
-                }
-                let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{txid}.hex")));
-                self.save()?;
+                self.release_submitted(&txid)?;
                 Err(m)
             }
             // the answer was lost (the relay or the connection): followed as submitted
             Err((_, m)) => Err(format!("{m}: the transfer {txid} may have reached the node; it is followed until it is mined or expires")),
         }
+    }
+
+    /// Ends a submission that was not taken (`failed`): its notes are released, its bytes removed.
+    fn release_submitted(&mut self, txid: &str) -> Result<(), String> {
+        for n in self.st.notes.iter_mut().filter(|n| n.pending.as_deref() == Some(txid) && n.spent_in.is_none()) {
+            n.pending = None;
+            n.pending_expiry = None;
+        }
+        if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
+            s.state = "failed".into();
+        }
+        let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{txid}.hex")));
+        self.save()
+    }
+
+    /// The leaf to the node (the fallback of a bundled transfer).
+    fn node_leaf(&self, hexs: &str) -> Result<String, (i64, String)> {
+        self.submit(hexs)
+    }
+
+    /// The operation answer's fields for the last submission's route.
+    fn route_fields(&self, mut v: Value) -> Value {
+        if let Some((r, b)) = &self.last_route {
+            v["submit_route"] = json!(r);
+            if let Some(b) = b {
+                v["bundler"] = json!(b);
+            }
+        }
+        v
     }
 
     fn submit(&self, hexs: &str) -> Result<String, (i64, String)> {
@@ -975,7 +1088,10 @@ impl Engine {
         self.save()?;
         Ok(json!({"tx": hex::encode(t.serialize()), "txid": t.txid(), "nf1": hex::encode(built.transfer.nf[0]),
                   "amount": coins(amount), "fee": coins(fee), "branch_id": i.branch_id, "expiry": t.expiry,
-                  "recipient_full": recipient_full, "outputs": openings}))
+                  "recipient_full": recipient_full, "outputs": openings,
+                  // for a bundle deposit's dep_sighash (spec §15.5): the signer recomputes the
+                  // transfer hash (§7.3) from the transfer, the outputs and these two
+                  "anchor_root": hex::encode(built.ctx.anchor_root), "anchor_block_hash": hex::encode(built.ctx.anchor_block_hash)}))
     }
 
     /// The openings of a deposit's two notes for yewd's signer (its recipient check, review
@@ -1217,7 +1333,7 @@ impl Engine {
             self.st.paid_requests.push(k);
         }
         self.save()?;
-        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "route": route, "expiry": t.expiry}))
+        Ok(self.route_fields(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "route": route, "expiry": t.expiry})))
     }
 
     /// Queues a payment to a short address until the scheduled sync that resolves it (ruling
@@ -1288,7 +1404,7 @@ impl Engine {
         let (built, t) = self.make(&i, spends, outputs, ha, abh, amount as i64, vout, vec![])?;
         let txid = self.submit_tracked(&t, &built, &picked)?;
         self.save()?;
-        Ok(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "script": hex::encode(&t.vout[0].script), "expiry": t.expiry}))
+        Ok(self.route_fields(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "script": hex::encode(&t.vout[0].script), "expiry": t.expiry})))
     }
 }
 

@@ -19,6 +19,7 @@ path = "src/main.rs"
 zeroize = "1"
 yewd-wallet = { path = "../wallet" }
 yewd-proto.workspace = true
+yewd-bundler-client.workspace = true
 yew-core.workspace = true
 tokio.workspace = true
 hyper.workspace = true

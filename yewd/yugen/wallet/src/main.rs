@@ -5,7 +5,7 @@
 //! `yewd-yugen`: the Yugen wallet engine yewd runs for its `yugen_*` RPCs.
 //!
 //!   yewd-yugen [-datadir=D] [-node=host:port] [-rpcuser=U -rpcpassword=P | -rpccookiefile=F]
-//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M]] [-yugenhosts=h1:port,h2:port] [-mustspend=nf[,nf]] <method> [json params array]
+//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M]] [-yugenhosts=h1:port,h2:port] [-yugenbundler=url[,url]] [-yugenbundlerwait=N] [-mustspend=nf[,nf]] <method> [json params array]
 //!   yewd-yugen prove a|b      statement JSON {public, witness} on stdin; proof hex on stdout
 //!   yewd-yugen verify a|b     {public, proof} JSON on stdin; exit 0 iff the proof verifies
 //!
@@ -144,6 +144,13 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
     let mut e = Engine::open_view(&dir, node, network, &view?, relay)?;
     if let Some(hs) = o.get("yugenhosts").filter(|s| !s.is_empty()) {
         e.set_hosts(yewd_yugen::hosts::Pair::new(hs)?);
+    }
+    // decision record yugen-bundler-first: -yugenbundler=<url>[,<url>] and -yugenbundlerwait=<blocks>
+    if let Some(bs) = o.get("yugenbundler").filter(|s| !s.is_empty()) {
+        e.bundlers = yewd_bundler_client::parse_list(bs)?;
+    }
+    if let Some(w) = o.get("yugenbundlerwait").filter(|s| !s.is_empty()) {
+        e.bundler_wait = w.parse().map_err(|_| "-yugenbundlerwait: a number of blocks")?;
     }
     // yewd's -mustspend: this run's payment replaces earlier ones (it spends these notes)
     if let Some(m) = o.get("mustspend").filter(|s| !s.is_empty()) {

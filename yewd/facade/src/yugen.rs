@@ -58,6 +58,15 @@ pub fn set_wallet(w: std::sync::Arc<crate::wallet::WalletService>) {
 static RESCAN_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Records how to run the engine (called once at start).
+/// The engine's `-yugenbundler` argument: the configured list as given (with any credentials,
+/// which the engine needs for HTTP basic), `None` for none.
+fn a_bundlers(cfg: &Config) -> Option<String> {
+    cfg.yugen_bundlers_raw
+        .as_ref()
+        .filter(|_| !cfg.yugen_bundlers.is_empty())
+        .map(|r| format!("-yugenbundler={r}"))
+}
+
 pub fn init(cfg: &Config) {
     if cfg.wallet_args.rescan {
         RESCAN_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -96,6 +105,13 @@ pub fn init(cfg: &Config) {
                 .filter(|x| !x.is_empty()),
         );
     }
+    // and the bundlers (decision record yugen-bundler-first)
+    tcp.extend(cfg.yugen_bundlers.iter().map(|b| b.host_port.clone()));
+    let _ = yewd_wallet::yugendeposit::BUNDLERS
+        .set((cfg.yugen_bundlers.clone(), cfg.yugen_bundler_wait));
+    if cfg.yugen_bundlers.is_empty() {
+        eprintln!("yewd: no Yugen bundler configured (-yugenbundler): Yugen transfers and deposits go to the node as leaves");
+    }
     let mut own_ports: Vec<u16> = cfg.bind.iter().map(|a| a.port()).collect();
     own_ports.push(cfg.backend.port());
     let (wrap, wrap_error) = match mailbox_port_clash(&tcp, &own_ports).map_or_else(
@@ -128,6 +144,10 @@ pub fn init(cfg: &Config) {
     ];
     if let Some(h) = &cfg.yugen_hosts {
         args.push(format!("-yugenhosts={h}"));
+    }
+    if let Some(b) = a_bundlers(cfg) {
+        args.push(b);
+        args.push(format!("-yugenbundlerwait={}", cfg.yugen_bundler_wait));
     }
     let _ = CFG.set(YugenCfg {
         bin,
@@ -643,7 +663,7 @@ pub fn mailbox_port_clash(dests: &[String], own: &[u16]) -> Option<String> {
         let port: u16 = d.rsplit_once(':')?.1.parse().ok()?;
         own.contains(&port).then(|| {
             format!(
-                "-yugenhosts names {d}, on the port of yewd's RPC or of its node: refused (the engine \
+                "-yugenhosts or -yugenbundler names {d}, on the port of yewd's RPC or of its node: refused (the engine \
                  would reach them); give the mailbox hosts their own ports"
             )
         })
