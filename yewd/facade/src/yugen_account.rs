@@ -977,7 +977,17 @@ async fn deposit(
         .await
         .map_err(|e| (e.code, e.message))?;
     let nf1 = nf1.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    Ok(json!({"txid": txid, "nf1": nf1, "fee": LEAF_FEE}))
+    Ok(deposit_answer(&txid, nf1))
+}
+
+/// A deposit's answer: `{txid, nf1, fee, submit_route, bundler, fallback_leaf_txid}`. For a
+/// deposit a bundler took, `txid` is `null` until the bundle is mined (`yugen_depositstatus`
+/// then gives the bundle's txid); the leaf's txid is only `fallback_leaf_txid`.
+fn deposit_answer(s: &yewd_wallet::yugendeposit::DepositSubmitted, nf1: Value) -> Value {
+    let mut v = s.to_json();
+    v["nf1"] = nf1;
+    v["fee"] = json!(LEAF_FEE);
+    v
 }
 
 /// `yugen_shield [addr | null, amount, memo?]`: `amount` of this wallet's transparent coins
@@ -1026,14 +1036,23 @@ pub async fn shield(
                 format!("{m} (the coin of {funded} stays at this wallet's address {hop})"),
             )
         })?;
+    // a deposit a bundler holds has no txid yet: its whole answer (nf1, fallback_leaf_txid)
     if !verbose {
-        return Ok(r["txid"].clone());
+        return Ok(if r["txid"].is_string() {
+            r["txid"].clone()
+        } else {
+            r
+        });
     }
     let ftx = match funded.as_str() {
         Some(t) => wallet_value("gettransaction", &[json!(t)]).await.ok(),
         None => None,
     };
-    Ok(shield_answer(&r["txid"], &funded, ftx.as_ref()))
+    let mut a = shield_answer(&r["txid"], &funded, ftx.as_ref());
+    for k in ["nf1", "submit_route", "bundler", "fallback_leaf_txid"] {
+        a[k] = r[k].clone();
+    }
+    Ok(a)
 }
 
 /// The verbose answer of `yugen_shield`: the deposit's txid and fee, the funding send's txid
@@ -1553,6 +1572,37 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decision record yugen-bundler-first: a deposit a bundler took does not answer the leaf's
+    /// txid as its own; the leaf's is only `fallback_leaf_txid`. A leaf deposit answers its txid.
+    #[test]
+    fn a_bundled_deposit_does_not_answer_the_leafs_txid() {
+        use yewd_wallet::yugendeposit::DepositSubmitted;
+        let a = deposit_answer(
+            &DepositSubmitted {
+                txid: None,
+                route: "deposit",
+                bundler: Some("https://b.example/".into()),
+                fallback_leaf_txid: Some("ee".repeat(32)),
+            },
+            json!("11"),
+        );
+        assert!(a["txid"].is_null());
+        assert_eq!(a["fallback_leaf_txid"], "ee".repeat(32));
+        assert_eq!(a["submit_route"], "deposit");
+        assert_eq!(a["nf1"], "11");
+        let l = deposit_answer(
+            &DepositSubmitted {
+                txid: Some("aa".repeat(32)),
+                route: "leaf",
+                bundler: None,
+                fallback_leaf_txid: None,
+            },
+            Value::Null,
+        );
+        assert_eq!(l["txid"], "aa".repeat(32));
+        assert!(l["fallback_leaf_txid"].is_null());
+    }
 
     /// Review item I: the verbose `yugen_shield` answer names both transactions and both fees.
     #[test]

@@ -79,6 +79,10 @@ async fn a_bundled_deposit_falls_back_to_its_leaf_once() {
         since: tip,
         expiry_height: tip + 50,
         inputs: vec!["aa:0".into()],
+        leaf_txid: "ee".repeat(32),
+        state: "bundler".into(),
+        bundle_txid: None,
+        height: None,
     };
     // held by the bundler within the wait: locked, nothing sent
     w.st.locks.insert("aa:0".into());
@@ -87,19 +91,38 @@ async fn a_bundled_deposit_falls_back_to_its_leaf_once() {
     assert!(node.0.lock().unwrap().sent.is_empty());
     assert!(w.st.locks.contains("aa:0"));
     assert_eq!(w.st.bundled_deposits.len(), 1);
+    // while the bundler holds it the deposit has no txid; the leaf's is only the fallback's
+    let st = w.yugen_deposit_status(&"11".repeat(32)).unwrap();
+    assert_eq!(st["state"], "bundler");
+    assert!(st["txid"].is_null());
+    assert_eq!(st["fallback_leaf_txid"], "ee".repeat(32));
     // dropped: the leaf once, the coins released
     *status.lock().unwrap() = json!({"status": "dropped", "reason": "evicted"});
     w.sync(&node).await.unwrap();
     w.sync(&node).await.unwrap();
     assert_eq!(node.0.lock().unwrap().sent, vec![leaf.clone()]);
-    assert!(w.st.bundled_deposits.is_empty());
     assert!(!w.st.locks.contains("aa:0"));
-    // mined at the bundler: released, nothing sent
-    *status.lock().unwrap() = json!({"status": "mined", "height": tip + 1});
+    // after the fallback the deposit's txid is the leaf's
+    let st = w.yugen_deposit_status(&"11".repeat(32)).unwrap();
+    assert_eq!(st["state"], "leaf-fallback");
+    assert_eq!(st["txid"], "ee".repeat(32));
+    assert_eq!(st["submit_route"], "leaf-fallback");
+    // mined at the bundler: released, nothing sent, and the deposit's txid is the BUNDLE's
+    // (the bundler's `mined` reply), not the leaf's
+    w.st.bundled_deposits.clear();
+    *status.lock().unwrap() =
+        json!({"status": "mined", "height": tip + 1, "txid": "bb".repeat(32)});
     w.st.locks.insert("aa:0".into());
     w.st.bundled_deposits.push(rec(&leaf));
     w.sync(&node).await.unwrap();
+    w.sync(&node).await.unwrap();
     assert_eq!(node.0.lock().unwrap().sent.len(), 1);
-    assert!(w.st.bundled_deposits.is_empty());
     assert!(!w.st.locks.contains("aa:0"));
+    let st = w.yugen_deposit_status(&"11".repeat(32)).unwrap();
+    assert_eq!(st["state"], "mined");
+    assert_eq!(st["txid"], "bb".repeat(32));
+    assert_ne!(st["txid"], st["fallback_leaf_txid"]);
+    assert_eq!(st["height"], tip + 1);
+    assert_eq!(st["submit_route"], "deposit");
+    assert!(w.yugen_deposit_status(&"22".repeat(32)).is_none());
 }

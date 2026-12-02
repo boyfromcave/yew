@@ -49,6 +49,30 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.ok()
 }
 
+/// Finished bundled deposits kept as outcome records ([`Wallet::yugen_deposit_status`]).
+const KEPT_OUTCOMES: usize = 64;
+
+/// How a deposit left the wallet (decision record yugen-bundler-first).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepositSubmitted {
+    /// The deposit's own txid: the leaf's when the leaf went to the node; `None` while a
+    /// bundler holds it (the bundle's txid is known once mined: [`Wallet::yugen_deposit_status`]).
+    pub txid: Option<String>,
+    /// `leaf` (no bundler configured), `deposit` (a bundler took it) or `leaf-fallback`.
+    pub route: &'static str,
+    /// The bundler that took it.
+    pub bundler: Option<String>,
+    /// For a bundled deposit, the txid of the leaf broadcast only if the bundler fails.
+    pub fallback_leaf_txid: Option<String>,
+}
+
+impl DepositSubmitted {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({"txid": self.txid, "submit_route": self.route, "bundler": self.bundler,
+            "fallback_leaf_txid": self.fallback_leaf_txid})
+    }
+}
+
 /// One coin of a plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanCoin {
@@ -365,7 +389,7 @@ impl Wallet {
         node: &dyn Node,
         plan: &DepositPlan,
         built: &EngineDeposit,
-    ) -> Result<String, RpcError> {
+    ) -> Result<DepositSubmitted, RpcError> {
         let branch = built.branch;
         // ycashd: the next block's rules must be the ones the deposit was built and is signed for
         let r = match crate::build::next_block(node).await {
@@ -400,6 +424,7 @@ impl Wallet {
                     for i in &inputs {
                         self.st.locks.insert(i.clone());
                     }
+                    let leaf_txid = yew_core::tx::txid_hex(&txid);
                     self.st.bundled_deposits.push(crate::state::BundledDeposit {
                         leaf_tx: signed.clone(),
                         nf1,
@@ -407,10 +432,21 @@ impl Wallet {
                         since: self.st.tip.as_ref().map_or(0, |t| t.height),
                         expiry_height: tx.expiry_height,
                         inputs,
+                        leaf_txid: leaf_txid.clone(),
+                        state: "bundler".into(),
+                        bundle_txid: None,
+                        height: None,
                     });
                     self.persist_state()?;
                     eprintln!("yewd: Yugen deposit accepted by the bundler {url}; its coins stay locked until it is mined");
-                    return Ok(yew_core::tx::txid_hex(&txid));
+                    // the deposit's txid is the bundle's, known once mined; the leaf's is
+                    // only the fallback's
+                    return Ok(DepositSubmitted {
+                        txid: None,
+                        route: "deposit",
+                        bundler: Some(url),
+                        fallback_leaf_txid: Some(leaf_txid),
+                    });
                 }
                 yewd_bundler_client::Outcome::Verdict { url, reason } => {
                     return Err(RpcError::new(
@@ -423,19 +459,31 @@ impl Wallet {
                 }
             }
         }
-        self.submit(
-            node,
-            &signed,
-            // allowhighfees: the transfer fee is fixed by the spec, not the relay's fee rate
-            serde_json::json!([signed.clone(), true]),
-            |code, message| {
-                RpcError::new(
-                    code::WALLET_ERROR,
-                    format!("SendTransaction: Transaction commit failed:: {message} ({code})"),
-                )
-            },
-        )
-        .await
+        let route = if bundlers().is_some() {
+            "leaf-fallback"
+        } else {
+            "leaf"
+        };
+        let txid = self
+            .submit(
+                node,
+                &signed,
+                // allowhighfees: the transfer fee is fixed by the spec, not the relay's fee rate
+                serde_json::json!([signed.clone(), true]),
+                |code, message| {
+                    RpcError::new(
+                        code::WALLET_ERROR,
+                        format!("SendTransaction: Transaction commit failed:: {message} ({code})"),
+                    )
+                },
+            )
+            .await?;
+        Ok(DepositSubmitted {
+            txid: Some(txid),
+            route,
+            bundler: None,
+            fallback_leaf_txid: None,
+        })
     }
 
     /// Follows the deposits a bundler accepted (decision record yugen-bundler-first, rule 5),
@@ -451,7 +499,12 @@ impl Wallet {
             .get()
             .map_or(yewd_bundler_client::DEFAULT_WAIT_BLOCKS, |b| b.1);
         let mut keep = Vec::new();
-        for d in std::mem::take(&mut self.st.bundled_deposits) {
+        let mut done = Vec::new();
+        for mut d in std::mem::take(&mut self.st.bundled_deposits) {
+            if d.state != "bundler" {
+                done.push(d);
+                continue;
+            }
             let b = BUNDLERS
                 .get()
                 .and_then(|l| l.0.iter().find(|b| b.url == d.bundler).cloned())
@@ -470,8 +523,13 @@ impl Wallet {
                 }
             };
             let why = match &status {
-                Ok(Status::Mined { .. }) => {
+                Ok(Status::Mined { height, txid }) => {
+                    // the deposit's txid is the bundle's (the bundler's `mined` reply)
                     release(self, &d);
+                    d.state = "mined".into();
+                    d.bundle_txid = txid.clone();
+                    d.height = *height;
+                    done.push(d);
                     continue;
                 }
                 Ok(Status::Dropped(r)) => Some(format!("the bundler dropped it ({r})")),
@@ -490,6 +548,8 @@ impl Wallet {
                 if tip >= d.expiry_height.saturating_add(UNKNOWN_MARGIN) {
                     eprintln!("yewd: Yugen deposit {} at {}: {why}, past its expiry: failed, its coins are released", d.nf1, d.bundler);
                     release(self, &d);
+                    d.state = "failed".into();
+                    done.push(d);
                 } else {
                     keep.push(d);
                 }
@@ -506,9 +566,35 @@ impl Wallet {
                 eprintln!("yewd: the Yugen deposit's leaf fallback was not taken: {e:?}");
             }
             release(self, &d);
+            d.state = "leaf-fallback".into();
+            done.push(d);
         }
+        let skip = done.len().saturating_sub(KEPT_OUTCOMES);
+        keep.extend(done.into_iter().skip(skip));
         self.st.bundled_deposits = keep;
         let _ = self.persist_state();
+    }
+
+    /// A bundled deposit by its first nullifier (`yugen_depositstatus`): `txid` is the
+    /// deposit's own, the bundle's once mined (the leaf's after the fallback, `null` while the
+    /// bundler holds it); `fallback_leaf_txid` the leaf's. `None`: not a bundled deposit here.
+    pub fn yugen_deposit_status(&self, nf1: &str) -> Option<Value> {
+        let d = self
+            .st
+            .bundled_deposits
+            .iter()
+            .rev()
+            .find(|d| d.nf1.eq_ignore_ascii_case(nf1))?;
+        let txid = match d.state.as_str() {
+            "mined" => d.bundle_txid.clone(),
+            "leaf-fallback" => Some(d.leaf_txid.clone()),
+            _ => None,
+        };
+        Some(
+            serde_json::json!({"nf1": d.nf1, "state": d.state, "txid": txid,
+            "height": d.height, "bundler": d.bundler, "submit_route": if d.state == "leaf-fallback" { "leaf-fallback" } else { "deposit" },
+            "fallback_leaf_txid": d.leaf_txid}),
+        )
     }
 
     /// `tip`: the node's tip, which bounds the deposit's anchor (fifth review round, B).

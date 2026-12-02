@@ -184,6 +184,23 @@ pub struct BundledDeposit {
     pub expiry_height: u32,
     /// Its inputs (`txid:n`), locked meanwhile.
     pub inputs: Vec<String>,
+    /// The leaf's txid: the fallback's, never the deposit's own while the bundler holds it.
+    #[serde(default)]
+    pub leaf_txid: String,
+    /// `bundler` (followed), `mined` (in a bundle), `leaf-fallback` (the leaf was broadcast)
+    /// or `failed` (past its expiry): the last three are kept a while as the outcome record.
+    #[serde(default = "bundler_state")]
+    pub state: String,
+    /// The bundle's txid, from the bundler's `mined` reply: the deposit's txid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_txid: Option<String>,
+    /// The bundle's height, from the same reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+fn bundler_state() -> String {
+    "bundler".into()
 }
 
 /// A transaction handed to `sendrawtransaction` whose answer never came (a transport error or a

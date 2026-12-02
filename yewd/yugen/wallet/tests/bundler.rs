@@ -229,3 +229,18 @@ fn bundler_urls_need_https_except_to_loopback() {
     assert!(yewd_bundler_client::parse_list("http://bundler.example:8080").is_err());
     assert!(yewd_bundler_client::parse_list("https://bundler.example,http://127.0.0.1:9000").unwrap().len() == 2);
 }
+
+/// Bundler URLs and their credentials never ride on the engine's command line (`ps` shows argv
+/// to every local user): `-yugenbundler` is refused with the variable to use instead.
+#[test]
+fn the_engine_refuses_bundlers_on_its_command_line() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_yewd-yugen"))
+        .args(["-yugenbundler=https://u:p@b.example/", "getbalance"])
+        .env_remove(yewd_bundler_client::BUNDLERS_ENV)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("-yugenbundler is refused"), "{s}");
+    assert!(s.contains(yewd_bundler_client::BUNDLERS_ENV), "{s}");
+}

@@ -365,6 +365,25 @@ impl Config {
             }
             Err(e) => return err(format!("yewd: cannot read {}: {e}", conf_path.display())),
         };
+        // a bundler's credentials never on yewd's command line, which any local user reads
+        // with ps: yewd.conf, or the environment variable (decision record yugen-bundler-first)
+        if cli.get("yugenbundler").is_some_and(|v| {
+            v.split(',').any(|u| {
+                u.split_once("://")
+                    .is_some_and(|(_, r)| r.split('/').next().unwrap_or("").contains('@'))
+            })
+        }) {
+            return err(format!(
+                "yewd: -yugenbundler with credentials on the command line is refused (visible in ps): put it in yewd.conf or the environment variable {}",
+                yewd_bundler_client::BUNDLERS_ENV
+            ));
+        }
+        let mut file = file;
+        if file.get("yugenbundler").is_none() && cli.get("yugenbundler").is_none() {
+            if let Ok(v) = std::env::var(yewd_bundler_client::BUNDLERS_ENV) {
+                file = file.over(Args::from_conf(&format!("yugenbundler={v}\n")));
+            }
+        }
         Ok((cli.over(file), datadir))
     }
 

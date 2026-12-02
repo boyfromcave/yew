@@ -58,13 +58,17 @@ pub fn set_wallet(w: std::sync::Arc<crate::wallet::WalletService>) {
 static RESCAN_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Records how to run the engine (called once at start).
-/// The engine's `-yugenbundler` argument: the configured list as given (with any credentials,
-/// which the engine needs for HTTP basic), `None` for none.
+/// The engine's bundler list (decision record yugen-bundler-first) as configured, credentials
+/// included (the engine needs them for HTTP basic): given to every engine run in the
+/// environment variable [`yewd_bundler_client::BUNDLERS_ENV`], never on its command line
+/// (`ps` shows argv to every local user). Unset: none.
+static ENGINE_BUNDLERS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The record that [`init`] keeps and [`run_engine_limited`] sets in the engine's environment.
 fn a_bundlers(cfg: &Config) -> Option<String> {
     cfg.yugen_bundlers_raw
-        .as_ref()
+        .clone()
         .filter(|_| !cfg.yugen_bundlers.is_empty())
-        .map(|r| format!("-yugenbundler={r}"))
 }
 
 pub fn init(cfg: &Config) {
@@ -146,7 +150,7 @@ pub fn init(cfg: &Config) {
         args.push(format!("-yugenhosts={h}"));
     }
     if let Some(b) = a_bundlers(cfg) {
-        args.push(b);
+        let _ = ENGINE_BUNDLERS.set(b);
         args.push(format!("-yugenbundlerwait={}", cfg.yugen_bundler_wait));
     }
     let _ = CFG.set(YugenCfg {
@@ -3655,6 +3659,10 @@ fn run_engine_limited(
     if let Some(t) = tmp {
         cmd.env("TMPDIR", t);
     }
+    // the bundlers and their credentials in the environment, never argv (yugen-bundler-first)
+    if let Some(b) = ENGINE_BUNDLERS.get() {
+        cmd.env(yewd_bundler_client::BUNDLERS_ENV, b);
+    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -4822,6 +4830,19 @@ where
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             crate::yugen_account::shield(to, z, memo, verbose).await
+        }
+        // a bundled deposit's outcome by its nf1 (decision record yugen-bundler-first): the
+        // bundle's txid once mined, the leaf's only after the fallback
+        "yugen_depositstatus" => {
+            let nf1 = params
+                .first()
+                .and_then(Value::as_str)
+                .ok_or((-8, "yugen_depositstatus <nf1>".to_string()))?;
+            let w = wallet_service().ok_or((-1, "no wallet".to_string()))?;
+            w.yugen_deposit_status(nf1)
+                .await
+                .map_err(|e| (e.code, e.message))?
+                .ok_or((-5, format!("no bundled deposit with nf1 {nf1}")))
         }
         _ => Err((-32601, "Method not found".into())),
     }

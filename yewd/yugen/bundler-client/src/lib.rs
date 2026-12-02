@@ -8,7 +8,10 @@
 //! `docs/contract.md` §2.1, §2.2).
 //!
 //! A bundler URL is `https://`, or `http://` to a loopback address (a bundler beside the node);
-//! credentials ride in the URL's user part (HTTP basic). Connect 10 s, reply 120 s.
+//! credentials ride in the URL's user part (HTTP basic). Connect 10 s, reply 120 s. The list,
+//! credentials included, is never put on a command line (`ps` shows it to every local user):
+//! yewd hands it to the engine in [`BUNDLERS_ENV`]. HTTPS trusts the webpki roots, and a root
+//! the caller adds ([`Bundler::with_root_pem`]).
 //!
 //! [`submit_first`] tries the configured bundlers in order, one at a time, and classifies the
 //! outcome as rule 5 needs it: an acceptance (`duplicate` among them), a verdict (final: the
@@ -28,6 +31,10 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 /// fallback (`-yugenbundlerwait`, rule 5).
 pub const DEFAULT_WAIT_BLOCKS: u32 = 8;
 
+/// The environment variable the Yugen engine reads its bundlers from (`url[,url]`): never its
+/// command line.
+pub const BUNDLERS_ENV: &str = "YEWD_YUGEN_BUNDLERS";
+
 /// One configured bundler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bundler {
@@ -36,6 +43,8 @@ pub struct Bundler {
     /// `host:port` (for a sandbox's TCP rules).
     pub host_port: String,
     auth: Option<String>,
+    /// Further trusted roots (PEM) beside the webpki roots, for HTTPS.
+    roots_pem: Vec<u8>,
 }
 
 /// What one bundler, or the list, answered to a submission.
@@ -127,18 +136,60 @@ impl Bundler {
             url: format!("{scheme}://{hostport}{path}"),
             host_port: format!("{host}:{port}"),
             auth,
+            roots_pem: Vec::new(),
         })
+    }
+
+    /// This bundler with `pem` (one or more certificates) trusted as roots beside the webpki
+    /// roots: a bundler with a certificate of its own CA (a test network's).
+    pub fn with_root_pem(mut self, pem: &[u8]) -> Result<Bundler, String> {
+        Self::roots(pem)?;
+        self.roots_pem = pem.to_vec();
+        Ok(self)
+    }
+
+    fn roots(pem: &[u8]) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+        use rustls::pki_types::pem::PemObject;
+        let c = rustls::pki_types::CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("bundler root: not PEM certificates ({e:?})"))?;
+        if c.is_empty() {
+            return Err("bundler root: no certificate".into());
+        }
+        Ok(c)
+    }
+
+    fn tls(&self) -> Option<std::sync::Arc<rustls::ClientConfig>> {
+        if self.roots_pem.is_empty() {
+            return None;
+        }
+        let mut store = rustls::RootCertStore::empty();
+        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for c in Self::roots(&self.roots_pem).ok()? {
+            store.add(c).ok()?;
+        }
+        let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(store)
+        .with_no_client_auth();
+        Some(std::sync::Arc::new(cfg))
     }
 
     /// One JSON-RPC call: `Ok(result)`, `Err(Ok((code, message)))` for a JSON-RPC error,
     /// `Err(Err(text))` for a transport failure.
     fn call(&self, method: &str, params: Value) -> Result<Value, Result<(i64, String), String>> {
-        let agent = ureq::AgentBuilder::new()
+        let mut agent = ureq::AgentBuilder::new()
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout_read(REPLY_TIMEOUT)
             .timeout_write(REPLY_TIMEOUT)
-            .redirects(0)
-            .build();
+            .redirects(0);
+        if let Some(t) = self.tls() {
+            agent = agent.tls_config(t);
+        }
+        let agent = agent.build();
         let body =
             json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
         let mut req = agent

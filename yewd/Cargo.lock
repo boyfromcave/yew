@@ -3892,8 +3892,10 @@ name = "yewd-bundler-client"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "rustls",
  "serde_json",
  "ureq",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
