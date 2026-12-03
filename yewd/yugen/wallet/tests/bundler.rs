@@ -22,7 +22,7 @@ use yugen_ref::keys::AddrId;
 
 /// The façade's relay with a node at tip 130 that answers `gettransferstatus` "unknown" and
 /// records every `submittransfer`.
-fn relay(seed: &[u8]) -> (Relay, Arc<Mutex<Vec<String>>>) {
+fn relay(seed: &[u8], refuse: Arc<std::sync::atomic::AtomicBool>) -> (Relay, Arc<Mutex<Vec<String>>>) {
     let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
     let full = Account::from_seed(seed, 2).unwrap();
     let subs = Arc::new(Mutex::new(Vec::new()));
@@ -46,7 +46,11 @@ fn relay(seed: &[u8]) -> (Relay, Arc<Mutex<Vec<String>>>) {
                 (Some("node"), Some("gettransferstatus")) => json!({"ok": {"result": {"state": "unknown"}}}),
                 (Some("node"), Some("submittransfer")) => {
                     seen.lock().unwrap().push(v["params"][0]["tx"].as_str().unwrap_or("").to_string());
-                    json!({"ok": {"result": {"txid": "x"}}})
+                    if refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                        json!({"ok": {"error": {"code": -26, "message": "anchor not yet known"}}})
+                    } else {
+                        json!({"ok": {"result": {"txid": "x"}}})
+                    }
                 }
                 _ => json!({"error": "refused"}),
             };
@@ -114,11 +118,15 @@ fn note(nf: &str) -> NoteRec {
 }
 
 fn engine(name: &str, bundlers: &[String]) -> (Engine, Arc<Mutex<Vec<String>>>, std::path::PathBuf) {
+    engine_with(name, bundlers, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+}
+
+fn engine_with(name: &str, bundlers: &[String], refuse: Arc<std::sync::atomic::AtomicBool>) -> (Engine, Arc<Mutex<Vec<String>>>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("yewd-yugen-bundler-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let seed = [7u8; 32];
     let keys = ViewKeys::from_json(&common::bundle(&seed)).unwrap();
-    let (r, subs) = relay(&seed);
+    let (r, subs) = relay(&seed, refuse);
     let node = Rpc::relayed(r.another().unwrap(), true);
     let mut e = Engine::open_view(&dir, node, 2, &keys, Some(r)).unwrap();
     e.bundlers = bundlers.iter().map(|u| yewd_bundler_client::Bundler::parse(u).unwrap()).collect();
@@ -243,4 +251,67 @@ fn the_engine_refuses_bundlers_on_its_command_line() {
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("-yugenbundler is refused"), "{s}");
     assert!(s.contains(yewd_bundler_client::BUNDLERS_ENV), "{s}");
+}
+
+/// Review Y1: a bundler's "mined" is advisory; not on chain, the wait bound still runs and the
+/// leaf goes out; the record stays open (its notes pending) until the scan decides.
+#[test]
+fn a_bundler_mined_claim_not_on_chain_still_falls_back() {
+    let (url, _) = bundler(json!({"accepted": true}), Arc::new(Mutex::new(json!({"status": "mined", "height": 131, "txid": "bb"}))));
+    let (mut e, subs, dir) = engine("mined-claim", &[url]);
+    e.bundler_wait = 8;
+    let (txid, r) = submit(&mut e, 7);
+    r.unwrap();
+    e.follow_submitted(131);
+    assert!(subs.lock().unwrap().is_empty(), "within the wait");
+    let s = e.st.submitted.iter().find(|s| s.txid == txid).unwrap();
+    assert_eq!(s.state, "submitted", "a claim is not a confirmation");
+    e.follow_submitted(138);
+    assert_eq!(subs.lock().unwrap().len(), 1, "the wait bound ran");
+    let s = e.st.submitted.iter().find(|s| s.txid == txid).unwrap();
+    assert_eq!((s.state.as_str(), s.route.as_deref()), ("submitted", Some("leaf-fallback")));
+    assert!(e.st.notes.iter().any(|n| n.pending.as_deref() == Some(txid.as_str())), "notes stay pending");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review Y2: a fallback leaf the node refused is not recorded as leaf-fallback, and not
+/// failed (a bundler may hold it): followed and tried again.
+#[test]
+fn a_refused_fallback_leaf_is_retried_not_recorded() {
+    let closed = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/", l.local_addr().unwrap())
+    };
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (mut e, subs, dir) = engine_with("refused-leaf", &[closed], refuse.clone());
+    let (txid, r) = submit(&mut e, 8);
+    assert!(r.unwrap_err().contains("followed"));
+    let st = Store::load(&dir).unwrap();
+    let s = st.submitted.iter().find(|s| s.txid == txid).unwrap();
+    assert_eq!((s.state.as_str(), s.route.as_deref()), ("submitted", Some("bundler")));
+    assert!(st.notes.iter().any(|n| n.pending.as_deref() == Some(txid.as_str())), "notes stay pending");
+    // the node takes it at the next scan: recorded as leaf-fallback then
+    refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    e.follow_submitted(131);
+    assert_eq!(subs.lock().unwrap().len(), 2);
+    let s = e.st.submitted.iter().find(|s| s.txid == txid).unwrap();
+    assert_eq!(s.route.as_deref(), Some("leaf-fallback"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review Y3: a bundler that no longer knows the transfer (a restart) gets it again before
+/// any leaf.
+#[test]
+fn an_unknown_transfer_is_resubmitted_before_the_leaf() {
+    let (url, calls) = bundler(json!({"accepted": true}), Arc::new(Mutex::new(json!({"status": "unknown"}))));
+    let (mut e, subs, dir) = engine("unknown", &[url]);
+    let (txid, r) = submit(&mut e, 9);
+    r.unwrap();
+    e.follow_submitted(131);
+    assert!(subs.lock().unwrap().is_empty(), "no leaf: resubmitted");
+    let n = calls.lock().unwrap().iter().filter(|c| c["method"] == "submittransfer").count();
+    assert_eq!(n, 2);
+    let s = e.st.submitted.iter().find(|s| s.txid == txid).unwrap();
+    assert_eq!((s.route.as_deref(), s.resubmitted, s.since), (Some("bundler"), 1, Some(131)));
+    let _ = std::fs::remove_dir_all(&dir);
 }

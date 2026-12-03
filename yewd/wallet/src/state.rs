@@ -197,6 +197,19 @@ pub struct BundledDeposit {
     /// The bundle's height, from the same reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// The bundle submission (hex), kept to resubmit when a bundler restarted and no longer
+    /// knows it (review Y3). `None` in a record written before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_tx: Option<String>,
+    /// A hop-funded deposit: never broadcast as a leaf (ruling 1).
+    #[serde(default)]
+    pub no_leaf: bool,
+    /// Resubmissions to a bundler after an `unknown` (review Y3).
+    #[serde(default)]
+    pub resubmitted: u32,
+    /// The last leaf-fallback attempt's error, retried at the next sync (review Y2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_error: Option<String>,
 }
 
 fn bundler_state() -> String {

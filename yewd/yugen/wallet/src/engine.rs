@@ -88,6 +88,9 @@ pub struct Info {
     pub tip: u32,
 }
 
+/// Resubmissions to the bundlers of a transfer its bundler no longer knows (review Y3).
+const BUNDLER_RESUBMITS: u32 = 3;
+
 /// The scanned blocks whose hashes are kept: above the node's deepest reorganisation
 /// (`MAX_REORG_LENGTH`, 99 blocks).
 pub const REORG_WINDOW: u32 = 100;
@@ -484,24 +487,31 @@ impl Engine {
     }
 
     /// A transfer a bundler accepted (decision record yugen-bundler-first, rule 5): asks the
-    /// bundler for it; when the bundler dropped it (or no longer knows it), or it is not mined
-    /// `bundler_wait` blocks after the acceptance, and its anchor window still allows a leaf,
-    /// the leaf goes to the node once (route "leaf-fallback", logged). Its mining is seen by
-    /// the scan, as for a leaf.
+    /// bundler for it. The chain decides (review Y1): a bundler's `mined` is advisory, the
+    /// scan sees the mining, and the wait bound keeps running until it does. When the bundler
+    /// no longer knows it (a restart, or a record written before its answer) it is submitted
+    /// to the bundlers again first (review Y3). When the bundler dropped it, it is still
+    /// unknown, or it is not on chain `bundler_wait` blocks after the acceptance, and its
+    /// anchor window still allows a leaf, the leaf goes to the node (route "leaf-fallback",
+    /// logged); a leaf the node did not take is tried again at the next scan (review Y2).
+    /// Its notes are released only by the scan, past its expiry and the reorganisation window.
     fn follow_bundled(&mut self, k: usize, tip: u32) {
         let s = self.st.submitted[k].clone();
         let url = s.bundler.clone().unwrap_or_default();
         let b = self.bundlers.iter().find(|b| b.url == url).cloned().or_else(|| yewd_bundler_client::Bundler::parse(&url).ok());
+        use yewd_bundler_client::Status;
         let status = match (&b, s.nfs.first()) {
             (Some(b), Some(nf)) => b.status(nf),
-            _ => Err("no bundler recorded".into()),
+            // no bundler recorded: the record was written before a bundler answered
+            (None, Some(_)) => Ok(Status::Unknown),
+            _ => Err("no nullifier recorded".into()),
         };
-        use yewd_bundler_client::Status;
-        let why = match &status {
-            Ok(Status::Mined { .. }) => None,
+        let timed_out = tip >= s.since.unwrap_or(0).saturating_add(self.bundler_wait);
+        let mut why = match &status {
+            Ok(Status::Mined { .. }) => timed_out.then(|| format!("the bundler says mined, but it is not on chain {} blocks after the bundler's acceptance", self.bundler_wait)),
             Ok(Status::Dropped(r)) => Some(format!("the bundler dropped it ({r})")),
             Ok(Status::Unknown) => Some("the bundler no longer knows it".to_string()),
-            _ if tip >= s.since.unwrap_or(0).saturating_add(self.bundler_wait) => Some(format!("not mined within {} blocks of the bundler's acceptance", self.bundler_wait)),
+            _ if timed_out => Some(format!("not mined within {} blocks of the bundler's acceptance", self.bundler_wait)),
             _ => None,
         };
         self.st.submitted[k].node_state = Some(match &status {
@@ -511,16 +521,42 @@ impl Engine {
             Ok(Status::Unknown) => "bundler:unknown".into(),
             Err(_) => "bundler:unreachable".into(),
         });
+        let late = tip.saturating_add(4) > s.expiry;
+        if matches!(status, Ok(Status::Unknown)) && s.resubmitted < BUNDLER_RESUBMITS && !late && !self.bundlers.is_empty() {
+            if let Some(hexs) = self.pending_tx(&s.txid) {
+                let out = yewd_bundler_client::submit_first(&self.bundlers, "leaf", &hexs);
+                let e = &mut self.st.submitted[k];
+                e.resubmitted += 1;
+                match out {
+                    yewd_bundler_client::Outcome::Accepted { url, .. } => {
+                        eprintln!("yewd-yugen: transfer {} resubmitted to the bundler {url}", s.txid);
+                        e.bundler = Some(url);
+                        e.since = Some(tip);
+                        e.node_state = Some("bundler:resubmitted".into());
+                        return;
+                    }
+                    yewd_bundler_client::Outcome::Verdict { reason, .. } => why = Some(format!("the bundler refused it again ({reason})")),
+                    _ => {}
+                }
+            }
+        }
         let Some(why) = why else { return };
-        if tip.saturating_add(4) > s.expiry {
+        if late {
             // past what a leaf can still make: it ends `unmined` at its expiry (rule 8)
             return;
         }
         let Some(hexs) = self.pending_tx(&s.txid) else { return };
-        eprintln!("yewd-yugen: transfer {} at bundler {url}: {why}; broadcasting its leaf once (route leaf-fallback)", s.txid);
-        let e = &mut self.st.submitted[k];
-        e.route = Some("leaf-fallback".into());
-        let _ = self.node_leaf(&hexs);
+        eprintln!("yewd-yugen: transfer {} at bundler {url}: {why}; broadcasting its leaf (route leaf-fallback)", s.txid);
+        match self.node_leaf(&hexs) {
+            Ok(_) => self.st.submitted[k].route = Some("leaf-fallback".into()),
+            // a lost answer: the node may hold it; followed as a leaf
+            Err((code, _)) if !node_refused(code) => self.st.submitted[k].route = Some("leaf-fallback".into()),
+            Err((code, m)) => {
+                // review Y2: not taken; still followed through the bundler, tried again
+                eprintln!("yewd-yugen: the leaf of transfer {} was not taken ({code}: {m}); trying again at the next scan", s.txid);
+                self.st.submitted[k].node_state = Some(format!("leaf-fallback-refused:{m}"));
+            }
+        }
     }
 
     /// The transfers this wallet submitted and their state (`yugen_listsubmitted` in the
@@ -982,6 +1018,38 @@ impl Engine {
                 }
             }
         };
+        if route == "leaf-fallback" {
+            // review Y1/Y2: a bundler may have taken it (a lost reply): followed through the
+            // bundlers (resubmitted, then the leaf again) until the leaf is taken or the scan
+            // decides; recorded as leaf-fallback only once the node took the leaf
+            let since = self.st.scanned;
+            if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
+                s.route = Some("bundler".into());
+                s.since = since;
+            }
+            self.save()?;
+            return match self.submit(tx_hex) {
+                Err((code, m)) if node_refused(code) => {
+                    if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
+                        s.node_state = Some(format!("leaf-fallback-refused:{m}"));
+                    }
+                    self.last_route = Some(("bundler".into(), None));
+                    self.save()?;
+                    Err(format!("{m}: the transfer {txid} is followed: submitted to the bundlers and as a leaf again at the next scans; its notes stay pending until it is mined or past its expiry"))
+                }
+                r => {
+                    if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
+                        s.route = Some("leaf-fallback".into());
+                    }
+                    self.last_route = Some(("leaf-fallback".into(), None));
+                    self.save()?;
+                    match r {
+                        Ok(_) => Ok(txid),
+                        Err((_, m)) => Err(format!("{m}: the transfer {txid} may have reached the node; it is followed until it is mined or expires")),
+                    }
+                }
+            };
+        }
         if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
             s.route = Some(route.into());
         }

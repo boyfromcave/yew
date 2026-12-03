@@ -58,6 +58,9 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 /// Finished bundled deposits kept as outcome records ([`Wallet::yugen_deposit_status`]).
 const KEPT_OUTCOMES: usize = 64;
 
+/// Resubmissions of a deposit its bundler no longer knows, before the leaf (review Y3).
+const RESUBMITS: u32 = 3;
+
 /// How a deposit left the wallet (decision record yugen-bundler-first).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DepositSubmitted {
@@ -416,6 +419,36 @@ impl Wallet {
         // signed over dep_sighash); a verdict is final; none reachable: the leaf as before
         if let (Some((list, _)), Some(btx), Some(nf1)) = (bundlers(), bundle_tx, built.nf1.clone())
         {
+            let (tx, txid) = hex::decode(&signed)
+                .ok()
+                .and_then(|b| Transaction::parse(&b).ok())
+                .ok_or_else(|| {
+                    RpcError::new(code::INTERNAL_ERROR, "submit: unparseable transaction")
+                })?;
+            let inputs: Vec<String> = tx.vin.iter().map(|i| op_str(&i.prevout)).collect();
+            for i in &inputs {
+                self.st.locks.insert(i.clone());
+            }
+            let leaf_txid = yew_core::tx::txid_hex(&txid);
+            // review Y3: the record is written before the bundler sees the deposit, so a
+            // restart in between follows it (resubmitted) instead of forgetting it
+            self.st.bundled_deposits.push(crate::state::BundledDeposit {
+                leaf_tx: signed.clone(),
+                nf1: nf1.clone(),
+                bundler: String::new(),
+                since: self.st.tip.as_ref().map_or(0, |t| t.height),
+                expiry_height: tx.expiry_height,
+                inputs: inputs.clone(),
+                leaf_txid: leaf_txid.clone(),
+                state: "bundler".into(),
+                bundle_txid: None,
+                height: None,
+                bundle_tx: Some(btx.clone()),
+                no_leaf: plan.no_leaf,
+                resubmitted: 0,
+                fallback_error: None,
+            });
+            self.persist_state()?;
             let list = list.clone();
             let out = blocking(move || {
                 yewd_bundler_client::submit_first_waiting(
@@ -430,31 +463,24 @@ impl Wallet {
             .unwrap_or_else(|| {
                 yewd_bundler_client::Outcome::Unavailable("the bundler call stopped".into())
             });
+            let k = self
+                .st
+                .bundled_deposits
+                .iter()
+                .rposition(|d| d.nf1 == nf1 && d.state == "bundler")
+                .ok_or_else(|| RpcError::new(code::INTERNAL_ERROR, "deposit record lost"))?;
+            // a refusal stated by the bundler: not taken anywhere, the record ends
+            let refused = |w: &mut Self, msg: String| -> Result<DepositSubmitted, RpcError> {
+                let d = w.st.bundled_deposits.remove(k);
+                for i in &d.inputs {
+                    w.st.locks.remove(i);
+                }
+                w.persist_state()?;
+                Err(RpcError::new(code::WALLET_ERROR, msg))
+            };
             match out {
                 yewd_bundler_client::Outcome::Accepted { url, .. } => {
-                    let (tx, txid) = hex::decode(&signed)
-                        .ok()
-                        .and_then(|b| Transaction::parse(&b).ok())
-                        .ok_or_else(|| {
-                            RpcError::new(code::INTERNAL_ERROR, "submit: unparseable transaction")
-                        })?;
-                    let inputs: Vec<String> = tx.vin.iter().map(|i| op_str(&i.prevout)).collect();
-                    for i in &inputs {
-                        self.st.locks.insert(i.clone());
-                    }
-                    let leaf_txid = yew_core::tx::txid_hex(&txid);
-                    self.st.bundled_deposits.push(crate::state::BundledDeposit {
-                        leaf_tx: signed.clone(),
-                        nf1,
-                        bundler: url.clone(),
-                        since: self.st.tip.as_ref().map_or(0, |t| t.height),
-                        expiry_height: tx.expiry_height,
-                        inputs,
-                        leaf_txid: leaf_txid.clone(),
-                        state: "bundler".into(),
-                        bundle_txid: None,
-                        height: None,
-                    });
+                    self.st.bundled_deposits[k].bundler = url.clone();
                     self.persist_state()?;
                     eprintln!("yewd: Yugen deposit accepted by the bundler {url}; its coins stay locked until it is mined");
                     // the deposit's txid is the bundle's, known once mined; the leaf's is
@@ -467,34 +493,52 @@ impl Wallet {
                     });
                 }
                 yewd_bundler_client::Outcome::Verdict { url, reason } => {
-                    return Err(RpcError::new(
-                        code::WALLET_ERROR,
-                        format!("SendTransaction: Transaction commit failed:: the bundler {url} refused the deposit: {reason}"),
-                    ));
+                    return refused(self, format!("SendTransaction: Transaction commit failed:: the bundler {url} refused the deposit: {reason}"));
                 }
                 yewd_bundler_client::Outcome::Capacity { url } => {
                     // ruling 2: temporary; no leaf (the node refuses it for the same reason)
-                    return Err(RpcError::new(
-                        code::WALLET_ERROR,
-                        format!("SendTransaction: Transaction commit failed:: the bundler {url} refused the deposit for capacity (the Yugen pool's value cap or note tree; temporary): not sent, try again later"),
-                    ));
+                    return refused(self, format!("SendTransaction: Transaction commit failed:: the bundler {url} refused the deposit for capacity (the Yugen pool's value cap or note tree; temporary): not sent, try again later"));
                 }
                 yewd_bundler_client::Outcome::Unavailable(m) if plan.no_leaf => {
+                    // review Y1: a lost reply may have reached a bundler; the record stays
+                    // followed (resubmitted at each sync) until it is mined or certainly dead
+                    let _ = self.persist_state();
                     return Err(RpcError::new(
                         code::WALLET_ERROR,
-                        format!("SendTransaction: Transaction commit failed:: no bundler took the deposit ({m}); a hop-funded deposit is not broadcast as a leaf: its coin stays at this wallet's hop address, send it again"),
+                        format!("SendTransaction: Transaction commit failed:: no bundler confirmed taking the deposit ({m}); a hop-funded deposit is not broadcast as a leaf: it is submitted to the bundlers again at each sync until it is mined or past its expiry, and its coin stays locked until then"),
                     ));
                 }
                 yewd_bundler_client::Outcome::Unavailable(m) => {
                     eprintln!("yewd: no bundler took the Yugen deposit ({m}); broadcasting its leaf (route leaf-fallback)");
+                    // review Y2: recorded as leaf-fallback only once the node took the leaf
+                    match self
+                        .submit(node, &signed, serde_json::json!([signed.clone(), true]), |code, message| {
+                            RpcError::new(code::WALLET_ERROR, format!("SendTransaction: Transaction commit failed:: {message} ({code})"))
+                        })
+                        .await
+                    {
+                        Ok(txid) => {
+                            self.st.bundled_deposits[k].state = "leaf-fallback".into();
+                            self.persist_state()?;
+                            return Ok(DepositSubmitted {
+                                txid: Some(txid),
+                                route: "leaf-fallback",
+                                bundler: None,
+                                fallback_leaf_txid: None,
+                            });
+                        }
+                        Err(e) => {
+                            self.st.bundled_deposits[k].fallback_error = Some(e.message.clone());
+                            let _ = self.persist_state();
+                            return Err(RpcError::new(
+                                e.code,
+                                format!("{}; the deposit is followed: its leaf is broadcast again at the next sync while it can be mined, and its coins stay locked until it is mined or past its expiry", e.message),
+                            ));
+                        }
+                    }
                 }
             }
         }
-        let route = if bundlers().is_some() {
-            "leaf-fallback"
-        } else {
-            "leaf"
-        };
         let txid = self
             .submit(
                 node,
@@ -511,16 +555,41 @@ impl Wallet {
             .await?;
         Ok(DepositSubmitted {
             txid: Some(txid),
-            route,
+            route: "leaf",
             bundler: None,
             fallback_leaf_txid: None,
         })
     }
 
+    /// True when every input of `d` is spent on the node's chain (`gettxout` without the
+    /// mempool answers none): the deposit, or its leaf, is mined (review Y1: a bundler's
+    /// `mined` is advisory, the chain decides).
+    async fn deposit_on_chain(node: &dyn Node, d: &crate::state::BundledDeposit) -> bool {
+        if d.inputs.is_empty() {
+            return false;
+        }
+        for i in &d.inputs {
+            let Some((txid, n)) = i.rsplit_once(':') else {
+                return false;
+            };
+            let Ok(n) = n.parse::<u32>() else {
+                return false;
+            };
+            match crate::node::call(node, "gettxout", serde_json::json!([txid, n, false])).await {
+                Ok(Value::Null) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Follows the deposits a bundler accepted (decision record yugen-bundler-first, rule 5),
-    /// at each sync: mined at the bundler, the record ends and the coins are released; dropped,
-    /// unknown to the bundler, or not mined within the wait, its leaf goes to the node once
-    /// while its expiry allows; past its expiry and the margin, the record ends.
+    /// at each sync. The chain decides (review Y1): once its inputs are spent on chain the
+    /// record ends and the coins are released; a bundler's `mined` is only a hint. Dropped,
+    /// unknown to the bundler (submitted to the bundlers again first, review Y3), or not mined
+    /// within the wait, its leaf goes to the node while its expiry allows (again at the next
+    /// sync when the node did not take it, review Y2); nothing is failed, nor its coins
+    /// released, before its expiry and the reorganisation margin.
     pub(crate) async fn follow_bundled_deposits(&mut self, node: &dyn Node) {
         if self.st.bundled_deposits.is_empty() {
             return;
@@ -531,9 +600,47 @@ impl Wallet {
             .map_or(yewd_bundler_client::DEFAULT_WAIT_BLOCKS, |b| b.1);
         let mut keep = Vec::new();
         let mut done = Vec::new();
+        let release = |w: &mut Self, d: &crate::state::BundledDeposit| {
+            for i in &d.inputs {
+                w.st.locks.remove(i);
+            }
+        };
         for mut d in std::mem::take(&mut self.st.bundled_deposits) {
-            if d.state != "bundler" {
+            if d.state != "bundler" && d.state != "leaf-fallback" {
                 done.push(d);
+                continue;
+            }
+            if Self::deposit_on_chain(node, &d).await {
+                release(self, &d);
+                if d.state == "bundler" {
+                    // the bundle's txid and height: the bundler's `mined` reply, now confirmed
+                    let b = BUNDLERS
+                        .get()
+                        .and_then(|l| l.0.iter().find(|b| b.url == d.bundler).cloned());
+                    let nf1 = d.nf1.clone();
+                    if let Some(b) = b {
+                        if let Some(Ok(yewd_bundler_client::Status::Mined { height, txid })) =
+                            blocking(move || b.status(&nf1)).await
+                        {
+                            d.bundle_txid = txid.or(d.bundle_txid.take());
+                            d.height = height.or(d.height);
+                        }
+                    }
+                    d.state = "mined".into();
+                }
+                done.push(d);
+                continue;
+            }
+            if tip >= d.expiry_height.saturating_add(UNKNOWN_MARGIN) {
+                eprintln!("yewd: Yugen deposit {} at {}: not on chain past its expiry: failed, its coins are released", d.nf1, d.bundler);
+                release(self, &d);
+                d.state = "failed".into();
+                done.push(d);
+                continue;
+            }
+            if d.state == "leaf-fallback" {
+                // the node took the leaf: followed on chain until mined or past its expiry
+                keep.push(d);
                 continue;
             }
             let b = BUNDLERS
@@ -545,60 +652,88 @@ impl Wallet {
                 Some(b) => blocking(move || b.status(&nf1))
                     .await
                     .unwrap_or(Err("stopped".into())),
-                None => Err("no bundler".into()),
+                // the record was written before the bundler answered (a restart): unknown
+                None => Ok(yewd_bundler_client::Status::Unknown),
             };
             use yewd_bundler_client::Status;
-            let release = |w: &mut Self, d: &crate::state::BundledDeposit| {
-                for i in &d.inputs {
-                    w.st.locks.remove(i);
-                }
-            };
-            let why = match &status {
+            let timed_out = tip >= d.since.saturating_add(wait);
+            let mut why = match &status {
                 Ok(Status::Mined { height, txid }) => {
-                    // the deposit's txid is the bundle's (the bundler's `mined` reply)
-                    release(self, &d);
-                    d.state = "mined".into();
+                    // advisory (review Y1): kept as the bundle's txid once the chain confirms
                     d.bundle_txid = txid.clone();
                     d.height = *height;
-                    done.push(d);
-                    continue;
+                    timed_out.then(|| format!("the bundler says mined, but its inputs are not spent on chain {wait} blocks after the acceptance"))
                 }
                 Ok(Status::Dropped(r)) => Some(format!("the bundler dropped it ({r})")),
                 Ok(Status::Unknown) => Some("the bundler no longer knows it".into()),
-                _ if tip >= d.since.saturating_add(wait) => {
-                    Some(format!("not mined within {wait} blocks"))
-                }
+                _ if timed_out => Some(format!("not mined within {wait} blocks")),
                 _ => None,
             };
+            // review Y3: unknown (a bundler restarted, or the record predates its answer):
+            // submitted to the bundlers again before any leaf
+            if matches!(status, Ok(Status::Unknown))
+                && d.resubmitted < RESUBMITS
+                && tip.saturating_add(4) <= d.expiry_height
+            {
+                if let (Some((list, _)), Some(btx)) = (bundlers(), d.bundle_tx.clone()) {
+                    let list = list.clone();
+                    let out =
+                        blocking(move || yewd_bundler_client::submit_first(&list, "deposit", &btx))
+                            .await
+                            .unwrap_or_else(|| {
+                                yewd_bundler_client::Outcome::Unavailable("stopped".into())
+                            });
+                    d.resubmitted += 1;
+                    match out {
+                        yewd_bundler_client::Outcome::Accepted { url, .. } => {
+                            eprintln!(
+                                "yewd: Yugen deposit {} resubmitted to the bundler {url}",
+                                d.nf1
+                            );
+                            d.bundler = url;
+                            d.since = tip;
+                            keep.push(d);
+                            continue;
+                        }
+                        yewd_bundler_client::Outcome::Verdict { reason, .. } => {
+                            why = Some(format!("the bundler refused it again ({reason})"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let Some(why) = why else {
                 keep.push(d);
                 continue;
             };
-            if tip.saturating_add(4) > d.expiry_height {
-                // too late for a leaf (rule 8): the coins come back once it can no longer be mined
-                if tip >= d.expiry_height.saturating_add(UNKNOWN_MARGIN) {
-                    eprintln!("yewd: Yugen deposit {} at {}: {why}, past its expiry: failed, its coins are released", d.nf1, d.bundler);
-                    release(self, &d);
-                    d.state = "failed".into();
-                    done.push(d);
-                } else {
-                    keep.push(d);
-                }
+            if d.no_leaf || tip.saturating_add(4) > d.expiry_height {
+                // no leaf (ruling 1, or too late for one, rule 8): followed on chain until its
+                // expiry and the margin
+                keep.push(d);
                 continue;
             }
-            eprintln!("yewd: Yugen deposit {} at {}: {why}; broadcasting its leaf once (route leaf-fallback)", d.nf1, d.bundler);
-            if let Err(e) = crate::node::call(
+            eprintln!(
+                "yewd: Yugen deposit {} at {}: {why}; broadcasting its leaf (route leaf-fallback)",
+                d.nf1, d.bundler
+            );
+            match crate::node::call(
                 node,
                 "sendrawtransaction",
                 serde_json::json!([d.leaf_tx, true]),
             )
             .await
             {
-                eprintln!("yewd: the Yugen deposit's leaf fallback was not taken: {e:?}");
+                Ok(_) => {
+                    d.state = "leaf-fallback".into();
+                    d.fallback_error = None;
+                }
+                Err(e) => {
+                    // review Y2: not a fallback; tried again at the next sync
+                    eprintln!("yewd: the Yugen deposit's leaf fallback was not taken: {e:?}; trying again at the next sync");
+                    d.fallback_error = Some(format!("{e:?}"));
+                }
             }
-            release(self, &d);
-            d.state = "leaf-fallback".into();
-            done.push(d);
+            keep.push(d);
         }
         let skip = done.len().saturating_sub(KEPT_OUTCOMES);
         keep.extend(done.into_iter().skip(skip));
