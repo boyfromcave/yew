@@ -87,3 +87,6 @@ ab470481cb4f9b6b4da07fc42c234c003c96d42b:core/tests/vectors/pq_address_vectors.j
 # certificate (issued by the test CA beside it, for 127.0.0.1) that tests/https.rs serves on
 # loopback to prove the bundler client over https. It protects nothing. Accepted 2026-12-02.
 fcf32e7a7f798fb8009cb5498338d4d614149b80:yewd/yugen/bundler-client/tests/tls/leaf.key:private-key:1
+d6f68330ab7823d97bdd26fe29c15f5496af0d3a:yewd/yugen/wallet/tests/data/tls/localhost.key:private-key:1
+d6f68330ab7823d97bdd26fe29c15f5496af0d3a:yewd/yugen/wallet/tests/data/tls/selfsigned.key:private-key:1
+d6f68330ab7823d97bdd26fe29c15f5496af0d3a:yewd/yugen/wallet/tests/data/tls/wronghost.key:private-key:1

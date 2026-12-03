@@ -35,3 +35,7 @@ bs58 = { version = "0.5", features = ["check"] }
 base64 = "0.22"
 getrandom = "0.2"
 zeroize = "1"
+# HTTPS to the mailbox hosts (`-yugenhosts=https://…`): rustls on ring with the Mozilla roots,
+# the exact versions yew-core already pins (core/Cargo.toml), so no new TLS stack enters yew.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "=1.0.10"

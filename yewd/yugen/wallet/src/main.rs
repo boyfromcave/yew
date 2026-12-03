@@ -5,7 +5,7 @@
 //! `yewd-yugen`: the Yugen wallet engine yewd runs for its `yugen_*` RPCs.
 //!
 //!   yewd-yugen [-datadir=D] [-node=host:port] [-rpcuser=U -rpcpassword=P | -rpccookiefile=F]
-//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M]] [-yugenhosts=h1:port,h2:port] [-yugenbundlerwait=N] [-mustspend=nf[,nf]] <method> [json params array]
+//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M]] [-yugenhosts=h1,h2 (https://host[:port] or host:port)] [-yugenbundlerwait=N] [-mustspend=nf[,nf]] <method> [json params array]
 //!   yewd-yugen prove a|b      statement JSON {public, witness} on stdin; proof hex on stdout
 //!   yewd-yugen verify a|b     {public, proof} JSON on stdin; exit 0 iff the proof verifies
 //!

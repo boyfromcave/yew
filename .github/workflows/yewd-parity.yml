@@ -23,7 +23,8 @@ name: yewd-parity
 
 on:
   schedule:
-    - cron: '41 4 * * *'
+    - cron: '41 4 * * *'   # upgrade/yugen, by schedule-fanout
+    - cron: '41 4 * * 0'   # upgrade/vault (weekly), by schedule-fanout
   workflow_dispatch:
     inputs:
       rounds:
@@ -48,8 +49,36 @@ env:
   YCASH6_REF: 01ec39628ee24a58c68aa4bd0c7a2c28dd096d25
 
 jobs:
+  # The scheduled entry point (2026-12-02, CI efficiency). A schedule fires on the default
+  # branch's copy, so this job dispatches the workflow on the branch itself (its own copy and pins):
+  # upgrade/yugen nightly, upgrade/vault weekly (Sunday's cron). A branch whose tip already has a
+  # successful dispatch or scheduled run of this workflow is skipped: one API check, no waiting.
+  schedule-fanout:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch on each due branch whose tip has no green run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEEKLY: ${{ github.event.schedule == '41 4 * * 0' }}
+        run: |
+          branches=upgrade/yugen
+          [ "$WEEKLY" = true ] && branches="upgrade/vault"
+          for b in $branches; do
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$b" -q .sha) || { echo "::warning::no branch $b"; continue; }
+            ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/yewd-parity.yml/runs?head_sha=$sha&status=success&per_page=20" \
+                 -q '[.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "schedule")] | length')
+            if [ "$ok" != 0 ]; then echo "$b $sha already green: skipped"; continue; fi
+            gh workflow run yewd-parity.yml --repo "$GITHUB_REPOSITORY" --ref "$b" \
+              || echo "::warning::could not dispatch yewd-parity.yml on $b"
+          done
+
   parity:
-    if: github.ref_name == 'upgrade/vault' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     name: yewd parity ${{ matrix.column }} ${{ matrix.group }} (report-only)
     runs-on: ubuntu-24.04
     timeout-minutes: 240

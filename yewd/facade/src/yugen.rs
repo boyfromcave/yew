@@ -105,7 +105,7 @@ pub fn init(cfg: &Config) {
     if let Some(h) = &cfg.yugen_hosts {
         tcp.extend(
             h.split(',')
-                .map(|x| x.trim().to_string())
+                .map(|x| mailbox_dest(x.trim()))
                 .filter(|x| !x.is_empty()),
         );
     }
@@ -686,6 +686,31 @@ pub struct EngineWrap {
     /// directory and binary, the only forms the profile's rules match; the engine is run by
     /// them.
     pub real: Option<(PathBuf, PathBuf)>,
+}
+
+/// A mailbox host as the TCP destination the sandbox filters on: `https://host[:port]` is
+/// `host:443` by default, `http://host[:port]` `host:80`, a bare `host:port` itself (the engine,
+/// `yewd-yugen`'s `node::Endpoint`, takes the same three forms; a trailing `/` is dropped). A
+/// malformed name is passed on as it is, to be refused by [`sandbox_tcp`] or the engine.
+pub fn mailbox_dest(h: &str) -> String {
+    let lower = h.to_ascii_lowercase();
+    let (rest, port) = if lower.starts_with("https://") {
+        (&h[8..], "443")
+    } else if lower.starts_with("http://") {
+        (&h[7..], "80")
+    } else {
+        return h.to_string();
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let has_port = match rest.rsplit_once(':') {
+        Some((host, _)) => !rest.starts_with('[') || host.ends_with(']'),
+        None => false,
+    };
+    if has_port {
+        rest.to_string()
+    } else {
+        format!("{rest}:{port}")
+    }
 }
 
 /// A mailbox host on the port yewd listens on or the node's (fifth review round, J): the
@@ -5688,6 +5713,26 @@ mod seed_tests {
         assert!(
             mailbox_port_clash(&["127.0.0.1:18232".into(), "[::1]:9000".into()], &own).is_none()
         );
+    }
+
+    /// `-yugenhosts=https://…` (the fastnet hosts): the sandbox rule is the TLS port.
+    #[test]
+    fn a_mailbox_url_is_its_tcp_destination() {
+        assert_eq!(
+            mailbox_dest("https://fastnet-yugenhost-0.ycash.team"),
+            "fastnet-yugenhost-0.ycash.team:443"
+        );
+        assert_eq!(mailbox_dest("HTTPS://h.example:8443/"), "h.example:8443");
+        assert_eq!(mailbox_dest("http://h.example"), "h.example:80");
+        assert_eq!(mailbox_dest("https://[::1]"), "[::1]:443");
+        assert_eq!(mailbox_dest("https://[::1]:9443"), "[::1]:9443");
+        assert_eq!(mailbox_dest("127.0.0.1:18900"), "127.0.0.1:18900");
+        let d = vec![
+            mailbox_dest("https://a.example"),
+            mailbox_dest("https://b.example"),
+        ];
+        assert_eq!(sandbox_tcp(&d).unwrap(), (vec!["*:443".to_string()], true));
+        assert!(mailbox_port_clash(&d, &[8232, 8832]).is_none());
     }
 
     /// The profile's TCP rules: this machine by name, any other host by port; a name needs

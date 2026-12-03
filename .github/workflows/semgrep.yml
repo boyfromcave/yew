@@ -21,11 +21,16 @@ name: semgrep
 # other workflows; set the repository secret SEMGREP_PR_TOKEN (contents + pull requests: write) to have CI
 # run on them. GITHUB_TOKEN also needs "Allow GitHub Actions to create and approve pull requests".
 on:
+  # Since 2026-12-02: push only on the integration branches (a PR branch is scanned by its
+  # pull_request run), documentation skipped, and the scheduled sweep weekly (every code change is
+  # already scanned on its PR and its push).
   push:
-    branches-ignore: ['semgrep/**']
+    branches: [upgrade/vault, upgrade/yugen]
+    paths-ignore: &docs ['**.md', 'docs/**']
   pull_request:
+    paths-ignore: *docs
   schedule:
-    - cron: '17 2 * * *'
+    - cron: '17 2 * * 1'
   workflow_dispatch:
     inputs:
       sync:

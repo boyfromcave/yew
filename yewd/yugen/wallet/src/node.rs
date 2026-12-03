@@ -2,17 +2,130 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
-//! A minimal JSON-RPC 1.0 client over HTTP/1.1 (std only) for ycashd or yewd.
+//! A minimal JSON-RPC 1.0 client over HTTP/1.1 for ycashd, yewd and the Yugen mailbox hosts.
+//! An endpoint is `https://host[:port]` (TLS through rustls: SNI, the certificate checked against
+//! the Mozilla roots of `webpki-roots`, the bundle yew-core uses), `http://host[:port]` or a bare
+//! `host:port` (plain HTTP, for a node or a local test host). An `https` endpoint is never tried
+//! over plain HTTP.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
+
+use rustls::pki_types::ServerName;
 
 use base64::Engine;
 use serde_json::{json, Value};
 
+/// Where an endpoint string points: the TCP target and, for `https`, the TLS server name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    /// `host:port`, what is connected to (and the `Host` header).
+    pub target: String,
+    /// The host part, without brackets (the TLS server name, checked against the certificate).
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+}
+
+impl Endpoint {
+    /// `https://host[:port][/]` (port 443 by default), `http://host[:port][/]` (port 80), or a
+    /// bare `host:port`. A path, a user part or another scheme is refused.
+    pub fn parse(s: &str) -> Result<Endpoint, String> {
+        let s = s.trim();
+        let bad = |why: &str| format!("{s}: {why} (https://host[:port], http://host[:port] or host:port)");
+        let (tls, rest, default) = if let Some(r) = strip_scheme(s, "https://") {
+            (true, r, Some(443))
+        } else if let Some(r) = strip_scheme(s, "http://") {
+            (false, r, Some(80))
+        } else if s.contains("://") {
+            return Err(bad("unsupported scheme"));
+        } else {
+            (false, s, None)
+        };
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        if rest.is_empty() || rest.contains(['/', '?', '#', '@']) || rest.contains(char::is_whitespace) {
+            return Err(bad("a host and port only"));
+        }
+        // [v6]:port, [v6], host:port, host
+        let (host, port) = if let Some(r) = rest.strip_prefix('[') {
+            let (h, after) = r.split_once(']').ok_or_else(|| bad("unclosed ["))?;
+            match after {
+                "" => (h, None),
+                p => (h, Some(p.strip_prefix(':').ok_or_else(|| bad("junk after ]"))?)),
+            }
+        } else {
+            match rest.rsplit_once(':') {
+                Some((h, _)) if h.contains(':') => return Err(bad("an IPv6 address needs [ ]")),
+                Some((h, p)) => (h, Some(p)),
+                None => (rest, None),
+            }
+        };
+        let port = match port {
+            Some(p) => p.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(|| bad("the port"))?,
+            None => default.ok_or_else(|| bad("a port"))?,
+        };
+        if host.is_empty() {
+            return Err(bad("the host"));
+        }
+        let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+        Ok(Endpoint { target, host: host.to_string(), port, tls })
+    }
+}
+
+impl Endpoint {
+    /// The one spelling a short address commits to (spec §12.1 hosts field): `https://host` with
+    /// `:port` only when it is not 443, and plain HTTP as the bare `host:port` (`http://` and its
+    /// default port 80 written out); the host lowercased. Two spellings of one host are one name,
+    /// so `-yugenhosts=HTTPS://H.example:443/` and `https://h.example` give the same address, and a
+    /// bare `host:port` (every address made before HTTPS) keeps its bytes.
+    pub fn canonical(&self) -> String {
+        let h = self.host.to_ascii_lowercase();
+        let h = if h.contains(':') { format!("[{h}]") } else { h };
+        match (self.tls, self.port) {
+            (true, 443) => format!("https://{h}"),
+            (true, p) => format!("https://{h}:{p}"),
+            (false, p) => format!("{h}:{p}"),
+        }
+    }
+}
+
+fn strip_scheme<'a>(s: &'a str, scheme: &str) -> Option<&'a str> {
+    (s.len() >= scheme.len() && s[..scheme.len()].eq_ignore_ascii_case(scheme)).then(|| &s[scheme.len()..])
+}
+
+/// The client configuration of every `https` endpoint: the Mozilla roots (`webpki-roots`), the
+/// ring provider, TLS 1.2 and 1.3 (rustls' safe defaults).
+pub fn default_tls() -> Arc<rustls::ClientConfig> {
+    static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        tls_with_roots(roots)
+    })
+    .clone()
+}
+
+/// A client configuration trusting `roots` only (tests: a local CA).
+pub fn tls_with_roots(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the ring provider supports the default versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct Rpc {
+    /// The endpoint as given (messages; the mailbox hosts' names).
     pub addr: String,
+    /// `None`: the endpoint did not parse (every call fails with the reason in `bad`).
+    pub ep: Option<Endpoint>,
+    bad: Option<String>,
+    /// For an `https` endpoint: the TLS client configuration.
+    pub tls: Option<Arc<rustls::ClientConfig>>,
     pub auth: String,
     /// The node behind yewd's relay (decision record Y-W13, second review round): the calls go
     /// to the façade on the inherited line, which makes the few it allows on its own
@@ -35,11 +148,31 @@ impl std::fmt::Display for RpcError {
 
 impl Rpc {
     pub fn new(addr: &str, user: &str, pass: &str) -> Self {
-        Rpc { addr: addr.into(), auth: base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")), via: None, local: false }
+        let (ep, bad) = match Endpoint::parse(addr) {
+            Ok(e) => (Some(e), None),
+            Err(e) => (None, Some(e)),
+        };
+        let tls = ep.as_ref().filter(|e| e.tls).map(|_| default_tls());
+        Rpc { addr: addr.into(), ep, bad, tls, auth: base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")), via: None, local: false }
+    }
+    /// An endpoint that must parse (`-yugenhosts`).
+    pub fn checked(addr: &str, user: &str, pass: &str) -> Result<Self, String> {
+        let r = Self::new(addr, user, pass);
+        match r.bad.clone() {
+            Some(e) => Err(e),
+            None => Ok(r),
+        }
+    }
+    /// The same endpoint with `tls` as its TLS client configuration (an `https` endpoint only).
+    pub fn with_tls(mut self, tls: Arc<rustls::ClientConfig>) -> Self {
+        if self.tls.is_some() {
+            self.tls = Some(tls);
+        }
+        self
     }
     /// The node through yewd's relay `relay`; `local`: the façade's node is on this host.
     pub fn relayed(relay: crate::account::Relay, local: bool) -> Self {
-        Rpc { addr: "relay".into(), auth: String::new(), via: Some(std::sync::Arc::new(std::sync::Mutex::new(relay))), local }
+        Rpc { addr: "relay".into(), ep: None, bad: None, tls: None, auth: String::new(), via: Some(std::sync::Arc::new(std::sync::Mutex::new(relay))), local }
     }
     pub fn from_cookie(addr: &str, cookie: &str) -> std::io::Result<Self> {
         let c = std::fs::read_to_string(cookie)?;
@@ -53,7 +186,8 @@ impl Rpc {
         if self.via.is_some() {
             return self.local;
         }
-        match self.addr.to_socket_addrs() {
+        let Some(ep) = &self.ep else { return false };
+        match ep.target.to_socket_addrs() {
             Ok(mut a) => {
                 let v: Vec<_> = a.by_ref().collect();
                 !v.is_empty() && v.iter().all(|x| x.ip().is_loopback())
@@ -76,19 +210,25 @@ impl Rpc {
             };
         }
         let io = |e: std::io::Error| RpcError { code: -1, message: format!("{}: {e}", self.addr) };
+        let ep = self.ep.as_ref().ok_or_else(|| RpcError { code: -1, message: self.bad.clone().unwrap_or_default() })?;
         let body = json!({"jsonrpc": "1.0", "id": "yugen", "method": method, "params": params}).to_string();
-        let mut s = TcpStream::connect(&self.addr).map_err(io)?;
-        write!(
-            s,
+        let req = format!(
             "POST / HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            self.addr,
+            ep.target,
             self.auth,
             body.len(),
             body
-        )
-        .map_err(io)?;
-        let mut resp = Vec::new();
-        s.read_to_end(&mut resp).map_err(io)?;
+        );
+        let s = TcpStream::connect(&ep.target).map_err(io)?;
+        let resp = match (&self.tls, ep.tls) {
+            (Some(cfg), true) => {
+                let name = ServerName::try_from(ep.host.clone()).map_err(|e| RpcError { code: -1, message: format!("{}: {e}", self.addr) })?;
+                let conn = rustls::ClientConnection::new(cfg.clone(), name).map_err(|e| RpcError { code: -1, message: format!("{}: {e}", self.addr) })?;
+                exchange(rustls::StreamOwned::new(conn, s), &req).map_err(io)?
+            }
+            (_, true) => return Err(RpcError { code: -1, message: format!("{}: no TLS configuration", self.addr) }),
+            _ => exchange(s, &req).map_err(io)?,
+        };
         let text = String::from_utf8_lossy(&resp);
         let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
         let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_string() };
@@ -98,6 +238,33 @@ impl Rpc {
         }
         Ok(v["result"].clone())
     }
+}
+
+/// Writes `req` and reads the answer to the end of the connection. Over TLS a peer that closes
+/// without `close_notify` is accepted only when the answer is complete (its `Content-Length`, or
+/// the last chunk), so a truncated answer is never taken for a whole one.
+fn exchange<S: Read + Write>(mut s: S, req: &str) -> std::io::Result<Vec<u8>> {
+    s.write_all(req.as_bytes())?;
+    s.flush()?;
+    let mut resp = Vec::new();
+    match s.read_to_end(&mut resp) {
+        Ok(_) => Ok(resp),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && complete(&resp) => Ok(resp),
+        Err(e) => Err(e),
+    }
+}
+
+/// An HTTP/1.1 answer whose body is all there.
+pub fn complete(resp: &[u8]) -> bool {
+    let Some(i) = resp.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+    let head = String::from_utf8_lossy(&resp[..i]).to_ascii_lowercase();
+    let body = &resp[i + 4..];
+    if head.contains("transfer-encoding: chunked") {
+        return body.ends_with(b"0\r\n\r\n");
+    }
+    head.lines()
+        .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+        .is_some_and(|n| body.len() >= n)
 }
 
 fn dechunk(b: &str) -> String {

@@ -43,7 +43,8 @@ name: devnet-nightly
 
 on:
   schedule:
-    - cron: '17 3 * * *'
+    - cron: '17 3 * * *'   # upgrade/yugen, by schedule-fanout
+    - cron: '17 3 * * 0'   # upgrade/vault (weekly), by schedule-fanout
   pull_request:
     branches: [upgrade/vault, upgrade/yugen]
     paths:
@@ -78,8 +79,36 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # The scheduled entry point (2026-12-02, CI efficiency). A schedule fires on the default
+  # branch's copy, so this job dispatches the workflow on the branch itself (its own copy and pins):
+  # upgrade/yugen nightly, upgrade/vault weekly (Sunday's cron). A branch whose tip already has a
+  # successful dispatch or scheduled run of this workflow is skipped: one API check, no waiting.
+  schedule-fanout:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch on each due branch whose tip has no green run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEEKLY: ${{ github.event.schedule == '17 3 * * 0' }}
+        run: |
+          branches=upgrade/yugen
+          [ "$WEEKLY" = true ] && branches="upgrade/vault"
+          for b in $branches; do
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$b" -q .sha) || { echo "::warning::no branch $b"; continue; }
+            ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/devnet-nightly.yml/runs?head_sha=$sha&status=success&per_page=20" \
+                 -q '[.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "schedule")] | length')
+            if [ "$ok" != 0 ]; then echo "$b $sha already green: skipped"; continue; fi
+            gh workflow run devnet-nightly.yml --repo "$GITHUB_REPOSITORY" --ref "$b" -f runner=hosted \
+              || echo "::warning::could not dispatch devnet-nightly.yml on $b"
+          done
+
   hosted:
-    if: github.event_name == 'schedule' || github.event_name == 'pull_request' || inputs.runner == 'hosted'
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.runner == 'hosted')
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     permissions:
