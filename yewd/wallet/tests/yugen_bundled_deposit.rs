@@ -225,10 +225,11 @@ async fn a_bundled_deposit_is_decided_by_the_chain() {
     let tip = w.st.tip.as_ref().unwrap().height;
     start(&mut w, rec(&inp, &leaf, tip, &url));
     *status.lock().unwrap() = json!({"status": "pending"});
-    node.0.lock().unwrap().answers.insert(
-        "gettransferstatus".into(),
-        Ok(json!({"state": "unknown"})),
-    );
+    node.0
+        .lock()
+        .unwrap()
+        .answers
+        .insert("gettransferstatus".into(), Ok(json!({"state": "unknown"})));
     let other = payment(
         Transaction::parse(&leaf).unwrap().0.vin[0].prevout,
         vec![0x54],
@@ -236,7 +237,10 @@ async fn a_bundled_deposit_is_decided_by_the_chain() {
     );
     node.mine(vec![other], 0);
     w.sync(&node).await.unwrap();
-    assert!(w.st.locks.contains(&inp), "inputs spent, nullifier not on chain");
+    assert!(
+        w.st.locks.contains(&inp),
+        "inputs spent, nullifier not on chain"
+    );
     assert_eq!(w.st.bundled_deposits[0].state, "bundler");
     node.0.lock().unwrap().answers.insert(
         "gettransferstatus".into(),
