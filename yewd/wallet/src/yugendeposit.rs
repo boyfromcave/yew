@@ -214,6 +214,33 @@ enum From {
     Script(Vec<u8>),
 }
 
+/// A deposit's refusal for want of coins, as ycashd words it (beta6): coinbase coins are not
+/// deposit inputs, so a source that holds them is told so, not a bare "have 0.00".
+pub fn insufficient_message(have: i64, need: i64, coinbase: i64) -> String {
+    let money = crate::build::money;
+    if coinbase > 0 && have + coinbase >= need {
+        return format!(
+            "Coinbase outputs can't be deposited into Yugen; shield or spend them first (this source holds {} in coinbase outputs and {} otherwise, need {})",
+            money(coinbase),
+            money(have),
+            money(need)
+        );
+    }
+    let mut m = format!(
+        "Insufficient funds: have {}, need {} (amount + the Yugen transfer fee {})",
+        money(have),
+        money(need),
+        money(YUGEN_LEAF_FEE_ZAT)
+    );
+    if coinbase > 0 {
+        m += &format!(
+            "; coinbase outputs ({} here) can't be deposited into Yugen; shield or spend them first",
+            money(coinbase)
+        );
+    }
+    m
+}
+
 impl Wallet {
     /// Step 1: the coins of `from` (a P2PKH or post-quantum address of this wallet, or
     /// `ANY_TADDR` for any of its P2PKH coins) with at least `minconf` confirmations (0: the
@@ -262,9 +289,10 @@ impl Wallet {
         let spent = self.mempool_spent();
         let reserved = self.yed_reserved(node).await?;
         let mut coins: Vec<PlanCoin> = Vec::new();
+        let mut coinbase: i64 = 0;
         for (c, d) in self.available_coins(None) {
             let k = (c.txid.clone(), c.vout);
-            if c.coinbase || spent.contains(&k) || reserved.contains(&k) {
+            if spent.contains(&k) || reserved.contains(&k) {
                 continue;
             }
             if d < minconf.max(1) && !(d == 0 && minconf == 0) {
@@ -275,6 +303,11 @@ impl Wallet {
                 From::Script(s) => &c.script == s,
             };
             if !ok {
+                continue;
+            }
+            if c.coinbase {
+                // not a deposit input; counted for the refusal's wording (beta6)
+                coinbase += c.value;
                 continue;
             }
             let Some(key) = self.key_of_script(&c.script) else {
@@ -306,12 +339,7 @@ impl Wallet {
             Err(SelectError::Insufficient { have }) => {
                 return Err(RpcError::new(
                     code::WALLET_INSUFFICIENT_FUNDS,
-                    format!(
-                        "Insufficient funds: have {}, need {} (amount + the Yugen transfer fee {})",
-                        money(have),
-                        money(need),
-                        money(YUGEN_LEAF_FEE_ZAT)
-                    ),
+                    insufficient_message(have, need, coinbase),
                 ))
             }
             Err(SelectError::DustChange { change }) => {
@@ -725,6 +753,28 @@ impl Wallet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coinbase_source_is_told_why() {
+        let need = 100_000_000 + YUGEN_LEAF_FEE_ZAT;
+        let m = insufficient_message(0, need, 625_000_000);
+        assert!(
+            m.starts_with(
+                "Coinbase outputs can't be deposited into Yugen; shield or spend them first"
+            ),
+            "{m}"
+        );
+        let m = insufficient_message(0, need, 1_000);
+        assert!(
+            m.starts_with("Insufficient funds: have 0.00,") && m.contains("coinbase outputs"),
+            "{m}"
+        );
+        let m = insufficient_message(5, need, 0);
+        assert!(
+            m.starts_with("Insufficient funds: have ") && !m.contains("coinbase"),
+            "{m}"
+        );
+    }
 
     #[test]
     fn selection_follows_spec_220() {
