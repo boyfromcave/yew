@@ -244,6 +244,18 @@ pub struct Submitted {
     /// The scanned height at which it was found `unmined` (a rewind below it opens it again).
     #[serde(default)]
     pub decided: Option<u32>,
+    /// How it left the wallet (decision record yugen-bundler-first, rules 1 and 5): "bundler"
+    /// (a bundler accepted it), "leaf" (no bundler configured) or "leaf-fallback" (the one leaf
+    /// broadcast after the bundler path failed). `None`: an earlier engine's leaf.
+    #[serde(default)]
+    pub route: Option<String>,
+    /// The bundler that accepted it (its URL without credentials).
+    #[serde(default)]
+    pub bundler: Option<String>,
+    /// The scanned height when the bundler accepted it: the leaf fallback is allowed once it
+    /// is not mined `bundler_wait` blocks later.
+    #[serde(default)]
+    pub since: Option<u32>,
 }
 
 /// A payment to a short Yugen address queued until a scheduled sync resolves it.

@@ -4,7 +4,7 @@
 # at the commits in PINS by scripts/deps.sh (decision Y-W1, docs/decisions.md).
 [workspace]
 resolver = "2"
-members = ["wallet"]
+members = ["wallet", "bundler-client"]
 exclude = ["deps"]
 
 [profile.release]

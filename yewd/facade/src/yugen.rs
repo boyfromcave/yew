@@ -58,6 +58,19 @@ pub fn set_wallet(w: std::sync::Arc<crate::wallet::WalletService>) {
 static RESCAN_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Records how to run the engine (called once at start).
+/// The engine's bundler list (decision record yugen-bundler-first) as configured, credentials
+/// included (the engine needs them for HTTP basic): given to every engine run in the
+/// environment variable [`yewd_bundler_client::BUNDLERS_ENV`], never on its command line
+/// (`ps` shows argv to every local user). Unset: none.
+static ENGINE_BUNDLERS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The record that [`init`] keeps and [`run_engine_limited`] sets in the engine's environment.
+fn a_bundlers(cfg: &Config) -> Option<String> {
+    cfg.yugen_bundlers_raw
+        .clone()
+        .filter(|_| !cfg.yugen_bundlers.is_empty())
+}
+
 pub fn init(cfg: &Config) {
     if cfg.wallet_args.rescan {
         RESCAN_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -96,6 +109,13 @@ pub fn init(cfg: &Config) {
                 .filter(|x| !x.is_empty()),
         );
     }
+    // and the bundlers (decision record yugen-bundler-first)
+    tcp.extend(cfg.yugen_bundlers.iter().map(|b| b.host_port.clone()));
+    let _ = yewd_wallet::yugendeposit::BUNDLERS
+        .set((cfg.yugen_bundlers.clone(), cfg.yugen_bundler_wait));
+    if cfg.yugen_bundlers.is_empty() {
+        eprintln!("yewd: no Yugen bundler configured (-yugenbundler): Yugen transfers and deposits go to the node as leaves");
+    }
     let mut own_ports: Vec<u16> = cfg.bind.iter().map(|a| a.port()).collect();
     own_ports.push(cfg.backend.port());
     let (wrap, wrap_error) = match mailbox_port_clash(&tcp, &own_ports).map_or_else(
@@ -128,6 +148,10 @@ pub fn init(cfg: &Config) {
     ];
     if let Some(h) = &cfg.yugen_hosts {
         args.push(format!("-yugenhosts={h}"));
+    }
+    if let Some(b) = a_bundlers(cfg) {
+        let _ = ENGINE_BUNDLERS.set(b);
+        args.push(format!("-yugenbundlerwait={}", cfg.yugen_bundler_wait));
     }
     let _ = CFG.set(YugenCfg {
         bin,
@@ -475,6 +499,31 @@ async fn engine_as_opts(
                     if let Err(e) = after(o) {
                         eprintln!("yewd: {e}");
                     }
+                    // a bundler took it (the engine's submit_route): sent, though the node's
+                    // mempool never shows it (decision record yugen-bundler-first)
+                    if let Ok(v) = serde_json::from_slice::<Value>(&o.stdout) {
+                        if let (Some("bundler"), Some(b), Some(t)) = (
+                            v["submit_route"].as_str(),
+                            v["bundler"].as_str(),
+                            v["txid"].as_str(),
+                        ) {
+                            let (b, t) = (b.to_string(), t.to_string());
+                            let marked = signed_log_update(&log, |l| {
+                                let hit = l.iter_mut().find(|r| r.id == id && r.state == "signed");
+                                Ok(match hit {
+                                    Some(r) => {
+                                        r.bundler = Some(b);
+                                        r.sent.get_or_insert(t);
+                                        ((), true)
+                                    }
+                                    None => ((), false),
+                                })
+                            });
+                            if let Err(e) = marked {
+                                eprintln!("yewd: {e}");
+                            }
+                        }
+                    }
                 }
                 // the reading the answer is made from; without a tip, the log as it is
                 let all = match tip {
@@ -566,6 +615,10 @@ fn signed_answer(ran: Ran, warning: Option<String>, payment: bool) -> Result<Val
                 if let Some(r) = e["route"].as_str().filter(|r| ROUTES.contains(r)) {
                     v["route"] = json!(r);
                 }
+            }
+            if let Some(b) = &entry.bundler {
+                v["submit_route"] = json!("bundler");
+                v["bundler"] = json!(b);
             }
             if let Some(w) = warning {
                 v["warning"] = json!(w);
@@ -668,7 +721,7 @@ pub fn mailbox_port_clash(dests: &[String], own: &[u16]) -> Option<String> {
         let port: u16 = d.rsplit_once(':')?.1.parse().ok()?;
         own.contains(&port).then(|| {
             format!(
-                "-yugenhosts names {d}, on the port of yewd's RPC or of its node: refused (the engine \
+                "-yugenhosts or -yugenbundler names {d}, on the port of yewd's RPC or of its node: refused (the engine \
                  would reach them); give the mailbox hosts their own ports"
             )
         })
@@ -1451,6 +1504,11 @@ pub struct SignedRec {
     /// Cleared by every reading that does not show them there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_mempool: bool,
+    /// The bundler that accepted the signed transfer (decision record yugen-bundler-first): a
+    /// bundler-first transfer never enters the node's mempool, so "held by a bundler" stands
+    /// for "in the mempool" in [`live_sent`] until it is mined or its window ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundler: Option<String>,
     /// The height it was mined (or its note spent by another transfer) at.
     #[serde(default)]
     pub height: Option<u32>,
@@ -1690,7 +1748,10 @@ fn anchor_signable(anchor: u32, tip: u32) -> bool {
 /// own bytes at the last reading, and still minable. Never a flag that stays: an entry the
 /// mempool dropped, or whose expiry height passed, is not sent.
 fn live_sent(r: &SignedRec, tip: u32) -> bool {
-    r.state == "signed" && r.in_mempool && r.sent.is_some() && still_minable(r.anchor, tip)
+    r.state == "signed"
+        && (r.in_mempool || r.bundler.is_some())
+        && r.sent.is_some()
+        && still_minable(r.anchor, tip)
 }
 
 /// The first tip at which `r` holds nothing back any more by rule 2 of the hold: its expiry
@@ -3130,6 +3191,7 @@ impl Relay {
                     note_nfs: Vec::new(),
                     sent: None,
                     in_mempool: false,
+                    bundler: None,
                     height: None,
                     key,
                     replaces: plan.must_spend.clone(),
@@ -3659,6 +3721,10 @@ fn run_engine_limited(
         }));
     if let Some(t) = tmp {
         cmd.env("TMPDIR", t);
+    }
+    // the bundlers and their credentials in the environment, never argv (yugen-bundler-first)
+    if let Some(b) = ENGINE_BUNDLERS.get() {
+        cmd.env(yewd_bundler_client::BUNDLERS_ENV, b);
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -4827,6 +4893,19 @@ where
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             crate::yugen_account::shield(to, z, memo, verbose).await
+        }
+        // a bundled deposit's outcome by its nf1 (decision record yugen-bundler-first): the
+        // bundle's txid once mined, the leaf's only after the fallback
+        "yugen_depositstatus" => {
+            let nf1 = params
+                .first()
+                .and_then(Value::as_str)
+                .ok_or((-8, "yugen_depositstatus <nf1>".to_string()))?;
+            let w = wallet_service().ok_or((-1, "no wallet".to_string()))?;
+            w.yugen_deposit_status(nf1)
+                .await
+                .map_err(|e| (e.code, e.message))?
+                .ok_or((-5, format!("no bundled deposit with nf1 {nf1}")))
         }
         _ => Err((-32601, "Method not found".into())),
     }
@@ -6590,6 +6669,7 @@ mod seed_tests {
             note_nfs: notes.iter().map(|n| n.to_string()).collect(),
             sent: None,
             in_mempool: false,
+            bundler: None,
             height: None,
             key: key.into(),
             replaces: replaces.iter().map(|n| n.to_string()).collect(),
@@ -7877,6 +7957,7 @@ mod seed_tests {
             &log,
             SignedRec {
                 in_mempool: false,
+                bundler: None,
                 id: String::new(),
                 intent: pay(&"y".repeat(5000), 1),
                 queued: None,

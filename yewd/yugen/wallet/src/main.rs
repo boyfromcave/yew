@@ -5,7 +5,7 @@
 //! `yewd-yugen`: the Yugen wallet engine yewd runs for its `yugen_*` RPCs.
 //!
 //!   yewd-yugen [-datadir=D] [-node=host:port] [-rpcuser=U -rpcpassword=P | -rpccookiefile=F]
-//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M]] [-yugenhosts=h1,h2 (https://host[:port] or host:port)] [-mustspend=nf[,nf]] <method> [json params array]
+//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M]] [-yugenhosts=h1,h2 (https://host[:port] or host:port)] [-yugenbundlerwait=N] [-mustspend=nf[,nf]] <method> [json params array]
 //!   yewd-yugen prove a|b      statement JSON {public, witness} on stdin; proof hex on stdout
 //!   yewd-yugen verify a|b     {public, proof} JSON on stdin; exit 0 iff the proof verifies
 //!
@@ -24,6 +24,10 @@
 //! locked). `-relayfd=M` is an inherited socket to the caller, which relays two requests to the
 //! signer: `rkh_d` of address identifiers, and the signature of a transfer this engine states
 //! by its parts (the caller adds the user's intent). `-seedfd` and `-seed` are refused.
+//!
+//! The Yugen bundlers (decision record yugen-bundler-first) come from the environment variable
+//! `YEWD_YUGEN_BUNDLERS` (`url[,url]`, credentials in a URL's user part), never the command
+//! line, which any local user can read (`ps`): `-yugenbundler` is refused.
 
 #[cfg(feature = "provers")]
 use std::io::Read;
@@ -114,6 +118,10 @@ fn wipe_json(v: &mut Value) {
 }
 
 fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) -> Result<Value, String> {
+    // (the list and its credentials from the environment: argv is visible in ps)
+    if o.contains_key("yugenbundler") {
+        return Err(format!("-yugenbundler is refused on the engine's command line (visible to every local user in ps, credentials included): give the bundlers in the environment variable {}", yewd_bundler_client::BUNDLERS_ENV));
+    }
     let relay = match o.get("relayfd") {
         Some(n) => Some(yewd_yugen::account::Relay::from_fd(n.parse().map_err(|_| "-relayfd: a descriptor number")?)?),
         None => None,
@@ -144,6 +152,13 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
     let mut e = Engine::open_view(&dir, node, network, &view?, relay)?;
     if let Some(hs) = o.get("yugenhosts").filter(|s| !s.is_empty()) {
         e.set_hosts(yewd_yugen::hosts::Pair::new(hs)?);
+    }
+    // decision record yugen-bundler-first: YEWD_YUGEN_BUNDLERS=<url>[,<url>] and -yugenbundlerwait=<blocks>
+    if let Ok(bs) = std::env::var(yewd_bundler_client::BUNDLERS_ENV) {
+        e.bundlers = yewd_bundler_client::parse_list(&bs)?;
+    }
+    if let Some(w) = o.get("yugenbundlerwait").filter(|s| !s.is_empty()) {
+        e.bundler_wait = w.parse().map_err(|_| "-yugenbundlerwait: a number of blocks")?;
     }
     // yewd's -mustspend: this run's payment replaces earlier ones (it spends these notes)
     if let Some(m) = o.get("mustspend").filter(|s| !s.is_empty()) {

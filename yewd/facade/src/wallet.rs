@@ -941,8 +941,9 @@ impl WalletService {
         to: Option<&str>,
         amount: i64,
         minconf: i64,
+        no_leaf: bool,
         build: B,
-    ) -> Result<String, RpcError>
+    ) -> Result<yewd_wallet::yugendeposit::DepositSubmitted, RpcError>
     where
         B: FnOnce(Value, Value) -> Fut,
         Fut: std::future::Future<
@@ -954,8 +955,11 @@ impl WalletService {
             self.ensure_open(&mut slot).await?;
             let w = slot.as_mut().expect("opened");
             w.sync(&self.node).await?;
-            w.yugen_deposit_plan(&self.node, from, to, amount, minconf)
-                .await?
+            let mut p = w
+                .yugen_deposit_plan(&self.node, from, to, amount, minconf)
+                .await?;
+            p.no_leaf = no_leaf;
+            p
         };
         let (vin, vout) = plan.engine_args();
         let built = build(vin, vout).await;
@@ -975,6 +979,16 @@ impl WalletService {
             }
         };
         w.yugen_deposit_commit(&self.node, &plan, &built).await
+    }
+
+    /// `yugen_depositstatus <nf1>`: a bundled deposit's outcome (decision record
+    /// yugen-bundler-first), after following the bundlers once.
+    pub async fn yugen_deposit_status(&self, nf1: &str) -> Result<Option<Value>, RpcError> {
+        let mut slot = self.wallet.lock().await;
+        self.ensure_open(&mut slot).await?;
+        let w = slot.as_mut().expect("opened");
+        w.sync(&self.node).await?;
+        Ok(w.yugen_deposit_status(nf1))
     }
 
     /// A read the wallet answers without forwarding (`z_validateaddress`).

@@ -292,6 +292,22 @@ pub struct YugenDepositRequest {
     /// The openings of the transfer's two output notes, in output order (exactly two).
     #[serde(default)]
     pub outputs: Vec<YugenOpening>,
+    /// Also sign the deposit for a bundle (decision record yugen-bundler-first, rule 6): each
+    /// input over `dep_sighash` (spec §15.5) as well, answered in [`Signed::bundle_tx`]. `None`:
+    /// the leaf only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<YugenBundleContext>,
+}
+
+/// What the transfer hash (spec §7.3) takes beyond the transaction: the anchor's note-tree root
+/// and block hash, as the engine built the deposit with. The signer recomputes the hash from the
+/// transfer it checked and these; a wrong value only yields a hash no valid deposit has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YugenBundleContext {
+    /// 48 bytes, hex.
+    pub anchor_root: String,
+    /// 32 bytes, hex (internal byte order, as the transfer hash takes it).
+    pub anchor_block_hash: String,
 }
 
 /// One output note of a Yugen deposit's transfer, opened (spec 0.5.2 §5, §10): enough for the
@@ -325,6 +341,10 @@ pub struct Signed {
     pub tx: String,
     /// The ZIP-243 digest the signer signed for each input (`None` where it signed nothing).
     pub sighashes: Vec<Option<String>>,
+    /// A Yugen deposit signed for a bundle ([`YugenDepositRequest::bundle`]): the same
+    /// transaction with each input signed over `dep_sighash` (spec §15.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_tx: Option<String>,
 }
 
 /// A request for act signatures (`set_signact`, `set_join`, `set_heartbeat`, `set_leave`): the

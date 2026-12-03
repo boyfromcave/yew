@@ -1135,6 +1135,7 @@ impl Wallet {
     /// "has held YED" marker, beta2; a failing or absent index answer leaves it unset).
     pub async fn sync(&mut self, node: &dyn Node) -> Result<bool, RpcError> {
         let changed = self.sync_chain(node).await?;
+        self.follow_bundled_deposits(node).await;
         if changed && !self.st.yed_held {
             if let Ok(t) = self.tokens(node).await {
                 if !t.is_empty() {

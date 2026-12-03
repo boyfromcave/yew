@@ -370,6 +370,7 @@ fn request(k: &Case, amount: i64) -> YugenDepositRequest {
         recipient: k.recipient.clone(),
         recipient_full: k.recipient_full.clone(),
         outputs: k.outputs.clone(),
+        bundle: None,
     }
 }
 
@@ -1094,4 +1095,74 @@ fn the_engine_cannot_choose_the_recipients_randomness() {
     let k = case(&c).with_x(&w, outs, vb_in, Tweak::default());
     assert!(matches!(ask(&c, request(&k, AMOUNT)), Response::Signed(_)));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Decision record yugen-bundler-first, rule 6: a deposit for a bundle is signed over
+/// `dep_sighash` (spec §15.5) as well, the transfer hash recomputed by the signer; the leaf
+/// signature (ZIP-243) comes in the same answer for the fallback.
+#[test]
+fn signs_a_bundle_deposit_over_dep_sighash() {
+    use yugen_ref::bundle::{deposit_sighash, Outpoint};
+    use yugen_ref::transfer::{transfer_hash, TxContext};
+    let d = dir("bundle");
+    let c = core(&d);
+    let k = case(&c);
+    let (root, abh) = ([5u8; 48], [6u8; 32]);
+    let mut r = request(&k, AMOUNT);
+    r.bundle = Some(yewd_proto::YugenBundleContext {
+        anchor_root: hex::encode(root),
+        anchor_block_hash: hex::encode(abh),
+    });
+    let Response::Signed(s) = ask(&c, r) else {
+        panic!("not signed")
+    };
+    let leaf = parse(&hex::decode(&s.tx).unwrap()).unwrap();
+    let b = parse(&hex::decode(s.bundle_tx.as_ref().unwrap()).unwrap()).unwrap();
+    let mut unsigned = b.clone();
+    for i in &mut unsigned.vin {
+        i.script_sig.clear();
+    }
+    assert_eq!(unsigned, k.y, "only the scriptSigs differ");
+    assert_ne!(b.vin[0].script_sig, leaf.vin[0].script_sig);
+    // input 0: ECDSA over dep_sighash
+    let t = Transfer::decode(&k.y.transfer).unwrap();
+    let mut vout = vec![k.y.vout.len() as u8];
+    for (v, sc) in &k.y.vout {
+        vout.extend(v.to_le_bytes());
+        vout.push(sc.len() as u8);
+        vout.extend(sc);
+    }
+    let ctx = TxContext {
+        branch_id: BRANCH,
+        network: NET_REGTEST,
+        anchor_height: k.y.expiry - 96,
+        anchor_root: root,
+        anchor_block_hash: abh,
+        vout,
+    };
+    let th = transfer_hash(&t, &ctx);
+    let ops: Vec<Outpoint> =
+        k.y.vin
+            .iter()
+            .map(|i| Outpoint {
+                txid: i.prev,
+                index: i.n,
+            })
+            .collect();
+    let dg = deposit_sighash(
+        BRANCH,
+        NET_REGTEST,
+        &th,
+        &ops,
+        0,
+        900_000,
+        &p2pkh_of(&c, 0, 0),
+    );
+    let ss = &b.vin[0].script_sig;
+    let sig_len = ss[0] as usize;
+    let pk = PublicKey::from_slice(&ss[sig_len + 2..]).unwrap();
+    Signature::from_der(&ss[1..sig_len])
+        .unwrap()
+        .verify(Message::from_digest(dg), &pk)
+        .expect("a signature over dep_sighash");
 }

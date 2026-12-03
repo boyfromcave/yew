@@ -923,11 +923,18 @@ async fn to_yugen_sendmany(p: Vec<Value>) -> RpcResult<J> {
     };
     let run = move |_id: String| async move {
         let (source, min) = if sapling {
-            (sapling_hop(&from, amount, minconf).await?, 0)
+            let hop = sapling_hop(&from, amount, minconf).await?;
+            // ruling 1 (2026-12-02): with a bundler, the hop coin confirms first, then the
+            // deposit goes through the bundler, never as a leaf
+            if bundler_first() {
+                wait_hop_confirmed(&hop).await?;
+                return deposit(hop, Some(to), amount, memo_text, 1, true).await;
+            }
+            (hop, 0)
         } else {
             (from, minconf)
         };
-        deposit(source, Some(to), amount, memo_text, min).await
+        deposit(source, Some(to), amount, memo_text, min, false).await
     };
     Ok(J::Str(start_op(ctx, run)))
 }
@@ -943,6 +950,7 @@ async fn deposit(
     amount: u64,
     memo_text: String,
     minconf: i64,
+    no_leaf: bool,
 ) -> RpcResult<Value> {
     let w = crate::yugen::wallet_service().ok_or((-1, "no wallet".to_string()))?;
     let memo = if memo_text.is_empty() {
@@ -960,6 +968,7 @@ async fn deposit(
             typed.as_deref(),
             amount as i64,
             minconf,
+            no_leaf,
             move |vin, vout| async move {
                 let r = crate::yugen::engine(
                     "depositbuild",
@@ -977,7 +986,17 @@ async fn deposit(
         .await
         .map_err(|e| (e.code, e.message))?;
     let nf1 = nf1.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    Ok(json!({"txid": txid, "nf1": nf1, "fee": LEAF_FEE}))
+    Ok(deposit_answer(&txid, nf1))
+}
+
+/// A deposit's answer: `{txid, nf1, fee, submit_route, bundler, fallback_leaf_txid}`. For a
+/// deposit a bundler took, `txid` is `null` until the bundle is mined (`yugen_depositstatus`
+/// then gives the bundle's txid); the leaf's txid is only `fallback_leaf_txid`.
+fn deposit_answer(s: &yewd_wallet::yugendeposit::DepositSubmitted, nf1: Value) -> Value {
+    let mut v = s.to_json();
+    v["nf1"] = nf1;
+    v["fee"] = json!(LEAF_FEE);
+    v
 }
 
 /// `yugen_shield [addr | null, amount, memo?]`: `amount` of this wallet's transparent coins
@@ -1018,7 +1037,22 @@ pub async fn shield(
         &[json!(hop), json!(crate::yugen::coins_str(amount))],
     )
     .await?;
-    let r = deposit(hop.clone(), to, amount - fee, memo, 0)
+    // ruling 1 (2026-12-02), as for a Sapling hop: with a bundler the funding coin confirms
+    // first and the deposit goes through the bundler only (a bundler's node refuses a
+    // mempool-only deposit input, deposit-unconfirmed)
+    let (min, no_leaf) = if bundler_first() {
+        let txid = funded.as_str().unwrap_or("").to_string();
+        wait_hop_confirmed(&hop).await.map_err(|(c, m)| {
+            (
+                c,
+                format!("{m} (the coin of {txid} stays at this wallet's address {hop})"),
+            )
+        })?;
+        (1, true)
+    } else {
+        (0, false)
+    };
+    let r = deposit(hop.clone(), to, amount - fee, memo, min, no_leaf)
         .await
         .map_err(|(c, m)| {
             (
@@ -1026,14 +1060,23 @@ pub async fn shield(
                 format!("{m} (the coin of {funded} stays at this wallet's address {hop})"),
             )
         })?;
+    // a deposit a bundler holds has no txid yet: its whole answer (nf1, fallback_leaf_txid)
     if !verbose {
-        return Ok(r["txid"].clone());
+        return Ok(if r["txid"].is_string() {
+            r["txid"].clone()
+        } else {
+            r
+        });
     }
     let ftx = match funded.as_str() {
         Some(t) => wallet_value("gettransaction", &[json!(t)]).await.ok(),
         None => None,
     };
-    Ok(shield_answer(&r["txid"], &funded, ftx.as_ref()))
+    let mut a = shield_answer(&r["txid"], &funded, ftx.as_ref());
+    for k in ["nf1", "submit_route", "bundler", "fallback_leaf_txid"] {
+        a[k] = r[k].clone();
+    }
+    Ok(a)
 }
 
 /// The verbose answer of `yugen_shield`: the deposit's txid and fee, the funding send's txid
@@ -1079,6 +1122,41 @@ async fn sapling_hop(from: &str, amount: u64, minconf: i64) -> RpcResult<String>
     let opid = opid.as_str().unwrap_or("").to_string();
     wait_hop(&opid, SAPLING_HOP_TIMEOUT).await?;
     Ok(hop)
+}
+
+/// True when deposits go to a bundler first (`-yugenbundler`).
+fn bundler_first() -> bool {
+    yewd_wallet::yugendeposit::bundlers_configured()
+}
+
+/// Blocks a hop coin is waited for before the deposit is given up (ruling 1; the bundler
+/// wait's default, `-yugenbundlerwait`).
+pub const HOP_CONFIRM_BLOCKS: u64 = yewd_bundler_client::DEFAULT_WAIT_BLOCKS as u64;
+
+/// Ruling 1 (2026-12-02): waits until the hop address holds a coin with one confirmation or
+/// more, up to [`HOP_CONFIRM_BLOCKS`] blocks.
+async fn wait_hop_confirmed(hop: &str) -> RpcResult<()> {
+    let start = node("getblockcount", json!([]))
+        .await?
+        .as_u64()
+        .unwrap_or(0);
+    loop {
+        let u = wallet_value("listunspent", &[json!(1), json!(9_999_999), json!([hop])]).await?;
+        if u.as_array().is_some_and(|a| !a.is_empty()) {
+            return Ok(());
+        }
+        let h = node("getblockcount", json!([]))
+            .await?
+            .as_u64()
+            .unwrap_or(0);
+        if h >= start + HOP_CONFIRM_BLOCKS {
+            return Err((
+                -4,
+                format!("Yugen: the hop coin at this wallet's address {hop} did not confirm within {HOP_CONFIRM_BLOCKS} blocks: the deposit was not sent (a hop-funded deposit goes through a bundler only); its coin stays there"),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
 }
 
 /// How long the Sapling leg of a Sapling → Yugen send is waited for (review L-4): a stock
@@ -1553,6 +1631,37 @@ pub async fn call(method: &str, p: Vec<Value>) -> Option<RpcResult<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decision record yugen-bundler-first: a deposit a bundler took does not answer the leaf's
+    /// txid as its own; the leaf's is only `fallback_leaf_txid`. A leaf deposit answers its txid.
+    #[test]
+    fn a_bundled_deposit_does_not_answer_the_leafs_txid() {
+        use yewd_wallet::yugendeposit::DepositSubmitted;
+        let a = deposit_answer(
+            &DepositSubmitted {
+                txid: None,
+                route: "deposit",
+                bundler: Some("https://b.example/".into()),
+                fallback_leaf_txid: Some("ee".repeat(32)),
+            },
+            json!("11"),
+        );
+        assert!(a["txid"].is_null());
+        assert_eq!(a["fallback_leaf_txid"], "ee".repeat(32));
+        assert_eq!(a["submit_route"], "deposit");
+        assert_eq!(a["nf1"], "11");
+        let l = deposit_answer(
+            &DepositSubmitted {
+                txid: Some("aa".repeat(32)),
+                route: "leaf",
+                bundler: None,
+                fallback_leaf_txid: None,
+            },
+            Value::Null,
+        );
+        assert_eq!(l["txid"], "aa".repeat(32));
+        assert!(l["fallback_leaf_txid"].is_null());
+    }
 
     /// Review item I: the verbose `yugen_shield` answer names both transactions and both fees.
     #[test]

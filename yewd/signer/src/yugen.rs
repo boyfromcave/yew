@@ -79,6 +79,7 @@ use yewd_proto::{
 };
 
 use yugen_ref::address::FullAddress;
+use yugen_ref::bundle::{deposit_sighash, Outpoint};
 use yugen_ref::hash::{B32, B48};
 use yugen_ref::keys::AddrId;
 use yugen_ref::note;
@@ -87,7 +88,9 @@ use yugen_ref::params::{
     ANCHOR_GRID, ANCHOR_WINDOW, ASSET_YEC, BRANCH_ID as YUGEN_BRANCH_ID, MEMO_LEN,
 };
 use yugen_ref::request::{PaymentRequest, REQUEST_LEN};
-use yugen_ref::transfer::{anchor_slot, orec_parse, orec_xor, otag, otag_epoch, Transfer};
+use yugen_ref::transfer::{
+    anchor_slot, orec_parse, orec_xor, otag, otag_epoch, transfer_hash, Transfer, TxContext,
+};
 
 use crate::sign::{bind_inputs, no, owns_input, Derived, Refused, SignerCore, MAX_MONEY};
 
@@ -1399,6 +1402,45 @@ impl SignerCore {
                 ),
             );
         }
+        // decision record yugen-bundler-first, rule 6: the transfer hash a bundle deposit's
+        // dep_sighash covers, recomputed from the checked transfer (spec §7.3); a bundle
+        // deposit input is final with lock time 0 (spec §15.5)
+        let net = yugen_network(self.network);
+        let bundle = match &r.bundle {
+            None => None,
+            Some(c) => {
+                let arr = |h: &str, what: &str| -> Result<Vec<u8>, Refused> {
+                    hex::decode(h).map_err(|_| (refuse::MALFORMED, format!("bundle: {what}")))
+                };
+                let anchor_root: B48 = arr(&c.anchor_root, "anchor_root")?
+                    .try_into()
+                    .map_err(|_| (refuse::MALFORMED, "bundle: anchor_root".to_string()))?;
+                let anchor_block_hash: B32 = arr(&c.anchor_block_hash, "anchor_block_hash")?
+                    .try_into()
+                    .map_err(|_| (refuse::MALFORMED, "bundle: anchor_block_hash".to_string()))?;
+                if y.lock_time != 0 || y.vin.iter().any(|i| i.sequence != 0xffff_ffff) {
+                    return no(
+                        refuse::GATE,
+                        "bundle: a deposit in a bundle has lock time 0 and final inputs (spec §15.5)",
+                    );
+                }
+                let mut vout = Vec::new();
+                compact(&mut vout, y.vout.len() as u64);
+                for (v, s) in &y.vout {
+                    vout.extend(v.to_le_bytes());
+                    varbytes(&mut vout, s);
+                }
+                let ctx = TxContext {
+                    branch_id: r.branch_id,
+                    network: net,
+                    anchor_height: ha,
+                    anchor_root,
+                    anchor_block_hash,
+                    vout,
+                };
+                Some(transfer_hash(&t, &ctx))
+            }
+        };
         // the counter record (Y-W13 §5.3, finding G): each output's tag is this account's
         // `otag` at exactly the epoch's next counter (none skipped, fifth review round, J;
         // none below the top or twice, sixth review round, 7, as for a transfer:
@@ -1424,14 +1466,10 @@ impl SignerCore {
             }
             new_top += 1;
         }
-        // sign every input: ZIP-243 + hashYugen, the script code the prevout's script
-        let mut sighashes = Vec::with_capacity(y.vin.len());
-        for (i, dk) in derived.into_iter().enumerate() {
-            let script = &prevouts[i];
-            let digest = y.sighash(i, script, r.inputs[i].prevout.amount_zat, r.branch_id);
-            y.vin[i].script_sig = match dk {
+        let sig_of = |dk: &Derived, digest: [u8; 32]| -> Result<Vec<u8>, Refused> {
+            Ok(match dk {
                 Derived::T(sk, pk) => {
-                    yew_core::script::p2pkh_script_sig(&hybrid_sign::ecdsa(digest, &sk), &pk)
+                    yew_core::script::p2pkh_script_sig(&hybrid_sign::ecdsa(digest, sk), pk)
                 }
                 Derived::Pq(k) => {
                     let mut sig = k.sign(&digest);
@@ -1439,7 +1477,43 @@ impl SignerCore {
                     yew_core::pq::pqpkh_script_sig(&sig, k.public_key())
                         .map_err(|e| (refuse::FAILED, e.to_string()))?
                 }
-            };
+            })
+        };
+        // decision record yugen-bundler-first, rule 6: for a bundle, the same transaction with
+        // every input signed over dep_sighash (spec §15.5)
+        let bundle_tx = match &bundle {
+            None => None,
+            Some(th) => {
+                let outpoints: Vec<Outpoint> = y
+                    .vin
+                    .iter()
+                    .map(|i| Outpoint {
+                        txid: i.prev,
+                        index: i.n,
+                    })
+                    .collect();
+                let mut b = y.clone();
+                for (i, dk) in derived.iter().enumerate() {
+                    let digest = deposit_sighash(
+                        r.branch_id,
+                        net,
+                        th,
+                        &outpoints,
+                        i as u32,
+                        r.inputs[i].prevout.amount_zat as u64,
+                        &prevouts[i],
+                    );
+                    b.vin[i].script_sig = sig_of(dk, digest)?;
+                }
+                Some(hex::encode(b.serialize()))
+            }
+        };
+        // sign every input: ZIP-243 + hashYugen, the script code the prevout's script
+        let mut sighashes = Vec::with_capacity(y.vin.len());
+        for (i, dk) in derived.iter().enumerate() {
+            let script = &prevouts[i];
+            let digest = y.sighash(i, script, r.inputs[i].prevout.amount_zat, r.branch_id);
+            y.vin[i].script_sig = sig_of(dk, digest)?;
             sighashes.push(Some(hex::encode(digest)));
         }
         book.signed(&account, epoch, ha, new_top)?;
@@ -1447,6 +1521,7 @@ impl SignerCore {
         Ok(Signed {
             tx: hex::encode(y.serialize()),
             sighashes,
+            bundle_tx,
         })
     }
 }

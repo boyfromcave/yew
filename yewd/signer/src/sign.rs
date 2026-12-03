@@ -864,6 +864,7 @@ impl SignerCore {
         Ok(Signed {
             tx: hex::encode(out),
             sighashes,
+            bundle_tx: None,
         })
     }
 

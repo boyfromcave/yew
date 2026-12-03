@@ -89,6 +89,8 @@ pub const KNOWN: &[&str] = &[
     "yugenwrap",
     "yugenbin",
     "yugenhosts",
+    "yugenbundler",
+    "yugenbundlerwait",
     "yugensyncdelay",
     "yugentimeout",
     "yugensandbox",
@@ -150,6 +152,15 @@ pub struct Config {
     pub yugen_wrap: Vec<String>,
     /// The Yugen mailbox host pair (`-yugenhosts=h1,h2`, each `https://host[:port]`, `http://host[:port]` or `host:port`; spec §17; M3): the short address.
     pub yugen_hosts: Option<String>,
+    /// The Yugen bundlers (`-yugenbundler=<url>[,<url>]`, decision record yugen-bundler-first,
+    /// rule 4): every transfer and deposit goes to the first that takes it; https://, or
+    /// http:// to a loopback address. Empty: the leaf goes to the node.
+    pub yugen_bundlers: Vec<yewd_bundler_client::Bundler>,
+    /// `-yugenbundlerwait=<blocks>` (default 8): blocks a bundler has to get an accepted
+    /// transfer mined before the one leaf fallback.
+    pub yugen_bundler_wait: u32,
+    /// `-yugenbundler` as given (credentials included), passed on to the engine.
+    pub yugen_bundlers_raw: Option<String>,
     /// The upper bound of the scheduled Yugen sync's delay after a 16-block boundary, seconds
     /// (`-yugensyncdelay`; spec §17.8 item 1: 60).
     pub yugen_sync_delay: u64,
@@ -354,6 +365,25 @@ impl Config {
             }
             Err(e) => return err(format!("yewd: cannot read {}: {e}", conf_path.display())),
         };
+        // a bundler's credentials never on yewd's command line, which any local user reads
+        // with ps: yewd.conf, or the environment variable (decision record yugen-bundler-first)
+        if cli.get("yugenbundler").is_some_and(|v| {
+            v.split(',').any(|u| {
+                u.split_once("://")
+                    .is_some_and(|(_, r)| r.split('/').next().unwrap_or("").contains('@'))
+            })
+        }) {
+            return err(format!(
+                "yewd: -yugenbundler with credentials on the command line is refused (visible in ps): put it in yewd.conf or the environment variable {}",
+                yewd_bundler_client::BUNDLERS_ENV
+            ));
+        }
+        let mut file = file;
+        if file.get("yugenbundler").is_none() && cli.get("yugenbundler").is_none() {
+            if let Ok(v) = std::env::var(yewd_bundler_client::BUNDLERS_ENV) {
+                file = file.over(Args::from_conf(&format!("yugenbundler={v}\n")));
+            }
+        }
         Ok((cli.over(file), datadir))
     }
 
@@ -460,6 +490,17 @@ impl Config {
                 .map(|w| w.split_whitespace().map(String::from).collect())
                 .unwrap_or_default(),
             yugen_hosts: a.get("yugenhosts").map(String::from),
+            yugen_bundlers: yewd_bundler_client::parse_list(a.get("yugenbundler").unwrap_or(""))
+                .map_err(|e| ConfigError(format!("yewd: -yugenbundler: {e}")))?,
+            yugen_bundlers_raw: a.get("yugenbundler").map(String::from),
+            yugen_bundler_wait: match a.get("yugenbundlerwait") {
+                None => yewd_bundler_client::DEFAULT_WAIT_BLOCKS,
+                Some(v) => v.parse().ok().filter(|&w| w > 0).ok_or_else(|| {
+                    ConfigError(format!(
+                        "yewd: -yugenbundlerwait={v} is not a number of blocks above 0"
+                    ))
+                })?,
+            },
             yugen_sync_delay: a
                 .get("yugensyncdelay")
                 .and_then(|v| v.parse().ok())

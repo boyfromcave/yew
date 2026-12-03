@@ -112,6 +112,10 @@ pub struct State {
     /// has it, its inputs stay locked and the next submission is refused once with the outcome.
     #[serde(default)]
     pub unknown: Option<UnknownSubmit>,
+    /// Yugen deposits a bundler accepted (decision record yugen-bundler-first, rule 5): their
+    /// inputs stay locked until the bundler reports them mined, or the one leaf fallback is sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundled_deposits: Vec<BundledDeposit>,
     /// "Has held YED" (beta2, the C++ lines' wallet.dat `yedheld` record): set once, never
     /// cleared, when the wallet first sees a YED token output of its own, commits a transaction
     /// whose payload assigns it YED, or issues a holder key (`yed_getnewaddress` p2pkh or pq, not
@@ -161,6 +165,55 @@ pub struct ScanMark {
     pub pass: u32,
     pub next: u32,
     pub grew: bool,
+}
+
+/// A Yugen deposit a bundler accepted (decision record yugen-bundler-first): followed at each
+/// sync; its leaf (signed under ZIP-243) is broadcast once if the bundler drops it or does not
+/// get it mined within the wait, while its anchor window still allows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundledDeposit {
+    /// The leaf transaction (hex), the fallback.
+    pub leaf_tx: String,
+    /// Its first nullifier (hex): what the bundler is asked about.
+    pub nf1: String,
+    /// The bundler's URL (no credentials).
+    pub bundler: String,
+    /// The synced height at the acceptance.
+    pub since: u32,
+    /// The transaction's expiry height.
+    pub expiry_height: u32,
+    /// Its inputs (`txid:n`), locked meanwhile.
+    pub inputs: Vec<String>,
+    /// The leaf's txid: the fallback's, never the deposit's own while the bundler holds it.
+    #[serde(default)]
+    pub leaf_txid: String,
+    /// `bundler` (followed), `mined` (in a bundle), `leaf-fallback` (the leaf was broadcast)
+    /// or `failed` (past its expiry): the last three are kept a while as the outcome record.
+    #[serde(default = "bundler_state")]
+    pub state: String,
+    /// The bundle's txid, from the bundler's `mined` reply: the deposit's txid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_txid: Option<String>,
+    /// The bundle's height, from the same reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// The bundle submission (hex), kept to resubmit when a bundler restarted and no longer
+    /// knows it (review Y3). `None` in a record written before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_tx: Option<String>,
+    /// A hop-funded deposit: never broadcast as a leaf (ruling 1).
+    #[serde(default)]
+    pub no_leaf: bool,
+    /// Resubmissions to a bundler after an `unknown` (review Y3).
+    #[serde(default)]
+    pub resubmitted: u32,
+    /// The last leaf-fallback attempt's error, retried at the next sync (review Y2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_error: Option<String>,
+}
+
+fn bundler_state() -> String {
+    "bundler".into()
 }
 
 /// A transaction handed to `sendrawtransaction` whose answer never came (a transport error or a
@@ -217,6 +270,7 @@ impl State {
             evicted: BTreeMap::new(),
             scripts: BTreeMap::new(),
             unknown: None,
+            bundled_deposits: Vec::new(),
             yed_held: false,
             fund_scope: BTreeSet::new(),
             deposit_scope: BTreeSet::new(),

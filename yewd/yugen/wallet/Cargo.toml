@@ -12,6 +12,8 @@ default = ["provers"]
 provers = ["dep:yugen-proof-a", "dep:yugen-proof-b2", "dep:verifier_e2", "dep:binius-core", "dep:binius-frontend"]
 
 [dependencies]
+# The bundler client (decision record yugen-bundler-first), shared with yewd's façade.
+yewd-bundler-client = { path = "../bundler-client" }
 libc = "0.2"
 yugen-ref = { path = "../deps/yugen-spec/yugen-ref" }
 yugen-proof-a = { path = "../deps/yugen-proof-a", optional = true }

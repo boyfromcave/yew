@@ -1,0 +1,23 @@
+[package]
+name = "yewd-bundler-client"
+description = "The wallet side of a Yugen bundler's submittransfer / gettransferstatus (decision record yugen-bundler-first, beta6)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Shared by yewd's façade (deposits) and the Yugen engine yewd-yugen (transfers), which is its own
+# Cargo workspace and takes this crate by path. Blocking (the engine is std only; the façade runs
+# it under spawn_blocking). HTTPS through rustls with the webpki roots (and a root the caller
+# adds, Bundler::with_root_pem): no system store, no file read, so it runs under the engine's sandbox.
+[dependencies]
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+serde_json = "1"
+base64 = "0.22"
+# a bundler's own root next to the webpki roots (Bundler::with_root_pem): the ureq's rustls
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+webpki-roots = "0.26"
+
+[dev-dependencies]
+# tests/https.rs: a TLS bundler on loopback (a test CA in tests/tls/)
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
