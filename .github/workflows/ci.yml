@@ -43,16 +43,22 @@ on:
     # upgrade/vault-in-term (in-term claims, rpcversion 6), upgrade/quantum-vaults (post-quantum owners,
     # rpcversion 7; proto/PIN names lightwalletd-dd's upgrade/quantum-vaults commit, so lightwalletd-dd
     # is pushed first), main (the branch of record, AGENTS.md rule 2).
-    branches: &branches [main, harden/yellowback, upgrade/vault, upgrade/vault-in-term, upgrade/quantum-vaults, vaults/kogany-compat]
+    # Since 2026-12-02 (CI efficiency): push runs only on the integration branches; a PR branch is
+    # tested by its pull_request run alone, never twice. Documentation-only changes skip the tier;
+    # README.md (the Flutter version) and docs/trust.md (check-trust-text.sh) still trigger it.
+    branches: [upgrade/vault, upgrade/yugen]
+    paths: &code-paths ['**', '!**.md', '!docs/**', 'README.md', 'docs/trust.md']
   pull_request:
-    branches: *branches
+    branches: [main, harden/yellowback, upgrade/vault, upgrade/yugen, upgrade/vault-in-term, upgrade/quantum-vaults, vaults/kogany-compat]
+    paths: *code-paths
   workflow_dispatch:
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push to a PR cancels its older run; integration-branch pushes always finish.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
