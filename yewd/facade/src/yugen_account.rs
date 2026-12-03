@@ -168,7 +168,8 @@ pub fn note_rows(
     out
 }
 
-/// ycashd `Balances`: spendable, pending, outgoing (queued payments to short addresses), zats.
+/// ycashd `Balances`: spendable, pending, outgoing (queued payments to short addresses, and the
+/// notes held by sends not yet mined), zats.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Balances {
     pub spendable: i64,
@@ -191,6 +192,10 @@ pub fn balances(st: &Value, tip: i64) -> Balances {
             b.spendable += v;
         } else if !pending {
             b.pending += v;
+        } else {
+            // beta6: a note held by a send not yet mined (at a bundler, or its leaf in the
+            // mempool) is outgoing-pending: an in-flight send never shows as 0 with nothing pending
+            b.outgoing += v;
         }
     }
     for p in st["pending_sends"]
@@ -1751,10 +1756,11 @@ mod tests {
     fn balances_follow_ycashd() {
         let b = balances(&fixture(), 60);
         // anchor (60 - 3) / 16 * 16 = 48: r1's unspent note is spendable; s1's change at 58 is
-        // above the anchor (pending balance); r2 is pending (not counted in either)
+        // above the anchor (pending balance); r2 is held by a send not yet mined: outgoing-pending,
+        // beside the queued 0.3 (beta6: an in-flight send is never a bare 0)
         assert_eq!(b.spendable, 500_000_000);
         assert_eq!(b.pending, 100_000_000 - LEAF_FEE);
-        assert_eq!(b.outgoing, 30_000_000);
+        assert_eq!(b.outgoing, 30_000_000 + 70_000_000);
     }
 
     #[test]

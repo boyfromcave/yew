@@ -712,7 +712,9 @@ impl Engine {
 
     /// Balances (ruling 16): `spendable` (found, under the wallet's anchor, unspent); `pending`
     /// (found but not yet under an anchor, or spent in a transfer not yet mined: change);
-    /// `outgoing_pending` (payments to short addresses waiting for the next sync). A payment to
+    /// `outgoing_pending` (payments to short addresses waiting for the next sync, and the notes
+    /// held by sends not yet mined: at a bundler or as a leaf in the mempool, so an in-flight
+    /// send never shows as 0 with nothing pending; its change returns once mined). A payment to
     /// this wallet's short address is found only by the sync session after it is mined, so it
     /// appears at that session, as pending first if it is not yet anchored.
     pub fn balances(&mut self) -> Result<Value, String> {
@@ -721,14 +723,18 @@ impl Engine {
         let size = if ha >= i.activation { self.st.size_at(ha) } else { 0 };
         let mut spendable = 0;
         let mut pending = 0;
+        let mut in_flight = 0;
         for n in self.st.notes.iter().filter(|n| n.spent_in.is_none() && n.v > 0) {
             if n.applied && n.pending.is_none() && n.pos < size {
                 spendable += n.v;
             } else if n.pending.is_none() {
                 pending += n.v;
+            } else {
+                // beta6: held by a send not yet mined (at a bundler, or its leaf in the mempool)
+                in_flight += n.v;
             }
         }
-        let out: u64 = self.st.pending_sends.iter().filter(|p| p.state == "waiting").map(|p| p.amount).sum();
+        let out: u64 = in_flight + self.st.pending_sends.iter().filter(|p| p.state == "waiting").map(|p| p.amount).sum::<u64>();
         Ok(json!({"spendable": coins(spendable), "pending": coins(pending), "outgoing_pending": coins(out),
                   "last_sync": self.st.host_synced, "next_sync": crate::schedule::next_boundary(i.tip)}))
     }
