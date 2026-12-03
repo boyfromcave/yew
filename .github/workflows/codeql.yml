@@ -17,6 +17,7 @@ on:
   push:
     branches: [upgrade/vault, upgrade/yugen]
   pull_request:
+    paths-ignore: ['**.md', 'docs/**']
   schedule:
     - cron: '29 4 * * 1'
   workflow_dispatch:
