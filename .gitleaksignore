@@ -82,3 +82,6 @@ ab470481cb4f9b6b4da07fc42c234c003c96d42b:core/tests/vectors/pq_address_vectors.j
 ab470481cb4f9b6b4da07fc42c234c003c96d42b:core/tests/vectors/pq_address_vectors.json:generic-api-key:600
 ab470481cb4f9b6b4da07fc42c234c003c96d42b:core/tests/vectors/pq_address_vectors.json:generic-api-key:645
 ab470481cb4f9b6b4da07fc42c234c003c96d42b:core/tests/vectors/pq_address_vectors.json:generic-api-key:654
+d6f68330ab7823d97bdd26fe29c15f5496af0d3a:yewd/yugen/wallet/tests/data/tls/localhost.key:private-key:1
+d6f68330ab7823d97bdd26fe29c15f5496af0d3a:yewd/yugen/wallet/tests/data/tls/selfsigned.key:private-key:1
+d6f68330ab7823d97bdd26fe29c15f5496af0d3a:yewd/yugen/wallet/tests/data/tls/wronghost.key:private-key:1

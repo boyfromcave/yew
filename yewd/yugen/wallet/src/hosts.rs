@@ -67,13 +67,29 @@ fn draw() -> u64 {
 }
 
 impl Pair {
-    /// `-yugenhosts=host1,host2` (host:port each).
+    /// `-yugenhosts=host1,host2`, each `https://host[:port]` (the fastnet and public hosts),
+    /// `http://host[:port]` or `host:port` (a local test host). The names are kept in their canonical
+    /// spelling ([`crate::node::Endpoint::canonical`]): they are what a short address commits to,
+    /// so one host has one name however it was typed.
     pub fn new(spec: &str) -> Result<Pair, String> {
+        Self::with_tls(spec, None)
+    }
+    /// [`Pair::new`] with `tls` trusted in place of the Mozilla roots (tests: a local CA).
+    pub fn with_tls(spec: &str, tls: Option<std::sync::Arc<rustls::ClientConfig>>) -> Result<Pair, String> {
         let names: Vec<String> = spec.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         if names.len() != 2 {
             return Err("-yugenhosts needs exactly two hosts (spec §17.6: a pair that does not collude)".into());
         }
-        Ok(Pair { a: Rpc::new(&names[0], "", ""), b: Rpc::new(&names[1], "", ""), names })
+        let host = |n: &str| -> Result<Rpc, String> {
+            let r = Rpc::checked(n, "", "").map_err(|e| format!("-yugenhosts: {e}"))?;
+            Ok(match &tls {
+                Some(t) => r.with_tls(t.clone()),
+                None => r,
+            })
+        };
+        let (a, b) = (host(&names[0])?, host(&names[1])?);
+        let names = [&a, &b].iter().map(|r| r.ep.as_ref().map(|e| e.canonical()).unwrap_or_else(|| r.addr.clone())).collect();
+        Ok(Pair { a, b, names })
     }
 
     /// The deletion token of this wallet's records (R-27), derived from the seed so a restore can

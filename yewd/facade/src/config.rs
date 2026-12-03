@@ -148,7 +148,7 @@ pub struct Config {
     /// execs its arguments in place), split at spaces; the engine's command line follows it
     /// (decision record Y-W13 §5.4).
     pub yugen_wrap: Vec<String>,
-    /// The Yugen mailbox host pair (`-yugenhosts=h1:port,h2:port`, spec §17; M3): the short address.
+    /// The Yugen mailbox host pair (`-yugenhosts=h1,h2`, each `https://host[:port]`, `http://host[:port]` or `host:port`; spec §17; M3): the short address.
     pub yugen_hosts: Option<String>,
     /// The upper bound of the scheduled Yugen sync's delay after a 16-block boundary, seconds
     /// (`-yugensyncdelay`; spec §17.8 item 1: 60).
