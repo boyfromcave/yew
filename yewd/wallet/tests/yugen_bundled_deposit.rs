@@ -217,4 +217,32 @@ async fn a_bundled_deposit_is_decided_by_the_chain() {
     assert_eq!(w.yugen_deposit_status(&nf).unwrap()["state"], "failed");
     assert!(!w.st.locks.contains(&inp));
     assert_eq!(sent(&node), before, "never a leaf");
+
+    // 7. follow-up review: a node with `gettransferstatus` decides by the nullifier, not by the
+    // inputs: its coin spent on chain by another transaction is not this deposit mined
+    let (inp, leaf) = coin(&node, 50);
+    w.sync(&node).await.unwrap();
+    let tip = w.st.tip.as_ref().unwrap().height;
+    start(&mut w, rec(&inp, &leaf, tip, &url));
+    *status.lock().unwrap() = json!({"status": "pending"});
+    node.0.lock().unwrap().answers.insert(
+        "gettransferstatus".into(),
+        Ok(json!({"state": "unknown"})),
+    );
+    let other = payment(
+        Transaction::parse(&leaf).unwrap().0.vin[0].prevout,
+        vec![0x54],
+        700,
+    );
+    node.mine(vec![other], 0);
+    w.sync(&node).await.unwrap();
+    assert!(w.st.locks.contains(&inp), "inputs spent, nullifier not on chain");
+    assert_eq!(w.st.bundled_deposits[0].state, "bundler");
+    node.0.lock().unwrap().answers.insert(
+        "gettransferstatus".into(),
+        Ok(json!({"state": "mined", "height": tip + 1})),
+    );
+    w.sync(&node).await.unwrap();
+    assert!(!w.st.locks.contains(&inp));
+    assert_eq!(w.yugen_deposit_status(&nf).unwrap()["state"], "mined");
 }
