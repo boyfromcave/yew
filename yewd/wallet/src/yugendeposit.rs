@@ -561,10 +561,18 @@ impl Wallet {
         })
     }
 
-    /// True when every input of `d` is spent on the node's chain (`gettxout` without the
-    /// mempool answers none): the deposit, or its leaf, is mined (review Y1: a bundler's
-    /// `mined` is advisory, the chain decides).
+    /// True when the deposit's first nullifier is on the node's chain (`gettransferstatus <nf1>`
+    /// answers `mined`): the deposit, in a bundle or as its leaf, is mined (review Y1: a
+    /// bundler's `mined` is advisory, the chain decides; the follow-up review: the nullifier
+    /// names this deposit, where "all inputs spent" would also match another spend of them).
+    /// A node without `gettransferstatus` (-32601) is asked the older way: every input spent on
+    /// chain (`gettxout` without the mempool answers none).
     async fn deposit_on_chain(node: &dyn Node, d: &crate::state::BundledDeposit) -> bool {
+        match crate::node::call(node, "gettransferstatus", serde_json::json!([d.nf1])).await {
+            Ok(v) => return v["state"].as_str() == Some("mined"),
+            Err(crate::node::NodeError::Rpc { code: -32601, .. }) => {}
+            Err(_) => return false,
+        }
         if d.inputs.is_empty() {
             return false;
         }
