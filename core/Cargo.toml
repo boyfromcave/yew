@@ -41,7 +41,7 @@ prost = "=0.14.4"
 # 0.41.1: libsqlite3-sys 0.39.1, bundled SQLite 3.54.1 (RUSTSEC-2026-0459 fixed; librustzcash6 #24).
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 thiserror = "=2.0.21"
 # Sapling key derivation (yew-shielded plan S0-1, `shielded_keys.rs`): ZIP-32 over the BIP39
 # seed, the Sapling key types and their Bech32 encodings. `zcash_keys` comes from
