@@ -28,7 +28,7 @@ hyper-util = { version = "=0.1.21", features = ["tokio"] }
 http-body-util = "=0.1.5"
 bytes = "=1.12.1"
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.151", features = ["raw_value"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
 base64 = "=0.22.1"
 getrandom = "=0.2.17"
 hex = "=0.4.3"
