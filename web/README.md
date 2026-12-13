@@ -41,7 +41,8 @@ the default; it must send CORS headers and be allowed by the page's `connect-src
 
 **The hosted fast-testnet wallet.** `https://fastnet-wallet.ycash.team` serves this bundle built
 with `VITE_NETWORK=testnet` and `VITE_DEFAULT_SERVER=https://fastnet-lightwallet.ycash.team`, by
-`.github/workflows/web-wallet-deploy.yml`, run by hand (Actions, "Run workflow" on `upgrade/vault`;
+`.github/workflows/web-wallet-deploy.yml`, run by hand (Actions, "Run workflow" on `upgrade/vault`, or on `upgrade/pqready` once the fast
+testnet's nodes run 6.25.x and say `rpcversion` 14;
 the repository variable `WEB_WALLET_DEPLOY` must be `true`). A deploy is a deliberate act by a
 maintainer who has read the merged commit: a merge alone never changes what the name serves. A testnet build shows "Fast
 testnet: coins here have no value" above every screen. The proving files are on the same origin,
