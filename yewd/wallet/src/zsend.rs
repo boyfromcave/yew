@@ -559,6 +559,23 @@ impl Wallet {
                 "Invalid from address: should be a taddr, zaddr, UA, or the string 'ANY_TADDR'.",
             ));
         };
+        // Sapling withdraw-only (ycashd z_sendmany): a source that holds no Sapling notes
+        // (ANY_TADDR, a transparent or post-quantum address) adds value to Sapling by paying a
+        // Sapling address; refused at the call. A Sapling source is checked on its selected notes
+        // before any proof (`run_sendmany`).
+        if next.sapling_withdraw_only_active() && !matches!(source, Source::Z(_)) {
+            let to_sapling: i64 = recipients
+                .iter()
+                .filter(|r| matches!(r.0, Dest::Z(_)))
+                .map(|r| r.1)
+                .sum();
+            if to_sapling > 0 {
+                return Err(invalid(crate::withdraw_only::message(
+                    next.sapling_withdraw_only.unwrap_or(next.height),
+                    to_sapling,
+                )));
+            }
+        }
         let policy = match p.get(4) {
             None | Some(Value::Null) => "AllowFullyTransparent".to_string(),
             Some(Value::String(s)) if s == "LegacyCompat" => "AllowFullyTransparent".to_string(),
@@ -928,6 +945,27 @@ impl Wallet {
                     own: true,
                 });
             }
+        }
+        // Sapling withdraw-only (ycashd TransactionEffects::ApproveAndBuild): refused before any
+        // proof where the Sapling outputs, change included, exceed the notes spent
+        let sapling_out: i64 = outputs
+            .iter()
+            .map(|o| match o {
+                SaplingOut::Shielded { value, .. } | SaplingOut::Change { value } => *value,
+                SaplingOut::Transparent { .. } => 0,
+            })
+            .sum();
+        let sapling_spent: i64 = sel_z.iter().map(|n| n.value as i64).sum();
+        if let Some(m) = crate::withdraw_only::refusal(
+            next.sapling_withdraw_only,
+            next.height,
+            sapling_out,
+            sapling_spent,
+        ) {
+            return Err(op_error(
+                code::WALLET_ERROR,
+                format!("Failed to build transaction: {m}"),
+            ));
         }
         let spends = sapling_spends(&sel_z, paths);
         if n_pq_out > 0 {

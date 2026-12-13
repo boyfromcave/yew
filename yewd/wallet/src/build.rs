@@ -51,6 +51,17 @@ pub const CLEAR_UNKNOWN_HELP: &str = "clearunknownsubmission \"txid\"\n\nRelease
 pub struct Next {
     pub height: u32,
     pub branch: u32,
+    /// The Sapling withdraw-only height the node reports (`getblockchaininfo.saplingWithdrawOnly`,
+    /// [`crate::withdraw_only`]); `None` where it has none.
+    pub sapling_withdraw_only: Option<u32>,
+}
+
+impl Next {
+    /// Whether the Sapling withdraw-only rule applies to this block (ycashd
+    /// `IsSaplingWithdrawOnlyActive(consensus, next)`).
+    pub fn sapling_withdraw_only_active(&self) -> bool {
+        crate::withdraw_only::active(self.sapling_withdraw_only, self.height)
+    }
 }
 
 /// A coin as the node sees it (`gettxout … true`).
@@ -198,7 +209,11 @@ pub async fn next_block(node: &dyn Node) -> Result<Next, RpcError> {
                 "yewd: the node reports no consensus.nextblock",
             )
         })?;
-    Ok(Next { height, branch })
+    Ok(Next {
+        height,
+        branch,
+        sapling_withdraw_only: crate::withdraw_only::height_of(&info),
+    })
 }
 
 /// The node's view of an unspent output (chain tip and mempool); `None` when spent or unknown.
