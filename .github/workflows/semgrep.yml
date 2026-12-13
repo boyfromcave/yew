@@ -25,7 +25,7 @@ on:
   # pull_request run), documentation skipped, and the scheduled sweep weekly (every code change is
   # already scanned on its PR and its push).
   push:
-    branches: [upgrade/vault, upgrade/yugen]
+    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
     paths-ignore: &docs ['**.md', 'docs/**']
   pull_request:
     paths-ignore: *docs

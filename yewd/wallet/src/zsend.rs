@@ -448,7 +448,7 @@ impl Wallet {
                 RpcError::new(code::MISC_ERROR, "JSON value is not a string as expected")
             })?;
             // A post-quantum recipient is a transparent (TX_PQPKH) output (beta2 D-2; reverses
-            // quantum spec A-15), payable once the vault upgrade (and for FN-DSA-512 Falcon) is
+            // quantum spec A-15), payable once PQREADY (and for FN-DSA-512 Falcon) is
             // active at the next block
             let pq = yew_core::keys::parse_pq_yec_address(self.network, a).ok();
             let dest = if let Some(id) = pq {
@@ -655,7 +655,11 @@ impl Wallet {
         // the candidates
         let mut t_coins: Vec<(yew_core::tx::OutPoint, i64, Vec<u8>, bool, KeyRef)> = Vec::new();
         let mut z_notes: Vec<crate::NoteRow> = Vec::new();
-        let coinbase_ok = matches!(source, Source::T(_)) && reveal_senders && !has_t;
+        // ycash6 TransparentCoinbasePolicy: from step 2 of the post-quantum coinbase rule a
+        // transparent recipient no longer keeps the address's mature coinbase out
+        let coinbase_ok = matches!(source, Source::T(_))
+            && reveal_senders
+            && (!has_t || self.coinbase_released_next());
         match source {
             Source::AnyTaddr | Source::T(_) => {
                 if !reveal_senders && !matches!(policy, "AllowLinkingAccountAddresses") {
@@ -830,7 +834,7 @@ impl Wallet {
                 return Err(op_error(code::INVALID_PARAMETER, msg));
             }
             change = got - need;
-            let coinbase = sel_t.iter().any(|c| c.3);
+            let coinbase = sel_t.iter().any(|c| c.3) && !self.coinbase_released_next();
             if coinbase && change > 0 {
                 return Err(op_error(code::WALLET_ERROR, format!("When shielding coinbase funds, the wallet does not allow any change. The proposed transaction would result in {} in change.", money(change))));
             }
@@ -1137,13 +1141,13 @@ impl Wallet {
 
 impl Wallet {
     /// ycash6 `EnsurePQSourceSpendable` (`wallet/rpcwallet.cpp`, beta2 D-2): a post-quantum from
-    /// address spends only once the vault upgrade (and for FN-DSA-512 Falcon) is active at the
+    /// address spends only once PQREADY (and for FN-DSA-512 Falcon) is active at the
     /// next block, only with its key in this wallet, and only unlocked.
     pub(crate) fn ensure_pq_spendable(&self, id: &yew_core::pq::PqKeyId) -> Result<(), RpcError> {
-        if !self.vault_active_next() {
+        if !self.pq_active_next() {
             return Err(RpcError::new(
                 code::INVALID_ADDRESS_OR_KEY,
-                "post-quantum addresses can be spent from only once the vault upgrade is active at the next block",
+                "post-quantum addresses can be spent from only once the PQREADY upgrade is active at the next block",
             ));
         }
         if id.scheme == yew_core::pq::SCHEME_FN_DSA_512 && !self.falcon_next() {
@@ -1292,14 +1296,17 @@ impl Wallet {
                     .map_err(|e| RpcError::new(code::MISC_ERROR, e))?,
                 n: c.vout,
             };
+            // the post-quantum coinbase rule: from step 1 this address's mature coinbase is under no
+            // shielding rule (ycash6 PreparePQTransaction's coinbaseFree), a candidate as any coin
+            let coinbase = c.coinbase && !self.coinbase_waived(&c.script);
             let coin = plan::PqCoin {
                 outpoint: op,
                 value: c.value,
                 script: c.script.clone(),
                 key,
-                coinbase: c.coinbase,
+                coinbase,
             };
-            if c.coinbase {
+            if coinbase {
                 coinbase_coins.push(coin);
             } else {
                 coins.push(coin);

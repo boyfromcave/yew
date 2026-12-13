@@ -256,6 +256,7 @@ pub fn check_light_params(n: Network) -> Result<(), String> {
             "heartwood" => NetworkUpgrade::Heartwood,
             "canopy" => NetworkUpgrade::Canopy,
             "nu5" => NetworkUpgrade::Nu5,
+            "pqready" => NetworkUpgrade::PqReady,
             "vault" => NetworkUpgrade::Vault,
             other => return Err(format!("unknown upgrade {other:?} in the network table")),
         };
@@ -264,7 +265,10 @@ pub fn check_light_params(n: Network) -> Result<(), String> {
             &lib,
             BlockHeight::from_u32(u.height.unwrap_or(0) as u32),
         ));
-        if theirs != u.height || (u.height.is_some() && branch != u.branch_id) {
+        // the branch in force at the height, which for two upgrades at one height (PQREADY and
+        // Vault on testnet-yb-fast) is the later one's
+        let ours = u.height.and_then(|h| n.branch_id_at(h));
+        if theirs != u.height || (u.height.is_some() && Some(branch) != ours) {
             return Err(format!(
                 "this build's Sapling parameters for {} do not match the node's: {} activates at \
                  {} in librustzcash6 but at {} on the node; a private transaction built here would \

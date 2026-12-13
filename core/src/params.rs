@@ -169,8 +169,8 @@ const fn up(name: &'static str, branch_id: u32, height: Option<u64>) -> Upgrade 
 }
 
 /// Ycash mainnet's upgrades (ycash6 `src/chainparams.cpp` `CMainParams`, `:115-162`): no NU5 and
-/// no Vault height (the gate-passing release sets it, P8).
-pub const MAINNET_UPGRADES: [Upgrade; 8] = [
+/// no PQREADY or Vault height (the gate-passing release sets them, P8).
+pub const MAINNET_UPGRADES: [Upgrade; 9] = [
     up("overwinter", 0x5ba8_1b19, Some(347_500)),
     up("sapling", 0x76b8_09bb, Some(419_200)),
     up("ycash", 0x374d_694f, Some(570_000)),
@@ -178,14 +178,18 @@ pub const MAINNET_UPGRADES: [Upgrade; 8] = [
     up("heartwood", 0x6631_4da3, Some(1_100_003)),
     up("canopy", 0x19bd_2d2f, Some(1_100_006)),
     up("nu5", 0xf919_a198, None),
+    up("pqready", PQREADY_BRANCH_ID, None),
     up("vault", VAULT_BRANCH_ID, None),
 ];
 
 /// testnet-yb-fast's upgrades (ycash6 `src/chainparams.cpp` `CTestNetParams` `:440-476`,
 /// `CTestNetFastParams` `:652`): Vault at 510,400 (H_V, a placeholder until the testnet's launch
-/// ceremony fixes it). librustzcash6's `TEST_NETWORK` carries the same heights (the light
-/// library's Sapling builds; `shielded::check_light_params` refuses them if the two ever differ).
-pub const TESTNET_FAST_UPGRADES: [Upgrade; 8] = [
+/// ceremony fixes it), PQREADY at the same height (ycash6 upgrade/pqready: the epoch from 510,400 is
+/// Vault's, so nothing there is under PQREADY's id). librustzcash6's `TEST_NETWORK` carries the
+/// same heights (the light library's Sapling builds; `shielded::check_light_params` refuses them if
+/// the two ever differ). The node schedules Yugen at 513,488 too; this table does not, see
+/// [`Network::branch_ids`].
+pub const TESTNET_FAST_UPGRADES: [Upgrade; 9] = [
     up("overwinter", 0x5ba8_1b19, Some(207_500)),
     up("sapling", 0x76b8_09bb, Some(280_000)),
     up("ycash", 0x374d_694f, Some(510_248)),
@@ -193,6 +197,7 @@ pub const TESTNET_FAST_UPGRADES: [Upgrade; 8] = [
     up("heartwood", 0x6631_4da3, Some(510_252)),
     up("canopy", 0x19bd_2d2f, Some(510_254)),
     up("nu5", 0xf919_a198, None),
+    up("pqready", PQREADY_BRANCH_ID, Some(510_400)),
     up("vault", VAULT_BRANCH_ID, Some(510_400)),
 ];
 
@@ -219,7 +224,7 @@ impl Network {
 
     /// The compiled-in upgrade table: mainnet's and testnet-yb-fast's; `None` on regtest, whose
     /// heights are the node's `-nuparams` (the server's `GetChainInfo.upgrades`).
-    pub fn upgrades(self) -> Option<&'static [Upgrade; 8]> {
+    pub fn upgrades(self) -> Option<&'static [Upgrade; 9]> {
         match self {
             Network::Mainnet => Some(&MAINNET_UPGRADES),
             Network::Testnet => Some(&TESTNET_FAST_UPGRADES),
@@ -237,7 +242,8 @@ impl Network {
 
     /// The branch id a transaction for a block at `height` commits to, by the compiled-in table
     /// (`CurrentEpochBranchId`): the latest scheduled upgrade at or below `height`, Sprout (`0`)
-    /// before Overwinter. `None` on regtest.
+    /// before Overwinter; of two at the same height the later in the table (`CurrentEpoch` takes the
+    /// highest active slot: PQREADY and Vault at 510,400 on testnet give Vault). `None` on regtest.
     pub fn branch_id_at(self, height: u64) -> Option<u32> {
         let table = self.upgrades()?;
         Some(
@@ -580,15 +586,21 @@ impl Network {
     /// main, `:379-395` test). Sprout, Overwinter and Sapling are pre-fork and shared with
     /// Zcash: a signature under them could spend a pre-fork duplicate on Zcash (audit G-5),
     /// so they are never accepted. Regtest activates the upgrades by `-nuparams`; the devnet
-    /// signs under Canopy (`yellowback_util.py:139`).
+    /// signs under Canopy (`yellowback_util.py:139`). Every Ycash epoch after Canopy is listed:
+    /// PQREADY, Vault and Yugen. Which one a transaction signs for is [`signing_branch_id_for`]'s
+    /// rule; on mainnet and testnet it reads this build's table, which has no Yugen height (the
+    /// fast testnet's node has 513,488, librustzcash6's `TEST_NETWORK` none), so there a server
+    /// past Yugen is refused at signing ([`BranchError::Mismatch`]), never signed for.
     pub fn branch_ids(self) -> &'static [u32] {
-        const YCASH_EPOCHS: [u32; 6] = [
-            0x374d_694f,     // Ycash
-            0x8e47_1bd6,     // Blossom
-            0x6631_4da3,     // Heartwood
-            0x19bd_2d2f,     // Canopy
-            0xf919_a198,     // NU5 (no activation height on 4.5.0; reserved)
-            VAULT_BRANCH_ID, // the vault upgrade (upgrade plan §15.1, U-9)
+        const YCASH_EPOCHS: [u32; 8] = [
+            0x374d_694f,       // Ycash
+            0x8e47_1bd6,       // Blossom
+            0x6631_4da3,       // Heartwood
+            0x19bd_2d2f,       // Canopy
+            0xf919_a198,       // NU5 (no activation height on 4.5.0; reserved)
+            VAULT_BRANCH_ID,   // the vault upgrade (upgrade plan §15.1, U-9)
+            PQREADY_BRANCH_ID, // PQREADY, the slot before Vault (ycash6 doc/pqready.md)
+            YUGEN_BRANCH_ID,   // Yugen, after Vault
         ];
         match self {
             Network::Mainnet | Network::Testnet | Network::Regtest => &YCASH_EPOCHS,
@@ -654,12 +666,51 @@ impl Network {
 /// `test_framework/util.py`).
 pub const VAULT_BRANCH_ID: u32 = 0x6d5b_7a31;
 
+/// The consensus branch id of PQREADY, `UPGRADE_PQREADY` (ycash6 `src/consensus/upgrades.h`
+/// `PQREADY_BRANCH_ID`, `doc/pqready.md`): the slot directly before Vault that carries the
+/// post-quantum signature schemes and addresses. Where it shares Vault's height (testnet-yb-fast,
+/// 510,400) the epoch is Vault's and nothing is signed under it; where it activates alone, a
+/// transaction for a block between the two signs for it.
+pub const PQREADY_BRANCH_ID: u32 = 0x5051_5231;
+
+/// The consensus branch id of Yugen, `UPGRADE_YUGEN` (after Vault).
+pub const YUGEN_BRANCH_ID: u32 = 0x5947_4e30;
+
+/// The epochs after Canopy, in activation order: from PQREADY on a post-quantum address may be paid
+/// and spent ([`pq_active`]), from Vault on the vault primitive and YED ([`vault_active`]).
+pub const UPGRADES_AFTER_CANOPY: [u32; 3] = [PQREADY_BRANCH_ID, VAULT_BRANCH_ID, YUGEN_BRANCH_ID];
+
+/// Whether a transaction signed for `branch_id` (the next block's) is in an epoch where the
+/// post-quantum schemes are active: PQREADY or later (ycash6 `EnsurePQRecipientPayable`,
+/// `EnsurePQSourceSpendable`: `UPGRADE_PQREADY` at the next block).
+pub fn pq_active(branch_id: u32) -> bool {
+    UPGRADES_AFTER_CANOPY.contains(&branch_id)
+}
+
+/// Whether a transaction signed for `branch_id` (the next block's) is in an epoch where the vault
+/// upgrade is active: Vault or Yugen.
+pub fn vault_active(branch_id: u32) -> bool {
+    branch_id == VAULT_BRANCH_ID || branch_id == YUGEN_BRANCH_ID
+}
+
+/// The activation heights of the epochs after Canopy as a server reports them
+/// (`GetChainInfo.upgrades`): read on regtest only, where they are the node's `-nuparams`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Activations {
+    /// PQREADY (`50515231`).
+    pub pqready: Option<u64>,
+    /// Vault (`6d5b7a31`).
+    pub vault: Option<u64>,
+    /// Yugen (`59474e30`).
+    pub yugen: Option<u64>,
+}
+
 /// Why a branch id for the next block could not be chosen.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum BranchError {
     /// The server's next-block id contradicts the height rule (an upgrade boundary the server and
     /// this wallet disagree on): nothing is signed.
-    #[error("branch-mismatch: the server signs block {height} under {server:08x}, the vault upgrade rule gives {ours:08x}")]
+    #[error("branch-mismatch: the server signs block {height} under {server:08x}, the upgrade heights give {ours:08x}")]
     Mismatch {
         /// The next block's height.
         height: u64,
@@ -668,31 +719,25 @@ pub enum BranchError {
         /// The id the rule gives.
         ours: u32,
     },
-    /// The server reports the Vault branch on a network whose vault activation this build does
-    /// not know (mainnet / testnet before P8).
-    #[error("branch-unknown: the server reports the vault upgrade active on {0}, which this build does not schedule")]
+    /// The server reports an epoch after Canopy (PQREADY, Vault, Yugen) on a network where this
+    /// build schedules none at that height (mainnet / testnet before P8).
+    #[error("branch-unknown: the server reports an upgrade after Canopy (PQREADY, Vault or Yugen) active on {0}, which this build does not schedule")]
     UnscheduledVault(&'static str),
-    /// The chain tip is already under the Vault branch, but the server gave no vault activation
-    /// height (a lightwalletd without the Yellowback service, so no `GetChainInfo`): the wallet
-    /// cannot place the upgrade boundary, so nothing is signed. This is not a disagreement
-    /// between the server and the height rule; it is a missing input.
-    #[error("branch-no-activation: the chain tip at block {height} is under the vault upgrade ({tip:08x}), but the server reports no vault activation height (is lightwalletd serving --yellowback?)")]
+    /// The chain tip is already in an epoch after Canopy, but the server gave no activation height
+    /// (a lightwalletd without the Yellowback service, so no `GetChainInfo`): the wallet cannot
+    /// place the upgrade boundary, so nothing is signed. This is not a disagreement between the
+    /// server and the height rule; it is a missing input.
+    #[error("branch-no-activation: the chain tip at block {height} is under an upgrade after Canopy ({tip:08x}), but the server reports no activation height for it (is lightwalletd serving --yellowback?)")]
     VaultActivationUnknown {
         /// The next block's height.
         height: u64,
-        /// The chain tip's branch id (the Vault id).
+        /// The chain tip's branch id.
         tip: u32,
     },
 }
 
-/// The branch id every transparent signature of a transaction for the **next block** commits to
-/// (ZIP-243): the Vault id once `next_height` reaches the vault activation height, else the
-/// server's pre-upgrade epoch id (`chaintip`, already checked against [`Network::branch_ids`]).
-///
-/// `activation`: the network's compiled-in height, or on regtest the server's
-/// (`GetChainInfo.upgrades["6d5b7a31"]`). `next_block_server`: `GetChainInfo.nextBlockBranchId`
-/// when the server offers it; it must agree with the rule (the one block where `chaintip` and
-/// `nextblock` differ is the block before an upgrade, which is what this function exists for).
+/// [`signing_branch_id_for`] with the server's Vault height alone (`activation`; no PQREADY or
+/// Yugen height from the server).
 pub fn signing_branch_id(
     network: Network,
     chaintip_branch: u32,
@@ -700,22 +745,61 @@ pub fn signing_branch_id(
     activation: Option<u64>,
     next_block_server: Option<u32>,
 ) -> Result<u32, BranchError> {
-    let activation =
+    signing_branch_id_for(
+        network,
+        chaintip_branch,
+        next_height,
+        Activations {
+            vault: activation,
+            ..Activations::default()
+        },
+        next_block_server,
+    )
+}
+
+/// The branch id every transparent signature of a transaction for the **next block** commits to
+/// (ZIP-243): the id of the latest epoch after Canopy (PQREADY, Vault, Yugen, in that order; of two
+/// at one height the later, as the node's `CurrentEpoch`) whose activation height `next_height`
+/// reaches, else the server's pre-upgrade epoch id (`chaintip`, already checked against
+/// [`Network::branch_ids`]).
+///
+/// The heights: on mainnet and testnet this build's table ([`Network::upgrades`]), never the
+/// server's; on regtest the server's (`server`, `GetChainInfo.upgrades`). `next_block_server`:
+/// `GetChainInfo.nextBlockBranchId` when the server offers it; it must agree with the rule (the
+/// one block where `chaintip` and `nextblock` differ is the block before an upgrade, which is
+/// what this function exists for).
+pub fn signing_branch_id_for(
+    network: Network,
+    chaintip_branch: u32,
+    next_height: u64,
+    server: Activations,
+    next_block_server: Option<u32>,
+) -> Result<u32, BranchError> {
+    let from_server = network.vault_activation_from_server();
+    let pick = |name: &str, theirs: Option<u64>| {
         network
-            .vault_activation_height()
-            .or(if network.vault_activation_from_server() {
-                activation
-            } else {
-                None
-            });
-    let ours = match activation {
-        Some(a) if next_height >= a => VAULT_BRANCH_ID,
-        _ => {
-            if chaintip_branch == VAULT_BRANCH_ID || next_block_server == Some(VAULT_BRANCH_ID) {
-                if !network.vault_activation_from_server() {
+            .activation_height(name)
+            .or(if from_server { theirs } else { None })
+    };
+    let slots = [
+        (pick("pqready", server.pqready), PQREADY_BRANCH_ID),
+        (pick("vault", server.vault), VAULT_BRANCH_ID),
+        (pick("yugen", server.yugen), YUGEN_BRANCH_ID),
+    ];
+    let active = slots
+        .iter()
+        .rev()
+        .find(|(h, _)| h.is_some_and(|h| next_height >= h))
+        .map(|(_, b)| *b);
+    let ours = match active {
+        Some(b) => b,
+        None => {
+            let after_canopy = |b: u32| UPGRADES_AFTER_CANOPY.contains(&b);
+            if after_canopy(chaintip_branch) || next_block_server.is_some_and(after_canopy) {
+                if !from_server {
                     return Err(BranchError::UnscheduledVault(network.chain_name()));
                 }
-                if chaintip_branch == VAULT_BRANCH_ID && activation.is_none() {
+                if after_canopy(chaintip_branch) && slots.iter().all(|(h, _)| h.is_none()) {
                     return Err(BranchError::VaultActivationUnknown {
                         height: next_height,
                         tip: chaintip_branch,
@@ -1527,6 +1611,79 @@ mod tests {
             signing_branch_id(Network::Mainnet, VAULT_BRANCH_ID, 3_500_000, Some(10), None),
             Err(BranchError::UnscheduledVault("main"))
         ));
+    }
+
+    /// PQREADY (ycash6 doc/pqready.md) before Vault: alone, a transaction for a block between the
+    /// two signs for 0x50515231; at Vault's height, Vault's id is the one in force; Yugen follows
+    /// on regtest from the server's heights.
+    #[test]
+    fn branch_id_follows_pqready_vault_and_yugen() {
+        const CANOPY: u32 = 0x19bd_2d2f;
+        let r = Network::Regtest;
+        let alone = Activations {
+            pqready: Some(150),
+            vault: Some(160),
+            yugen: Some(170),
+        };
+        let at = |tip: u32, next: u64, server: Option<u32>| {
+            signing_branch_id_for(r, tip, next, alone, server)
+        };
+        assert_eq!(at(CANOPY, 149, Some(CANOPY)), Ok(CANOPY));
+        assert_eq!(
+            at(CANOPY, 150, Some(PQREADY_BRANCH_ID)),
+            Ok(PQREADY_BRANCH_ID)
+        );
+        assert_eq!(at(PQREADY_BRANCH_ID, 159, None), Ok(PQREADY_BRANCH_ID));
+        assert_eq!(
+            at(PQREADY_BRANCH_ID, 160, Some(VAULT_BRANCH_ID)),
+            Ok(VAULT_BRANCH_ID)
+        );
+        assert_eq!(
+            at(VAULT_BRANCH_ID, 170, Some(YUGEN_BRANCH_ID)),
+            Ok(YUGEN_BRANCH_ID)
+        );
+        assert_eq!(at(YUGEN_BRANCH_ID, 400, None), Ok(YUGEN_BRANCH_ID));
+        // a server signing the block before PQREADY under Vault is refused
+        assert!(matches!(
+            at(CANOPY, 150, Some(VAULT_BRANCH_ID)),
+            Err(BranchError::Mismatch { .. })
+        ));
+        // the same height: Vault's id (CurrentEpoch takes the highest active slot)
+        let same = Activations {
+            pqready: Some(150),
+            vault: Some(150),
+            yugen: None,
+        };
+        assert_eq!(
+            signing_branch_id_for(r, CANOPY, 150, same, Some(VAULT_BRANCH_ID)),
+            Ok(VAULT_BRANCH_ID)
+        );
+        // the tip under PQREADY with no height from the server: a missing input
+        assert!(matches!(
+            signing_branch_id_for(r, PQREADY_BRANCH_ID, 200, Activations::default(), None),
+            Err(BranchError::VaultActivationUnknown { .. })
+        ));
+        // testnet-yb-fast: PQREADY and Vault at 510,400, so Vault from there; no Yugen in this
+        // build's table, so a server past the node's 513,488 is refused, not signed for
+        let t = Network::Testnet;
+        assert_eq!(t.branch_id_at(510_400), Some(VAULT_BRANCH_ID));
+        assert_eq!(
+            signing_branch_id_for(t, CANOPY, 510_400, Activations::default(), None),
+            Ok(VAULT_BRANCH_ID)
+        );
+        assert!(matches!(
+            signing_branch_id_for(t, YUGEN_BRANCH_ID, 513_500, alone, Some(YUGEN_BRANCH_ID)),
+            Err(BranchError::Mismatch { .. })
+        ));
+        // the gates the builders apply
+        assert!(!pq_active(CANOPY) && pq_active(PQREADY_BRANCH_ID));
+        assert!(pq_active(VAULT_BRANCH_ID) && pq_active(YUGEN_BRANCH_ID));
+        assert!(!vault_active(PQREADY_BRANCH_ID) && vault_active(VAULT_BRANCH_ID));
+        assert!(vault_active(YUGEN_BRANCH_ID));
+        for n in [Network::Mainnet, Network::Testnet, Network::Regtest] {
+            assert!(n.branch_ids().contains(&PQREADY_BRANCH_ID));
+            assert!(n.branch_ids().contains(&YUGEN_BRANCH_ID));
+        }
     }
 
     #[test]

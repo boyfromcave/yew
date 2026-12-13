@@ -30,7 +30,7 @@ use std::cell::RefCell;
 
 use crate::build::hybrid;
 use crate::gate::{self, Validator};
-use crate::params::{self, CARRIER_VALUE, REF_WINDOW, VAULT_BRANCH_ID};
+use crate::params::{self, CARRIER_VALUE, REF_WINDOW};
 use crate::sapling_part::{SaplingOut, SaplingPart};
 use crate::script;
 use crate::store::HistoryRow;
@@ -64,7 +64,7 @@ pub async fn start_from_sapling(
     params_dir: &std::path::Path,
     allow_note_lookup: bool,
 ) -> Result<i64, WalletError> {
-    if branch_id != VAULT_BRANCH_ID {
+    if !params::vault_active(branch_id) {
         return Err(other(
             "a mint can be funded from the private balance only once the vault upgrade is active at the next block",
         ));
@@ -385,6 +385,7 @@ pub(crate) fn build_carrier_from_sapling(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::VAULT_BRANCH_ID;
 
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 

@@ -1000,9 +1000,13 @@ impl Wallet {
         Ok(())
     }
 
-    pub(crate) fn vault_active_next(&self) -> bool {
+    /// The post-quantum schemes and addresses are active at the next block: PQREADY's height, or
+    /// on a node without the PQREADY slot (before 6.25.0) the vault upgrade's, which carried them
+    /// there (ycash6 `EnsurePQRecipientPayable`: `UPGRADE_PQREADY` at the next block).
+    pub(crate) fn pq_active_next(&self) -> bool {
         self.chain
-            .vault_activation
+            .pqready_activation
+            .or(self.chain.vault_activation)
             .is_some_and(|h| h <= self.tip_height() + 1)
     }
 
@@ -1010,14 +1014,12 @@ impl Wallet {
     pub(crate) fn falcon_next(&self) -> bool {
         match self.chain.falcon_active {
             Some(f) => f,
-            // mainnet and testnet run Falcon from the vault activation (D-Q-2); regtest only with
-            // -pqfalconheight, which the node reports in yed_getinfo
+            // mainnet and testnet run Falcon from the PQREADY activation (D-Q-2, IsPQFalconActive);
+            // regtest only with -pqfalconheight, which the node reports in yed_getinfo
             None => match crate::falcon_height() {
-                // regtest -pqfalconheight: from that height, with the vault upgrade (IsPQFalconActive)
-                Some(h) => self.vault_active_next() && (self.tip_height() as i64 + 1) >= h,
-                None => {
-                    self.network != yew_core::params::Network::Regtest && self.vault_active_next()
-                }
+                // regtest -pqfalconheight: from that height, with PQREADY (IsPQFalconActive)
+                Some(h) => self.pq_active_next() && (self.tip_height() as i64 + 1) >= h,
+                None => self.network != yew_core::params::Network::Regtest && self.pq_active_next(),
             },
         }
     }
@@ -1088,9 +1090,9 @@ impl Wallet {
             _ => p_str(p, 1)?.unwrap_or("p2pkh"),
         };
         if typ == "pq" || typ == "pqslh" {
-            if !self.vault_active_next() {
+            if !self.pq_active_next() {
                 return Err(invalid(
-                    "post-quantum addresses need the vault upgrade active at the next block",
+                    "post-quantum addresses need the PQREADY upgrade active at the next block",
                 ));
             }
             let scheme = if typ == "pq" && self.falcon_next() {

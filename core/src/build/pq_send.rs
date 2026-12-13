@@ -32,7 +32,7 @@ use crate::coins::{self, Utxo, UtxoClass};
 use crate::gate::{self, Validator};
 use crate::keys::{self, YecDestination};
 use crate::net::{CompactClient, Validation};
-use crate::params::{self, TOKEN_VALUE, TX_EXPIRY_DELTA, VAULT_BRANCH_ID};
+use crate::params::{self, TOKEN_VALUE, TX_EXPIRY_DELTA};
 use crate::store::HistoryRow;
 use crate::tx::{txid_hex, Transaction, TxIn, TxOut};
 use crate::wallet::{Wallet, WalletError};
@@ -238,9 +238,9 @@ fn build(
         other("Invalid from address: should be a post-quantum address of this wallet.")
     })?;
     // ycash6 EnsurePQSourceSpendable
-    if branch_id != VAULT_BRANCH_ID {
+    if !params::pq_active(branch_id) {
         return Err(other(
-            "post-quantum addresses can be spent from only once the vault upgrade is active at the next block",
+            "post-quantum addresses can be spent from only once the PQREADY upgrade is active at the next block",
         ));
     }
     // review YEW-REVIEW-3 M1: never price a send on older terms when the server's were refused
@@ -779,7 +779,7 @@ pub async fn broadcast(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::Network;
+    use crate::params::{Network, VAULT_BRANCH_ID};
     use crate::store::Store;
     use crate::tx::OutPoint;
 
@@ -848,6 +848,26 @@ mod tests {
         assert_eq!(p.amount + p.fee + p.change, 3_000_000);
         assert!(p.fee >= 1000);
         assert_eq!(p.scheme, crate::pq::SCHEME_FN_DSA_512);
+    }
+
+    /// ycash6 `EnsurePQSourceSpendable`: a post-quantum source spends from PQREADY on (alone, a
+    /// network signs for 0x50515231 before Vault), never before it.
+    #[test]
+    fn pq_source_spends_from_pqready() {
+        let (w, from, _) = wallet_with(&[(3_000_000, UtxoClass::PqOwned)]);
+        let p = build_pq_send(
+            &w,
+            &from,
+            &ecc_to(),
+            1_000_000,
+            100,
+            params::PQREADY_BRANCH_ID,
+        )
+        .unwrap();
+        let (tx, _) = Transaction::parse(&p.raw).unwrap();
+        assert_eq!(tx.vin.len(), 1);
+        let e = build_pq_send(&w, &from, &ecc_to(), 1_000_000, 100, 0x19bd_2d2f).unwrap_err();
+        assert!(e.to_string().contains("PQREADY upgrade"), "{e}");
     }
 
     /// The Sapling proving parameters (`YEW_SAPLING_PARAMS`, else yewd's default directory,
@@ -1253,7 +1273,7 @@ mod tests {
         let e = build_pq_send(&w, &from, &other, 1_000_000, 100, 0x2bb4_0e60).unwrap_err();
         assert!(
             e.to_string()
-                .contains("only once the vault upgrade is active"),
+                .contains("only once the PQREADY upgrade is active"),
             "{e}"
         );
         let e = build_pq_send(&w, &from, &ecc_to(), 50_000_000, 100, VAULT_BRANCH_ID).unwrap_err();

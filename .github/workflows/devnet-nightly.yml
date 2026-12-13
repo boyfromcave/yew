@@ -46,7 +46,7 @@ on:
     - cron: '17 3 * * *'   # upgrade/yugen, by schedule-fanout
     - cron: '17 3 * * 0'   # upgrade/vault (weekly), by schedule-fanout
   pull_request:
-    branches: [upgrade/vault, upgrade/yugen]
+    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
     paths:
       - 'core/**'
       - 'proto/**'

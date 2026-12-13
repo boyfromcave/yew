@@ -66,7 +66,10 @@ use crate::tx::{txid_from_hex, OutPoint};
 /// `12` is the Yugen line (the `yugen_*` RPCs; no `yed_*` shape change) and `13` its free-movement
 /// release (`yugen_getinfo.pool_cap_zat` / `pool_cap_next_zat`, `getcoinbasetemplatefor.yugenrun` /
 /// `yugenwithheld`); neither changes a `YellowbackStreamer` answer this build reads: 9 to 13 are accepted.
-pub const KNOWN_RPCVERSION: i64 = 13;
+/// `14` is PQREADY (node 6.25.0-beta6: the upgrade slot before Vault, branch `50515231`, and the
+/// post-quantum coinbase rule, `getblocktemplate.pqcoinbase`); no `yed_*` shape change from 11: 9 to 14
+/// are accepted.
+pub const KNOWN_RPCVERSION: i64 = 14;
 
 /// The oldest node `rpcversion` this build still accepts (9: an 8 node prints the pre-D-9
 /// post-quantum form this build refuses).
@@ -767,28 +770,46 @@ impl YellowbackClient {
 /// The vault upgrade's activation height in a `GetChainInfo` answer (`upgrades`, branch
 /// `6d5b7a31`), `None` when it is absent or unscheduled (height 0).
 pub fn vault_activation(ci: &rpc::YedChainInfo) -> Option<u64> {
+    activation_of(ci, crate::params::VAULT_BRANCH_ID)
+}
+
+/// The activation height of the upgrade with consensus branch id `branch` in a `GetChainInfo`
+/// answer, `None` when it is absent or unscheduled (height 0).
+fn activation_of(ci: &rpc::YedChainInfo, branch: u32) -> Option<u64> {
     ci.upgrades
         .iter()
         .find(|u| {
-            u32::from_str_radix(u.branch_id.trim_start_matches("0x"), 16)
-                .is_ok_and(|b| b == crate::params::VAULT_BRANCH_ID)
+            u32::from_str_radix(u.branch_id.trim_start_matches("0x"), 16).is_ok_and(|b| b == branch)
         })
         .filter(|u| u.activation_height > 0)
         .map(|u| u.activation_height as u64)
 }
 
-/// The upgrade heights before the vault upgrade in a `GetChainInfo` answer, as the light
+/// The activation heights of PQREADY, Vault and Yugen in a `GetChainInfo` answer
+/// ([`crate::params::signing_branch_id_for`] reads them on regtest).
+pub fn activations(ci: &rpc::YedChainInfo) -> crate::params::Activations {
+    crate::params::Activations {
+        pqready: activation_of(ci, crate::params::PQREADY_BRANCH_ID),
+        vault: vault_activation(ci),
+        yugen: activation_of(ci, crate::params::YUGEN_BRANCH_ID),
+    }
+}
+
+/// The upgrade heights other than the vault upgrade's in a `GetChainInfo` answer, as the light
 /// library's regtest spec (`name=height`, `none` for an upgrade the server does not list or
-/// lists unscheduled), every upgrade through Canopy by branch id (yewd's `upgrades_spec`).
-/// `None` when the answer lists no upgrade at all (a server without them).
+/// lists unscheduled), every upgrade through Canopy, PQREADY and Yugen by branch id (yewd's
+/// `upgrades_spec`), so a Sapling build for a block at or past PQREADY or Yugen signs for the
+/// branch the node expects. `None` when the answer lists no upgrade at all (a server without them).
 pub fn upgrades_spec(ci: &rpc::YedChainInfo) -> Option<String> {
-    const BRANCHES: [(&str, u32); 6] = [
+    const BRANCHES: [(&str, u32); 8] = [
         ("overwinter", 0x5ba8_1b19),
         ("sapling", 0x76b8_09bb),
         ("ycash", 0x374d_694f),
         ("blossom", 0x8e47_1bd6),
         ("heartwood", 0x6631_4da3),
         ("canopy", 0x19bd_2d2f),
+        ("pqready", crate::params::PQREADY_BRANCH_ID),
+        ("yugen", crate::params::YUGEN_BRANCH_ID),
     ];
     if ci.upgrades.is_empty() {
         return None;
@@ -902,10 +923,23 @@ mod tests {
         ];
         assert_eq!(
             upgrades_spec(&ci).unwrap(),
-            "overwinter=1,sapling=1,ycash=1,blossom=1,heartwood=1,canopy=150"
+            "overwinter=1,sapling=1,ycash=1,blossom=1,heartwood=1,canopy=150,pqready=none,yugen=none"
+        );
+        ci.upgrades.push(up("50515231", 280));
+        ci.upgrades.push(up("59474e30", 300));
+        assert!(upgrades_spec(&ci)
+            .unwrap()
+            .ends_with(",canopy=150,pqready=280,yugen=300"));
+        assert_eq!(
+            activations(&ci),
+            crate::params::Activations {
+                pqready: Some(280),
+                vault: Some(290),
+                yugen: Some(300)
+            }
         );
         ci.upgrades.retain(|u| u.branch_id != "19bd2d2f");
-        assert!(upgrades_spec(&ci).unwrap().ends_with(",canopy=none"));
+        assert!(upgrades_spec(&ci).unwrap().contains(",canopy=none,"));
     }
 
     #[test]
@@ -939,10 +973,10 @@ mod tests {
 
     #[test]
     fn rpcversion_window() {
-        // beta3 (R-1, B3-D5), beta4 (tag v2) and the Yugen line: 9 to 13 (12 and 13 the Yugen nodes).
-        assert_eq!((MIN_RPCVERSION, KNOWN_RPCVERSION), (9, 13));
-        assert!((9..=13).all(rpcversion_accepted));
-        for v in [0, 5, 7, 8, 14] {
+        // beta3 (R-1, B3-D5), beta4 (tag v2), the Yugen line (12, 13) and PQREADY (14): 9 to 14.
+        assert_eq!((MIN_RPCVERSION, KNOWN_RPCVERSION), (9, 14));
+        assert!((9..=14).all(rpcversion_accepted));
+        for v in [0, 5, 7, 8, 15] {
             assert!(!rpcversion_accepted(v), "rpcversion {v} must be refused");
         }
     }

@@ -2120,3 +2120,65 @@ async fn a_post_quantum_miner_shields_a_lone_coinbase() {
         assert_eq!(f.zbalance(&zaddr).await, shielded);
     }
 }
+
+/// The PQREADY coinbase rule, step 1 (ycash6 doc/pqready.md, `IsCoinbaseShieldingWaived`): from
+/// the step 1 height the node announces in `getblocktemplate.pqcoinbase`, a mature coinbase at a
+/// post-quantum address is spent as any coin (a transparent recipient, change back to the
+/// source). While the wallet has not read the step heights it keeps the shielding rule.
+#[tokio::test]
+async fn a_post_quantum_coinbase_is_free_from_step_1() {
+    let mut f = fixture("pqcoinbase-step1").await;
+    let (slh, ecc) = (f.slh.clone(), f.ecc.clone());
+    let reward = 10 * COIN;
+    f.node.mine(vec![coinbase(2, addr_script(&slh), reward)], 0);
+    for _ in 0..100 {
+        f.mine();
+    }
+    f.w.sync(&f.node).await.unwrap();
+    // tip 102: the coinbase is mature (101 deep); no template read yet (the mock makes none), so
+    // a transparent recipient keeps it out
+    let sent0 = f.node.0.lock().unwrap().sent.len();
+    let e = f
+        .send(
+            &slh,
+            &[(&ecc, 7 * COIN)],
+            None,
+            Some("AllowFullyTransparent"),
+        )
+        .await
+        .unwrap_err();
+    assert!(e.1.contains("mining rewards (coinbase)"), "{e:?}");
+    assert_eq!(f.node.0.lock().unwrap().sent.len(), sent0);
+    // the node announces step 1 from 103 (no step 2); read at the next tip
+    f.node.0.lock().unwrap().answers.insert(
+        "getblocktemplate".into(),
+        Ok(json!({"height": 104, "pqcoinbase": {"step": 1, "step1height": 103, "step2height": -1}})),
+    );
+    f.mine_sync().await;
+    f.send(
+        &slh,
+        &[(&ecc, 7 * COIN)],
+        None,
+        Some("AllowFullyTransparent"),
+    )
+    .await
+    .unwrap();
+    let (tx, _) = f.last_sent();
+    let cb = f.w.coins.iter().any(|c| {
+        c.coinbase
+            && tx
+                .vin
+                .iter()
+                .any(|i| yew_core::tx::txid_hex(&i.prevout.txid) == c.txid)
+    });
+    assert!(cb, "the mature coinbase is selected");
+    assert_eq!(tx.vout[0].script_pubkey, addr_script(&ecc));
+    assert_eq!(tx.vout[0].value, 7 * COIN);
+    assert!(
+        tx.vout
+            .iter()
+            .skip(1)
+            .any(|o| o.script_pubkey == addr_script(&slh)),
+        "change back to the source"
+    );
+}

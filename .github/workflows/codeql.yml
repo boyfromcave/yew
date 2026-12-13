@@ -15,7 +15,7 @@ name: codeql
 
 on:
   push:
-    branches: [upgrade/vault, upgrade/yugen]
+    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
   pull_request:
     paths-ignore: ['**.md', 'docs/**']
   schedule:

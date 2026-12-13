@@ -96,12 +96,12 @@ pub fn build_yec_send(
         coins::select_yec_linking(&spendable, amount + FEE_ZAT, send_everything, allow_linking)?;
     // ycash6 EnsurePQRecipientPayable, checked here whatever the server offers (W-P1: without the
     // Yellowback service there is no dry run to say it): a post-quantum key is paid only under
-    // the Vault branch, a Falcon key only once Falcon is active, at the next block. The signature
+    // PQREADY or a later branch, a Falcon key only once Falcon is active, at the next block. The signature
     // commits to the branch, so a node on another branch refuses the transaction.
     if let gate::Path::YecToPq(id) = path {
-        if branch_id != crate::params::VAULT_BRANCH_ID {
+        if !crate::params::pq_active(branch_id) {
             return Err(WalletError::Other(
-                "post-quantum addresses can be paid only once the vault upgrade is active at the next block".into(),
+                "post-quantum addresses can be paid only once the PQREADY upgrade is active at the next block".into(),
             ));
         }
         if id.scheme == crate::pq::SCHEME_FN_DSA_512 && !wallet.pq_terms().falcon_at(tip + 1) {
@@ -416,7 +416,7 @@ mod tests {
         t.falcon_active = true;
         w.set_pq_terms_for_test(t);
         let e = build_yec_send(&w, to, 20_000, false, false, 100, 1).unwrap_err();
-        assert!(e.to_string().contains("vault upgrade is active"), "{e}");
+        assert!(e.to_string().contains("PQREADY upgrade is active"), "{e}");
         let p = build_yec_send(&w, to, 20_000, false, false, 100, 0x6d5b_7a31).unwrap();
         let (tx, _) = Transaction::parse(&p.raw).unwrap();
         let id = keys::parse_pq_yec_address(Network::Regtest, to).unwrap();

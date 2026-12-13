@@ -1510,7 +1510,7 @@ where
 {
     use super::any_to_any as plan;
     let other = |m: String| WalletError::Other(m);
-    if branch_id != crate::params::VAULT_BRANCH_ID {
+    if !crate::params::vault_active(branch_id) {
         return Err(other(
             "post-quantum addresses can be spent from only once the vault upgrade is active at the next block".into(),
         ));
