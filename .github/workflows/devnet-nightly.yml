@@ -123,7 +123,7 @@ jobs:
       NODE_ARTIFACT: node-bin
       NODE_RUN_ID: ${{ inputs.node_run_id }}
       LWD_REPO: https://github.com/boyfromcave/lightwalletd.git
-      GO_VERSION: '1.26.11'  # lightwalletd-dd's go.mod toolchain at proto/PIN
+      GO_VERSION: '1.26.12'  # lightwalletd-dd's go.mod toolchain at proto/PIN
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
