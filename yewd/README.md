@@ -149,6 +149,9 @@ YCASH6_QA=... ZCASHD=... YEWD_BIN=... <workspace>/.venv/bin/python yewd/qa/s4_co
 # a plain ycashd peer with only Overwinter and Sapling set cannot be paired with koganyd on regtest
 # (koganyd puts Blossom, Heartwood and Canopy at the Sapling height): s6 gives every node all of them at 1
 YCASH6_QA=... ZCASHD=... [YEWD_BIN=... [YEWD_KOGANY=...]] <workspace>/.venv/bin/python yewd/qa/s6_gaps.py --tmpdir=<dir> --portseed=<n>
+# Sapling withdraw-only (getblockchaininfo.saplingWithdrawOnly): the wallet's refusals at the call from W and
+# the Sapling sends that stay open, a plain ycashd column then yewd; needs a ycash6 with the rule (#227)
+YCASH6_QA=... ZCASHD=... [YEWD_BIN=...] YUGEN_LEAFVERIFY=<yugen-leafverify> <workspace>/.venv/bin/python yewd/qa/yewd_sapling_withdraw_only.py --tmpdir=<dir> --portseed=<n>
 # the pinned PQ wallet vectors from kogany (else yew's byte-identical copy is replayed)
 YEWD_PQ_WALLET_VECTORS=<kogany>/testdata/yellowback/pq_wallet_vectors.json cargo test --manifest-path yewd/Cargo.toml -p yewd-signer
 ```

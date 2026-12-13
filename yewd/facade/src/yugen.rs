@@ -5029,6 +5029,9 @@ where
     Fut: std::future::Future<Output = Result<Value, (i64, String)>>,
 {
     let z = zats_of(amount).ok_or((-3, "Invalid amount".to_string()))?;
+    // Sapling withdraw-only: the Sapling leg is a deposit into Sapling; refused before the
+    // withdrawal (an operation started below the height that meets it fails here by name)
+    crate::yugen_account::refuse_to_sapling_if_withdraw_only(z).await?;
     let memo_hex = match memo.as_str().filter(|m| !m.is_empty()) {
         Some(m) if m.len() > 512 => return Err((-8, "memo longer than 512 bytes".into())),
         Some(m) => Some(hex::encode(m.as_bytes())),

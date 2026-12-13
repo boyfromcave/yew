@@ -256,6 +256,13 @@ impl Wallet {
                 ),
             ));
         }
+        // Sapling withdraw-only (ycashd ShieldPQCoinbase, TransactionEffects::SaplingWithdrawOnlyRefusal):
+        // shielding into Sapling adds the shielded value to it
+        if let Some(m) =
+            crate::withdraw_only::refusal(next.sapling_withdraw_only, next.height, net, 0)
+        {
+            return Err(invalid(m));
+        }
         // a transparent sender, a shielded recipient
         let build_refusal = (!plan::policy_allows(&policy, "AllowRevealedSenders")).then(|| {
             format!(

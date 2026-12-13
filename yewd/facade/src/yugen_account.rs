@@ -712,6 +712,24 @@ fn fee_refusal(p: &[Value], what: &str) -> RpcResult<()> {
     }
 }
 
+/// Sapling withdraw-only (ycashd `z_sendmany` from the Yugen account, `yewd_wallet::withdraw_only`):
+/// a payment to a Sapling address is a withdrawal to a transparent hop and a deposit into Sapling,
+/// refused by name (before anything is withdrawn) where the node's next block is at or above its
+/// `getblockchaininfo.saplingWithdrawOnly.height`. Read from the node at each call.
+pub(crate) async fn refuse_to_sapling_if_withdraw_only(amount_zat: u64) -> RpcResult<()> {
+    let i = node("getblockchaininfo", json!([])).await?;
+    let next = i["blocks"].as_u64().unwrap_or(0).saturating_add(1);
+    let next = u32::try_from(next).unwrap_or(u32::MAX);
+    let w = yewd_wallet::withdraw_only::height_of(&i);
+    match w.filter(|_| yewd_wallet::withdraw_only::active(w, next)) {
+        Some(w) => Err((
+            -8,
+            yewd_wallet::withdraw_only::message(w, i64::try_from(amount_zat).unwrap_or(i64::MAX)),
+        )),
+        None => Ok(()),
+    }
+}
+
 async fn yugen_active_next() -> RpcResult<()> {
     let i = node("yugen_getinfo", json!([])).await?;
     if i["active"] != json!(true) {
@@ -803,6 +821,9 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
             }
         };
     yugen_active_next().await?;
+    if matches!(kind, Kind::Sapling) {
+        refuse_to_sapling_if_withdraw_only(amount).await?;
+    }
     let ctx = json!({"fromaddress": p[0], "amounts": p[1]});
     // sixth review round, 4(b): the recipient's {"pay_while_undecided": true}
     let opts = crate::yugen::PayOpts::of(p[1].get(0));

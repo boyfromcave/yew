@@ -2460,3 +2460,95 @@ async fn pqready_alone_below_vault() {
         assert!(!under(VAULT_BRANCH), "input {i}: not for Vault");
     }
 }
+
+/// Sapling withdraw-only (ycash6 doc/yugen-node.md, ycashd's wallet refusals): below the height
+/// the node reports nothing changes; from it a transparent, post-quantum or ANY_TADDR source
+/// paying Sapling, a merge of transparent coins into Sapling and a YED spend to a Sapling `to`
+/// are refused by name before any proof, while Sapling to transparent (with Sapling change) and
+/// Sapling to Sapling still go through with a non-negative value balance.
+#[tokio::test]
+async fn sapling_withdraw_only_refusals() {
+    let mut f = fixture("withdraw-only").await;
+    let zaddr = f.zaddr.clone();
+    let ecc = f.ecc.clone();
+    let fn_ = f.fn_.clone();
+    let text = |v: yewd_wallet::json::J| v.text().trim_matches('"').to_string();
+    let z2 = text(f.w.call(&f.node, "z_getnewaddress", &[]).await.unwrap());
+    // the height is set but not reached: a deposit into Sapling is built as before
+    let next = f.node.0.lock().unwrap().blocks.len() as u64;
+    f.node.0.lock().unwrap().sapling_withdraw_only = Some(next + 1);
+    f.send(&ecc, &[(&zaddr, 2 * COIN)], None, None)
+        .await
+        .unwrap();
+    f.mine_sync().await;
+    assert_eq!(f.zbalance(&zaddr).await, 2 * COIN);
+    // the next block is at the height now
+    let w = f.node.0.lock().unwrap().blocks.len() as u64;
+    assert_eq!(w, next + 1);
+    let named = |amount: &str| {
+        format!(
+            "Sapling withdraw-only: from height {w} no transaction may add value to the Sapling pool, and this one would add {amount} (bad-txns-sapling-withdraw-only). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."
+        )
+    };
+    let sent_before = f.node.0.lock().unwrap().sent.len();
+    for src in [ecc.as_str(), fn_.as_str(), "ANY_TADDR"] {
+        let e = f
+            .send(src, &[(&zaddr, COIN / 10)], None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e, (-8, named("0.10")), "{src} -> Sapling");
+    }
+    // a mixed send: only its Sapling part is counted
+    let r_ecc = yew_core::keys::encode_p2pkh(Network::Regtest, &[0x33; 20]);
+    let e = f
+        .send(&ecc, &[(&r_ecc, COIN), (&zaddr, COIN / 4)], None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e, (-8, named("0.25")));
+    // z_mergetoaddress of transparent coins into Sapling
+    let e =
+        f.w.call(&f.node, "z_mergetoaddress", &[json!([ecc]), json!(zaddr)])
+            .await
+            .unwrap_err();
+    assert_eq!(e.code, -8);
+    assert!(
+        e.message.starts_with(&format!(
+            "Sapling withdraw-only: from height {w} no transaction may add value"
+        )) && e.message.contains("(bad-txns-sapling-withdraw-only)"),
+        "{}",
+        e.message
+    );
+    // a YED spend or a bond withdrawal paying a Sapling `to`: refused at the call
+    let to_named = format!(
+        "bad-address: to: Sapling withdraw-only: from height {w} no transaction may add value to the Sapling pool, so this cannot pay the Sapling address {zaddr} (bad-txns-sapling-withdraw-only); give a transparent address as `to`"
+    );
+    let vault = "11".repeat(32);
+    for (m, p) in [
+        ("yed_redeem", vec![json!(vault), json!(zaddr)]),
+        ("yed_claim", vec![json!(vault), json!(zaddr)]),
+        ("yed_withdrawbond", vec![json!(0), json!(zaddr)]),
+    ] {
+        let e = f.w.call(&f.node, m, &p).await.unwrap_err();
+        assert_eq!((e.code, e.message), (-8, to_named.clone()), "{m}");
+    }
+    assert_eq!(
+        f.node.0.lock().unwrap().sent.len(),
+        sent_before,
+        "nothing refused was handed to the node"
+    );
+    // Sapling to transparent, its change a Sapling note back to the source: a withdrawal
+    f.send(&zaddr, &[(&r_ecc, COIN / 2)], None, None)
+        .await
+        .unwrap();
+    let (tx, _) = f.last_sent();
+    assert!(tx.shielded.spends >= 1 && tx.shielded.value_balance > 0);
+    f.mine_sync().await;
+    // Sapling to Sapling: the notes spent cover the payment and the change
+    f.send(&zaddr, &[(&z2, COIN / 2)], None, None)
+        .await
+        .unwrap();
+    let (tx, _) = f.last_sent();
+    assert!(tx.shielded.value_balance > 0, "the fee leaves Sapling");
+    f.mine_sync().await;
+    assert_eq!(f.zbalance(&z2).await, COIN / 2);
+}

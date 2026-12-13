@@ -43,6 +43,7 @@ pub mod shield;
 pub mod state;
 pub mod vaultrpc;
 pub mod watch;
+pub mod withdraw_only;
 pub mod yed;
 pub mod yugendeposit;
 pub mod zfund;

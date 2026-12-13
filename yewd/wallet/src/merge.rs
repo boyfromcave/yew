@@ -433,6 +433,19 @@ impl Wallet {
                 }
             }
         }
+        // Sapling withdraw-only (ycashd z_mergetoaddress, TransactionEffects::SaplingWithdrawOnlyRefusal):
+        // a merge into Sapling of more than the Sapling notes it spends; a merge of Sapling notes
+        // alone into Sapling is allowed (its fee comes out of them)
+        if dest.is_err() {
+            if let Some(m) = crate::withdraw_only::refusal(
+                next.sapling_withdraw_only,
+                next.height,
+                net,
+                merged_z,
+            ) {
+                return Err(invalid(m));
+            }
+        }
         // the privacy policy (ycashd's GetRequiredPrivacyPolicy, as z_sendmany's)
         let t_in = !sel.is_empty();
         let t_out = dest.is_ok();

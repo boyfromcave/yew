@@ -103,6 +103,7 @@ impl Wallet {
         };
         let min_out = bound(4, "minOutZat")?;
         let max_burn = bound(5, "maxBurnCents")?;
+        self.refuse_sapling_to_if_withdraw_only(node, &to).await?;
         if let Some(sp) = Self::mempool_spender(node, &op).await? {
             return Err(RpcError::new(code::WALLET_ERROR, format!("vault-spend-pending: the vault {txid_s}:0 already has a spend in the mempool ({sp}); wait for it to confirm or expire")));
         }
