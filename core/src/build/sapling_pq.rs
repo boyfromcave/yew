@@ -135,9 +135,9 @@ pub fn plan_sapling_to_pq(
         }
     };
     // ycash6 EnsurePQRecipientPayable
-    if branch_id != VAULT_BRANCH_ID {
+    if !params::pq_active(branch_id) {
         return Err(other(
-            "post-quantum addresses can be paid only once the vault upgrade is active at the next block",
+            "post-quantum addresses can be paid only once the PQREADY upgrade is active at the next block",
         ));
     }
     if id.scheme == crate::pq::SCHEME_FN_DSA_512 && !wallet.pq_terms().falcon_at(tip + 1) {
@@ -643,7 +643,7 @@ mod tests {
         let side = SaplingSide::of(&w, &params_dir()).unwrap();
         // not before the vault upgrade; not to a non-PQ recipient
         let e = err(build(&mut w, &side, &to, 1_000_000, 0x4dec4df0, &f));
-        assert!(e.contains("vault upgrade is active"), "{e}");
+        assert!(e.contains("PQREADY upgrade is active"), "{e}");
         let ecc = keys::encode_p2pkh(w.network, &[3; 20]);
         let e = err(build(&mut w, &side, &ecc, 1_000_000, VAULT_BRANCH_ID, &f));
         assert!(e.contains("post-quantum address"), "{e}");

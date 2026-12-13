@@ -808,7 +808,7 @@ dependencies = [
 [[package]]
 name = "equihash"
 version = "0.3.0"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "blake2b_simd",
  "corez",
@@ -833,7 +833,7 @@ dependencies = [
 [[package]]
 name = "f4jumble"
 version = "0.1.1"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "blake2b_simd",
 ]
@@ -2648,7 +2648,7 @@ dependencies = [
 [[package]]
 name = "schemerz-rusqlite"
 version = "0.370.0"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "rusqlite",
  "schemerz",
@@ -3787,7 +3787,7 @@ dependencies = [
 [[package]]
 name = "x402-ycash-light"
 version = "0.1.0"
-source = "git+https://github.com/boyfromcave/x402-ycash.git?rev=192d96e815427636376f0f9a8b84610348a3467b#192d96e815427636376f0f9a8b84610348a3467b"
+source = "git+https://github.com/boyfromcave/x402-ycash.git?rev=3555728debfa1469711ebca2fe4bf142e4d032d5#3555728debfa1469711ebca2fe4bf142e4d032d5"
 dependencies = [
  "bip0039",
  "bytes",
@@ -4068,7 +4068,7 @@ dependencies = [
 [[package]]
 name = "zcash_address"
 version = "0.12.0"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "bech32",
  "bs58",
@@ -4081,7 +4081,7 @@ dependencies = [
 [[package]]
 name = "zcash_client_backend"
 version = "0.22.0"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "base64 0.22.1",
  "bech32",
@@ -4124,7 +4124,7 @@ dependencies = [
 [[package]]
 name = "zcash_client_sqlite"
 version = "0.20.2"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "bitflags",
  "bs58",
@@ -4166,7 +4166,7 @@ dependencies = [
 [[package]]
 name = "zcash_encoding"
 version = "0.4.0"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "corez",
  "hex",
@@ -4176,7 +4176,7 @@ dependencies = [
 [[package]]
 name = "zcash_keys"
 version = "0.14.0"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "bech32",
  "blake2b_simd",
@@ -4217,7 +4217,7 @@ dependencies = [
 [[package]]
 name = "zcash_primitives"
 version = "0.28.0"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "blake2b_simd",
  "block-buffer 0.11.0-rc.3",
@@ -4247,7 +4247,7 @@ dependencies = [
 [[package]]
 name = "zcash_proofs"
 version = "0.28.0"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "bellman",
  "blake2b_simd",
@@ -4268,7 +4268,7 @@ dependencies = [
 [[package]]
 name = "zcash_protocol"
 version = "0.9.0"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "corez",
  "document-features",
@@ -4306,7 +4306,7 @@ dependencies = [
 [[package]]
 name = "zcash_transparent"
 version = "0.8.0"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "bip32",
  "bs58",
@@ -4457,7 +4457,7 @@ dependencies = [
 [[package]]
 name = "zip321"
 version = "0.8.0"
-source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb#c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb"
+source = "git+https://github.com/boyfromcave/librustzcash6.git?rev=31e04e18bda982179f02c104421a3345a8957e9c#31e04e18bda982179f02c104421a3345a8957e9c"
 dependencies = [
  "base64 0.22.1",
  "nom",

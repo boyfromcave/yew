@@ -184,7 +184,7 @@ impl Wallet {
                 Some(n) if n.height.is_some() && n.value == c.value && n.script == c.script => {}
                 _ => continue,
             }
-            if c.coinbase && shield_coinbase {
+            if c.coinbase && shield_coinbase && !self.coinbase_waived(&c.script) {
                 coinbase_value += c.value;
                 continue;
             }
