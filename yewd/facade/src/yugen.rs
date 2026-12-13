@@ -5029,8 +5029,9 @@ where
     Fut: std::future::Future<Output = Result<Value, (i64, String)>>,
 {
     let z = zats_of(amount).ok_or((-3, "Invalid amount".to_string()))?;
-    // Sapling withdraw-only: the Sapling leg is a deposit into Sapling; refused before the
-    // withdrawal (an operation started below the height that meets it fails here by name)
+    // Sapling withdraw-only: the Sapling leg is a deposit into Sapling, refused before the
+    // withdrawal. The check runs only here, at the call: a boundary that passes while the
+    // withdrawal is pending is met by the Sapling leg's refusal ([`sapling_leg_refused`])
     crate::yugen_account::refuse_to_sapling_if_withdraw_only(z).await?;
     let memo_hex = match memo.as_str().filter(|m| !m.is_empty()) {
         Some(m) if m.len() > 512 => return Err((-8, "memo longer than 512 bytes".into())),
@@ -5100,7 +5101,8 @@ where
             json!("AllowRevealedSenders"),
         ],
     )
-    .await?;
+    .await
+    .map_err(|e| sapling_leg_refused(&wtxid, &hop, e))?;
     let opid = opid.as_str().unwrap_or("").to_string();
     for _ in 0..600 {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -5126,6 +5128,20 @@ where
         -4,
         format!("Yugen -> Sapling: operation {opid} still running"),
     ))
+}
+
+/// The Sapling leg's `z_sendmany` refused at its call (ycash6 `YugenAccountOp`, rpcwallet.cpp: Sapling
+/// withdraw-only when the boundary passed while the withdrawal waited): the withdrawal is done either
+/// way, so the refusal says where the coins are (`RPC_WALLET_ERROR`).
+pub(crate) fn sapling_leg_refused(
+    wtxid: &str,
+    hop: &str,
+    (_, msg): (i64, String),
+) -> (i64, String) {
+    (
+        -4,
+        format!("Yugen -> Sapling: the withdrawal {wtxid} is done; the Sapling send was refused ({msg}): the coins are at the wallet's own transparent address {hop}"),
+    )
 }
 
 #[cfg(test)]

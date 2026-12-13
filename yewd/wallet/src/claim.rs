@@ -214,6 +214,10 @@ impl Wallet {
         a: &ClaimArgs,
         pm: &PendingMint,
     ) -> Result<J, RpcError> {
+        // Again here (ycashd CompleteClaim): a claim completed after its carrier (wait=false, or
+        // parked) runs a block or more after the call, and the withdraw-only height may have
+        // passed meanwhile; it then fails with the named reason
+        self.refuse_sapling_to_if_withdraw_only(node, &a.to).await?;
         let txid = yew_core::tx::txid_from_hex(&a.vault_txid)
             .map_err(|e| RpcError::new(code::MISC_ERROR, e))?;
         let op = OutPoint { txid, n: 0 };
