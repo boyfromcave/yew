@@ -152,7 +152,7 @@ pub const LEGACY_SHADOW_BRANCH_ID: u32 = 0x3570_6728;
 /// at or above `height` commits to (ZIP-243), `None` = not scheduled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Upgrade {
-    /// The fixture's name (`overwinter` … `canopy`, `nu5`, `vault`).
+    /// The fixture's name (`overwinter` … `canopy`, `nu5`, `pqready`, `vault`, `yugen`).
     pub name: &'static str,
     /// The consensus branch id.
     pub branch_id: u32,
@@ -169,8 +169,8 @@ const fn up(name: &'static str, branch_id: u32, height: Option<u64>) -> Upgrade 
 }
 
 /// Ycash mainnet's upgrades (ycash6 `src/chainparams.cpp` `CMainParams`, `:115-162`): no NU5 and
-/// no PQREADY or Vault height (the gate-passing release sets them, P8).
-pub const MAINNET_UPGRADES: [Upgrade; 9] = [
+/// no PQREADY, Vault or Yugen height (the gate-passing release sets them, P8).
+pub const MAINNET_UPGRADES: [Upgrade; 10] = [
     up("overwinter", 0x5ba8_1b19, Some(347_500)),
     up("sapling", 0x76b8_09bb, Some(419_200)),
     up("ycash", 0x374d_694f, Some(570_000)),
@@ -180,6 +180,7 @@ pub const MAINNET_UPGRADES: [Upgrade; 9] = [
     up("nu5", 0xf919_a198, None),
     up("pqready", PQREADY_BRANCH_ID, None),
     up("vault", VAULT_BRANCH_ID, None),
+    up("yugen", YUGEN_BRANCH_ID, None),
 ];
 
 /// testnet-yb-fast's upgrades (ycash6 `src/chainparams.cpp` `CTestNetParams` `:440-476`,
@@ -187,9 +188,9 @@ pub const MAINNET_UPGRADES: [Upgrade; 9] = [
 /// ceremony fixes it), PQREADY at the same height (ycash6 upgrade/pqready: the epoch from 510,400 is
 /// Vault's, so nothing there is under PQREADY's id). librustzcash6's `TEST_NETWORK` carries the
 /// same heights (the light library's Sapling builds; `shielded::check_light_params` refuses them if
-/// the two ever differ). The node schedules Yugen at 513,488 too; this table does not, see
-/// [`Network::branch_ids`].
-pub const TESTNET_FAST_UPGRADES: [Upgrade; 9] = [
+/// the two ever differ). Yugen at 513,488 (`CTestNetFastParams`; librustzcash6 #31 gives
+/// `TEST_NETWORK` the same height): from there a transaction signs for `59474e30`.
+pub const TESTNET_FAST_UPGRADES: [Upgrade; 10] = [
     up("overwinter", 0x5ba8_1b19, Some(207_500)),
     up("sapling", 0x76b8_09bb, Some(280_000)),
     up("ycash", 0x374d_694f, Some(510_248)),
@@ -199,6 +200,7 @@ pub const TESTNET_FAST_UPGRADES: [Upgrade; 9] = [
     up("nu5", 0xf919_a198, None),
     up("pqready", PQREADY_BRANCH_ID, Some(510_400)),
     up("vault", VAULT_BRANCH_ID, Some(510_400)),
+    up("yugen", YUGEN_BRANCH_ID, Some(513_488)),
 ];
 
 impl Network {
@@ -224,7 +226,7 @@ impl Network {
 
     /// The compiled-in upgrade table: mainnet's and testnet-yb-fast's; `None` on regtest, whose
     /// heights are the node's `-nuparams` (the server's `GetChainInfo.upgrades`).
-    pub fn upgrades(self) -> Option<&'static [Upgrade; 9]> {
+    pub fn upgrades(self) -> Option<&'static [Upgrade; 10]> {
         match self {
             Network::Mainnet => Some(&MAINNET_UPGRADES),
             Network::Testnet => Some(&TESTNET_FAST_UPGRADES),
@@ -588,9 +590,8 @@ impl Network {
     /// so they are never accepted. Regtest activates the upgrades by `-nuparams`; the devnet
     /// signs under Canopy (`yellowback_util.py:139`). Every Ycash epoch after Canopy is listed:
     /// PQREADY, Vault and Yugen. Which one a transaction signs for is [`signing_branch_id_for`]'s
-    /// rule; on mainnet and testnet it reads this build's table, which has no Yugen height (the
-    /// fast testnet's node has 513,488, librustzcash6's `TEST_NETWORK` none), so there a server
-    /// past Yugen is refused at signing ([`BranchError::Mismatch`]), never signed for.
+    /// rule; on mainnet and testnet it reads this build's table (Yugen at 513,488 on testnet, as
+    /// the fast testnet's node and librustzcash6's `TEST_NETWORK`; none on mainnet).
     pub fn branch_ids(self) -> &'static [u32] {
         const YCASH_EPOCHS: [u32; 8] = [
             0x374d_694f,       // Ycash
@@ -1663,18 +1664,47 @@ mod tests {
             signing_branch_id_for(r, PQREADY_BRANCH_ID, 200, Activations::default(), None),
             Err(BranchError::VaultActivationUnknown { .. })
         ));
-        // testnet-yb-fast: PQREADY and Vault at 510,400, so Vault from there; no Yugen in this
-        // build's table, so a server past the node's 513,488 is refused, not signed for
+        // testnet-yb-fast: PQREADY and Vault at 510,400, so Vault from there; Yugen from 513,488
+        // (the node's height, and librustzcash6's TEST_NETWORK since #31)
         let t = Network::Testnet;
         assert_eq!(t.branch_id_at(510_400), Some(VAULT_BRANCH_ID));
+        assert_eq!(t.branch_id_at(513_487), Some(VAULT_BRANCH_ID));
+        assert_eq!(t.branch_id_at(513_488), Some(YUGEN_BRANCH_ID));
         assert_eq!(
             signing_branch_id_for(t, CANOPY, 510_400, Activations::default(), None),
             Ok(VAULT_BRANCH_ID)
         );
-        assert!(matches!(
+        assert_eq!(
+            signing_branch_id_for(t, VAULT_BRANCH_ID, 513_487, Activations::default(), None),
+            Ok(VAULT_BRANCH_ID)
+        );
+        assert_eq!(
+            signing_branch_id_for(
+                t,
+                VAULT_BRANCH_ID,
+                513_488,
+                Activations::default(),
+                Some(YUGEN_BRANCH_ID)
+            ),
+            Ok(YUGEN_BRANCH_ID)
+        );
+        assert_eq!(
             signing_branch_id_for(t, YUGEN_BRANCH_ID, 513_500, alone, Some(YUGEN_BRANCH_ID)),
+            Ok(YUGEN_BRANCH_ID)
+        );
+        // a server signing past 513,488 under Vault is refused
+        assert!(matches!(
+            signing_branch_id_for(
+                t,
+                VAULT_BRANCH_ID,
+                513_488,
+                Activations::default(),
+                Some(VAULT_BRANCH_ID)
+            ),
             Err(BranchError::Mismatch { .. })
         ));
+        // mainnet schedules no Yugen
+        assert_eq!(Network::Mainnet.activation_height("yugen"), None);
         // the gates the builders apply
         assert!(!pq_active(CANOPY) && pq_active(PQREADY_BRANCH_ID));
         assert!(pq_active(VAULT_BRANCH_ID) && pq_active(YUGEN_BRANCH_ID));

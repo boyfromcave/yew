@@ -10,12 +10,12 @@
 //! compares). This test pins YEW's compiled-in tables (`params::MAINNET_UPGRADES`,
 //! `params::TESTNET_FAST_UPGRADES`, the YED lifecycle column) to it, and checks what a spend built
 //! for testnet-yb-fast commits to at 510,300 (Canopy), 510,400 (the Vault activation block) and
-//! 510,421 (the fast network's tip on 2026-11-12).
+//! 510,421 (the fast network's tip on 2026-11-12), and 513,487 / 513,488 (Vault, then Yugen).
 
 use serde_json::Value;
 use yew_core::params::{
     self, signing_branch_id, BranchError, Network, TestnetProfile, Upgrade, MAINNET_UPGRADES,
-    SAPLING_VERSION_GROUP_ID, TESTNET_FAST_UPGRADES, VAULT_BRANCH_ID,
+    SAPLING_VERSION_GROUP_ID, TESTNET_FAST_UPGRADES, VAULT_BRANCH_ID, YUGEN_BRANCH_ID,
 };
 use yew_core::tx::{OutPoint, Transaction, TxIn, TxOut};
 
@@ -87,6 +87,9 @@ fn mainnet_and_fast_tables_are_the_nodes() {
     assert_eq!(Network::Mainnet.vault_activation_height(), None);
     assert_eq!(Network::Regtest.vault_activation_height(), None);
     assert_eq!(Network::Testnet.vault_activation_height(), Some(510_400));
+    // Yugen: 513,488 on fast (the node's CTestNetFastParams), none on mainnet
+    assert_eq!(Network::Testnet.activation_height("yugen"), Some(513_488));
+    assert_eq!(Network::Mainnet.activation_height("yugen"), None);
 }
 
 #[test]
@@ -191,6 +194,8 @@ fn fast_branch_ids_by_height() {
     assert_eq!(t.branch_id_at(510_399), Some(CANOPY));
     assert_eq!(t.branch_id_at(510_400), Some(VAULT_BRANCH_ID));
     assert_eq!(t.branch_id_at(510_421), Some(VAULT_BRANCH_ID));
+    assert_eq!(t.branch_id_at(513_487), Some(VAULT_BRANCH_ID));
+    assert_eq!(t.branch_id_at(513_488), Some(YUGEN_BRANCH_ID));
     assert_eq!(t.branch_id_at(1), Some(0));
     // mainnet: Canopy today
     assert_eq!(Network::Mainnet.branch_id_at(3_100_000), Some(CANOPY));
@@ -211,6 +216,9 @@ fn fast_signs_for_the_right_branch() {
     assert_eq!(fast_signing_branch(510_300), Ok(CANOPY));
     assert_eq!(fast_signing_branch(510_400), Ok(VAULT_BRANCH_ID));
     assert_eq!(fast_signing_branch(510_421), Ok(VAULT_BRANCH_ID));
+    assert_eq!(fast_signing_branch(513_487), Ok(VAULT_BRANCH_ID));
+    assert_eq!(fast_signing_branch(513_488), Ok(YUGEN_BRANCH_ID));
+    assert_eq!(fast_signing_branch(513_500), Ok(YUGEN_BRANCH_ID));
     // without GetChainInfo (no Yellowback service): the compiled height alone
     let t = Network::Testnet;
     assert_eq!(
@@ -264,6 +272,8 @@ fn a_transparent_spend_for_fast_commits_to_the_heights_branch() {
         (510_300u64, CANOPY),
         (510_400, VAULT_BRANCH_ID),
         (510_421, VAULT_BRANCH_ID),
+        (513_487, VAULT_BRANCH_ID),
+        (513_488, YUGEN_BRANCH_ID),
     ] {
         let branch = fast_signing_branch(next).unwrap();
         assert_eq!(branch, want, "{next}");
@@ -377,6 +387,8 @@ fn sapling_spend_for_fast_commits_to_the_heights_branch() {
         (510_399, CANOPY),
         (510_400, VAULT_BRANCH_ID),
         (510_421, VAULT_BRANCH_ID),
+        (513_487, VAULT_BRANCH_ID),
+        (513_488, YUGEN_BRANCH_ID),
     ] {
         let branch = BranchId::for_height(&p, BlockHeight::from_u32(h));
         assert_eq!(u32::from(branch), want, "{h}");

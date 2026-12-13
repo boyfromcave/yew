@@ -1,7 +1,7 @@
 {
  "source": {
   "repo": "boyfromcave/ycash6",
-  "commit": "f0527ac876dff3b0bfab398deb24e143a6ae9fe6",
+  "commit": "6767548ec27d4153b5a3e9a4a381965fc5cbe34a",
   "files": [
    "src/chainparams.cpp",
    "src/consensus/upgrades.cpp",
@@ -75,6 +75,11 @@
     {
      "name": "vault",
      "branch_id": "6d5b7a31",
+     "height": null
+    },
+    {
+     "name": "yugen",
+     "branch_id": "59474e30",
      "height": null
     }
    ],
@@ -169,6 +174,11 @@
      "name": "vault",
      "branch_id": "6d5b7a31",
      "height": 510400
+    },
+    {
+     "name": "yugen",
+     "branch_id": "59474e30",
+     "height": 513488
     }
    ],
    "yed": {
@@ -263,6 +273,11 @@
      "name": "vault",
      "branch_id": "e1f1cc08",
      "height": null
+    },
+    {
+     "name": "yugen",
+     "branch_id": "59474e30",
+     "height": null
     }
    ],
    "yed": {
@@ -356,6 +371,11 @@
     {
      "name": "vault",
      "branch_id": "6d5b7a31",
+     "height": null
+    },
+    {
+     "name": "yugen",
+     "branch_id": "59474e30",
      "height": null
     }
    ]
