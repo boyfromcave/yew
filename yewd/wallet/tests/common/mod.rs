@@ -73,6 +73,10 @@ pub struct Chain {
     pub tokens: Vec<Value>,
     /// The vault upgrade's activation height `getblockchaininfo` reports (none: not scheduled).
     pub vault_height: Option<u64>,
+    /// PQREADY's activation height `getblockchaininfo` reports (`50515231`; none: not listed).
+    pub pqready_height: Option<u64>,
+    /// Every call the mock received, with its parameters, in order.
+    pub asked: Vec<(String, Value)>,
     /// The Sapling outputs of each block, by height.
     pub sapling: Vec<usize>,
     /// Each block's transactions, by height.
@@ -228,6 +232,7 @@ impl Node for MockNode {
             let mut c = self.0.lock().unwrap();
             let p = params.as_array().cloned().unwrap_or_default();
             let tip = c.blocks.len() - 1;
+            c.asked.push((method.to_string(), params.clone()));
             Ok(match method {
                 "getbestblockhash" if c.fail_syncs > 0 => {
                     c.fail_syncs -= 1;
@@ -290,6 +295,15 @@ impl Node for MockNode {
                             json!({"blocks": tip, "upgrades": {}, "consensus": {"nextblock": "76b809bb"}})
                         }
                     };
+                    if let Some(h) = c.pqready_height {
+                        v["upgrades"]["50515231"] = json!({"activationheight": h});
+                        // PQREADY's epoch, unless Vault (the later slot) is active too
+                        if tip as u64 + 1 >= h && c.vault_height.is_none_or(|v| tip as u64 + 1 < v)
+                        {
+                            v["consensus"]["nextblock"] = json!("50515231");
+                        }
+                    }
+                    v["bestblockhash"] = json!(c.blocks[tip].0);
                     v["initial_block_download_complete"] = json!(!c.syncing && !c.old_tip);
                     v["headers"] = json!(tip as u64 + if c.syncing { 100 } else { 0 });
                     v
