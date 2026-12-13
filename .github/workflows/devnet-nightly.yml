@@ -6,7 +6,7 @@
 #
 #   hosted       (the nightly; also `runner: hosted` on a dispatch, from any branch) GitHub-hosted,
 #                at most 60 min. ycashd is NOT built: it is the node-bin artifact of a trusted run
-#                of ycash-dd's yellowback-tests.yml on upgrade/vault (a push, schedule or dispatch
+#                of ycash-dd's yellowback-tests.yml on upgrade/vault (upgrade/pqready for that line; a push, schedule or dispatch
 #                run, never a pull_request run, never chosen by branch name alone; a typed
 #                node_run_id must be numeric and name such a run), and ycash-dd is checked out at
 #                that run's head commit so the devnet tool and framework match the binary. The attest
@@ -63,7 +63,7 @@ on:
         options: [hosted, self-hosted]
         default: hosted
       node_run_id:
-        description: 'hosted: a ycash-dd yellowback-tests run id (numeric; a push/schedule/dispatch run of upgrade/vault) to take ycashd from; empty = the latest such run with the artifact'
+        description: 'hosted: a ycash-dd yellowback-tests run id (numeric; a push/schedule/dispatch run of upgrade/vault, or upgrade/pqready on that line) to take ycashd from; empty = the latest such run with the artifact'
         type: string
         default: ''
 
@@ -117,7 +117,9 @@ jobs:
       issues: write  # the failure step opens or comments on the devnet-nightly issue
     env:
       NODE_REPO: boyfromcave/ycash-dd
-      NODE_BRANCH: upgrade/vault
+      # The node line the YEW line is tested against: upgrade/pqready (a pull request into it, or a
+      # dispatch on it) takes ycashd from ycash-dd upgrade/pqready; every other branch from upgrade/vault.
+      NODE_BRANCH: ${{ (github.base_ref || github.ref_name) == 'upgrade/pqready' && 'upgrade/pqready' || 'upgrade/vault' }}
       NODE_ARTIFACT: node-bin
       NODE_RUN_ID: ${{ inputs.node_run_id }}
       LWD_REPO: https://github.com/boyfromcave/lightwalletd.git
@@ -190,7 +192,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Only a run of upgrade/vault started by a push, the schedule or a dispatch: never a
+          # Only a run of $NODE_BRANCH started by a push, the schedule or a dispatch: never a
           # pull_request run, whose artifact a fork's code built (a fork PR's head branch may carry
           # the same name). The branch AND the event are checked for a typed run id too.
           trusted='select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")'
