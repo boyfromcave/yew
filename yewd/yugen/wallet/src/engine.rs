@@ -653,7 +653,7 @@ impl Engine {
             }
         }
         // 2. package buckets for the epochs since the last session
-        let from = self.st.host_synced.unwrap_or(i.activation);
+        let from = crate::hosts::package_from(self.st.host_synced, self.st.host_epochs_version, i.activation);
         let node = self.node.clone();
         let node_root = move |h: u32| node.call("yugen_getblockdata", json!([h])).ok().and_then(|v| v["root_after"].as_str().map(h48));
         let mut via_hosts = 0;
@@ -670,6 +670,7 @@ impl Engine {
             Err(e) => return Err(e),
         }
         self.st.host_synced = Some(target);
+        self.st.host_epochs_version = crate::hosts::HOST_EPOCHS_VERSION;
         for ps in self.st.pending_sends.iter_mut().filter(|x| invalid.contains(&x.id)) {
             ps.state = "invalid-record".into();
             ps.error = Some("this Yugen address has an invalid record at its hosts".into());

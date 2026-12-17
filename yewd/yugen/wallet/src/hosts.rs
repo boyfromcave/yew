@@ -66,6 +66,34 @@ fn draw() -> u64 {
     u64::from_le_bytes(b)
 }
 
+/// The mailbox epoch a static payment's package is filed under: its anchor's (§17.4; the sender
+/// in `build.rs`), not the epoch of the block that mines it.
+pub fn package_epoch(anchor_height: u32) -> u32 {
+    anchor_height / MAILBOX_EPOCH_BLOCKS
+}
+
+/// The epochs a host session reads for the blocks after `from` up to `to`. A transfer mined above
+/// `from` was anchored at most `ANCHOR_WINDOW` blocks below its block (its expiry height is
+/// `anchor + ANCHOR_WINDOW`), so the range starts at the epoch of the oldest anchor such a
+/// transfer can carry (one grid step more as margin): a package anchored at the end of an epoch
+/// and mined after the previous session crossed into the next one is still read.
+pub fn package_epochs(from: u32, to: u32) -> std::ops::RangeInclusive<u32> {
+    package_epoch(from.saturating_sub(ANCHOR_WINDOW + ANCHOR_GRID))..=package_epoch(to)
+}
+
+/// Bumped when the epochs a session reads widen: a wallet whose sessions ran with a lower
+/// version reads every epoch from activation once (the packages earlier sessions missed).
+pub const HOST_EPOCHS_VERSION: u32 = 1;
+
+/// The height a host session reads packages from: the last session's boundary, or activation
+/// for a first session or a wallet whose sessions ran under an older [`HOST_EPOCHS_VERSION`].
+pub fn package_from(host_synced: Option<u32>, epochs_version: u32, activation: u32) -> u32 {
+    match host_synced {
+        Some(h) if epochs_version >= HOST_EPOCHS_VERSION => h.max(activation),
+        _ => activation,
+    }
+}
+
 impl Pair {
     /// `-yugenhosts=host1,host2`, each `https://host[:port]` (the fastnet and public hosts),
     /// `http://host[:port]` or `host:port` (a local test host). The names are kept in their canonical
@@ -218,7 +246,7 @@ impl Pair {
             v
         };
         let mut out = Vec::new();
-        for epoch in from / MAILBOX_EPOCH_BLOCKS..=to / MAILBOX_EPOCH_BLOCKS {
+        for epoch in package_epochs(from, to) {
             let mut keys_of_epoch = vec![address::pkg_fetch_buckets(&ek, epoch)];
             while keys_of_epoch.len() < SYNC_ADDR_SLOTS {
                 keys_of_epoch.push(lists((draw() % (1 << PKG_BUCKET_BITS)) as u16));

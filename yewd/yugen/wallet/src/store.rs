@@ -193,6 +193,11 @@ pub struct Store {
     /// The boundary of the last host session (§17.8 item 1); None before the first.
     #[serde(default)]
     pub host_synced: Option<u32>,
+    /// The `hosts::HOST_EPOCHS_VERSION` the host sessions last ran under (0: an earlier engine,
+    /// whose sessions read only the epochs of their own blocks and missed packages anchored in
+    /// the epoch before; the next session reads again from activation).
+    #[serde(default)]
+    pub host_epochs_version: u32,
     /// Payments to short addresses waiting for the sync session that resolves them (ruling 16).
     #[serde(default)]
     pub pending_sends: Vec<PendingSend>,
