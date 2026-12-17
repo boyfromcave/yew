@@ -105,6 +105,9 @@ jobs:
       # testnet profiles), regenerated from ycash6 at the commit the fixture records and compared.
       - run: scripts/check-testnet-profiles.sh
       - run: scripts/check-deps.sh
+      # The key layer alone (`default-features = false`): builds, passes its unit tests and links
+      # no network, store, prover or bridge crate (offline tools depend on it).
+      - run: scripts/check-keys-only.sh
       - run: scripts/check-licenses.sh
       # The Sapling parameters the core's hybrid tests prove with (hybrid_vectors*, build::pq_send,
       # build::sapling_pq), fetched and checked against the sums ycash6's zcutil/fetch-params.sh
