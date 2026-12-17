@@ -195,7 +195,7 @@ jobs:
         run: |
           # shellcheck disable=SC2016 # the backticks are literal Markdown in the sed pattern
           echo "flutter=$(sed -n 's/^| Flutter *| `\([0-9.]*\)`.*/\1/p' README.md | head -1)" >> "$GITHUB_OUTPUT"
-          echo "frb=$(sed -n 's/^flutter_rust_bridge = "=\(.*\)"/\1/p' core/Cargo.toml)" >> "$GITHUB_OUTPUT"
+          echo "frb=$(sed -n 's/^flutter_rust_bridge = .*"=\([0-9.]*\)".*/\1/p' core/Cargo.toml)" >> "$GITHUB_OUTPUT"
       # The SDK and the pub cache, keyed by the action on OS, channel, version, arch and pubspec.lock.
       - uses: subosito/flutter-action@fd55f4c5af5b953cc57a2be44cb082c8f6635e8e # v2.21.0
         with:
