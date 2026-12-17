@@ -17,7 +17,7 @@ command -v flutter_rust_bridge_codegen >/dev/null 2>&1 || {
   echo "gen-bridge: missing flutter_rust_bridge_codegen. Install the pinned version:" >&2
   echo "  cargo install flutter_rust_bridge_codegen --version <the flutter_rust_bridge version in core/Cargo.toml>" >&2
   exit 1; }
-want="$(sed -n 's/^flutter_rust_bridge = "=\(.*\)"/\1/p' core/Cargo.toml)"
+want="$(sed -n 's/^flutter_rust_bridge = .*"=\([0-9.]*\)".*/\1/p' core/Cargo.toml)"
 have="$(flutter_rust_bridge_codegen --version | awk '{print $2}')"
 [[ "$want" == "$have" ]] || { echo "gen-bridge: codegen $have != crate $want (cargo install flutter_rust_bridge_codegen --version $want)" >&2; exit 1; }
 [[ -f flutter_rust_bridge.yaml ]] || { echo "gen-bridge: flutter_rust_bridge.yaml missing" >&2; exit 1; }

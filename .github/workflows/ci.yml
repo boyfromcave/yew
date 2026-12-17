@@ -105,6 +105,9 @@ jobs:
       # testnet profiles), regenerated from ycash6 at the commit the fixture records and compared.
       - run: scripts/check-testnet-profiles.sh
       - run: scripts/check-deps.sh
+      # The key layer alone (`default-features = false`): builds, passes its unit tests and links
+      # no network, store, prover or bridge crate (offline tools depend on it).
+      - run: scripts/check-keys-only.sh
       - run: scripts/check-licenses.sh
       # The Sapling parameters the core's hybrid tests prove with (hybrid_vectors*, build::pq_send,
       # build::sapling_pq), fetched and checked against the sums ycash6's zcutil/fetch-params.sh
@@ -192,7 +195,7 @@ jobs:
         run: |
           # shellcheck disable=SC2016 # the backticks are literal Markdown in the sed pattern
           echo "flutter=$(sed -n 's/^| Flutter *| `\([0-9.]*\)`.*/\1/p' README.md | head -1)" >> "$GITHUB_OUTPUT"
-          echo "frb=$(sed -n 's/^flutter_rust_bridge = "=\(.*\)"/\1/p' core/Cargo.toml)" >> "$GITHUB_OUTPUT"
+          echo "frb=$(sed -n 's/^flutter_rust_bridge = .*"=\([0-9.]*\)".*/\1/p' core/Cargo.toml)" >> "$GITHUB_OUTPUT"
       # The SDK and the pub cache, keyed by the action on OS, channel, version, arch and pubspec.lock.
       - uses: subosito/flutter-action@fd55f4c5af5b953cc57a2be44cb082c8f6635e8e # v2.21.0
         with:
