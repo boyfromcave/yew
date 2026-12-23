@@ -173,7 +173,7 @@ the node's decimal text).
 | Wallet, `z_mergetoaddress` (beta3 item 14) | merges ECC, post-quantum (its own coins, beta2 D-6) and Sapling sources into one ECC, post-quantum or Sapling output, by ycashd's limits, fee rule and errors; P2SH coins are not merged (the signer has no multisig path): a named P2SH source is refused (`-8`, saying so) and `ANY_TADDR` leaves P2SH coins out, where ycashd merges both | served (`wallet/src/merge.rs`) |
 | Wallet, K-25 amended for beta3 (item 14) | `getunconfirmedbalance` (`getwalletinfo`'s `unconfirmed_balance`); `z_getnewaccount`, `z_getaddressforaccount`, `z_listaccounts`, `z_getbalanceforaccount`, refused `-8` as ycashd refuses them while NU5 is not active (it has no activation height on Ycash). yewd refuses them unconditionally: ycashd would serve them once NU5 were active, which Ycash never schedules; a Ycash release that did would need these served | served (`wallet/src/bytype.rs`) |
 | Wallet, watch-only (beta3 item 14) | `importaddress` (an ECC P2PKH or P2SH address, a post-quantum address, or a script in hex; with `p2sh`, a redeem script and its P2SH) and `importpubkey`, by ycashd's arguments and refusals. A watched script's coins are followed but never spent, never change and never a vault or YED coin of the wallet; they count in `getbalance`, `z_gettotalbalance`, `listtransactions`, `gettransaction` and `listreceivedbyaddress` only with `includeWatchonly` (rows marked `involvesWatchonly`), and `listunspent` lists them `spendable: false`; `validateaddress` says `iswatchonly`, `listaddresses` lists them under `imported_watchonly`. A rescan (the default) reads the whole chain from genesis over RPC, as ycashd rescans from genesis: on mainnet that is hours, so give `rescan=false` to every import but the last, as ycashd users do. Its side effects: the wallet's birthday becomes 0 for good (a later `-rescan`, or a reorganisation deeper than the kept window, also reads from genesis); every wallet transaction goes back to the mempool view until the scan reaches its block again, so while it runs, or after it is cut off, confirmed balances read low; every wallet RPC (and `getinfo`'s wallet fields) waits on the wallet for the whole call, as ycashd's wallet lock makes its wallet RPCs wait, while the node RPCs the façade forwards still answer. The import writes the pending rescan before the scan starts, and the scan writes its progress every 2,000 blocks or 30 seconds: after a restart, or a call cut off, the next sync (the background one, or the next wallet call) resumes there and the balances are right again once it reaches the tip. A held key wins over a watch (ycashd's `IsMineInner`): when the wallet derives or imports the key of a watched address, that address's coins become the wallet's own. Watched scripts are kept in `wallet.json` (a restart and `backupwallet` keep them); like ycashd's, they are not in a `z_exportwallet` file and not derivable from the recovery phrase, so a restore from either needs them imported again. Not served: `z_importviewingkey` / `z_exportviewingkey` (watch-only Sapling), `listsinceblock` | served (`wallet/src/watch.rs`) |
-| Out of scope | the rest of ycashd's wallet table (26: `z_shieldcoinbase`, …) | `-32601` "yewd: not served"; except `z_shieldcoinbase` from a post-quantum address, served since beta4 as a yewd extension (`wallet/src/shield.rs`, "Recovering a mining reward paid to a YEW address") |
+| Out of scope | the rest of ycashd's wallet table (26: `z_shieldcoinbase`, …) | `-32601` "yewd: not served"; except `z_shieldcoinbase` from a post-quantum address, served since beta4 (`wallet/src/shield.rs`, "Recovering a mining reward paid to a YEW address") |
 | Local | `createrawtransaction`, `decoderawtransaction`, `decodescript` | answered by the façade (`wallet/src/raw.rs`: ycashd's `TxToJSON`, `ScriptToAsmStr`, `Solver`); a refusal takes the backend's words when it has the helper (the C++ deserializer's texts), ours when it lacks it (kogany) |
 | Augmented | `getinfo`, `validateaddress`, `z_validateaddress`, `set_getinfo`, `vault_list`, `yed_gettxinfo`, `yed_getinfo` | forwarded, then the wallet adds its fields (`balance`, `paytxfee`, `unlocked_until`…, `ismine`…, a known redeem script's `script`/`hex`/`addresses`/`sigsrequired`, `memberlist[].wallet`, the `wallet` column and the `mine` filter of `vault_list`, `yed_getinfo`'s `lockedOutputs`/`protectedByIndex`). `z_validateaddress` is answered by yewd itself: a ycash6 `-disablewallet` backend before `eac62c942` stops on it; a post-quantum address (`sqf…`/`sqs…`, `tqf…`/`tqs…`, `rqf…`/`rqs…`) answers `address_type` "pq", `ismine`, `pqscheme`, `pqschemename`, `pqkeyhash`, as ycashd since beta2 audit L-4 (ycash6 6f770db7f, ycash-dd 7d6451251) |
 | Own | `help` (the backend's listing with ycashd's lines for the façade's methods merged in), `stop`, and yewd's own `clearunknownsubmission "txid"` (not a ycashd method; see "A submission's answer lost") | served |
@@ -395,11 +395,11 @@ by itself (an `AbortNode`, a `stop` sent to the node) and has not come back with
     ```
 
   - Or, in yewd since beta4, `z_shieldcoinbase` from the address (next item): the wallet computes
-    the exact amount itself. ycashd refuses a post-quantum source in `z_shieldcoinbase`, and
+    the exact amount itself. ycashd accepts a post-quantum source in `z_shieldcoinbase` too, and
     `z_mergetoaddress` leaves coinbase out on both.
   - A transparent (ECC) reward and a Sapling reward are unchanged.
-- **`z_shieldcoinbase` from a post-quantum address (beta4, a yewd extension: ycashd does not
-  have it).** `z_shieldcoinbase "<pq address>" "<Sapling address>" ( fee ) ( limit ) ( memo )
+- **`z_shieldcoinbase` from a post-quantum address (beta4).** ycashd accepts a post-quantum source
+  as well, beside its transparent ones; yewd serves only the post-quantum source. `z_shieldcoinbase "<pq address>" "<Sapling address>" ( fee ) ( limit ) ( memo )
   ( privacyPolicy )` shields the address's **mature coinbase only** (its ordinary coins stay where
   they are) to one Sapling address, at the exact amount: the coins less the fee, so there is no
   change. It builds the same transaction as an exact-amount `z_sendmany` that selects the same coins
@@ -467,7 +467,7 @@ The funds are not lost, and the phrase keeps working in the app.
 
 3. **Move the rewards to Sapling, at the exact amount.** Use either call:
 
-   - `z_shieldcoinbase` (yewd since beta4; ycashd refuses a post-quantum source). The wallet
+   - `z_shieldcoinbase` (yewd since beta4; ycashd accepts a post-quantum source too). The wallet
      works out the amount: all mature rewards at the address (at most `limit`, default 50; at most
      100 per transaction) less the fee, with no change. Call it again while `remainingUTXOs` is
      not 0.
@@ -524,7 +524,7 @@ ZCASHD=<ycashd> YEWD_BIN=<yewd> [YEWD_KOGANY=<koganyd> YEWD_YCASH6_PEER=1] \
   <workspace>/.venv/bin/python <yew>/yewd/qa/recover_pq_reward.py --srcdir=<dir of ycashd> --tmpdir=<dir> --portseed=<n>
 ```
 
-A yewd without the extension (beta3) answers `z_shieldcoinbase` with ycashd's refusal. The script
+A beta3 yewd does not serve the call and refuses it. The script
 records that refusal and moves the rewards with `z_sendmany` instead.
 
 **Do not use a YEW address as a mining payout.** Pay post-quantum rewards to an address held in a
