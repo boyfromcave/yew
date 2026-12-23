@@ -677,6 +677,11 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
   the engine's that reaches a user (an error of a call that signed nothing, a queued
   payment's failure) carries that prefix
   (decision record §5.9, M4; §5.10; §5.12).
+- **A Yugen sync session counts only when it is complete**: every package list of every epoch of its
+  range read from the mailbox hosts, and the node's answer whether each note found is spent
+  (`gettransferstatus`; a spent one is listed as spent, after `yugen_rescan` and a restore from the
+  seed too). Otherwise nothing is credited, `yugen_sync` gives the reason in `sync_incomplete`
+  (null after a complete session), and the next session reads the same range again.
 - **Reorganisations.** The engine's chain scan keeps the hashes of its last 100 blocks
   (above the node's deepest reorganisation, 99), checks the last one at the start of every
   scan, and on a reorganisation goes back to the fork point (the note tree, the notes found

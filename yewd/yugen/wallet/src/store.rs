@@ -193,9 +193,8 @@ pub struct Store {
     /// The boundary of the last host session (§17.8 item 1); None before the first.
     #[serde(default)]
     pub host_synced: Option<u32>,
-    /// The `hosts::HOST_EPOCHS_VERSION` the host sessions last ran under (0: an earlier engine,
-    /// whose sessions read only the epochs of their own blocks and missed packages anchored in
-    /// the epoch before; the next session reads again from activation).
+    /// The `hosts::HOST_EPOCHS_VERSION` the host sessions last ran under (0: none
+    /// recorded; the next session reads from activation).
     #[serde(default)]
     pub host_epochs_version: u32,
     /// Why the last host session is not complete (it credited nothing and runs again); None

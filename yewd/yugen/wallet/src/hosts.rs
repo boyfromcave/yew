@@ -82,7 +82,7 @@ pub fn package_epochs(from: u32, to: u32) -> std::ops::RangeInclusive<u32> {
 }
 
 /// Bumped when the epochs a session reads widen: a wallet whose sessions ran with a lower
-/// version reads every epoch from activation once (the packages earlier sessions missed).
+/// version reads every epoch from activation once.
 pub const HOST_EPOCHS_VERSION: u32 = 1;
 
 /// The height a host session reads packages from: the last session's boundary, or activation
