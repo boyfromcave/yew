@@ -67,13 +67,19 @@ fn e<E: std::fmt::Display>(x: E) -> String {
 fn unhex<const N: usize>(v: &Value) -> Result<[u8; N], String> {
     hex::decode(v.as_str().unwrap_or("")).ok().and_then(|x| x.try_into().ok()).ok_or_else(|| "host fault: malformed answer".to_string())
 }
-/// A call to a mailbox host. What the host says in an error is cut to a short line.
-fn ask(host: &Rpc, method: &str, params: Value) -> Result<Value, String> {
+/// A call to a mailbox host whose answer takes at most `max` bytes. What the host says in an
+/// error is cut to a short line.
+fn ask(host: &Rpc, method: &str, params: Value, max: usize) -> Result<Value, String> {
+    let mut host = host.clone();
+    host.limits = host.limits.map(|l| Limits { max, ..l });
     host.call(method, params).map_err(|x| clip(&format!("mailbox host {}: {}", host.addr, x)))
 }
-/// The largest answer of a host that is read. A package list has its epoch's limit instead
-/// ([`Pair::epoch_lists`]).
-pub const HOST_ANSWER_MAX: usize = 64 << 20;
+/// The largest `yh_getsyncroots` answer: 65,536 boundaries of at most 31 bytes, and the roots.
+pub const ROOTS_MAX: usize = 2 << 20;
+/// The largest answer to any other call that gives no list.
+const ANSWER_MAX: usize = 1 << 16;
+/// The longest item of a locator list, as text.
+const LOCATOR_ITEM_MAX: usize = 1 << 10;
 /// The longest item of a package list, as text (one with a memo takes about 10,500 bytes).
 const LIST_ITEM_MAX: usize = 1 << 15;
 /// The longest a host may leave a call without a byte.
@@ -139,7 +145,7 @@ impl Pair {
                 Some(t) => r.with_tls(t.clone()),
                 None => r,
             };
-            r.limits = Some(Limits { idle: HOST_IDLE, until: None, max: HOST_ANSWER_MAX });
+            r.limits = Some(Limits { idle: HOST_IDLE, until: None, max: ANSWER_MAX });
             Ok(r)
         };
         let (a, b) = (host(&names[0])?, host(&names[1])?);
@@ -158,7 +164,7 @@ impl Pair {
     pub fn publish(&self, addr: &FullAddress, del_token: &B32) -> Result<(), String> {
         let (loc, rec) = address::record_seal(addr, &address::del_hash(del_token));
         for h in [&self.a, &self.b] {
-            let r = ask(h, "yh_putrecord", json!([hx(&loc), hx(&rec)]))?;
+            let r = ask(h, "yh_putrecord", json!([hx(&loc), hx(&rec)]), ANSWER_MAX)?;
             if r["accepted"] != json!(true) {
                 return Err(format!("host {} refused the address record (a different record holds this locator)", h.addr));
             }
@@ -168,8 +174,8 @@ impl Pair {
 
     /// The first host's answer for its per-sync roots, `keys` of it the same at both (§17.5).
     fn agreed(&self, keys: &[&str]) -> Result<Value, String> {
-        let ra = ask(&self.a, "yh_getsyncroots", json!([]))?;
-        let rb = ask(&self.b, "yh_getsyncroots", json!([]))?;
+        let ra = ask(&self.a, "yh_getsyncroots", json!([]), ROOTS_MAX)?;
+        let rb = ask(&self.b, "yh_getsyncroots", json!([]), ROOTS_MAX)?;
         match keys.iter().find(|k| ra[**k] != rb[**k]) {
             Some(k) => Err(format!("host fault: the two hosts disagree on {k}")),
             None => Ok(ra),
@@ -206,7 +212,17 @@ impl Pair {
             return Ok(out); // SPEC-200: no address query, real or cover, while n_h = 0
         }
         // locators from one host, counts from both (a first sync: from activation, S-7)
-        let locators: Vec<B32> = ask(&self.a, "yh_getlocators", json!([0, r.h]))?.as_array().cloned().unwrap_or_default().iter().map(unhex::<32>).collect::<Result<_, _>>()?;
+        let mut locators: Vec<B32> = Vec::new();
+        self.a
+            .call_list("yh_getlocators", json!([0, r.h]), LOCATOR_ITEM_MAX, &mut |v| {
+                locators.push(unhex(&v)?);
+                // (as many as both hosts count, so memory is bounded by the agreed `n`)
+                if locators.len() > r.n as usize { Err("host fault: more locators than address records".into()) } else { Ok(()) }
+            })
+            .map_err(|x| match x {
+                ListError::Bad(m) => clip(&m),
+                ListError::Link(m) | ListError::Refused(m) => clip(&format!("mailbox host {}: {m}", self.a.addr)),
+            })?;
         let chain = addr_catch_up(&[0u8; 32], 0, &r.counts, &r.counts, &locators).ok_or("host fault: counts do not account for the locators")?;
         let locs = *chain.last().unwrap();
         // the needs with a listed locator, oldest first; the rest have no record yet
@@ -221,8 +237,8 @@ impl Pair {
         let mut fault = false;
         for (q, &i) in indices.iter().enumerate() {
             let (ka, kb) = dpf::gen_random(i, ADDR_TREE_DEPTH);
-            let aa = hex::decode(ask(&self.a, "yh_addrquery", json!([r.h, hx(&ka.encode())]))?.as_str().unwrap_or("")).map_err(e)?;
-            let ab = hex::decode(ask(&self.b, "yh_addrquery", json!([r.h, hx(&kb.encode())]))?.as_str().unwrap_or("")).map_err(e)?;
+            let aa = hex::decode(ask(&self.a, "yh_addrquery", json!([r.h, hx(&ka.encode())]), ANSWER_MAX)?.as_str().unwrap_or("")).map_err(e)?;
+            let ab = hex::decode(ask(&self.b, "yh_addrquery", json!([r.h, hx(&kb.encode())]), ANSWER_MAX)?.as_str().unwrap_or("")).map_err(e)?;
             if aa.len() != ab.len() {
                 fault = true;
                 continue;
@@ -266,7 +282,7 @@ impl Pair {
     /// Every call to the hosts from now on must be over at `until`.
     pub fn set_deadline(&mut self, until: std::time::Instant) {
         for h in [&mut self.a, &mut self.b] {
-            h.limits = Some(Limits { idle: HOST_IDLE, until: Some(until), max: HOST_ANSWER_MAX });
+            h.limits = Some(Limits { idle: HOST_IDLE, until: Some(until), max: ANSWER_MAX });
         }
     }
 

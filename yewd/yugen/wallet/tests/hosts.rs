@@ -115,6 +115,8 @@ struct World {
     whole: Option<u32>,
     /// The hosts hold different address records.
     split: bool,
+    /// How long the first host takes for the roots of the address step.
+    slow_addresses: std::time::Duration,
     /// How long the hosts take for one package list.
     slow: std::time::Duration,
     /// Each package list asked for: epoch, bucket, boundary.
@@ -311,48 +313,50 @@ impl World {
     }
 }
 
-/// A host of the pair on a local port, answering one request per connection.
+/// A host of the pair on a local port, answering one request per connection, each on its own.
 fn serve(world: &Arc<Mutex<World>>) -> String {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let name = l.local_addr().unwrap().to_string();
     let world = world.clone();
     std::thread::spawn(move || {
         for s in l.incoming() {
-            let mut s = s.unwrap();
-            let (mut req, mut buf) = (Vec::new(), [0u8; 4096]);
-            while !yewd_yugen::node::complete(&req) {
-                match s.read(&mut buf) {
-                    Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
-                    _ => break,
+            let (mut s, world) = (s.unwrap(), world.clone());
+            std::thread::spawn(move || {
+                let (mut req, mut buf) = (Vec::new(), [0u8; 4096]);
+                while !yewd_yugen::node::complete(&req) {
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
                 }
-            }
-            let text = String::from_utf8(req).unwrap();
-            let v: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
-            let listed = v["method"] == json!("yh_getpackages");
-            let (r, crowd, cut, slow) = {
-                let mut w = world.lock().unwrap();
-                let r = w.host(v["method"].as_str().unwrap(), &v["params"]);
-                let crowd = w.crowd.as_ref().filter(|c| listed && v["params"][0] == json!(c.block / yugen_ref::params::MAILBOX_EPOCH_BLOCKS) && v["params"][1] == json!(0)).map(|c| c.list.clone());
-                let cut = listed && w.whole.as_mut().is_some_and(|n| { let none = *n == 0; *n = n.saturating_sub(1); none });
-                (r, crowd, cut, if listed { w.slow } else { std::time::Duration::ZERO })
-            };
-            std::thread::sleep(slow);
-            if let (Ok(r), Some(list)) = (&r, crowd) {
-                // chunked, in pieces that end anywhere
-                assert_eq!(*r, json!([]));
-                let _ = write!(s, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
-                for part in list.as_bytes().chunks(1_000_003) {
-                    let _ = write!(s, "{:x}\r\n", part.len()).and_then(|_| s.write_all(part)).and_then(|_| s.write_all(b"\r\n"));
+                let text = String::from_utf8(req).unwrap();
+                let v: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+                let listed = v["method"] == json!("yh_getpackages");
+                let (r, crowd, cut, slow) = {
+                    let mut w = world.lock().unwrap();
+                    let r = w.host(v["method"].as_str().unwrap(), &v["params"]);
+                    let crowd = w.crowd.as_ref().filter(|c| listed && v["params"][0] == json!(c.block / yugen_ref::params::MAILBOX_EPOCH_BLOCKS) && v["params"][1] == json!(0)).map(|c| c.list.clone());
+                    let cut = listed && w.whole.as_mut().is_some_and(|n| { let none = *n == 0; *n = n.saturating_sub(1); none });
+                    (r, crowd, cut, if listed { w.slow } else if v["method"] == json!("yh_getsyncroots") && w.roots == 3 { w.slow_addresses } else { std::time::Duration::ZERO })
+                };
+                std::thread::sleep(slow);
+                if let (Ok(r), Some(list)) = (&r, crowd) {
+                    // chunked, in pieces that end anywhere
+                    assert_eq!(*r, json!([]));
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+                    for part in list.as_bytes().chunks(1_000_003) {
+                        let _ = write!(s, "{:x}\r\n", part.len()).and_then(|_| s.write_all(part)).and_then(|_| s.write_all(b"\r\n"));
+                    }
+                    let _ = write!(s, "0\r\n\r\n");
+                    return;
                 }
-                let _ = write!(s, "0\r\n\r\n");
-                continue;
-            }
-            let body = match r {
-                Ok(r) => json!({"result": r, "error": null}),
-                Err(m) => json!({"result": null, "error": {"code": -1, "message": m}}),
-            }
-            .to_string();
-            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), &body[..if cut { body.len() / 2 } else { body.len() }]);
+                let body = match r {
+                    Ok(r) => json!({"result": r, "error": null}),
+                    Err(m) => json!({"result": null, "error": {"code": -1, "message": m}}),
+                }
+                .to_string();
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), &body[..if cut { body.len() / 2 } else { body.len() }]);
+            });
         }
     });
     name
@@ -431,7 +435,7 @@ fn setup(tag: &str) -> (std::path::PathBuf, Arc<Mutex<World>>, String) {
     let anchor = EDGE - yugen_ref::params::ANCHOR_GRID;
     // the address names the hosts, whose ports are known only once they serve
     let blank = payment(&["127.0.0.1:1".into(), "127.0.0.1:2".into()], anchor);
-    let world = Arc::new(Mutex::new(World { tip: EDGE + 2, mined: EDGE + 5, transfer: blank, asked: BTreeSet::new(), spend: None, fault: Fault::None, roots: 0, host_calls: 0, lists: vec![], blocks: vec![], named: vec![], mempool: None, dir: dir.clone(), crowd: None, whole: None, split: false, slow: std::time::Duration::ZERO, asks: vec![], during: BTreeSet::new() }));
+    let world = Arc::new(Mutex::new(World { tip: EDGE + 2, mined: EDGE + 5, transfer: blank, asked: BTreeSet::new(), spend: None, fault: Fault::None, roots: 0, host_calls: 0, lists: vec![], blocks: vec![], named: vec![], mempool: None, dir: dir.clone(), crowd: None, whole: None, split: false, slow_addresses: std::time::Duration::ZERO, slow: std::time::Duration::ZERO, asks: vec![], during: BTreeSet::new() }));
     let names = [serve(&world), serve(&world)];
     world.lock().unwrap().transfer = payment(&names, anchor);
     (dir, world, names.join(","))
@@ -994,7 +998,7 @@ fn a_hosts_answer_has_a_largest_size() {
     let m = Pair::new(&format!("{name},{name}")).unwrap().roots().unwrap_err();
     assert!(m.contains("too large"), "{m}");
     let sent = sent.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(sent < yewd_yugen::hosts::HOST_ANSWER_MAX + (16 << 20), "{sent}");
+    assert!(sent < yewd_yugen::hosts::ROOTS_MAX + (16 << 20), "{sent}");
 }
 
 /// The size limit follows the epoch: a long list is read to its end.
@@ -1004,7 +1008,7 @@ fn a_list_of_any_length_is_read() {
     {
         let mut w = world.lock().unwrap();
         w.crowd = Some(Crowd::new(7300, EDGE + 3, &w.transfer));
-        assert!(w.crowd.as_ref().unwrap().list.len() > yewd_yugen::hosts::HOST_ANSWER_MAX);
+        assert!(w.crowd.as_ref().unwrap().list.len() > 64 << 20);
     }
     let mut e = receiver(&dir, &world, &hosts);
     assert_eq!(session(&world, &mut e, EDGE + 400), BTreeSet::from([0, 1, 2]));
@@ -1236,5 +1240,20 @@ fn hosts_that_disagree_on_addresses_do_not_hold_the_lists() {
     world.lock().unwrap().split = false;
     session(&world, &mut e, EDGE + 33);
     assert_eq!((e.st.pending_sends[0].state.as_str(), &e.st.pending_sends[0].error), ("waiting", &None));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The address step ends at half the run's time, and the lists are read in the rest.
+#[test]
+fn slow_address_answers_leave_time_for_the_lists() {
+    let (dir, world, hosts) = setup("half");
+    let mut e = receiver(&dir, &world, &hosts);
+    session(&world, &mut e, EDGE + 2);
+    e.hosts_deadline = std::time::Duration::from_secs(6);
+    world.lock().unwrap().slow_addresses = std::time::Duration::from_secs(7);
+    let r = sync_at(&world, &mut e, EDGE + 17).unwrap();
+    assert_eq!((&r["session"], e.st.host_synced), (&json!(true), Some(EDGE + 16)), "{r}");
+    assert!(r["address_error"].as_str().unwrap().contains("in time"), "{r}");
+    assert_eq!(held(&e), [(common::PAY_V, EDGE + 5, None)]);
     let _ = std::fs::remove_dir_all(&dir);
 }

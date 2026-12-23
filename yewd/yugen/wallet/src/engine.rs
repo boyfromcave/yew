@@ -835,8 +835,7 @@ impl Engine {
         if at > scanned {
             return Ok(Session::Waiting(format!("the hosts are at boundary {at}, past this wallet's node (block {scanned}): the session waits for the node")));
         }
-        // 1. the queued payments' addresses, kept whatever becomes of the package lists
-        // in at most half the time left; a failure does not hold the lists
+        // 1. the queued payments' addresses: a failure or half the time left does not hold step 2
         let now = Instant::now();
         p.set_deadline(now + until.saturating_duration_since(now) / 2);
         *address_error = self.resolve_queued()?;
