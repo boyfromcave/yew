@@ -677,11 +677,33 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
   the engine's that reaches a user (an error of a call that signed nothing, a queued
   payment's failure) carries that prefix
   (decision record §5.9, M4; §5.10; §5.12).
-- **A Yugen sync session counts only when it is complete**: every package list of every epoch of its
-  range read from the mailbox hosts, and the node's answer whether each note found is spent
-  (`gettransferstatus`; a spent one is listed as spent, after `yugen_rescan` and a restore from the
-  seed too). Otherwise nothing is credited, `yugen_sync` gives the reason in `sync_incomplete`
-  (null after a complete session), and the next session reads the same range again.
+- **A Yugen sync session counts only when it is complete**: every package list of every epoch of
+  its range read from the mailbox hosts. Until then `yugen_sync` gives the reason in
+  `sync_incomplete` (null after a complete session): also while the hosts have not reached the
+  session's boundary (shortly after each 16th block that is normal), and after a run that was
+  stopped. A long range takes several runs: one works about 600 s on it, and keeps the mailbox
+  epochs (1,152 blocks each, 36 requests) that no later block can change; a rescan, or a
+  reorganisation below the boundary they were read at, starts again. After a session that got no
+  further the hosts are asked again after 30 to 60 s, then twice as long each time, at most an
+  hour; other hosts (`-yugenhosts`) are asked at once.
+- **What a host hands over is checked against the wallet's own chain scan**: the note is in the
+  note tree at its position, that gives its height, and it is spent when a scanned block spends
+  it. For this the engine keeps the nullifiers of the scanned blocks (about 130 bytes per
+  transfer in its state file, less than the note tree there takes); a complete session drops all
+  but the last 1,300 blocks or so. While hosts give no complete session the record grows with
+  the chain, and a wallet with no record (a first run after an update) reads the scanned blocks
+  once more from its node, all of them, whatever it finds. **No nullifier of a note is sent to
+  a node elsewhere, or to a host.** A node on a loopback address is asked whether its mempool
+  spends a note (at most 256 notes per session): such a note is pending. With a node elsewhere,
+  and between two sessions, a note that another copy of the wallet is spending shows as
+  spendable until its spend is mined.
+- **Failing hosts do not hold payments.** A new payment to an address with a payment request, to a
+  full address or to a short address already resolved, and a withdrawal, never ask a host. A
+  queued payment whose address is resolved is sent whatever becomes of the package lists. Only
+  the first payment to a **short** address needs an answer of both hosts: while one of them
+  fails it stays queued. The remedy, for such a payment and for `sync_incomplete` that stays, is
+  another host pair (`-yugenhosts`), or an address with a payment request (`yugen_getnewaddress`)
+  from the payee.
 - **Reorganisations.** The engine's chain scan keeps the hashes of its last 100 blocks
   (above the node's deepest reorganisation, 99), checks the last one at the start of every
   scan, and on a reorganisation goes back to the fork point (the note tree, the notes found

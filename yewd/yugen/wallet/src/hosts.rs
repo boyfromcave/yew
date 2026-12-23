@@ -24,7 +24,7 @@ use yugen_ref::tree::{leaf_hash, root_from_path, Path as TPath};
 
 use crate::account::Account;
 use crate::dpf;
-use crate::node::Rpc;
+use crate::node::{clip, Limits, Rpc};
 use crate::store::{addr_hex, hx, NoteRec};
 use crate::{B32, B48};
 
@@ -60,6 +60,13 @@ fn e<E: std::fmt::Display>(x: E) -> String {
 fn unhex<const N: usize>(v: &Value) -> Result<[u8; N], String> {
     hex::decode(v.as_str().unwrap_or("")).ok().and_then(|x| x.try_into().ok()).ok_or_else(|| "host fault: malformed answer".to_string())
 }
+/// A call to a mailbox host. What the host says in an error is cut to a short line.
+fn ask(host: &Rpc, method: &str, params: Value) -> Result<Value, String> {
+    host.call(method, params).map_err(|x| clip(&format!("mailbox host {}: {}", host.addr, x)))
+}
+/// The longest a host may leave a call without a byte.
+const HOST_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn draw() -> u64 {
     let mut b = [0u8; 8];
     getrandom::getrandom(&mut b).expect("os random");
@@ -79,6 +86,12 @@ pub fn package_epoch(anchor_height: u32) -> u32 {
 /// and mined after the previous session crossed into the next one is still read.
 pub fn package_epochs(from: u32, to: u32) -> std::ops::RangeInclusive<u32> {
     package_epoch(from.saturating_sub(ANCHOR_WINDOW + ANCHOR_GRID))..=package_epoch(to)
+}
+
+/// Every package of `epoch` is in a block at or below `height`: its last anchor is the epoch's
+/// last grid height, and a transfer is mined at most `ANCHOR_WINDOW` blocks after its anchor.
+pub fn epoch_closed(epoch: u32, height: u32) -> bool {
+    (epoch as u64 + 1) * MAILBOX_EPOCH_BLOCKS as u64 + ANCHOR_WINDOW as u64 <= height as u64
 }
 
 /// Bumped when the epochs a session reads widen: a wallet whose sessions ran with a lower
@@ -110,10 +123,12 @@ impl Pair {
         }
         let host = |n: &str| -> Result<Rpc, String> {
             let r = Rpc::checked(n, "", "").map_err(|e| format!("-yugenhosts: {e}"))?;
-            Ok(match &tls {
+            let mut r = match &tls {
                 Some(t) => r.with_tls(t.clone()),
                 None => r,
-            })
+            };
+            r.limits = Some(Limits { idle: HOST_IDLE, until: None });
+            Ok(r)
         };
         let (a, b) = (host(&names[0])?, host(&names[1])?);
         let names = [&a, &b].iter().map(|r| r.ep.as_ref().map(|e| e.canonical()).unwrap_or_else(|| r.addr.clone())).collect();
@@ -131,7 +146,7 @@ impl Pair {
     pub fn publish(&self, addr: &FullAddress, del_token: &B32) -> Result<(), String> {
         let (loc, rec) = address::record_seal(addr, &address::del_hash(del_token));
         for h in [&self.a, &self.b] {
-            let r = h.call("yh_putrecord", json!([hx(&loc), hx(&rec)])).map_err(e)?;
+            let r = ask(h, "yh_putrecord", json!([hx(&loc), hx(&rec)]))?;
             if r["accepted"] != json!(true) {
                 return Err(format!("host {} refused the address record (a different record holds this locator)", h.addr));
             }
@@ -141,8 +156,8 @@ impl Pair {
 
     /// Both hosts' per-sync roots; they must agree (§17.5).
     pub fn roots(&self) -> Result<Roots, String> {
-        let ra = self.a.call("yh_getsyncroots", json!([])).map_err(e)?;
-        let rb = self.b.call("yh_getsyncroots", json!([])).map_err(e)?;
+        let ra = ask(&self.a, "yh_getsyncroots", json!([]))?;
+        let rb = ask(&self.b, "yh_getsyncroots", json!([]))?;
         for k in ["h", "aroot", "n", "counts", "note_root"] {
             if ra[k] != rb[k] {
                 return Err(format!("host fault: the two hosts disagree on {k}"));
@@ -168,7 +183,7 @@ impl Pair {
             return Ok(out); // SPEC-200: no address query, real or cover, while n_h = 0
         }
         // locators from one host, counts from both (a first sync: from activation, S-7)
-        let locators: Vec<B32> = self.a.call("yh_getlocators", json!([0, r.h])).map_err(e)?.as_array().cloned().unwrap_or_default().iter().map(unhex::<32>).collect::<Result<_, _>>()?;
+        let locators: Vec<B32> = ask(&self.a, "yh_getlocators", json!([0, r.h]))?.as_array().cloned().unwrap_or_default().iter().map(unhex::<32>).collect::<Result<_, _>>()?;
         let chain = addr_catch_up(&[0u8; 32], 0, &r.counts, &r.counts, &locators).ok_or("host fault: counts do not account for the locators")?;
         let locs = *chain.last().unwrap();
         // the needs with a listed locator, oldest first; the rest have no record yet
@@ -183,8 +198,8 @@ impl Pair {
         let mut fault = false;
         for (q, &i) in indices.iter().enumerate() {
             let (ka, kb) = dpf::gen_random(i, ADDR_TREE_DEPTH);
-            let aa = hex::decode(self.a.call("yh_addrquery", json!([r.h, hx(&ka.encode())])).map_err(e)?.as_str().unwrap_or("")).map_err(e)?;
-            let ab = hex::decode(self.b.call("yh_addrquery", json!([r.h, hx(&kb.encode())])).map_err(e)?.as_str().unwrap_or("")).map_err(e)?;
+            let aa = hex::decode(ask(&self.a, "yh_addrquery", json!([r.h, hx(&ka.encode())]))?.as_str().unwrap_or("")).map_err(e)?;
+            let ab = hex::decode(ask(&self.b, "yh_addrquery", json!([r.h, hx(&kb.encode())]))?.as_str().unwrap_or("")).map_err(e)?;
             if aa.len() != ab.len() {
                 fault = true;
                 continue;
@@ -225,21 +240,36 @@ impl Pair {
         Ok(out)
     }
 
-    /// Finds on-chain packages to static address 0 (§17.4) through the hosts only: per epoch, the
-    /// fixed lists of `SYNC_ADDR_SLOTS` keys (own first, then covers), each list the
-    /// `PKG_BUCKET_BITS + 1` widths; every entry's path checked against the agreed note root.
-    /// `Ok` only when every list of every epoch of the range was answered, by hosts at or above
-    /// boundary `to`.
-    pub fn find_packages(&self, acct: &Account, node_root: &dyn Fn(u32) -> Option<B48>, from: u32, to: u32, branch_id: u32) -> Result<Vec<NoteRec>, String> {
+    /// Every call to the hosts from now on must be over at `until`.
+    pub fn set_deadline(&mut self, until: std::time::Instant) {
+        for h in [&mut self.a, &mut self.b] {
+            h.limits = Some(Limits { idle: HOST_IDLE, until: Some(until) });
+        }
+    }
+
+    /// The hosts' roots for reading package lists: at a boundary from `to` to `scanned` (the
+    /// wallet's last scanned block), and with the note root `note_root` gives for it, which the
+    /// wallet takes from its own chain.
+    pub fn package_roots(&self, note_root: &dyn Fn(u32) -> Result<B48, String>, to: u32, scanned: u32) -> Result<Roots, String> {
         let r = self.roots()?;
         if r.h < to {
             return Err(format!("the hosts are at boundary {}, below {to}: the package lists are not complete", r.h));
         }
-        if let Some(nr) = node_root(r.h) {
-            if nr != r.note_root {
-                return Err("host fault: the hosts' note root differs from the node's".into());
-            }
+        if r.h > scanned {
+            return Err(format!("the hosts are at boundary {}, above the last block {scanned} of this wallet's node", r.h));
         }
+        if note_root(r.h)? != r.note_root {
+            return Err("host fault: the hosts' note root differs from the node's".into());
+        }
+        Ok(r)
+    }
+
+    /// The on-chain packages to static address 0 (§17.4) in one mailbox epoch, through the hosts
+    /// only: the fixed lists of `SYNC_ADDR_SLOTS` keys (own first, then covers), each list the
+    /// `PKG_BUCKET_BITS + 1` widths; every entry's path checked against the note root of `r`
+    /// ([`Pair::package_roots`]). `Ok` only when every list was answered with a list. The height
+    /// of a note is left 0: the wallet's own scan knows it by the note's position.
+    pub fn epoch_packages(&self, acct: &Account, r: &Roots, epoch: u32, branch_id: u32) -> Result<Vec<NoteRec>, String> {
         let d = AddrId::stat(0);
         acct.ensure(&[d])?;
         let ak = acct.wallet.address_keys(d);
@@ -251,63 +281,61 @@ impl Pair {
             v
         };
         let mut out = Vec::new();
-        for epoch in package_epochs(from, to) {
-            let mut keys_of_epoch = vec![address::pkg_fetch_buckets(&ek, epoch)];
-            while keys_of_epoch.len() < SYNC_ADDR_SLOTS {
-                keys_of_epoch.push(lists((draw() % (1 << PKG_BUCKET_BITS)) as u16));
-            }
-            for (slot, list) in keys_of_epoch.iter().enumerate() {
-                for &bucket in list {
-                    let items = self.a.call("yh_getpackages", json!([epoch, bucket, r.h])).map_err(e)?;
-                    let items = items.as_array().ok_or("host fault: a package list is not a list")?;
-                    if slot != 0 {
-                        continue; // cover list: downloaded like the own list, then discarded
+        let mut keys_of_epoch = vec![address::pkg_fetch_buckets(&ek, epoch)];
+        while keys_of_epoch.len() < SYNC_ADDR_SLOTS {
+            keys_of_epoch.push(lists((draw() % (1 << PKG_BUCKET_BITS)) as u16));
+        }
+        for (slot, list) in keys_of_epoch.iter().enumerate() {
+            for &bucket in list {
+                let items = ask(&self.a, "yh_getpackages", json!([epoch, bucket, r.h]))?;
+                let items = items.as_array().ok_or("host fault: a package list is not a list")?;
+                if slot != 0 {
+                    continue; // cover list: downloaded like the own list, then discarded
+                }
+                for it in items {
+                    let entry = hex::decode(it["entry"].as_str().unwrap_or("")).map_err(e)?;
+                    let path_b = hex::decode(it["path"].as_str().unwrap_or("")).map_err(e)?;
+                    if entry.len() < 54 || path_b.len() != TREE_DEPTH * 3 * 48 {
+                        return Err("host fault: malformed package entry".into());
                     }
-                    for it in items {
-                        let entry = hex::decode(it["entry"].as_str().unwrap_or("")).map_err(e)?;
-                        let path_b = hex::decode(it["path"].as_str().unwrap_or("")).map_err(e)?;
-                        if entry.len() < 54 || path_b.len() != TREE_DEPTH * 3 * 48 {
-                            return Err("host fault: malformed package entry".into());
-                        }
-                        let cm: B48 = entry[..48].try_into().unwrap();
-                        let j = entry[48];
-                        let pos = u64::from_le_bytes([entry[49], entry[50], entry[51], entry[52], entry[53], 0, 0, 0]);
-                        let mut path: TPath = [[[0u8; 48]; 3]; TREE_DEPTH];
-                        for (k, c) in path_b.chunks(48).enumerate() {
-                            path[k / 3][k % 3] = c.try_into().unwrap();
-                        }
-                        if root_from_path(&leaf_hash(&cm), pos, &path) != r.note_root {
-                            return Err("host fault: a package entry's path does not reach the agreed note root".into());
-                        }
-                        if !(1..=2).contains(&j) {
-                            continue;
-                        }
-                        let nf1: B32 = unhex(&it["nf1"])?;
-                        let Some(plain) = package::open(&dk, &cm, j, branch_id, acct.network(), &entry[54..]) else { continue };
-                        let nt = Note { asset: ASSET_YEC, v: plain.v, auth: acct.auth(d), nkc: ak.nkc_d, rho: plain.rho, rcm: note::rcm_static(&plain.rseed) };
-                        if plain.rho != note::rho_out(&nf1, j) || nt.cm() != cm {
-                            continue;
-                        }
-                        let nf = note::nullifier(&acct.nk_d(d), &nt.rho, &nt.cm());
-                        out.push(NoteRec {
-                            d: addr_hex(d),
-                            v: nt.v,
-                            auth: hx(&nt.auth),
-                            nkc: hx(&nt.nkc),
-                            rho: hx(&nt.rho),
-                            rcm: hx(&nt.rcm),
-                            pos,
-                            height: it["height"].as_u64().unwrap_or(0) as u32,
-                            txid: it["txid"].as_str().unwrap_or("").to_string(),
-                            nf: hx(&nf),
-                            spent_in: None,
-                            spent_height: None,
-                            pending: None,
-                            pending_expiry: None,
-                            applied: true,
-                            memo: (!plain.memo.is_empty()).then(|| hx(&plain.memo)),
-                        });
+                    let cm: B48 = entry[..48].try_into().unwrap();
+                    let j = entry[48];
+                    let pos = u64::from_le_bytes([entry[49], entry[50], entry[51], entry[52], entry[53], 0, 0, 0]);
+                    let mut path: TPath = [[[0u8; 48]; 3]; TREE_DEPTH];
+                    for (k, c) in path_b.chunks(48).enumerate() {
+                        path[k / 3][k % 3] = c.try_into().unwrap();
                     }
+                    if root_from_path(&leaf_hash(&cm), pos, &path) != r.note_root {
+                        return Err("host fault: a package entry's path does not reach the agreed note root".into());
+                    }
+                    if !(1..=2).contains(&j) {
+                        continue;
+                    }
+                    let nf1: B32 = unhex(&it["nf1"])?;
+                    let Some(plain) = package::open(&dk, &cm, j, branch_id, acct.network(), &entry[54..]) else { continue };
+                    let nt = Note { asset: ASSET_YEC, v: plain.v, auth: acct.auth(d), nkc: ak.nkc_d, rho: plain.rho, rcm: note::rcm_static(&plain.rseed) };
+                    if plain.rho != note::rho_out(&nf1, j) || nt.cm() != cm {
+                        continue;
+                    }
+                    let nf = note::nullifier(&acct.nk_d(d), &nt.rho, &nt.cm());
+                    out.push(NoteRec {
+                        d: addr_hex(d),
+                        v: nt.v,
+                        auth: hx(&nt.auth),
+                        nkc: hx(&nt.nkc),
+                        rho: hx(&nt.rho),
+                        rcm: hx(&nt.rcm),
+                        pos,
+                        height: 0,
+                        txid: hx(&unhex::<32>(&it["txid"])?),
+                        nf: hx(&nf),
+                        spent_in: None,
+                        spent_height: None,
+                        pending: None,
+                        pending_expiry: None,
+                        applied: true,
+                        memo: (!plain.memo.is_empty()).then(|| hx(&plain.memo)),
+                    });
                 }
             }
         }

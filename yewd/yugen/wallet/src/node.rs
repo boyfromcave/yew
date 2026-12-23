@@ -11,6 +11,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 
@@ -133,6 +134,48 @@ pub struct Rpc {
     pub via: Option<std::sync::Arc<std::sync::Mutex<crate::account::Relay>>>,
     /// With `via`: the façade says its node is on this host.
     pub local: bool,
+    /// The longest a mailbox host may keep a call waiting (a node's calls have no limit).
+    pub limits: Option<Limits>,
+}
+
+/// What bounds a call to a mailbox host.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// The longest a connection may take, and the longest without a byte of the answer.
+    pub idle: Duration,
+    /// When every call of this run must be over.
+    pub until: Option<Instant>,
+}
+
+impl Limits {
+    /// How long the next read (or the connection) may still wait.
+    fn wait(&self) -> std::io::Result<Duration> {
+        let left = self.until.map(|t| t.saturating_duration_since(Instant::now())).unwrap_or(self.idle);
+        match left.min(self.idle) {
+            Duration::ZERO => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no time left in this run")),
+            d => Ok(d),
+        }
+    }
+}
+
+/// The longest text of another machine (a mailbox host, a bundler) kept in the state or shown.
+pub const FOREIGN_TEXT_MAX: usize = 200;
+
+/// `s` as one line of at most `max` characters: control characters, line separators and the
+/// characters that hide or reorder text are replaced by a space.
+pub fn clip_to(s: &str, max: usize) -> String {
+    let odd = |c: char| c.is_control() || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    let mut it = s.chars().map(|c| if odd(c) { ' ' } else { c });
+    let mut out: String = it.by_ref().take(max).collect();
+    if it.next().is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// [`clip_to`] at [`FOREIGN_TEXT_MAX`].
+pub fn clip(s: &str) -> String {
+    clip_to(s, FOREIGN_TEXT_MAX)
 }
 
 #[derive(Debug)]
@@ -153,7 +196,7 @@ impl Rpc {
             Err(e) => (None, Some(e)),
         };
         let tls = ep.as_ref().filter(|e| e.tls).map(|_| default_tls());
-        Rpc { addr: addr.into(), ep, bad, tls, auth: base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")), via: None, local: false }
+        Rpc { addr: addr.into(), ep, bad, tls, auth: base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")), via: None, local: false, limits: None }
     }
     /// An endpoint that must parse (`-yugenhosts`).
     pub fn checked(addr: &str, user: &str, pass: &str) -> Result<Self, String> {
@@ -172,7 +215,7 @@ impl Rpc {
     }
     /// The node through yewd's relay `relay`; `local`: the façade's node is on this host.
     pub fn relayed(relay: crate::account::Relay, local: bool) -> Self {
-        Rpc { addr: "relay".into(), ep: None, bad: None, tls: None, auth: String::new(), via: Some(std::sync::Arc::new(std::sync::Mutex::new(relay))), local }
+        Rpc { addr: "relay".into(), ep: None, bad: None, tls: None, auth: String::new(), via: Some(std::sync::Arc::new(std::sync::Mutex::new(relay))), local, limits: None }
     }
     pub fn from_cookie(addr: &str, cookie: &str) -> std::io::Result<Self> {
         let c = std::fs::read_to_string(cookie)?;
@@ -219,15 +262,15 @@ impl Rpc {
             body.len(),
             body
         );
-        let s = TcpStream::connect(&ep.target).map_err(io)?;
+        let s = self.connect(&ep.target).map_err(io)?;
         let resp = match (&self.tls, ep.tls) {
             (Some(cfg), true) => {
                 let name = ServerName::try_from(ep.host.clone()).map_err(|e| RpcError { code: -1, message: format!("{}: {e}", self.addr) })?;
                 let conn = rustls::ClientConnection::new(cfg.clone(), name).map_err(|e| RpcError { code: -1, message: format!("{}: {e}", self.addr) })?;
-                exchange(rustls::StreamOwned::new(conn, s), &req).map_err(io)?
+                exchange(rustls::StreamOwned::new(conn, s), &req, self.limits.and_then(|l| l.until)).map_err(io)?
             }
             (_, true) => return Err(RpcError { code: -1, message: format!("{}: no TLS configuration", self.addr) }),
-            _ => exchange(s, &req).map_err(io)?,
+            _ => exchange(s, &req, self.limits.and_then(|l| l.until)).map_err(io)?,
         };
         let text = String::from_utf8_lossy(&resp);
         let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
@@ -238,19 +281,48 @@ impl Rpc {
         }
         Ok(v["result"].clone())
     }
+    fn connect(&self, target: &str) -> std::io::Result<TcpStream> {
+        use std::net::ToSocketAddrs;
+        let Some(l) = self.limits else { return TcpStream::connect(target) };
+        let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
+        for a in target.to_socket_addrs()? {
+            match TcpStream::connect_timeout(&a, l.wait()?) {
+                Ok(s) => {
+                    let w = l.wait()?;
+                    s.set_read_timeout(Some(w))?;
+                    s.set_write_timeout(Some(w))?;
+                    return Ok(s);
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
 }
 
 /// Writes `req` and reads the answer to the end of the connection. Over TLS a peer that closes
 /// without `close_notify` is accepted only when the answer is complete (its `Content-Length`, or
-/// the last chunk), so a truncated answer is never taken for a whole one.
-fn exchange<S: Read + Write>(mut s: S, req: &str) -> std::io::Result<Vec<u8>> {
+/// the last chunk), so a truncated answer is never taken for a whole one. An answer that is not
+/// whole at `until` is an error, however steadily it arrives.
+fn exchange<S: Read + Write>(mut s: S, req: &str, until: Option<Instant>) -> std::io::Result<Vec<u8>> {
     s.write_all(req.as_bytes())?;
     s.flush()?;
     let mut resp = Vec::new();
-    match s.read_to_end(&mut resp) {
-        Ok(_) => Ok(resp),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && complete(&resp) => Ok(resp),
-        Err(e) => Err(e),
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => return Ok(resp),
+            Ok(n) => resp.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && complete(&resp) => return Ok(resp),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time"));
+            }
+            Err(e) => return Err(e),
+        }
+        if until.is_some_and(|t| Instant::now() >= t) {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the answer was not complete in time"));
+        }
     }
 }
 

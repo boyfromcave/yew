@@ -315,3 +315,23 @@ fn an_unknown_transfer_is_resubmitted_before_the_leaf() {
     assert_eq!((s.route.as_deref(), s.resubmitted, s.since), (Some("bundler"), 1, Some(131)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What is kept and shown of a bundler's reasons is short and one line.
+#[test]
+fn a_bundlers_words_are_cut() {
+    let long = "no\u{1b}[31m\r\n".repeat(100_000);
+    let short = |t: &str| t.len() < 400 && !t.contains(char::is_control);
+    let status = Arc::new(Mutex::new(json!({"status": "dropped", "reason": long})));
+    let (url, _) = bundler(json!({"accepted": true}), status);
+    let (mut e, _, dir) = engine("words", &[url]);
+    let (txid, r) = submit(&mut e, 6);
+    r.unwrap();
+    e.follow_submitted(199); // too late for a leaf: the reason stays on the record
+    let kept = e.st.submitted.iter().find(|s| s.txid == txid).unwrap().node_state.clone().unwrap();
+    assert!(kept.starts_with("bundler:dropped:no") && short(&kept), "{} bytes", kept.len());
+    let (url, _) = bundler(json!({"accepted": false, "reason": long}), Arc::new(Mutex::new(json!({}))));
+    e.bundlers = vec![yewd_bundler_client::Bundler::parse(&url).unwrap()];
+    let m = submit(&mut e, 7).1.unwrap_err();
+    assert!(m.contains("refused the transfer: no") && short(&m), "{} bytes", m.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}

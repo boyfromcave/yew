@@ -98,6 +98,16 @@ struct World {
     fault: Fault,
     /// `yh_getsyncroots` calls since the test last set the tip.
     roots: u32,
+    /// All calls to the hosts, and the blocks read from the node.
+    host_calls: u32,
+    blocks: Vec<u32>,
+    /// The nullifiers the node was asked about, and what its mempool holds: a nullifier and a
+    /// txid.
+    named: Vec<String>,
+    mempool: Option<(String, String)>,
+    /// The wallet's directory, and `sync_incomplete` of its state file as each host call saw it.
+    dir: std::path::PathBuf,
+    during: BTreeSet<Option<String>>,
 }
 
 /// What the hosts or the node of the test do not answer.
@@ -110,10 +120,14 @@ enum Fault {
     BoundaryBehind,
     /// Package lists are answered with null.
     NullPackages,
-    /// The node does not answer `gettransferstatus`.
-    NoStatus,
-    /// The node answers it without a known state.
-    OddStatus,
+    /// The hosts do not get past the boundary before the session's.
+    Stuck,
+    /// The lists of this mailbox epoch are refused, with this text.
+    Refused(u32, &'static str),
+    /// A package is listed under every epoch.
+    EveryEpoch,
+    /// A package's txid is not one.
+    OddTxid,
 }
 
 /// The two roots of a session's start check and the two of its address queries; the package
@@ -135,7 +149,7 @@ impl World {
         }
         t
     }
-    fn node(&self, method: &str, p: &Value) -> Answer {
+    fn node(&mut self, method: &str, p: &Value) -> Answer {
         let h = p[0].as_u64().unwrap_or(0) as u32;
         Ok(match method {
             "yugen_getinfo" => json!({"activation_height": ACTIVATION, "tip_height": self.tip}),
@@ -143,14 +157,16 @@ impl World {
             "yugen_getblockdata" => {
                 let mined = [Some((self.mined, &self.transfer)), self.spend.as_ref().map(|(at, t)| (*at, t))];
                 let ts: Vec<Value> = mined.into_iter().flatten().filter(|(at, _)| *at == h).map(|(_, t)| json!({"txid": format!("{h:064}"), "transfer": hex::encode(t.encode())})).collect();
+                self.blocks.push(h);
                 json!({"height": h, "hash": format!("{h:064}"), "transfers": ts, "root_after": hex::encode(self.tree(h).root())})
             }
-            "gettransferstatus" if self.fault == Fault::NoStatus => return Err("the node is starting".into()),
-            "gettransferstatus" if self.fault == Fault::OddStatus => Value::Null,
-            "gettransferstatus" => match &self.spend {
-                Some((at, t)) if *at <= self.tip && t.nf.iter().any(|x| p[0] == json!(hex::encode(x))) => json!({"state": "mined", "height": at}),
-                _ => json!({"state": "unknown"}),
-            },
+            "gettransferstatus" => {
+                self.named.push(p[0].as_str().unwrap().into());
+                match &self.mempool {
+                    Some((nf, txid)) if p[0] == json!(nf) => json!({"state": "mempool", "txid": txid}),
+                    _ => json!({"state": "unknown"}),
+                }
+            }
             _ => panic!("not a node call of this test: {method}"),
         })
     }
@@ -158,6 +174,13 @@ impl World {
     /// epoch and its bucket, and served once its block is at or below the boundary asked.
     fn host(&mut self, method: &str, p: &Value) -> Answer {
         let mut boundary = yewd_yugen::schedule::boundary(self.tip);
+        self.host_calls += 1;
+        if let Some(st) = yewd_yugen::store::Store::load(&self.dir) {
+            self.during.insert(st.sync_incomplete);
+        }
+        if self.fault == Fault::Stuck {
+            boundary -= 16;
+        }
         if method == "yh_getsyncroots" {
             self.roots += 1;
             if self.roots > ROOTS_BEFORE_PACKAGES {
@@ -176,17 +199,22 @@ impl World {
                 if self.fault == Fault::NullPackages {
                     return Ok(Value::Null);
                 }
+                if let Fault::Refused(at, text) = self.fault {
+                    if at == epoch {
+                        return Err(text.repeat(200_000));
+                    }
+                }
                 let ha = yewd_yugen::scan::resolve_anchor(self.transfer.anchor_slot, self.mined, ACTIVATION).unwrap();
                 let tree = self.tree(h);
                 let mut out = Vec::new();
                 for j in 1..=2u8 {
                     let Some(pkg) = &self.transfer.pkg[j as usize - 1] else { continue };
-                    if h < self.mined || epoch != ha / yugen_ref::params::MAILBOX_EPOCH_BLOCKS || pkg[..2] != bucket.to_le_bytes() {
+                    if h < self.mined || (self.fault != Fault::EveryEpoch && (epoch != ha / yugen_ref::params::MAILBOX_EPOCH_BLOCKS || pkg[..2] != bucket.to_le_bytes())) {
                         continue;
                     }
                     let entry = [&self.transfer.cm[j as usize - 1][..], &[j], &(j as u64).to_le_bytes()[..5], &pkg[2..]].concat();
                     let path: Vec<u8> = tree.path(j as u64).iter().flatten().flatten().copied().collect();
-                    out.push(json!({"entry": hex::encode(entry), "nf1": hex::encode(self.transfer.nf[0]), "height": self.mined, "txid": format!("{:064}", self.mined), "path": hex::encode(path)}));
+                    out.push(json!({"entry": hex::encode(entry), "nf1": hex::encode(self.transfer.nf[0]), "height": self.mined, "txid": if self.fault == Fault::OddTxid { "x".repeat(1 << 20) } else { format!("{:064}", self.mined) }, "path": hex::encode(path)}));
                 }
                 json!(out)
             }
@@ -251,10 +279,15 @@ fn line(world: &Arc<Mutex<World>>) -> yewd_yugen::account::Relay {
     yewd_yugen::account::Relay::from_file(std::fs::File::from(std::os::fd::OwnedFd::from(a))).unwrap()
 }
 
+/// The receiver's engine, its node on another machine.
 fn receiver(dir: &std::path::Path, world: &Arc<Mutex<World>>, hosts: &str) -> Engine {
+    receiver_at(dir, world, hosts, false)
+}
+
+fn receiver_at(dir: &std::path::Path, world: &Arc<Mutex<World>>, hosts: &str, loopback: bool) -> Engine {
     let keys = yewd_yugen::account::ViewKeys::from_json(&common::bundle(&RECEIVER)).unwrap();
     let r = line(world);
-    let node = yewd_yugen::node::Rpc::relayed(r.another().unwrap(), true);
+    let node = yewd_yugen::node::Rpc::relayed(r.another().unwrap(), loopback);
     let mut e = Engine::open_view(dir, node, 2, &keys, Some(r)).unwrap();
     e.set_hosts(Pair::new(hosts).unwrap());
     e
@@ -288,7 +321,7 @@ fn setup(tag: &str) -> (std::path::PathBuf, Arc<Mutex<World>>, String) {
     let anchor = EDGE - yugen_ref::params::ANCHOR_GRID;
     // the address names the hosts, whose ports are known only once they serve
     let blank = payment(&["127.0.0.1:1".into(), "127.0.0.1:2".into()], anchor);
-    let world = Arc::new(Mutex::new(World { tip: EDGE + 2, mined: EDGE + 5, transfer: blank, asked: BTreeSet::new(), spend: None, fault: Fault::None, roots: 0 }));
+    let world = Arc::new(Mutex::new(World { tip: EDGE + 2, mined: EDGE + 5, transfer: blank, asked: BTreeSet::new(), spend: None, fault: Fault::None, roots: 0, host_calls: 0, blocks: vec![], named: vec![], mempool: None, dir: dir.clone(), during: BTreeSet::new() }));
     let names = [serve(&world), serve(&world)];
     world.lock().unwrap().transfer = payment(&names, anchor);
     (dir, world, names.join(","))
@@ -299,8 +332,11 @@ fn sync_at(world: &Arc<Mutex<World>>, e: &mut Engine, tip: u32) -> Result<Value,
         let mut w = world.lock().unwrap();
         w.tip = tip;
         w.asked.clear();
+        w.blocks.clear();
+        w.during.clear();
         w.roots = 0;
     }
+    e.st.host_retry = None; // as after the pause
     e.sync()
 }
 
@@ -329,7 +365,9 @@ fn spend_at(world: &Arc<Mutex<World>>, nf: &str, at: u32) {
 fn without_epochs_version(dir: &std::path::Path) {
     let path = yewd_yugen::store::Store::path(dir);
     let mut st: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert!(st.as_object_mut().unwrap().remove("host_epochs_version").is_some());
+    for k in ["host_epochs_version", "spends", "spends_from", "host_read", "host_retry", "sync_incomplete"] {
+        assert!(st.as_object_mut().unwrap().remove(k).is_some(), "{k}");
+    }
     st["notes"] = json!([]);
     std::fs::write(&path, st.to_string()).unwrap();
 }
@@ -365,13 +403,12 @@ fn engine_finds_a_payment_mined_across_an_epoch_boundary() {
 }
 
 /// The read from activation is recorded only when it is complete: hosts that lose their
-/// boundaries or go back below the session's within it, package lists that are not lists, and a
-/// node that does not say whether a found note is spent all make the session an error. It
-/// credits nothing and records nothing, `yugen_sync` shows it, also after a restart, and the
+/// boundaries or go back below the session's within it, package lists that are not lists and a
+/// package without a txid all make the session an error. It credits nothing and records nothing, `yugen_sync` shows it, also after a restart, and the
 /// next session reads every epoch again.
 #[test]
 fn an_incomplete_session_is_not_recorded() {
-    for (k, fault) in [Fault::NoBoundary, Fault::BoundaryBehind, Fault::NullPackages, Fault::NoStatus, Fault::OddStatus].into_iter().enumerate() {
+    for (k, fault) in [Fault::NoBoundary, Fault::BoundaryBehind, Fault::NullPackages, Fault::OddTxid].into_iter().enumerate() {
         let (dir, world, hosts) = setup(&format!("incomplete{k}"));
         let mut e = receiver(&dir, &world, &hosts);
         session(&world, &mut e, EDGE + 17);
@@ -384,13 +421,17 @@ fn an_incomplete_session_is_not_recorded() {
             let m = sync_at(&world, &mut e, later).expect_err("not complete");
             assert_eq!((e.st.host_synced, e.st.host_epochs_version), (Some(EDGE + 16), 0), "fault {k}: {m}");
             assert_eq!(held(&e), [], "fault {k}");
+            assert!(m.len() < 700, "fault {k}");
             assert_eq!(e.sync_status().unwrap()["sync_incomplete"], json!(m));
         }
         drop(e);
         let mut e = receiver(&dir, &world, &hosts);
         assert!(e.sync_status().unwrap()["sync_incomplete"].is_string(), "fault {k}: after a restart");
         world.lock().unwrap().fault = Fault::None;
-        assert_eq!(session(&world, &mut e, later), BTreeSet::from([0, 1, 2]), "fault {k}: every epoch again");
+        // (a session that failed after epoch 0 goes on behind it)
+        let next = e.st.host_read.as_ref().map_or(0, |r| r.next);
+        assert_eq!(next, (fault == Fault::OddTxid) as u32);
+        assert_eq!(session(&world, &mut e, later), (next..=2).collect(), "fault {k}: every epoch not read for good");
         assert_eq!(held(&e), [(common::PAY_V, EDGE + 5, None)], "fault {k}");
         assert_eq!(e.sync_status().unwrap()["sync_incomplete"], Value::Null);
         let _ = std::fs::remove_dir_all(&dir);
@@ -445,4 +486,318 @@ fn a_found_note_carries_its_spend() {
     session(&world, &mut e, EDGE + 432);
     assert_eq!((held(&e), e.st.balance()), (spent, 0));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whether a found note is spent is learned from the blocks the wallet reads: the read from
+/// activation of a wallet with no record of the spends reads every scanned block once more,
+/// whatever it finds, and the node is asked about no nullifier. The record is then cut to the
+/// blocks a later session can find a note in, and does not grow without hosts.
+#[test]
+fn spends_are_learned_from_the_wallets_own_blocks() {
+    for spent in [true, false] {
+        let (dir, world, hosts) = setup(&format!("private{spent}"));
+        let mut e = receiver(&dir, &world, &hosts);
+        session(&world, &mut e, EDGE + 17);
+        let nf = e.st.notes[0].nf.clone();
+        if spent {
+            spend_at(&world, &nf, EDGE + 50);
+        }
+        session(&world, &mut e, EDGE + 65);
+        drop(e);
+        without_epochs_version(&dir);
+        let mut e = receiver(&dir, &world, &hosts);
+        let boundary = EDGE + 400;
+        session(&world, &mut e, boundary);
+        assert_eq!(held(&e), [(common::PAY_V, EDGE + 5, spent.then_some(EDGE + 50))]);
+        let w = world.lock().unwrap();
+        // the new blocks, then the scanned ones downwards, then the boundary's for its note root
+        let want: Vec<u32> = (EDGE + 66..=boundary).chain((ACTIVATION..EDGE + 66).rev()).chain([boundary]).collect();
+        assert_eq!(w.blocks, want);
+        assert_eq!(w.named, [""; 0], "no nullifier is sent to the node");
+        drop(w);
+        let first = EDGE; // of the next session: 112 blocks before this boundary is in epoch 2
+        assert_eq!((e.st.spends_from, e.st.spends.keys().copied().collect::<Vec<_>>()), (Some(first), [EDGE + 5, EDGE + 50][..1 + spent as usize].to_vec()));
+        session(&world, &mut e, EDGE + 1700);
+        assert_eq!((e.st.spends_from, e.st.spends.len()), (Some(EDGE + 1152), 0), "older blocks are dropped");
+        // a wallet without hosts finds every note in its own scan and keeps no record
+        e.acct.by_hosts = false;
+        e.rescan();
+        e.chain_scan().unwrap();
+        assert_eq!((e.st.spends_from, e.st.spends.len()), (None, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A package of a block before the epoch it is listed under is refused: the record of spends
+/// may not reach back to it.
+#[test]
+fn a_package_listed_under_a_later_epoch_is_refused() {
+    let (dir, world, hosts) = setup("later");
+    let mut e = receiver(&dir, &world, &hosts);
+    session(&world, &mut e, EDGE + 400);
+    world.lock().unwrap().fault = Fault::EveryEpoch;
+    let m = sync_at(&world, &mut e, EDGE + 1700).unwrap_err();
+    assert!(m.contains(&format!("a package of block {} is listed under mailbox epoch 3", EDGE + 5)), "{m}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The blocks read again for their spends must be the scanned ones.
+#[test]
+fn blocks_read_again_must_be_the_scanned_ones() {
+    let (dir, world, hosts) = setup("again");
+    let mut e = receiver(&dir, &world, &hosts);
+    session(&world, &mut e, EDGE + 65);
+    drop(e);
+    without_epochs_version(&dir);
+    let mut e = receiver(&dir, &world, &hosts);
+    // the node now leaves the payment's transfer out of its block
+    let mined = std::mem::replace(&mut world.lock().unwrap().mined, u32::MAX);
+    let m = sync_at(&world, &mut e, EDGE + 80).unwrap_err();
+    assert!(m.contains(&format!("block {mined}: the node's transfers are not the ones")), "{m}");
+    assert_eq!(e.st.host_epochs_version, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A long range is read in several runs: each keeps the epochs no later block can change, the
+/// next one goes on behind them, and only the last one records the session. A failure keeps
+/// them too. A rescan, and a reorganisation below the boundary they were read at, start again.
+#[test]
+fn an_unfinished_session_goes_on_where_it_was() {
+    let (dir, world, hosts) = setup("progress");
+    let tip = EDGE + 400;
+    let zero = std::time::Duration::ZERO;
+    let mut e = receiver(&dir, &world, &hosts);
+    e.session_budget = zero;
+    for epoch in 0..2 {
+        let r = sync_at(&world, &mut e, tip).unwrap();
+        assert_eq!((&r["session"], &r["retry"]), (&json!(false), &json!(true)), "{r}");
+        assert_eq!(world.lock().unwrap().asked, BTreeSet::from([epoch]));
+        assert_eq!((e.st.host_synced, e.st.host_epochs_version), (None, 0), "not recorded");
+        assert!(e.sync_status().unwrap()["sync_incomplete"].as_str().unwrap().contains(&format!("epoch {epoch} of 0 to 2")));
+        assert_eq!(e.st.host_retry, None, "no pause: it got further");
+        drop(e);
+        e = receiver(&dir, &world, &hosts);
+        e.session_budget = zero;
+    }
+    // epoch 2 is refused: 0 and 1 stay read
+    world.lock().unwrap().fault = Fault::Refused(2, "no");
+    sync_at(&world, &mut e, tip + 16).unwrap_err();
+    assert_eq!(world.lock().unwrap().asked, BTreeSet::from([2]));
+    let read = e.st.host_read.clone();
+    assert_eq!(read, Some(yewd_yugen::store::HostRead { first: 0, next: 2, to: tip }));
+    world.lock().unwrap().fault = Fault::None;
+
+    // reorganisations above and below the boundary, and a rescan
+    let saved = serde_json::to_string(&e.st).unwrap();
+    e.rewind(tip, ACTIVATION);
+    assert_eq!(e.st.host_read, read);
+    e.rewind(tip - 1, ACTIVATION);
+    assert_eq!(e.st.host_read, None);
+    e.st = serde_json::from_str(&saved).unwrap();
+    e.rescan();
+    assert_eq!(e.st.host_read, None);
+    assert_eq!((e.st.spends_from, e.st.spends.len()), (None, 0));
+    e.st = serde_json::from_str(&saved).unwrap();
+
+    assert_eq!(session(&world, &mut e, tip + 16), BTreeSet::from([2]));
+    assert_eq!((held(&e), e.st.host_read.clone()), (vec![(common::PAY_V, EDGE + 5, None)], None));
+
+    // the blocks read again for their spends go on too
+    drop(e);
+    without_epochs_version(&dir);
+    let mut e = receiver(&dir, &world, &hosts);
+    e.session_budget = zero;
+    let top = tip + 16;
+    for k in 0..3 {
+        assert_eq!(sync_at(&world, &mut e, top + 16).unwrap()["retry"], json!(true));
+        assert_eq!((e.st.spends_from, world.lock().unwrap().blocks.last().copied()), (Some(top - k), Some(top - k)));
+        assert!(e.st.sync_incomplete.as_ref().unwrap().contains("for their spends"));
+    }
+    e.session_budget = yewd_yugen::engine::SESSION_BUDGET;
+    session(&world, &mut e, top + 16);
+    assert_eq!(world.lock().unwrap().blocks.first(), Some(&(top - 3)), "on from there");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An epoch counts as read only once no later block can add a package to it: the payment
+/// anchored in epoch 1 is mined after a run read that epoch, and the next run finds it.
+#[test]
+fn an_epoch_that_can_still_grow_is_read_again() {
+    let (dir, world, hosts) = setup("grow");
+    let mut e = receiver(&dir, &world, &hosts);
+    world.lock().unwrap().fault = Fault::Refused(2, "no");
+    sync_at(&world, &mut e, EDGE + 2).unwrap_err();
+    assert_eq!(world.lock().unwrap().asked, BTreeSet::from([0, 1, 2]));
+    assert_eq!(e.st.host_read.as_ref().map(|r| r.next), Some(1));
+    world.lock().unwrap().fault = Fault::None;
+    assert_eq!(session(&world, &mut e, EDGE + 17), BTreeSet::from([1, 2]));
+    assert_eq!(held(&e), [(common::PAY_V, EDGE + 5, None)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the wallet keeps and shows of a host's words is short and one line.
+#[test]
+fn a_hosts_words_are_cut() {
+    let (dir, world, hosts) = setup("words");
+    let mut e = receiver(&dir, &world, &hosts);
+    world.lock().unwrap().fault = Fault::Refused(1, "\u{1b}[31mno\r\n\u{202e}\u{7}");
+    let m = sync_at(&world, &mut e, EDGE + 17).unwrap_err();
+    assert!(m.starts_with("mailbox host ") && m.contains("[31mno"), "{m}");
+    let kept = e.sync_status().unwrap()["sync_incomplete"].as_str().unwrap().to_string();
+    for t in [&m, &kept] {
+        assert!(t.chars().count() <= 203 && !t.contains(|c: char| c.is_control() || c == '\u{202e}'), "{t:?}");
+    }
+    let size = std::fs::metadata(yewd_yugen::store::Store::path(&dir)).unwrap().len();
+    assert!(size < 200_000, "{size}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sets the pause's end to `at` seconds from now.
+fn pause_ends(e: &mut Engine, at: i64) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    e.st.host_retry.as_mut().unwrap().at = (now + at) as u64;
+}
+
+/// After a session that got no further the hosts are left alone for a growing pause, which a
+/// restart keeps, and which holds for these hosts only.
+#[test]
+fn failed_sessions_pause_longer_and_longer() {
+    let (dir, world, hosts) = setup("pause");
+    let mut e = receiver(&dir, &world, &hosts);
+    world.lock().unwrap().tip = EDGE + 17;
+    world.lock().unwrap().fault = Fault::NullPackages;
+    for n in 1..=9u32 {
+        e.sync().unwrap_err();
+        let x = e.st.host_retry.clone().unwrap();
+        let wait = x.at as i64 - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let c = (60i64 << (n - 1)).min(3600);
+        assert!(x.failures == n && (c / 2 - 5..=c).contains(&wait), "{n}: {wait} s");
+        let calls = world.lock().unwrap().host_calls;
+        drop(e);
+        e = receiver(&dir, &world, &hosts);
+        let r = e.sync().unwrap();
+        assert_eq!((&r["session"], &r["retry"]), (&json!(false), &json!(true)));
+        assert!(r["sync_incomplete"].is_string());
+        assert_eq!(world.lock().unwrap().host_calls, calls, "{n}: no host is asked");
+        pause_ends(&mut e, -1);
+    }
+    // a clock set back does not stretch the pause
+    world.lock().unwrap().fault = Fault::None;
+    let failed = e.st.clone();
+    pause_ends(&mut e, 100_000);
+    assert_eq!(e.sync().unwrap()["session"], json!(true));
+    assert_eq!((e.st.host_retry.clone(), e.st.sync_incomplete.clone()), (None, None));
+    // other hosts are asked at once
+    e.st = failed;
+    pause_ends(&mut e, 1000);
+    assert_eq!(e.sync().unwrap()["session"], json!(false));
+    e.st.host_retry.as_mut().unwrap().hosts = vec!["a:1".into(), "b:1".into()];
+    assert_eq!(e.sync().unwrap()["session"], json!(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `sync_incomplete` while a session runs (what a run that is stopped leaves behind), and with
+/// hosts that stay below the boundary.
+#[test]
+fn a_stopped_run_and_hosts_that_stay_behind_are_shown() {
+    let (dir, world, hosts) = setup("shown");
+    let mut e = receiver(&dir, &world, &hosts);
+    session(&world, &mut e, EDGE + 2);
+    world.lock().unwrap().fault = Fault::Stuck;
+    for _ in 0..2 {
+        assert_eq!(sync_at(&world, &mut e, EDGE + 17).unwrap()["retry"], json!(true));
+        let m = e.sync_status().unwrap()["sync_incomplete"].as_str().unwrap().to_string();
+        assert!(m.contains(&format!("the hosts are at boundary {EDGE}")), "{m}");
+        assert_eq!(e.st.host_synced, Some(EDGE));
+    }
+    world.lock().unwrap().fault = Fault::None;
+    session(&world, &mut e, EDGE + 17);
+    let during = world.lock().unwrap().during.clone();
+    assert!(during.len() == 1 && during.iter().all(|m| m.as_ref().unwrap().contains("was stopped before its end")), "{during:?}");
+    assert_eq!(e.sync_status().unwrap()["sync_incomplete"], Value::Null);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A queued payment whose address is resolved is worked whatever the hosts do: with package
+/// lists that fail, in the pause after it, and with hosts that stay behind; once per boundary.
+#[test]
+fn failing_hosts_do_not_hold_queued_payments() {
+    let (dir, world, hosts) = setup("queue");
+    let mut e = receiver(&dir, &world, &hosts);
+    let to = Account::from_seed(&[8u8; 32], 2).unwrap().static_address_hosts(0, &Pair::new(&hosts).unwrap().names);
+    e.st.resolved.insert(hex::encode([&[to.flags][..], &to.short()].concat()), hex::encode(to.to_bytes()));
+    e.st.pending_sends = vec![yewd_yugen::store::PendingSend {
+        id: 0,
+        to: YugenAddress { network: 2, stat: Static::Short(to.flags, to.short()), request: None }.encode(),
+        amount: 1000,
+        memo: None,
+        queued: 1,
+        state: "waiting".into(),
+        txid: None,
+        error: None,
+        expiry: None,
+        tries: 0,
+        tried_at: None,
+    }];
+    world.lock().unwrap().fault = Fault::NullPackages;
+    let tries = |e: &Engine| (e.st.pending_sends[0].tries, e.st.pending_sends[0].error.clone().unwrap_or_default());
+    // (the wallet holds no note: the attempt itself is what is seen)
+    sync_at(&world, &mut e, EDGE + 1).unwrap_err();
+    assert!(tries(&e).0 == 1 && tries(&e).1.contains("insufficient"), "{:?}", tries(&e));
+    sync_at(&world, &mut e, EDGE + 2).unwrap_err();
+    assert_eq!(tries(&e).0, 1, "once per boundary");
+    world.lock().unwrap().tip = EDGE + 17;
+    assert_eq!(e.sync().unwrap()["retry"], json!(true), "in the pause");
+    assert_eq!(tries(&e).0, 2);
+    world.lock().unwrap().fault = Fault::Stuck;
+    sync_at(&world, &mut e, EDGE + 33).unwrap();
+    assert_eq!((tries(&e).0, e.st.pending_sends[0].state.as_str()), (3, "failed"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A note whose spend the node has in its mempool only is pending after a session, with a node
+/// on this host; a node elsewhere is never asked about it.
+#[test]
+fn a_spend_in_the_mempool_holds_the_note_on_loopback_only() {
+    let (dir, world, hosts) = setup("mempool");
+    let mut e = receiver_at(&dir, &world, &hosts, true);
+    session(&world, &mut e, EDGE + 17);
+    assert_eq!(e.st.balance(), common::PAY_V);
+    let nf = e.st.notes[0].nf.clone();
+    let spend = "ab".repeat(32);
+    world.lock().unwrap().mempool = Some((nf.clone(), spend.clone()));
+    session(&world, &mut e, EDGE + 33);
+    assert_eq!((e.st.balance(), e.st.notes[0].pending.clone(), e.st.notes[0].pending_expiry), (0, Some(spend), Some(EDGE + 33 + 96)));
+    assert_eq!(world.lock().unwrap().named, [nf.clone(), nf.clone()]);
+    // never mined: free again past its expiry and the reorganisation window
+    world.lock().unwrap().mempool = None;
+    session(&world, &mut e, EDGE + 33 + 96 + 100);
+    assert_eq!(e.st.balance(), common::PAY_V);
+    drop(e);
+    world.lock().unwrap().named.clear();
+    let mut e = receiver(&dir, &world, &hosts);
+    session(&world, &mut e, EDGE + 400);
+    assert_eq!(world.lock().unwrap().named, [""; 0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A host that answers a byte at a time does not hold a run past its deadline.
+#[test]
+fn a_slow_host_does_not_hold_the_run() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let name = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            while s.write_all(b"x").is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    });
+    let mut p = Pair::new(&format!("{name},{name}")).unwrap();
+    let start = std::time::Instant::now();
+    p.set_deadline(start + std::time::Duration::from_secs(1));
+    let m = p.roots().unwrap_err();
+    assert!(m.contains("in time") && start.elapsed().as_secs() < 5, "{m}");
+    assert!(p.roots().unwrap_err().contains("no time left"));
 }
