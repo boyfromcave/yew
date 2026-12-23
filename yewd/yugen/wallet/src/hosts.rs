@@ -54,6 +54,13 @@ pub struct Roots {
     pub counts: Vec<u32>,
 }
 
+/// What the package lists need of the hosts' roots.
+#[derive(Clone, Debug)]
+pub struct ListRoots {
+    pub h: u32,
+    pub note_root: B48,
+}
+
 fn e<E: std::fmt::Display>(x: E) -> String {
     x.to_string()
 }
@@ -159,15 +166,26 @@ impl Pair {
         Ok(())
     }
 
-    /// Both hosts' per-sync roots; they must agree (§17.5).
-    pub fn roots(&self) -> Result<Roots, String> {
+    /// The first host's answer for its per-sync roots, `keys` of it the same at both (§17.5).
+    fn agreed(&self, keys: &[&str]) -> Result<Value, String> {
         let ra = ask(&self.a, "yh_getsyncroots", json!([]))?;
         let rb = ask(&self.b, "yh_getsyncroots", json!([]))?;
-        for k in ["h", "aroot", "n", "counts", "note_root"] {
-            if ra[k] != rb[k] {
-                return Err(format!("host fault: the two hosts disagree on {k}"));
-            }
+        match keys.iter().find(|k| ra[**k] != rb[**k]) {
+            Some(k) => Err(format!("host fault: the two hosts disagree on {k}")),
+            None => Ok(ra),
         }
+    }
+
+    /// The hosts' boundary and note root. Their address records may differ: no package list
+    /// depends on them.
+    pub fn list_roots(&self) -> Result<ListRoots, String> {
+        let r = self.agreed(&["h", "note_root"])?;
+        Ok(ListRoots { h: r["h"].as_u64().ok_or("host fault: h")? as u32, note_root: unhex(&r["note_root"])? })
+    }
+
+    /// Both hosts' per-sync roots, all of them agreed: what an address is checked against.
+    pub fn roots(&self) -> Result<Roots, String> {
+        let ra = self.agreed(&["h", "aroot", "n", "counts", "note_root"])?;
         Ok(Roots {
             h: ra["h"].as_u64().ok_or("host fault: h")? as u32,
             n: ra["n"].as_u64().ok_or("host fault: n")? as u32,
@@ -255,8 +273,8 @@ impl Pair {
     /// The hosts' roots for reading package lists: at a boundary from `to` to `scanned` (the
     /// wallet's last scanned block), and with the note root `note_root` gives for it, which the
     /// wallet takes from its own chain.
-    pub fn package_roots(&self, note_root: &dyn Fn(u32) -> Result<B48, String>, to: u32, scanned: u32) -> Result<Roots, String> {
-        let r = self.roots()?;
+    pub fn package_roots(&self, note_root: &dyn Fn(u32) -> Result<B48, String>, to: u32, scanned: u32) -> Result<ListRoots, String> {
+        let r = self.list_roots()?;
         if r.h < to {
             return Err(format!("the hosts are at boundary {}, below {to}: the package lists are not complete", r.h));
         }
@@ -298,7 +316,7 @@ impl Pair {
     /// when it ends, must not depend on whose the packages are: open `own` only after the call.
     ///
     /// Memory is bounded by the outputs `place` accepts, each kept once per list.
-    pub fn epoch_lists(&self, r: &Roots, l: &mut HostLists, place: &dyn Fn(&Entry) -> Result<u32, String>, own: &mut Vec<(Entry, u32)>, more: &dyn Fn() -> bool) -> Result<(), ListError> {
+    pub fn epoch_lists(&self, r: &ListRoots, l: &mut HostLists, place: &dyn Fn(&Entry) -> Result<u32, String>, own: &mut Vec<(Entry, u32)>, more: &dyn Fn() -> bool) -> Result<(), ListError> {
         while let Some(&bucket) = l.lists.get(l.next) {
             let mut seen = std::collections::HashSet::new();
             let mut kept = Vec::new();

@@ -707,6 +707,7 @@ impl Engine {
         // (a time further off than the longest pause is a clock that was set back)
         let paused = !slept && self.st.host_retry.as_ref().is_some_and(|x| x.hosts == names && x.at > now && x.at - now <= crate::schedule::RETRY_MAX_SECS);
         let mut until = start;
+        let mut address_error = None;
         let out = if paused {
             Ok(Session::Waiting(self.st.sync_incomplete.clone().unwrap_or_default()))
         } else if start.elapsed() >= SESSION_BUDGET {
@@ -717,7 +718,7 @@ impl Engine {
             self.st.sync_incomplete = Some(format!("the session of boundary {target} was stopped before its end (the run's time limit, or yewd stopped)"));
             self.save()?;
             until = start + self.hosts_deadline * (1 << late.min(HOSTS_DEADLINE_DOUBLINGS));
-            self.host_session(&i, target, start, until)
+            self.host_session(&i, target, start, until, &mut address_error)
         };
         if !paused {
             match &out {
@@ -741,11 +742,15 @@ impl Engine {
         }
         // 3. the payments whose addresses are now known
         let sent = self.work_queue(crate::schedule::boundary(i.tip))?;
-        Ok(match out? {
+        let mut answer = match out? {
             Session::Complete(n) => json!({"tip": i.tip, "session": true, "retry": target < due, "boundary": target, "via_hosts": n, "sent": sent,
                   "pending_sends": self.pending_json(), "submitted": self.submitted_json()}),
             _ => json!({"tip": i.tip, "session": false, "retry": true, "boundary": target, "sync_incomplete": self.st.sync_incomplete, "sent": sent}),
-        })
+        };
+        if let Some(m) = address_error {
+            answer["address_error"] = json!(m);
+        }
+        Ok(answer)
     }
 
     fn pause(&mut self, hosts: &[String], failures: u32, late: u32) {
@@ -817,13 +822,13 @@ impl Engine {
     /// **before** any list is asked for, by reading those blocks again from the node: which
     /// blocks are read never depends on what is found, and no nullifier of a note is sent
     /// anywhere.
-    fn host_session(&mut self, i: &Info, target: u32, start: Instant, until: Instant) -> Result<Session, String> {
+    fn host_session(&mut self, i: &Info, target: u32, start: Instant, until: Instant, address_error: &mut Option<String>) -> Result<Session, String> {
         let scanned = self.st.scanned.ok_or("nothing is scanned yet")?;
         let p = self.hosts.as_mut().ok_or("no mailbox hosts")?;
         p.set_deadline(until);
         let names = p.names.clone();
         // the hosts serve the snapshot of `target` only once they have taken it (§17.5)
-        let at = p.roots()?.h;
+        let at = p.list_roots()?.h;
         if at < target {
             return Ok(Session::Waiting(format!("the hosts are at boundary {at}: the session of boundary {target} waits for them")));
         }
@@ -831,7 +836,11 @@ impl Engine {
             return Ok(Session::Waiting(format!("the hosts are at boundary {at}, past this wallet's node (block {scanned}): the session waits for the node")));
         }
         // 1. the queued payments' addresses, kept whatever becomes of the package lists
-        self.resolve_queued()?;
+        // in at most half the time left; a failure does not hold the lists
+        let now = Instant::now();
+        p.set_deadline(now + until.saturating_duration_since(now) / 2);
+        *address_error = self.resolve_queued()?;
+        self.hosts.as_mut().ok_or("no mailbox hosts")?.set_deadline(until);
         // 2. package buckets for the epochs since the last session
         let from = crate::hosts::package_from(self.st.host_synced, self.st.host_epochs_version, i.activation);
         let epochs = crate::hosts::package_epochs(from, target);
@@ -907,8 +916,9 @@ impl Engine {
         Ok(Session::Complete(credited))
     }
 
-    /// Address queries for the oldest waiting payments (needs beyond the count wait).
-    fn resolve_queued(&mut self) -> Result<(), String> {
+    /// Address queries for the oldest waiting payments (needs beyond the count wait). A failure
+    /// of the hosts is returned and shown on these payments; they wait for the next session.
+    fn resolve_queued(&mut self) -> Result<Option<String>, String> {
         let mut needs: Vec<(u32, u8, [u8; 32])> = Vec::new();
         for ps in self.st.pending_sends.iter().filter(|x| x.state == "waiting") {
             if let Ok(YugenAddress { stat: Static::Short(f, sa), .. }) = YugenAddress::decode(&ps.to, self.st.network) {
@@ -918,8 +928,12 @@ impl Engine {
             }
         }
         let asks: Vec<(u8, [u8; 32])> = needs.iter().map(|(_, f, sa)| (*f, *sa)).collect();
-        let outcomes = self.hosts.as_ref().ok_or("no mailbox hosts")?.resolve_session(self.st.network, &asks)?;
-        for ((id, f, sa), o) in needs.iter().zip(outcomes) {
+        let outcomes = self.hosts.as_ref().ok_or("no mailbox hosts")?.resolve_session(self.st.network, &asks);
+        let failed = outcomes.as_ref().err().map(|m| clip_to(m, REASON_MAX));
+        for ps in self.st.pending_sends.iter_mut().filter(|x| needs.iter().any(|(id, ..)| *id == x.id)) {
+            ps.error = failed.clone();
+        }
+        for ((id, f, sa), o) in needs.iter().zip(outcomes.unwrap_or_default()) {
             match o {
                 crate::hosts::Resolution::Resolved(a) if a.valid() && a.network == self.st.network => {
                     self.st.resolved.insert(short_key(*f, sa), hex::encode(a.to_bytes()));
@@ -933,10 +947,10 @@ impl Engine {
                 _ => {}
             }
         }
-        if needs.is_empty() {
-            return Ok(());
+        if !needs.is_empty() {
+            self.save()?;
         }
-        self.save()
+        Ok(failed)
     }
 
     /// Brings [`Store::spends`] back to block `first`: the scanned blocks below its start are read

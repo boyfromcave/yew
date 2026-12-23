@@ -196,3 +196,27 @@ fn live_host_over_https() {
         }
     }
 }
+
+/// The time limit holds within a TLS record that arrives a byte at a time.
+#[test]
+fn a_slow_tls_record_does_not_hold_a_call() {
+    use std::time::{Duration, Instant};
+    for list in [false, true] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut r = Rpc::new(&format!("https://127.0.0.1:{}", l.local_addr().unwrap().port()), "", "");
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.write_all(&[0x16, 3, 3, 0x40, 0]); // a handshake record of 16 KiB
+            for _ in 0..160 {
+                if s.write_all(&[2]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let start = Instant::now();
+        r.limits = Some(yewd_yugen::node::Limits { idle: Duration::from_secs(60), until: Some(start + Duration::from_secs(1)), max: 1 << 20 });
+        let m = if list { format!("{:?}", r.call_list("x", json!([]), 100, &mut |_| Ok(())).unwrap_err()) } else { r.call("x", json!([])).unwrap_err().message };
+        assert!(m.contains("in time") && start.elapsed() < Duration::from_secs(4), "{m} {:?}", start.elapsed());
+    }
+}

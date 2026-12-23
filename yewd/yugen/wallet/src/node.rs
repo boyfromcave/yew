@@ -259,11 +259,11 @@ impl Rpc {
         let text = String::from_utf8_lossy(&resp);
         let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
         let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_string() };
-        let v: Value = serde_json::from_str(&body).map_err(|_| RpcError { code: -1, message: format!("{}: {}", method, head.lines().next().unwrap_or("")) })?;
-        if !v["error"].is_null() {
-            return Err(RpcError { code: v["error"]["code"].as_i64().unwrap_or(-1), message: v["error"]["message"].as_str().unwrap_or("").into() });
+        let v: Reply = serde_json::from_str(&body).map_err(|_| RpcError { code: -1, message: format!("{}: {}", method, head.lines().next().unwrap_or("")) })?;
+        match v.error {
+            Some(e) => Err(RpcError { code: e.code.unwrap_or(-1), message: e.message.unwrap_or_default() }),
+            None => Ok(v.result),
         }
-        Ok(v["result"].clone())
     }
     fn io(&self, e: std::io::Error) -> RpcError {
         RpcError { code: -1, message: format!("{}: {e}", self.addr) }
@@ -284,7 +284,8 @@ impl Rpc {
     /// A new connection to the endpoint, inside TLS for an `https` one.
     fn stream(&self) -> Result<Box<dyn Stream>, RpcError> {
         let ep = self.endpoint()?;
-        let s = self.connect(&ep.target).map_err(|e| self.io(e))?;
+        // (the limits hold below TLS, whose own reads go on until a record is whole)
+        let s = Timed { s: self.connect(&ep.target).map_err(|e| self.io(e))?, limits: self.limits };
         match (&self.tls, ep.tls) {
             (Some(cfg), true) => {
                 let name = ServerName::try_from(ep.host.clone()).map_err(|e| RpcError { code: -1, message: format!("{}: {e}", self.addr) })?;
@@ -306,10 +307,10 @@ impl Rpc {
         s.write_all(req.as_bytes()).and_then(|_| s.flush()).map_err(io)?;
         let rest = self.limits.map_or(usize::MAX, |l| l.max);
         let left = Cell::new(rest);
-        let mut body = Body { s: BufReader::with_capacity(1 << 16, Timed { s, limits: self.limits }), part: Part::ToEnd, left: &left, over: Cell::new(false) };
+        let mut body = Body { s: BufReader::with_capacity(1 << 16, s), part: Part::ToEnd, left: &left, over: Cell::new(false) };
         let status = body.head().map_err(io)?;
         let mut stopped = None;
-        let mut error = Value::Null;
+        let mut error = None;
         let mut listed = false;
         let read = {
             let mut de = serde_json::Deserializer::from_reader(&mut body);
@@ -326,7 +327,7 @@ impl Rpc {
             Err(e) if e.is_data() => Err(ListError::Bad(format!("{method}: the answer is not a list"))),
             Err(e) if e.is_syntax() => Err(ListError::Link(format!("{method}: {status}"))),
             Err(e) => Err(ListError::Link(format!("{}: {e}", self.addr))),
-            Ok(()) if !error.is_null() => Err(ListError::Refused(error["message"].as_str().unwrap_or("").into())),
+            Ok(()) if error.is_some() => Err(ListError::Refused(error.and_then(|e| e.message).unwrap_or_default())),
             Ok(()) if !listed => Err(ListError::Bad(format!("{method}: the answer is not a list"))),
             Ok(()) => Ok(()),
         }
@@ -361,25 +362,58 @@ pub enum ListError {
     Bad(String),
 }
 
+/// The largest `error` of an answer that [`Rpc::call_list`] reads, bytes.
+const ERROR_MAX: usize = 1 << 16;
+
+/// A JSON-RPC answer. Of `error` only these two fields are kept: the rest is another machine's
+/// and can take many times its text in memory.
+#[derive(serde::Deserialize)]
+struct Reply {
+    #[serde(default)]
+    result: Value,
+    #[serde(default)]
+    error: Option<ErrorObject>,
+}
+#[derive(serde::Deserialize)]
+struct ErrorObject {
+    code: Option<i64>,
+    message: Option<String>,
+}
+
 trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
-/// A connection on which every read ends with the run ([`Limits`]).
+/// A connection on which every read and write ends with the run ([`Limits`]).
 struct Timed {
-    s: Box<dyn Stream>,
+    s: TcpStream,
     limits: Option<Limits>,
+}
+impl Timed {
+    fn io<T>(&mut self, f: impl FnOnce(&mut TcpStream) -> std::io::Result<T>) -> std::io::Result<T> {
+        use std::io::{Error, ErrorKind};
+        let late = |e: Error| match e.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => Error::new(ErrorKind::TimedOut, "no answer in time"),
+            _ => e,
+        };
+        if let Some(l) = self.limits {
+            let w = Some(l.wait().map_err(late)?);
+            self.s.set_read_timeout(w)?;
+            self.s.set_write_timeout(w)?;
+        }
+        f(&mut self.s).map_err(late)
+    }
 }
 impl Read for Timed {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use std::io::{Error, ErrorKind};
-        let n = self.s.read(buf).map_err(|e| match e.kind() {
-            ErrorKind::WouldBlock | ErrorKind::TimedOut => Error::new(ErrorKind::TimedOut, "no answer in time"),
-            _ => e,
-        })?;
-        match self.limits.and_then(|l| l.until) {
-            Some(t) if Instant::now() >= t => Err(Error::new(ErrorKind::TimedOut, "the answer was not complete in time")),
-            _ => Ok(n),
-        }
+        self.io(|s| s.read(buf))
+    }
+}
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.io(|s| s.write(buf))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.s.flush()
     }
 }
 
@@ -395,7 +429,7 @@ enum Part {
 
 /// The body of an HTTP answer as it arrives; at most `left` bytes more are read.
 struct Body<'a> {
-    s: BufReader<Timed>,
+    s: BufReader<Box<dyn Stream>>,
     part: Part,
     left: &'a Cell<usize>,
     over: Cell<bool>,
@@ -466,7 +500,7 @@ struct Answer<'a> {
     rest: usize,
     item: &'a mut dyn FnMut(Value) -> Result<(), String>,
     stopped: &'a mut Option<String>,
-    error: &'a mut Value,
+    error: &'a mut Option<ErrorObject>,
     listed: &'a mut bool,
 }
 impl<'de> serde::de::Visitor<'de> for Answer<'_> {
@@ -478,7 +512,11 @@ impl<'de> serde::de::Visitor<'de> for Answer<'_> {
         while let Some(k) = m.next_key::<String>()? {
             match k.as_str() {
                 "result" => m.next_value_seed(Items(&mut self))?,
-                "error" => *self.error = m.next_value()?,
+                "error" => {
+                    self.left.set(self.rest.min(ERROR_MAX));
+                    *self.error = m.next_value()?;
+                    self.left.set(self.rest);
+                }
                 _ => {
                     m.next_value::<serde::de::IgnoredAny>()?;
                 }

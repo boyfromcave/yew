@@ -113,6 +113,8 @@ struct World {
     crowd: Option<Crowd>,
     /// How many more package lists the hosts answer whole; the one after is cut short.
     whole: Option<u32>,
+    /// The hosts hold different address records.
+    split: bool,
     /// How long the hosts take for one package list.
     slow: std::time::Duration,
     /// Each package list asked for: epoch, bucket, boundary.
@@ -256,6 +258,11 @@ impl World {
             }
         }
         Ok(match method {
+            // (the two hosts are asked in turn)
+            "yh_getsyncroots" if self.split => {
+                let k = self.roots % 2;
+                json!({"h": boundary, "n": k, "counts": [{"h": boundary, "n": k}], "aroot": format!("{k:064}"), "note_root": hex::encode(self.tree(boundary).root())})
+            }
             "yh_getsyncroots" => json!({"h": boundary, "n": 0, "counts": [], "aroot": "00".repeat(32), "note_root": hex::encode(self.tree(boundary).root())}),
             "yh_getpackages" => {
                 let (epoch, bucket, h) = (p[0].as_u64().unwrap() as u32, p[1].as_u64().unwrap() as u16, p[2].as_u64().unwrap() as u32);
@@ -268,7 +275,7 @@ impl World {
                 }
                 if let Fault::Refused(at, text) = self.fault {
                     if at == epoch {
-                        return Err(text.repeat(200_000));
+                        return Err(text.repeat(1000));
                     }
                 }
                 let ha = yewd_yugen::scan::resolve_anchor(self.transfer.anchor_slot, self.mined, ACTIVATION).unwrap();
@@ -424,7 +431,7 @@ fn setup(tag: &str) -> (std::path::PathBuf, Arc<Mutex<World>>, String) {
     let anchor = EDGE - yugen_ref::params::ANCHOR_GRID;
     // the address names the hosts, whose ports are known only once they serve
     let blank = payment(&["127.0.0.1:1".into(), "127.0.0.1:2".into()], anchor);
-    let world = Arc::new(Mutex::new(World { tip: EDGE + 2, mined: EDGE + 5, transfer: blank, asked: BTreeSet::new(), spend: None, fault: Fault::None, roots: 0, host_calls: 0, lists: vec![], blocks: vec![], named: vec![], mempool: None, dir: dir.clone(), crowd: None, whole: None, slow: std::time::Duration::ZERO, asks: vec![], during: BTreeSet::new() }));
+    let world = Arc::new(Mutex::new(World { tip: EDGE + 2, mined: EDGE + 5, transfer: blank, asked: BTreeSet::new(), spend: None, fault: Fault::None, roots: 0, host_calls: 0, lists: vec![], blocks: vec![], named: vec![], mempool: None, dir: dir.clone(), crowd: None, whole: None, split: false, slow: std::time::Duration::ZERO, asks: vec![], during: BTreeSet::new() }));
     let names = [serve(&world), serve(&world)];
     world.lock().unwrap().transfer = payment(&names, anchor);
     (dir, world, names.join(","))
@@ -1201,10 +1208,33 @@ fn a_repeated_package_is_kept_once() {
     world.lock().unwrap().tip = EDGE + 17;
     world.lock().unwrap().fault = Fault::Rigged("again");
     let p = Pair::new(&hosts).unwrap();
-    let r = p.roots().unwrap();
+    let r = p.list_roots().unwrap();
     let mut l = yewd_yugen::store::HostLists { first: 1, to: r.h, hosts: p.names.clone(), at: r.h, epoch: 1, lists: vec![0, 0], own: 1, next: 0 };
     let (mut own, n) = (Vec::new(), std::cell::Cell::new(0));
     p.epoch_lists(&r, &mut l, &|x| { n.set(n.get() + 1); Ok(x.pos as u32) }, &mut own, &|| true).unwrap();
     assert_eq!((l.next, n.get(), own.len()), (2, 102, 1), "every one checked, the own list's kept once, the cover's not");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hosts whose address records differ give no address, and the payment that waits for one says
+/// so; the package lists are read all the same.
+#[test]
+fn hosts_that_disagree_on_addresses_do_not_hold_the_lists() {
+    let (dir, world, hosts) = setup("split");
+    let mut e = receiver(&dir, &world, &hosts);
+    let to = Account::from_seed(&[8u8; 32], 2).unwrap().static_address_hosts(0, &Pair::new(&hosts).unwrap().names);
+    let to = YugenAddress { network: 2, stat: Static::Short(to.flags, to.short()), request: None }.encode();
+    e.st.pending_sends = serde_json::from_value(json!([{"id": 0, "to": to, "amount": 1000, "queued": 1, "state": "waiting"}])).unwrap();
+    world.lock().unwrap().split = true;
+    let r = sync_at(&world, &mut e, EDGE + 17).unwrap();
+    assert_eq!((&r["session"], e.st.host_synced), (&json!(true), Some(EDGE + 16)));
+    assert_eq!(held(&e), [(common::PAY_V, EDGE + 5, None)]);
+    assert!(r["address_error"].as_str().unwrap().contains("the two hosts disagree on aroot"), "{r}");
+    let p = &e.st.pending_sends[0];
+    assert_eq!((p.state.as_str(), p.error.as_deref(), p.tries), ("waiting", r["address_error"].as_str(), 0));
+    assert!(e.st.resolved.is_empty());
+    world.lock().unwrap().split = false;
+    session(&world, &mut e, EDGE + 33);
+    assert_eq!((e.st.pending_sends[0].state.as_str(), &e.st.pending_sends[0].error), ("waiting", &None));
     let _ = std::fs::remove_dir_all(&dir);
 }

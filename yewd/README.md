@@ -708,8 +708,8 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
 - **Failing hosts do not hold payments.** A new payment to an address with a payment request, to a
   full address or to a short address already resolved, and a withdrawal, never ask a host. A
   queued payment whose address is resolved is sent whatever becomes of the package lists. Only
-  the first payment to a **short** address needs an answer of both hosts: while one of them
-  fails it stays queued. The remedy, for such a payment and for `sync_incomplete` that stays, is
+  the first payment to a **short** address needs an answer of both hosts, and the same one: until
+  then it stays queued with the reason (`error`) and is tried again in the next session. The remedy, for such a payment and for `sync_incomplete` that stays, is
   another host pair (`-yugenhosts`), or an address with a payment request (`yugen_getnewaddress`)
   from the payee.
 - **Reorganisations.** The engine's chain scan keeps the hashes of its last 100 blocks
