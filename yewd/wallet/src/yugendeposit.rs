@@ -217,7 +217,7 @@ enum From {
     Script(Vec<u8>),
 }
 
-/// A deposit's refusal for want of coins, as ycashd words it (beta6): coinbase coins are not
+/// A deposit's refusal for want of coins, in yewd's own words (not ycashd's): coinbase coins are not
 /// deposit inputs, so a source that holds them is told so, not a bare "have 0.00".
 pub fn insufficient_message(have: i64, need: i64, coinbase: i64) -> String {
     let money = crate::build::money;
@@ -309,7 +309,7 @@ impl Wallet {
                 continue;
             }
             if c.coinbase {
-                // not a deposit input; counted for the refusal's wording (beta6)
+                // not a deposit input; counted for the refusal's wording
                 coinbase += c.value;
                 continue;
             }

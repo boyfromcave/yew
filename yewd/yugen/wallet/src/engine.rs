@@ -750,8 +750,8 @@ impl Engine {
     /// (found but not yet under an anchor, or spent in a transfer not yet mined: change);
     /// `outgoing_pending` (payments to short addresses waiting for the next sync, and the notes
     /// held by sends not yet mined: at a bundler or as a leaf in the mempool, so an in-flight
-    /// send never shows as 0 with nothing pending; its change returns once mined). A payment to
-    /// this wallet's short address is found only by the sync session after it is mined, so it
+    /// send never shows as 0 with nothing pending; its change is in it until it is mined; ycashd
+    /// counts the waiting payments only). A payment to this wallet's short address is found only by the sync session after it is mined, so it
     /// appears at that session, as pending first if it is not yet anchored.
     pub fn balances(&mut self) -> Result<Value, String> {
         let i = self.chain_scan()?;

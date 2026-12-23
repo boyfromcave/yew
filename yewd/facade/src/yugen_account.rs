@@ -168,8 +168,9 @@ pub fn note_rows(
     out
 }
 
-/// ycashd `Balances`: spendable, pending, outgoing (queued payments to short addresses, and the
-/// notes held by sends not yet mined), zats.
+/// Spendable, pending and outgoing, zats. `spendable` and `pending` are ycashd's `Balances`;
+/// `outgoing` is wider: ycashd counts the queued ("waiting") payments to short addresses only,
+/// yewd also the notes held by sends not yet mined, whole, so with the change they will return.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Balances {
     pub spendable: i64,
@@ -177,7 +178,7 @@ pub struct Balances {
     pub outgoing: i64,
 }
 
-/// ycashd `GetBalances`.
+/// ycashd `GetBalances`, except `outgoing` ([`Balances`]).
 pub fn balances(st: &Value, tip: i64) -> Balances {
     let mut b = Balances::default();
     let ha = if tip < 3 { -1 } else { (tip - 3) / 16 * 16 };
@@ -193,8 +194,9 @@ pub fn balances(st: &Value, tip: i64) -> Balances {
         } else if !pending {
             b.pending += v;
         } else {
-            // beta6: a note held by a send not yet mined (at a bundler, or its leaf in the
-            // mempool) is outgoing-pending: an in-flight send never shows as 0 with nothing pending
+            // yewd only (not ycashd): a note held by a send not yet mined (at a bundler, or its
+            // leaf in the mempool) is outgoing-pending: such a send never shows as 0 with
+            // nothing pending
             b.outgoing += v;
         }
     }
@@ -1876,7 +1878,7 @@ mod tests {
         let b = balances(&fixture(), 60);
         // anchor (60 - 3) / 16 * 16 = 48: r1's unspent note is spendable; s1's change at 58 is
         // above the anchor (pending balance); r2 is held by a send not yet mined: outgoing-pending,
-        // beside the queued 0.3 (beta6: an in-flight send is never a bare 0)
+        // beside the queued 0.3 (yewd only: ycashd counts the queued 0.3 alone)
         assert_eq!(b.spendable, 500_000_000);
         assert_eq!(b.pending, 100_000_000 - LEAF_FEE);
         assert_eq!(b.outgoing, 30_000_000 + 70_000_000);
