@@ -69,7 +69,8 @@ use crate::tx::{txid_from_hex, OutPoint};
 /// `14` is PQREADY (node 6.25.0-beta6: the upgrade slot before Vault, branch `50515231`, and the
 /// post-quantum coinbase rule, `getblocktemplate.pqcoinbase`); no `yed_*` shape change from 11: 9 to 14
 /// are accepted.
-pub const KNOWN_RPCVERSION: i64 = 14;
+/// `15` is node 6.25.0-beta7 (its post-quantum features; no `yed_*` shape change): 9 to 15 are accepted.
+pub const KNOWN_RPCVERSION: i64 = 15;
 
 /// The oldest node `rpcversion` this build still accepts (9: an 8 node prints the pre-D-9
 /// post-quantum form this build refuses).
@@ -973,10 +974,10 @@ mod tests {
 
     #[test]
     fn rpcversion_window() {
-        // beta3 (R-1, B3-D5), beta4 (tag v2), the Yugen line (12, 13) and PQREADY (14): 9 to 14.
-        assert_eq!((MIN_RPCVERSION, KNOWN_RPCVERSION), (9, 14));
-        assert!((9..=14).all(rpcversion_accepted));
-        for v in [0, 5, 7, 8, 15] {
+        // beta3 (R-1, B3-D5), beta4 (tag v2), the Yugen line (12, 13), PQREADY (14) and beta7 (15): 9 to 15.
+        assert_eq!((MIN_RPCVERSION, KNOWN_RPCVERSION), (9, 15));
+        assert!((9..=15).all(rpcversion_accepted));
+        for v in [0, 5, 7, 8, 16] {
             assert!(!rpcversion_accepted(v), "rpcversion {v} must be refused");
         }
     }
