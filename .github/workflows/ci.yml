@@ -561,7 +561,14 @@ jobs:
           key: wasm-pack-${{ runner.os }}-${{ runner.arch }}-${{ env.WASM_PACK_VERSION }}
       - name: install wasm-pack
         if: steps.wp.outputs.cache-hit != 'true'
-        run: cargo install wasm-pack --version "$WASM_PACK_VERSION" --locked
+        # rust-cache may have restored ~/.cargo/bin already: the pinned version there is used, any
+        # other is replaced.
+        run: |
+          if [ "$(wasm-pack --version 2>/dev/null)" = "wasm-pack $WASM_PACK_VERSION" ]; then
+            echo "wasm-pack $WASM_PACK_VERSION is already installed"
+          else
+            cargo install wasm-pack --version "$WASM_PACK_VERSION" --locked --force
+          fi
       - name: reproducible release build (twice, compared)
         working-directory: web
         env:
