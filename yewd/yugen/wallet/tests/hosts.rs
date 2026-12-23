@@ -3,8 +3,16 @@
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
 //! The host-pair client pieces that need no running host: the DPF copy, the pair rule, the
-//! deletion token, the short address of a hosted static address.
+//! deletion token, the short address of a hosted static address; and the mailbox epochs a session
+//! reads, on their own and through the whole engine against two stand-in hosts.
 
+mod common;
+
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
 use yewd_yugen::account::Account;
 use yewd_yugen::dpf;
 use yewd_yugen::hosts::Pair;
@@ -70,4 +78,200 @@ fn package_anchored_before_an_epoch_boundary_is_found() {
     assert!(package_epochs(package_from(Some(later), 0, activation), later + 16).contains(&package_epoch(ha)));
     assert_eq!(package_from(Some(later), HOST_EPOCHS_VERSION, activation), later);
     assert_eq!(package_from(None, HOST_EPOCHS_VERSION, activation), activation);
+}
+
+const ACTIVATION: u32 = 1120;
+/// The first block of mailbox epoch 2 (a sync boundary too).
+const EDGE: u32 = 2 * yugen_ref::params::MAILBOX_EPOCH_BLOCKS;
+const RECEIVER: [u8; 32] = [9; 32];
+
+/// The chain the node and both hosts of the test serve: a tip, and one transfer in one block.
+struct World {
+    tip: u32,
+    mined: u32,
+    transfer: yugen_ref::transfer::Transfer,
+    /// The mailbox epochs asked of the hosts.
+    asked: BTreeSet<u32>,
+}
+
+impl World {
+    /// The note tree at the end of block `h`: the canary leaf, then the transfer's two.
+    fn tree(&self, h: u32) -> yugen_ref::tree::Tree {
+        let mut t = yugen_ref::tree::Tree::new();
+        t.append(&yugen_ref::tree::canary_nullifier().1);
+        if h >= self.mined {
+            self.transfer.cm.iter().for_each(|cm| { t.append(cm); });
+        }
+        t
+    }
+    fn node(&self, method: &str, h: u32) -> Value {
+        match method {
+            "yugen_getinfo" => json!({"activation_height": ACTIVATION, "tip_height": self.tip}),
+            "getblockhash" => json!(format!("{h:064}")),
+            "yugen_getblockdata" => {
+                let ts: Vec<Value> = (h == self.mined).then(|| json!({"txid": format!("{h:064}"), "transfer": hex::encode(self.transfer.encode())})).into_iter().collect();
+                json!({"height": h, "hash": format!("{h:064}"), "transfers": ts, "root_after": hex::encode(self.tree(h).root())})
+            }
+            _ => json!({"state": "unknown"}),
+        }
+    }
+    /// A mailbox host (lightwalletd's `yugen-hostd`): a package is filed under its anchor's
+    /// epoch and its bucket, and served once its block is at or below the boundary asked.
+    fn host(&mut self, method: &str, p: &Value) -> Value {
+        let boundary = yewd_yugen::schedule::boundary(self.tip);
+        match method {
+            "yh_getsyncroots" => json!({"h": boundary, "n": 0, "counts": [], "aroot": "00".repeat(32), "note_root": hex::encode(self.tree(boundary).root())}),
+            "yh_getpackages" => {
+                let (epoch, bucket, h) = (p[0].as_u64().unwrap() as u32, p[1].as_u64().unwrap() as u16, p[2].as_u64().unwrap() as u32);
+                self.asked.insert(epoch);
+                let ha = yewd_yugen::scan::resolve_anchor(self.transfer.anchor_slot, self.mined, ACTIVATION).unwrap();
+                let tree = self.tree(h);
+                let mut out = Vec::new();
+                for j in 1..=2u8 {
+                    let Some(pkg) = &self.transfer.pkg[j as usize - 1] else { continue };
+                    if h < self.mined || epoch != ha / yugen_ref::params::MAILBOX_EPOCH_BLOCKS || pkg[..2] != bucket.to_le_bytes() {
+                        continue;
+                    }
+                    let entry = [&self.transfer.cm[j as usize - 1][..], &[j], &(j as u64).to_le_bytes()[..5], &pkg[2..]].concat();
+                    let path: Vec<u8> = tree.path(j as u64).iter().flatten().flatten().copied().collect();
+                    out.push(json!({"entry": hex::encode(entry), "nf1": hex::encode(self.transfer.nf[0]), "height": self.mined, "txid": format!("{:064}", self.mined), "path": hex::encode(path)}));
+                }
+                json!(out)
+            }
+            _ => panic!("not a call of this test: {method}"),
+        }
+    }
+}
+
+/// A host of the pair on a local port, answering one request per connection.
+fn serve(world: &Arc<Mutex<World>>) -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let name = l.local_addr().unwrap().to_string();
+    let world = world.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let (mut req, mut buf) = (Vec::new(), [0u8; 4096]);
+            while !yewd_yugen::node::complete(&req) {
+                match s.read(&mut buf) {
+                    Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let text = String::from_utf8(req).unwrap();
+            let v: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let r = world.lock().unwrap().host(v["method"].as_str().unwrap(), &v["params"]);
+            let body = json!({"result": r, "error": null}).to_string();
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        }
+    });
+    name
+}
+
+/// The façade's line: the signer's address keys and the node's answers.
+fn line(world: &Arc<Mutex<World>>) -> yewd_yugen::account::Relay {
+    let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (world, full) = (world.clone(), Account::from_seed(&RECEIVER, 2).unwrap());
+    std::thread::spawn(move || {
+        let mut w = b.try_clone().unwrap();
+        for l in BufReader::new(b).lines() {
+            let Ok(l) = l else { return };
+            let v: Value = serde_json::from_str(&l).unwrap();
+            let ans = match v["op"].as_str() {
+                Some("address_keys") => {
+                    let id = |d: &Value| yugen_ref::keys::AddrId { kind: d["kind"].as_u64().unwrap() as u8, a: d["a"].as_u64().unwrap() as u32, b: d["b"].as_u64().unwrap() as u16 };
+                    let r: Vec<String> = v["ids"].as_array().unwrap().iter().map(|d| hex::encode(full.wallet.address_keys(id(d)).rkh_d)).collect();
+                    json!({ "ok": r })
+                }
+                Some("node") => json!({"ok": {"result": world.lock().unwrap().node(v["method"].as_str().unwrap(), v["params"][0].as_u64().unwrap_or(0) as u32)}}),
+                _ => json!({"error": "refused"}),
+            };
+            let _ = writeln!(w, "{ans}");
+        }
+    });
+    yewd_yugen::account::Relay::from_file(std::fs::File::from(std::os::fd::OwnedFd::from(a))).unwrap()
+}
+
+fn receiver(dir: &std::path::Path, world: &Arc<Mutex<World>>, hosts: &str) -> yewd_yugen::engine::Engine {
+    let keys = yewd_yugen::account::ViewKeys::from_json(&common::bundle(&RECEIVER)).unwrap();
+    let r = line(world);
+    let node = yewd_yugen::node::Rpc::relayed(r.another().unwrap(), true);
+    let mut e = yewd_yugen::engine::Engine::open_view(dir, node, 2, &keys, Some(r)).unwrap();
+    e.set_hosts(Pair::new(hosts).unwrap());
+    e
+}
+
+/// A payment to the receiver's static address, built and sealed by the sender's own code.
+fn payment(names: &[String], anchor_height: u32) -> yugen_ref::transfer::Transfer {
+    use yewd_yugen::build::BuildExt;
+    use yugen_ref::wallet::{BuildParams, Output, Spend};
+    let mut payer = Account::from_seed(&[7u8; 32], 2).unwrap();
+    let d = yugen_ref::keys::AddrId::internal(0);
+    let note = yugen_ref::note::Note { asset: 0, v: common::NOTE_V, auth: payer.wallet.auth(d), nkc: payer.wallet.address_keys(d).nkc_d, rho: [3; 48], rcm: [4; 32] };
+    let mut tree = yugen_ref::tree::Tree::new();
+    let pos = tree.append(&note.cm());
+    let fee = yugen_ref::params::BASE_FEE + yugen_ref::params::LEAF_PROOF_FEE;
+    let addr = Account::from_seed(&RECEIVER, 2).unwrap().static_address_hosts(0, names);
+    let spends = [Spend::Note { d, note, pos, path: Box::new(tree.path(pos)) }, Spend::Dummy { c: 0 }];
+    let outputs = [Output::Static { addr, v: common::PAY_V, memo: vec![] }, Output::Change { n: 1, v: common::NOTE_V - common::PAY_V - fee }];
+    let bp = BuildParams {
+        branch_id: yugen_ref::params::BRANCH_ID, fee_class: 0, anchor_height, anchor_root: tree.root(), anchor_block_hash: [5; 32],
+        value_balance: 0, vout: vec![], otag_counter: [0, 1], auth_mode: 0, registry: Default::default(),
+    };
+    payer.wallet.build_flags(&mut payer.signer, &spends, &outputs, &bp, yugen_ref::transfer::FLAG_LEAFFEE).transfer
+}
+
+/// The whole path of a payment across an epoch boundary: the sender's package, the hosts that
+/// file it under its anchor's epoch, and the receiver's engine syncing on its schedule. The
+/// session after the boundary finds the payment, and only once. Then the state file an earlier
+/// engine left (past the block, the payment missed, no `host_epochs_version`): the next session
+/// reads every epoch from activation and finds it, and the one after reads its own epochs only.
+#[test]
+fn engine_finds_a_payment_mined_across_an_epoch_boundary() {
+    let dir = std::env::temp_dir().join(format!("yewd-yugen-host-epochs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let anchor = EDGE - yugen_ref::params::ANCHOR_GRID;
+    // the address names the hosts, whose ports are known only once they serve
+    let blank = payment(&["127.0.0.1:1".into(), "127.0.0.1:2".into()], anchor);
+    let world = Arc::new(Mutex::new(World { tip: EDGE + 2, mined: EDGE + 5, transfer: blank, asked: BTreeSet::new() }));
+    let names = [serve(&world), serve(&world)];
+    world.lock().unwrap().transfer = payment(&names, anchor);
+    let hosts = names.join(",");
+    let session = |e: &mut yewd_yugen::engine::Engine, tip: u32| {
+        {
+            let mut w = world.lock().unwrap();
+            w.tip = tip;
+            w.asked.clear();
+        }
+        let r = e.sync().unwrap();
+        assert_eq!(e.st.host_synced, Some(yewd_yugen::schedule::boundary(tip)), "a session ran: {r}");
+        world.lock().unwrap().asked.clone()
+    };
+    let paid = |e: &yewd_yugen::engine::Engine| e.st.notes.iter().map(|n| (n.v, n.height)).collect::<Vec<_>>();
+
+    let mut e = receiver(&dir, &world, &hosts);
+    session(&mut e, EDGE + 2);
+    assert_eq!(paid(&e), [], "the last session before the payment is mined");
+    session(&mut e, EDGE + 17);
+    assert_eq!(paid(&e), [(common::PAY_V, EDGE + 5)], "the session after the epoch boundary finds the payment");
+    session(&mut e, EDGE + 33);
+    assert_eq!(paid(&e).len(), 1, "read again, credited once");
+    drop(e);
+
+    // what an earlier engine left behind
+    let path = yewd_yugen::store::Store::path(&dir);
+    let mut st: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(st.as_object_mut().unwrap().remove("host_epochs_version").is_some());
+    st["notes"] = json!([]);
+    std::fs::write(&path, st.to_string()).unwrap();
+
+    let mut e = receiver(&dir, &world, &hosts);
+    let later = EDGE + 400;
+    assert_eq!(session(&mut e, later), BTreeSet::from([0, 1, 2]), "every epoch from activation, once");
+    assert_eq!(paid(&e), [(common::PAY_V, EDGE + 5)], "the missed payment is recovered");
+    drop(e);
+    let mut e = receiver(&dir, &world, &hosts);
+    assert_eq!(session(&mut e, later + 16), BTreeSet::from([2]), "then only the session's own epochs");
+    assert_eq!(paid(&e).len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
