@@ -1,4 +1,4 @@
-# yewd parity nightly (workspace kogany plan §3b S5, §6 "Parity" and "Three-way matrix";
+# yewd parity, by hand (workspace kogany plan §3b S5, §6 "Parity" and "Three-way matrix";
 # docs/plans/kogany/ci-design.md §7; yewd/docs: docs/plans/yewd-plan.md §3.5).
 #
 # Column 3 of the W9 matrix: ycash6's wallet-needing scripts (qa/kogany-mixed-shards.txt, group
@@ -22,8 +22,9 @@
 name: yewd-parity
 
 on:
-  schedule:
-    - cron: '41 4 * * *'   # upgrade/pqready, by schedule-fanout
+  # No schedule (2026-12-23, compute) until the scripts are repaired: 1 of 8 passes, so a nightly run
+  # tells nothing new. The parity work dispatches it; then put back `cron: '41 4 * * *'` with the
+  # schedule-fanout job of devnet-nightly.yml.
   workflow_dispatch:
     inputs:
       rounds:
@@ -48,31 +49,7 @@ env:
   YCASH6_REF: 0378051b2a9324d14c214f262285993e2fbf91f1
 
 jobs:
-  # The scheduled entry point (2026-12-02, CI efficiency): dispatches the workflow on upgrade/pqready,
-  # the only branch with scheduled runs (2026-12-20). A tip that already has a successful dispatched
-  # run of this workflow is skipped: one API check, no waiting.
-  schedule-fanout:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Dispatch on upgrade/pqready unless its tip has a green run
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          b=upgrade/pqready
-          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$b" -q .sha)
-          # Dispatched runs only: a green scheduled run is this job itself, on the same tip.
-          ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/yewd-parity.yml/runs?head_sha=$sha&event=workflow_dispatch&status=success&per_page=1" \
-               -q .total_count)
-          if [ "$ok" != 0 ]; then echo "$b $sha already green: skipped"; exit 0; fi
-          gh workflow run yewd-parity.yml --repo "$GITHUB_REPOSITORY" --ref "$b"
-
   parity:
-    if: github.event_name == 'workflow_dispatch'
     name: yewd parity ${{ matrix.column }} ${{ matrix.group }} (report-only)
     runs-on: ubuntu-24.04
     timeout-minutes: 240

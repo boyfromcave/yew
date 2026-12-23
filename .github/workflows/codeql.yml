@@ -14,12 +14,16 @@
 name: codeql
 
 on:
+  # Compute (2026-12-23): pull requests and merges that change more than text; once a month for new queries.
+  # The push run stays: GitHub compares a pull request with the analysis of its base branch and shows
+  # "Analysis not found" without one, so the live line needs a current analysis.
   push:
-    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
+    branches: [upgrade/pqready]
+    paths-ignore: &text ['**.md', 'docs/**']
   pull_request:
-    paths-ignore: ['**.md', 'docs/**']
+    paths-ignore: *text
   schedule:
-    - cron: '29 4 * * 1'
+    - cron: '29 4 5 * *'
   workflow_dispatch:
 
 permissions: {}

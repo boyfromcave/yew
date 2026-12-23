@@ -3,8 +3,8 @@
 # code scanning (SARIF, category = the tool); this workflow never opens PRs or issues.
 #
 #   zizmor           every workflow under .github/workflows and dependabot.yml; fails on any finding (default persona).
-#   gitleaks         a PR's own commits (fails on a new leak); the whole history nightly, on dispatch and
-#                    on a push to upgrade/vault. Accepted hits: .gitleaksignore (fingerprint + reason).
+#   gitleaks         a PR's own commits (fails on a new leak); the whole history weekly and on
+#                    dispatch. Accepted hits: .gitleaksignore (fingerprint + reason).
 #   osv-scanner      Cargo.lock (the Rust core), yewd/Cargo.lock (the wallet daemon, its own workspace),
 #                    app/pubspec.lock (the Flutter app), web/core-wasm/Cargo.lock (the web wallet's wasm
 #                    module) and the four web/spike-* locks (W0 experiments, never shipped, scanned so
@@ -20,11 +20,11 @@
 name: secops
 
 on:
-  push:
-    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
+  # Compute (2026-12-23): every pull request, and once a week for newly published advisories (the days are
+  # spread over the repositories). No push run: the pull request was scanned.
   pull_request:
   schedule:
-    - cron: '43 3 * * *'
+    - cron: '43 3 * * 4'
   workflow_dispatch:
 
 permissions: {}

@@ -45,7 +45,7 @@ on:
   schedule:
     - cron: '17 3 * * *'   # upgrade/pqready, by schedule-fanout
   pull_request:
-    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
+    branches: [upgrade/pqready]
     paths:
       - 'core/**'
       - 'proto/**'
