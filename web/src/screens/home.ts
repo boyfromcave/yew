@@ -72,6 +72,7 @@ export function renderHome(root: HTMLElement, vm: HomeVm) {
       h("p", { class: "small" }, b ? formatPriceLine(b.priceCents ?? "0") : "", s.network ? ` · ${s.network}` : ""),
       // beta4 list item 6: a quiet line, not a flashing state; progress only for a sync the user sees
       s.lastSyncAt !== null ? h("p", { class: "small", "data-sync": "last" }, syncedLine(s.lastSyncAt, s.tip)) : null,
+      s.historyNote ? h("p", { class: "small pending", "data-sync": "history" }, s.historyNote) : null,
       p && s.syncing ? progressBar(p.pct, `${p.phase} · ${p.height} / ${p.tip}`) : null,
       errorCard(s.error),
       b?.termsRefused ? errorCard(termsRefusedText(b.termsRefused)) : null,

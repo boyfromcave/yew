@@ -275,6 +275,7 @@ class _YecSplit extends StatelessWidget {
           ),
         ],
         if (app.pqUnindexed) note(app.api.pqUnindexedNote(), const Key('pq-unindexed')),
+        if (app.historyNote.isNotEmpty) note(app.historyNote, const Key('history-unchecked')),
         if (b.yecPqZat > 0 && b.pqCoins.isNotEmpty)
           InkWell(
             key: const Key('pq-yec'),

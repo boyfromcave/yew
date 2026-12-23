@@ -747,6 +747,21 @@ impl Store {
         Ok(s)
     }
 
+    /// Run `f` in one SQLite transaction: all of its writes or none. `f` must not reach a method
+    /// that opens a transaction of its own.
+    pub fn atomically<T, E: From<StoreError>>(
+        &self,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::from)?;
+        let v = f()?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(v)
+    }
+
     // ---- meta
 
     /// Read a meta value.

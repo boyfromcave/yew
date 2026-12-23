@@ -50,6 +50,7 @@ SyncEvent ev(
   shieldedSendable: sendable,
   shieldedMessage: shieldedMessage,
   pqUnindexed: false,
+  historyNote: '',
 );
 
 Future<void> openSendYec(WidgetTester tester, Harness h) async {
@@ -179,6 +180,7 @@ void main() {
           shieldedSendable: false,
           shieldedMessage: '',
           pqUnindexed: false,
+          historyNote: '',
         ),
       );
       await ctl.close();

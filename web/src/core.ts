@@ -16,6 +16,8 @@ export interface SyncResult {
   tip: number; scanned_height: number; blocks: number; received_notes: number; millis: number;
   /** The server cannot look up post-quantum addresses: their balance is unknown, not 0; `pq_note` says so (yew#38 review). */
   pq_unindexed?: boolean; pq_note?: string;
+  /** Says that the history is still to be read once more; empty when it was. */
+  history_note?: string;
 }
 export interface Progress { scanned_height: number; tip_height: number; percent: number; enhancing: boolean }
 export interface ProgressEvent { phase: string; pct: number; height: number; tip: number }

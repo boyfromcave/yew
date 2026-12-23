@@ -84,6 +84,16 @@ void main() {
     );
   });
 
+  testWidgets('a history still to be read once more is said', (tester) async {
+    final h = Harness(withWallet: true);
+    h.api.historyNote = 'The history is being checked once more';
+    await h.pump(tester);
+    expect(
+      (tester.widget(find.byKey(const Key('history-unchecked'))) as Text).data,
+      'The history is being checked once more',
+    );
+  });
+
   testWidgets('YEC at an own post-quantum address shows apart from the balance and moves to the wallet', (tester) async {
     final h = Harness(withWallet: true);
     final coin = '${'c0' * 32}:0';
