@@ -2120,3 +2120,538 @@ async fn a_post_quantum_miner_shields_a_lone_coinbase() {
         assert_eq!(f.zbalance(&zaddr).await, shielded);
     }
 }
+
+/// The answer `getcoinbasetemplatefor` gives on a network with the post-quantum coinbase rule.
+fn pq_coinbase_answer(step1: u32, step2: Option<u32>) -> Value {
+    json!({"height": 0, "addresstype": "pq",
+        "pqcoinbase": {"step": 0, "step1height": step1, "step2height": step2.map_or(-1, i64::from)}})
+}
+
+/// The number of `getcoinbasetemplatefor` calls the mock has answered so far.
+fn coinbase_asks(f: &Fix) -> usize {
+    f.node
+        .0
+        .lock()
+        .unwrap()
+        .asked
+        .iter()
+        .filter(|(m, _)| m == "getcoinbasetemplatefor")
+        .count()
+}
+
+/// Whether `tx` spends a coinbase coin of the wallet.
+fn spends_coinbase(f: &Fix, tx: &Transaction) -> bool {
+    f.w.coins.iter().any(|c| {
+        c.coinbase
+            && tx
+                .vin
+                .iter()
+                .any(|i| yew_core::tx::txid_hex(&i.prevout.txid) == c.txid)
+    })
+}
+
+/// The PQREADY coinbase rule (ycash6 doc/pqready.md, `IsCoinbaseShieldingWaived`), as the node
+/// announces it in `getcoinbasetemplatefor.pqcoinbase`. Step 1: a mature coinbase at a
+/// post-quantum address is spent as any coin (a transparent recipient, change back to the
+/// source), while a legacy (P2PKH) coinbase stays under the shielding rule (no transparent
+/// recipient, no change when shielded). Step 2: every coinbase is spent as any coin
+/// (`coinbase_released_next`: selected beside a transparent recipient, change allowed, also when
+/// shielding). While the wallet has not read the step heights it keeps the shielding rule.
+#[tokio::test]
+async fn a_post_quantum_coinbase_is_free_from_step_1() {
+    let mut f = fixture("pqcoinbase-step1").await;
+    let (slh, ecc, zaddr) = (f.slh.clone(), f.ecc.clone(), f.zaddr.clone());
+    let text = |v: yewd_wallet::json::J| v.text().trim_matches('"').to_string();
+    let ecc2 = text(f.w.call(&f.node, "getnewaddress", &[]).await.unwrap());
+    let ecc3 = text(f.w.call(&f.node, "getnewaddress", &[]).await.unwrap());
+    let reward = 10 * COIN;
+    f.node.mine(vec![coinbase(2, addr_script(&slh), reward)], 0);
+    f.node
+        .mine(vec![coinbase(3, addr_script(&ecc2), reward)], 0);
+    f.node
+        .mine(vec![coinbase(4, addr_script(&ecc3), reward)], 0);
+    for _ in 0..100 {
+        f.mine();
+    }
+    f.w.sync(&f.node).await.unwrap();
+    // tip 104: the three coinbases are mature; the node announces no rule (the mock answers
+    // getcoinbasetemplatefor with "method not found"), so a transparent recipient keeps it out
+    assert!(coinbase_asks(&f) > 0, "the node is asked");
+    assert_eq!(f.w.chain.pq_coinbase_steps, None);
+    let sent0 = f.node.0.lock().unwrap().sent.len();
+    let e = f
+        .send(
+            &slh,
+            &[(&ecc, 7 * COIN)],
+            None,
+            Some("AllowFullyTransparent"),
+        )
+        .await
+        .unwrap_err();
+    assert!(e.1.contains("mining rewards (coinbase)"), "{e:?}");
+    assert_eq!(f.node.0.lock().unwrap().sent.len(), sent0);
+    // the node announces step 1 from 106 and step 2 from 109; read at the next tip, 105
+    f.node.0.lock().unwrap().answers.insert(
+        "getcoinbasetemplatefor".into(),
+        Ok(pq_coinbase_answer(106, Some(109))),
+    );
+    f.mine_sync().await;
+    assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(106), Some(109))));
+    {
+        // the call names a probe address and the tip, no transactions
+        let c = f.node.0.lock().unwrap();
+        let (_, p) = c
+            .asked
+            .iter()
+            .rfind(|(m, _)| m == "getcoinbasetemplatefor")
+            .unwrap();
+        let [pq, _] = yewd_wallet::pq_coinbase_probe_addresses(Network::Regtest);
+        assert_eq!(p[0], json!(pq));
+        assert_eq!(p[1]["previousblockhash"], json!(c.blocks.last().unwrap().0));
+        assert_eq!(p[1]["txids"], json!([]));
+    }
+    f.send(
+        &slh,
+        &[(&ecc, 7 * COIN)],
+        None,
+        Some("AllowFullyTransparent"),
+    )
+    .await
+    .unwrap();
+    let (tx, _) = f.last_sent();
+    assert!(spends_coinbase(&f, &tx), "the mature coinbase is selected");
+    assert_eq!(tx.vout[0].script_pubkey, addr_script(&ecc));
+    assert_eq!(tx.vout[0].value, 7 * COIN);
+    assert!(
+        tx.vout
+            .iter()
+            .skip(1)
+            .any(|o| o.script_pubkey == addr_script(&slh)),
+        "change back to the source"
+    );
+    // review L-1: a legacy (P2PKH) coinbase is still under the shielding rule at step 1: no
+    // transparent recipient, and shielded only without change
+    let sent1 = f.node.0.lock().unwrap().sent.len();
+    let e = f
+        .send(&ecc2, &[(&ecc, COIN)], None, Some("AllowFullyTransparent"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.0, -8, "{e:?}");
+    assert!(
+        e.1.starts_with("Insufficient funds: have 0.00, need 1.00001; note that coinbase outputs will not be selected"),
+        "{e:?}"
+    );
+    let e = f
+        .send(
+            &ecc3,
+            &[(&zaddr, 4 * COIN)],
+            None,
+            Some("AllowRevealedSenders"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.0, -4, "{e:?}");
+    assert!(
+        e.1.starts_with("When shielding coinbase funds, the wallet does not allow any change"),
+        "{e:?}"
+    );
+    assert_eq!(f.node.0.lock().unwrap().sent.len(), sent1);
+    // step 2 from 109: tip 108
+    for _ in 0..3 {
+        f.mine_sync().await;
+    }
+    assert_eq!(f.w.tip_height(), 108);
+    // a legacy coinbase beside a transparent recipient, change back to the source
+    f.send(&ecc2, &[(&ecc, COIN)], None, Some("AllowFullyTransparent"))
+        .await
+        .unwrap();
+    let (tx, _) = f.last_sent();
+    assert!(spends_coinbase(&f, &tx), "the legacy coinbase is selected");
+    assert_eq!(tx.vout[0].script_pubkey, addr_script(&ecc));
+    assert_eq!(tx.vout[0].value, COIN);
+    // the change (to a new change address, as any legacy send's): 10 YEC less 1 and the fee
+    assert_eq!(tx.vout.len(), 2, "change on a coinbase send");
+    assert!(tx.vout[1].value > 8 * COIN, "{}", tx.vout[1].value);
+    // shielding a legacy coinbase with change
+    f.send(
+        &ecc3,
+        &[(&zaddr, 4 * COIN)],
+        None,
+        Some("AllowRevealedSenders"),
+    )
+    .await
+    .unwrap();
+    let (tx, _) = f.last_sent();
+    assert!(spends_coinbase(&f, &tx), "the legacy coinbase is shielded");
+    f.mine_sync().await;
+    assert_eq!(f.zbalance(&zaddr).await, 4 * COIN);
+}
+
+/// Review M-1/M-2: how yewd reads the step heights. An answer without `pqcoinbase` is "no rule
+/// yet": nothing is waived and the node is asked again at the next tip (once per tip). Heights
+/// that appear later are picked up without a restart. A failed call leaves the verdict as it
+/// was; a node lost (a refused sync) is asked again at the next tip; a read stands for 100 tips;
+/// an answer without `pqcoinbase` clears the heights. An address the node refuses (`-5`) is
+/// followed by the P2PKH probe.
+#[tokio::test]
+async fn the_coinbase_step_heights_are_read_again() {
+    let mut f = fixture("pqcoinbase-reread").await;
+    let set = |f: &Fix, a: Result<Value, (i64, String)>| {
+        f.node
+            .0
+            .lock()
+            .unwrap()
+            .answers
+            .insert("getcoinbasetemplatefor".into(), a);
+    };
+    // no rule: asked at every tip, once per tip
+    set(&f, Ok(json!({"height": 3, "addresstype": "pq"})));
+    let n = coinbase_asks(&f);
+    f.mine_sync().await;
+    assert_eq!(coinbase_asks(&f), n + 1);
+    assert_eq!(f.w.chain.pq_coinbase_steps, None);
+    f.mine_sync().await;
+    assert_eq!(coinbase_asks(&f), n + 2, "asked again at the next tip");
+    f.w.sync(&f.node).await.unwrap();
+    assert_eq!(coinbase_asks(&f), n + 2, "not again at the same tip");
+    // the heights appear (a node upgraded under a running yewd): picked up at the next tip
+    set(&f, Ok(pq_coinbase_answer(50, None)));
+    f.mine_sync().await;
+    assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(50), None)));
+    let read_at = f.w.tip_height();
+    // within 100 tips: not asked
+    set(&f, Err((-10, "Ycash is downloading blocks...".into())));
+    let n = coinbase_asks(&f);
+    f.mine_sync().await;
+    assert_eq!(coinbase_asks(&f), n);
+    // the node is lost: asked at the next tip; a failed call keeps the verdict and asks again
+    f.node.0.lock().unwrap().fail_syncs = 1;
+    assert_eq!(f.w.sync(&f.node).await.unwrap_err().code, -28);
+    f.mine_sync().await;
+    assert_eq!(coinbase_asks(&f), n + 1);
+    assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(50), None)));
+    f.mine_sync().await;
+    assert_eq!(coinbase_asks(&f), n + 2, "still owed");
+    // the restarted node has no rule: the heights are cleared
+    set(&f, Ok(json!({"height": 9, "addresstype": "pq"})));
+    f.mine_sync().await;
+    assert_eq!(f.w.chain.pq_coinbase_steps, None);
+    assert!(f.w.tip_height() > read_at);
+    // read again, then not before 100 tips
+    set(&f, Ok(pq_coinbase_answer(60, Some(70))));
+    f.mine_sync().await;
+    let read_at = f.w.tip_height();
+    assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(60), Some(70))));
+    set(&f, Ok(pq_coinbase_answer(61, Some(71))));
+    let n = coinbase_asks(&f);
+    for _ in 0..99 {
+        f.mine();
+    }
+    f.w.sync(&f.node).await.unwrap();
+    assert_eq!(f.w.tip_height(), read_at + 99);
+    assert_eq!(coinbase_asks(&f), n);
+    f.mine_sync().await;
+    assert_eq!(coinbase_asks(&f), n + 1, "read again after 100 tips");
+    assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(61), Some(71))));
+    // an address refused (-5): the P2PKH probe follows at the same tip; the verdict stands
+    set(
+        &f,
+        Err((
+            -5,
+            "Address type cannot receive a coinbase at height 300: pq".into(),
+        )),
+    );
+    f.node.0.lock().unwrap().fail_syncs = 1;
+    let _ = f.w.sync(&f.node).await;
+    f.mine_sync().await;
+    let c = f.node.0.lock().unwrap();
+    let probes: Vec<&str> = c
+        .asked
+        .iter()
+        .filter(|(m, _)| m == "getcoinbasetemplatefor")
+        .rev()
+        .take(2)
+        .map(|(_, p)| p[0].as_str().unwrap())
+        .collect();
+    let [pq, p2pkh] = yewd_wallet::pq_coinbase_probe_addresses(Network::Regtest);
+    assert!(pq.starts_with("rqs"), "{pq}");
+    assert_eq!(probes, [p2pkh.as_str(), pq.as_str()]);
+    drop(c);
+    assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(61), Some(71))));
+}
+
+/// Review L-1: PQREADY active alone, below Vault (the node lists `50515231` and no Vault height):
+/// post-quantum addresses are issued, paid and spent, the post-quantum input signed under the
+/// PQREADY branch the node names for the next block, and the coinbase rule's step 1 read and
+/// applied without the vault upgrade.
+#[tokio::test]
+async fn pqready_alone_below_vault() {
+    let node = MockNode::default();
+    node.0.lock().unwrap().pqready_height = Some(1);
+    genesis(&node);
+    let d = dir("pqready-alone");
+    let mut w = Wallet::open(&d, Network::Regtest, core_signer(&d.join("signer")), 0).unwrap();
+    w.sync(&node).await.unwrap();
+    assert_eq!(w.chain.pqready_activation, Some(1));
+    assert_eq!(w.chain.vault_activation, None);
+    let text = |v: yewd_wallet::json::J| v.text().trim_matches('"').to_string();
+    let ecc = text(w.call(&node, "getnewaddress", &[]).await.unwrap());
+    let slh = text(
+        w.call(&node, "getnewaddress", &[json!("pqslh")])
+            .await
+            .unwrap(),
+    );
+    assert!(slh.starts_with("rqs"), "{slh}");
+    let zaddr = text(w.call(&node, "z_getnewaddress", &[]).await.unwrap());
+    node.mine(
+        vec![
+            coinbase(1, vec![0x51], 0),
+            payment(
+                OutPoint {
+                    txid: [9; 32],
+                    n: 0,
+                },
+                addr_script(&slh),
+                5 * COIN,
+            ),
+        ],
+        0,
+    );
+    node.mine(vec![coinbase(2, addr_script(&slh), 10 * COIN)], 0);
+    node.0.lock().unwrap().answers.insert(
+        "getcoinbasetemplatefor".into(),
+        Ok(pq_coinbase_answer(50, None)),
+    );
+    let mut f = Fix {
+        node,
+        w,
+        ecc: ecc.clone(),
+        slh: slh.clone(),
+        fn_: String::new(),
+        zaddr,
+    };
+    for _ in 0..100 {
+        f.mine();
+    }
+    f.w.sync(&f.node).await.unwrap();
+    assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(50), None)));
+    // past step 1: the post-quantum coinbase goes to a transparent recipient, with change
+    f.send(
+        &slh,
+        &[(&ecc, 12 * COIN)],
+        None,
+        Some("AllowFullyTransparent"),
+    )
+    .await
+    .unwrap();
+    let (tx, _) = f.last_sent();
+    assert!(spends_coinbase(&f, &tx));
+    const PQREADY_BRANCH: u32 = 0x5051_5231;
+    for (i, vin) in tx.vin.iter().enumerate() {
+        let (script, value) = f.prevout(&vin.prevout.txid, vin.prevout.n);
+        let id = yew_core::pq::pqpkh_of(&script).unwrap();
+        let (sig, pk) = yew_core::pq::parse_pqpkh_script_sig(&vin.script_sig).unwrap();
+        let sig = &sig[..sig.len() - 1];
+        let under = |branch| {
+            let digest = tx.sighash(i, &script, value, 1, branch).unwrap();
+            yew_core::pq::verify(id.scheme, &pk, sig, &digest)
+        };
+        assert!(under(PQREADY_BRANCH), "input {i}: signed for PQREADY");
+        assert!(!under(VAULT_BRANCH), "input {i}: not for Vault");
+    }
+}
+
+/// Sapling withdraw-only (ycash6 doc/yugen-node.md, ycashd's wallet refusals): below the height
+/// the node reports nothing changes; from it a transparent, post-quantum or ANY_TADDR source
+/// paying Sapling, a merge of transparent coins into Sapling and a YED spend to a Sapling `to`
+/// are refused by name before any proof, while Sapling to transparent (with Sapling change) and
+/// Sapling to Sapling still go through with a non-negative value balance.
+#[tokio::test]
+async fn sapling_withdraw_only_refusals() {
+    let mut f = fixture("withdraw-only").await;
+    let zaddr = f.zaddr.clone();
+    let ecc = f.ecc.clone();
+    let fn_ = f.fn_.clone();
+    let text = |v: yewd_wallet::json::J| v.text().trim_matches('"').to_string();
+    let z2 = text(f.w.call(&f.node, "z_getnewaddress", &[]).await.unwrap());
+    // the height is set but not reached: a deposit into Sapling is built as before
+    let next = f.node.0.lock().unwrap().blocks.len() as u64;
+    f.node.0.lock().unwrap().sapling_withdraw_only = Some(next + 1);
+    f.send(&ecc, &[(&zaddr, 2 * COIN)], None, None)
+        .await
+        .unwrap();
+    f.mine_sync().await;
+    assert_eq!(f.zbalance(&zaddr).await, 2 * COIN);
+    // the next block is at the height now
+    let w = f.node.0.lock().unwrap().blocks.len() as u64;
+    assert_eq!(w, next + 1);
+    let named = |amount: &str| {
+        format!(
+            "Sapling withdraw-only: from height {w} no transaction may add value to the Sapling pool, and this one would add {amount} (bad-txns-sapling-withdraw-only). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."
+        )
+    };
+    let sent_before = f.node.0.lock().unwrap().sent.len();
+    for src in [ecc.as_str(), fn_.as_str(), "ANY_TADDR"] {
+        let e = f
+            .send(src, &[(&zaddr, COIN / 10)], None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e, (-8, named("0.10")), "{src} -> Sapling");
+    }
+    // a mixed send: only its Sapling part is counted
+    let r_ecc = yew_core::keys::encode_p2pkh(Network::Regtest, &[0x33; 20]);
+    let e = f
+        .send(&ecc, &[(&r_ecc, COIN), (&zaddr, COIN / 4)], None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e, (-8, named("0.25")));
+    // z_mergetoaddress of transparent coins into Sapling
+    let e =
+        f.w.call(&f.node, "z_mergetoaddress", &[json!([ecc]), json!(zaddr)])
+            .await
+            .unwrap_err();
+    assert_eq!(e.code, -8);
+    assert!(
+        e.message.starts_with(&format!(
+            "Sapling withdraw-only: from height {w} no transaction may add value"
+        )) && e.message.contains("(bad-txns-sapling-withdraw-only)"),
+        "{}",
+        e.message
+    );
+    // a YED spend or a bond withdrawal paying a Sapling `to`: refused at the call
+    let to_named = format!(
+        "bad-address: to: Sapling withdraw-only: from height {w} no transaction may add value to the Sapling pool, so this cannot pay the Sapling address {zaddr} (bad-txns-sapling-withdraw-only); give a transparent address as `to`"
+    );
+    let vault = "11".repeat(32);
+    for (m, p) in [
+        ("yed_redeem", vec![json!(vault), json!(zaddr)]),
+        ("yed_claim", vec![json!(vault), json!(zaddr)]),
+        ("yed_withdrawbond", vec![json!(0), json!(zaddr)]),
+    ] {
+        let e = f.w.call(&f.node, m, &p).await.unwrap_err();
+        assert_eq!((e.code, e.message), (-8, to_named.clone()), "{m}");
+    }
+    assert_eq!(
+        f.node.0.lock().unwrap().sent.len(),
+        sent_before,
+        "nothing refused was handed to the node"
+    );
+    // Sapling to transparent, its change a Sapling note back to the source: a withdrawal
+    f.send(&zaddr, &[(&r_ecc, COIN / 2)], None, None)
+        .await
+        .unwrap();
+    let (tx, _) = f.last_sent();
+    assert!(tx.shielded.spends >= 1 && tx.shielded.value_balance > 0);
+    f.mine_sync().await;
+    // Sapling to Sapling: the notes spent cover the payment and the change
+    f.send(&zaddr, &[(&z2, COIN / 2)], None, None)
+        .await
+        .unwrap();
+    let (tx, _) = f.last_sent();
+    assert!(tx.shielded.value_balance > 0, "the fee leaves Sapling");
+    f.mine_sync().await;
+    assert_eq!(f.zbalance(&z2).await, COIN / 2);
+}
+
+/// Sapling withdraw-only on a claim completed after its call (ycashd `CompleteClaim` checks again):
+/// a claim to a Sapling `to` parked with its carrier below the height, completed once the next
+/// block is at the height, fails with the named `bad-address: to:` refusal before anything else.
+#[tokio::test]
+async fn a_parked_claim_to_sapling_meets_the_withdraw_only_height() {
+    let mut f = fixture("withdraw-only-claim").await;
+    let zaddr = f.zaddr.clone();
+    let next = f.node.0.lock().unwrap().blocks.len() as u64;
+    f.node.0.lock().unwrap().sapling_withdraw_only = Some(next + 1);
+    let vault = "22".repeat(32);
+    let carrier = OutPoint {
+        txid: [7; 32],
+        n: 0,
+    };
+    let key = yew_core::tx::txid_hex(&carrier.txid) + ":0";
+    f.w.parked.insert(
+        key.clone(),
+        yewd_wallet::mint::PendingMint {
+            claim: Some(yewd_wallet::claim::ClaimArgs {
+                vault_txid: vault,
+                to: zaddr.clone(),
+                min_out: 0,
+                max_burn: 0,
+                row: Value::Null,
+            }),
+            equivocation: None,
+            notice: None,
+            carrier,
+            cents: 0,
+            lock_blocks: 0,
+            from: String::new(),
+            max_collateral: 0,
+            est: Value::Null,
+            facts: Default::default(),
+        },
+    );
+    // the carrier's block: the next block is now the height
+    f.mine_sync().await;
+    let w = f.node.0.lock().unwrap().blocks.len() as u64;
+    assert_eq!(w, next + 1);
+    let e = f.w.resume_parked(&f.node, &key, Ok(())).await.unwrap_err();
+    assert_eq!(
+        (e.code, e.message),
+        (
+            -8,
+            format!(
+                "bad-address: to: Sapling withdraw-only: from height {w} no transaction may add value to the Sapling pool, so this cannot pay the Sapling address {zaddr} (bad-txns-sapling-withdraw-only); give a transparent address as `to`"
+            )
+        )
+    );
+}
+
+/// Sapling withdraw-only on `z_shieldcoinbase` from a post-quantum address (ycashd
+/// `ShieldPQCoinbase`): below the height its mature coinbase is shielded into Sapling; from the
+/// height the same call is refused, naming what it would add, and nothing reaches the node.
+#[tokio::test]
+async fn pq_shieldcoinbase_into_sapling_meets_the_withdraw_only_height() {
+    let mut f = fixture("withdraw-only-shield").await;
+    let zaddr = f.zaddr.clone();
+    let fn_ = f.fn_.clone();
+    // two mining rewards at the FN-DSA address, then maturity (101 confirmations)
+    for _ in 0..2 {
+        let h = f.node.0.lock().unwrap().blocks.len() as u32;
+        f.node
+            .mine(vec![coinbase(h, addr_script(&fn_), 5 * COIN)], 0);
+    }
+    for _ in 0..101 {
+        f.mine();
+    }
+    f.w.sync(&f.node).await.unwrap();
+    let next = f.node.0.lock().unwrap().blocks.len() as u64;
+    f.node.0.lock().unwrap().sapling_withdraw_only = Some(next + 1);
+    // below the height: one reward shielded (limit 1)
+    let r = call_json(
+        &mut f.w,
+        &f.node,
+        "z_shieldcoinbase",
+        &[json!(fn_), json!(zaddr), Value::Null, json!(1)],
+    )
+    .await;
+    let opid = r["opid"].as_str().unwrap().to_string();
+    let st = call_json(&mut f.w, &f.node, "z_getoperationresult", &[json!([opid])]).await;
+    assert_eq!(st[0]["status"], "success", "{st}");
+    f.mine_sync().await;
+    // from the height: the other reward is refused at the call
+    let w = f.node.0.lock().unwrap().blocks.len() as u64;
+    assert_eq!(w, next + 1);
+    let sent = f.node.0.lock().unwrap().sent.len();
+    let e =
+        f.w.call(&f.node, "z_shieldcoinbase", &[json!(fn_), json!(zaddr)])
+            .await
+            .unwrap_err();
+    assert_eq!(e.code, -8);
+    assert!(
+        e.message.starts_with(&format!(
+            "Sapling withdraw-only: from height {w} no transaction may add value to the Sapling pool, and this one would add 4.9"
+        )) && e.message.ends_with("(bad-txns-sapling-withdraw-only). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."),
+        "{}",
+        e.message
+    );
+    assert_eq!(f.node.0.lock().unwrap().sent.len(), sent);
+}

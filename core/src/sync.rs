@@ -127,12 +127,14 @@ pub async fn sync_with_progress(
     let info = client.lightd_info_for(wallet.network).await?;
     let tip = client.latest_height().await?.max(info.block_height);
     // The branch id every transparent signature commits to is the NEXT block's (ZIP-243): the
-    // Vault id from the vault upgrade's activation height on (upgrade plan §8, §15.1).
+    // id of the latest of PQREADY, Vault and Yugen whose activation height it reaches (upgrade
+    // plan §8, §15.1; ycash6 doc/pqready.md).
     // `GetLightdInfo` carries the chaintip's; `GetChainInfo` the next block's and the upgrade
     // heights, which the height rule must agree with (`params::signing_branch_id`).
     let mut branch_id = info.branch_id;
     let mut next_height = tip + 1;
     let mut activation = None;
+    let mut activations = params::Activations::default();
     let mut next_server = None;
     if let Some(yb) = yellowback.as_mut() {
         if let Some(ci) = yb.chain_info_full().await? {
@@ -147,21 +149,24 @@ pub async fn sync_with_progress(
                     },
                 )?,
             );
-            if u32::from_str_radix(ci.consensus_branch_id.trim_start_matches("0x"), 16)
-                .is_ok_and(|b| b == params::VAULT_BRANCH_ID)
+            if let Some(b) =
+                u32::from_str_radix(ci.consensus_branch_id.trim_start_matches("0x"), 16)
+                    .ok()
+                    .filter(|b| params::UPGRADES_AFTER_CANOPY.contains(b))
             {
-                branch_id = params::VAULT_BRANCH_ID;
+                branch_id = b;
             }
             activation = crate::net::yellowback::vault_activation(&ci);
+            activations = crate::net::yellowback::activations(&ci);
             // the other upgrade heights too (regtest's scan parameters, review LOW-4)
             wallet.set_chain_upgrades(crate::net::yellowback::upgrades_spec(&ci))?;
         }
     }
-    let branch_id = params::signing_branch_id(
+    let branch_id = params::signing_branch_id_for(
         wallet.network,
         branch_id,
         next_height,
-        activation,
+        activations,
         next_server,
     )
     .map_err(|e| WalletError::Other(e.to_string()))?;

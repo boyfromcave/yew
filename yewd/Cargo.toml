@@ -27,8 +27,8 @@ hyper = { version = "=1.11.1", features = ["http1", "server", "client"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 http-body-util = "=0.1.5"
 bytes = "=1.12.1"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.151", features = ["raw_value"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
 base64 = "=0.22.1"
 getrandom = "=0.2.17"
 hex = "=0.4.3"
@@ -42,9 +42,9 @@ yewd-bundler-client = { path = "yugen/bundler-client" }
 secp256k1 = { version = "=0.33.1", features = ["std"] }
 hmac = "=0.13.0-pre.4"
 sha2 = "=0.11.0-pre.4"
-zcash_primitives = { version = "=0.28.0", git = "https://github.com/boyfromcave/librustzcash6.git", rev = "c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb", default-features = false, features = ["std"] }
-zcash_protocol = { version = "=0.9.0", git = "https://github.com/boyfromcave/librustzcash6.git", rev = "c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb", default-features = false, features = ["std"] }
-zcash_keys = { version = "=0.14.0", git = "https://github.com/boyfromcave/librustzcash6.git", rev = "c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb", default-features = false, features = ["std", "sapling"] }
+zcash_primitives = { version = "=0.28.0", git = "https://github.com/boyfromcave/librustzcash6.git", rev = "31e04e18bda982179f02c104421a3345a8957e9c", default-features = false, features = ["std"] }
+zcash_protocol = { version = "=0.9.0", git = "https://github.com/boyfromcave/librustzcash6.git", rev = "31e04e18bda982179f02c104421a3345a8957e9c", default-features = false, features = ["std"] }
+zcash_keys = { version = "=0.14.0", git = "https://github.com/boyfromcave/librustzcash6.git", rev = "31e04e18bda982179f02c104421a3345a8957e9c", default-features = false, features = ["std", "sapling"] }
 sapling-crypto = { version = "=0.7.0", default-features = false, features = ["std"] }
 zip32 = { version = "=0.2.0", default-features = false }
 
@@ -62,5 +62,5 @@ overflow-checks = false
 
 # As in the root Cargo.toml (patches do not propagate through dependencies); keep the two in step.
 [patch.crates-io]
-schemerz-rusqlite = { git = "https://github.com/boyfromcave/librustzcash6.git", rev = "c7f0a0a0cf40161d6d89e257efae0f5e9b6e30bb" }
+schemerz-rusqlite = { git = "https://github.com/boyfromcave/librustzcash6.git", rev = "31e04e18bda982179f02c104421a3345a8957e9c" }
 tonic-web-wasm-client = { git = "https://github.com/QuantumExplorer/tonic-web-wasm-client.git", rev = "cf9abc3952405cd61d7deacf906ff9e1dd8515ea" }

@@ -712,6 +712,24 @@ fn fee_refusal(p: &[Value], what: &str) -> RpcResult<()> {
     }
 }
 
+/// Sapling withdraw-only (ycashd `z_sendmany` from the Yugen account, `yewd_wallet::withdraw_only`):
+/// a payment to a Sapling address is a withdrawal to a transparent hop and a deposit into Sapling,
+/// refused by name (before anything is withdrawn) where the node's next block is at or above its
+/// `getblockchaininfo.saplingWithdrawOnly.height`. Read from the node at each call.
+pub(crate) async fn refuse_to_sapling_if_withdraw_only(amount_zat: u64) -> RpcResult<()> {
+    let i = node("getblockchaininfo", json!([])).await?;
+    let next = i["blocks"].as_u64().unwrap_or(0).saturating_add(1);
+    let next = u32::try_from(next).unwrap_or(u32::MAX);
+    let w = yewd_wallet::withdraw_only::height_of(&i);
+    match w.filter(|_| yewd_wallet::withdraw_only::active(w, next)) {
+        Some(w) => Err((
+            -8,
+            yewd_wallet::withdraw_only::message(w, i64::try_from(amount_zat).unwrap_or(i64::MAX)),
+        )),
+        None => Ok(()),
+    }
+}
+
 async fn yugen_active_next() -> RpcResult<()> {
     let i = node("yugen_getinfo", json!([])).await?;
     if i["active"] != json!(true) {
@@ -803,6 +821,9 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
             }
         };
     yugen_active_next().await?;
+    if matches!(kind, Kind::Sapling) {
+        refuse_to_sapling_if_withdraw_only(amount).await?;
+    }
     let ctx = json!({"fromaddress": p[0], "amounts": p[1]});
     // sixth review round, 4(b): the recipient's {"pay_while_undecided": true}
     let opts = crate::yugen::PayOpts::of(p[1].get(0));
@@ -1699,6 +1720,104 @@ mod tests {
                 {"id": 2, "amount": 9, "state": "sent"},
             ]
         })
+    }
+
+    /// The node's tip and withdraw-only height the mock backend answers `getblockchaininfo` with.
+    static MOCK_TIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static MOCK_W: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// A backend answering `getblockchaininfo` only ([`MOCK_TIP`], [`MOCK_W`]; 0: no height), set
+    /// as the module's node.
+    async fn mock_backend() {
+        use http_body_util::{BodyExt, Full};
+        use std::sync::atomic::Ordering;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = l.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(
+                        |req: hyper::Request<hyper::body::Incoming>| async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let rq: Value = serde_json::from_slice(&body).unwrap();
+                            assert_eq!(rq["method"], "getblockchaininfo");
+                            let mut info = json!({"blocks": MOCK_TIP.load(Ordering::SeqCst)});
+                            let w = MOCK_W.load(Ordering::SeqCst);
+                            if w > 0 {
+                                info["saplingWithdrawOnly"] = json!({"height": w,
+                                "nextblock": MOCK_TIP.load(Ordering::SeqCst) + 1 >= w});
+                            }
+                            let out = json!({"result": info, "error": null, "id": rq["id"]});
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                                bytes::Bytes::from(out.to_string()),
+                            )))
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        set_node(Arc::new(Backend::new(
+            addr,
+            crate::config::BackendAuth::UserPass("u".into(), "p".into()),
+        )));
+    }
+
+    /// Sapling withdraw-only on the Yugen -> Sapling paths (`z_sendmany` from the Yugen account,
+    /// `yugen_send`): the height is read from the node at each call; from it the payment is
+    /// refused by name before anything is withdrawn (the wallet is never asked), and a boundary
+    /// met between the withdrawal and the Sapling leg names the withdrawal and the hop address.
+    #[tokio::test]
+    async fn yugen_to_sapling_meets_the_withdraw_only_height() {
+        use std::sync::atomic::Ordering;
+        mock_backend().await;
+        // no height: nothing to refuse
+        MOCK_TIP.store(500, Ordering::SeqCst);
+        assert_eq!(refuse_to_sapling_if_withdraw_only(25_000_000).await, Ok(()));
+        // below the height (the next block is 159)
+        MOCK_W.store(160, Ordering::SeqCst);
+        MOCK_TIP.store(158, Ordering::SeqCst);
+        assert_eq!(refuse_to_sapling_if_withdraw_only(25_000_000).await, Ok(()));
+        // the next block is the height: account_sendmany's check, and to_sapling's before the
+        // withdrawal (its wallet is never called)
+        MOCK_TIP.store(159, Ordering::SeqCst);
+        let named = (-8, yewd_wallet::withdraw_only::message(160, 25_000_000));
+        assert_eq!(
+            refuse_to_sapling_if_withdraw_only(25_000_000).await,
+            Err(named.clone())
+        );
+        let wallet = |m: String, _p: Vec<Value>| async move {
+            panic!("the wallet was asked {m} after the refusal");
+            #[allow(unreachable_code)]
+            Ok::<Value, (i64, String)>(Value::Null)
+        };
+        let e = crate::yugen::to_sapling(
+            &wallet,
+            "zregtestsapling1x",
+            &json!("0.25"),
+            &Value::Null,
+            crate::yugen::PayOpts::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, named);
+        // the height met while the withdrawal waited: the Sapling leg's -8 is answered as -4
+        let (code, msg) =
+            crate::yugen::sapling_leg_refused("ab".repeat(32).as_str(), "tmHop", named.clone());
+        assert_eq!(code, -4);
+        assert_eq!(
+            msg,
+            format!(
+                "Yugen -> Sapling: the withdrawal {} is done; the Sapling send was refused ({}): the coins are at the wallet's own transparent address tmHop",
+                "ab".repeat(32),
+                named.1
+            )
+        );
     }
 
     /// Review L-4: the Sapling leg's wait ends (here before any poll: a zero limit).

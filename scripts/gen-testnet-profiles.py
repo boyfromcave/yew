@@ -32,7 +32,9 @@ UPGRADES = [  # (chainparams index, upgrades.cpp strName, the fixture's name)
     ("UPGRADE_NU6_1", "NU6.1", "nu6_1"),
     ("UPGRADE_NU6_2", "NU6.2", "nu6_2"),
     ("UPGRADE_SHADOW", "Shadow", "shadow"),
+    ("UPGRADE_PQREADY", "PQReady", "pqready"),
     ("UPGRADE_VAULT", "Vault", "vault"),
+    ("UPGRADE_YUGEN", "Yugen", "yugen"),
 ]
 NO = "Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT"
 

@@ -448,7 +448,7 @@ impl Wallet {
                 RpcError::new(code::MISC_ERROR, "JSON value is not a string as expected")
             })?;
             // A post-quantum recipient is a transparent (TX_PQPKH) output (beta2 D-2; reverses
-            // quantum spec A-15), payable once the vault upgrade (and for FN-DSA-512 Falcon) is
+            // quantum spec A-15), payable once PQREADY (and for FN-DSA-512 Falcon) is
             // active at the next block
             let pq = yew_core::keys::parse_pq_yec_address(self.network, a).ok();
             let dest = if let Some(id) = pq {
@@ -559,6 +559,23 @@ impl Wallet {
                 "Invalid from address: should be a taddr, zaddr, UA, or the string 'ANY_TADDR'.",
             ));
         };
+        // Sapling withdraw-only (ycashd z_sendmany): a source that holds no Sapling notes
+        // (ANY_TADDR, a transparent or post-quantum address) adds value to Sapling by paying a
+        // Sapling address; refused at the call. A Sapling source is checked on its selected notes
+        // before any proof (`run_sendmany`).
+        if next.sapling_withdraw_only_active() && !matches!(source, Source::Z(_)) {
+            let to_sapling: i64 = recipients
+                .iter()
+                .filter(|r| matches!(r.0, Dest::Z(_)))
+                .map(|r| r.1)
+                .sum();
+            if to_sapling > 0 {
+                return Err(invalid(crate::withdraw_only::message(
+                    next.sapling_withdraw_only.unwrap_or(next.height),
+                    to_sapling,
+                )));
+            }
+        }
         let policy = match p.get(4) {
             None | Some(Value::Null) => "AllowFullyTransparent".to_string(),
             Some(Value::String(s)) if s == "LegacyCompat" => "AllowFullyTransparent".to_string(),
@@ -655,7 +672,11 @@ impl Wallet {
         // the candidates
         let mut t_coins: Vec<(yew_core::tx::OutPoint, i64, Vec<u8>, bool, KeyRef)> = Vec::new();
         let mut z_notes: Vec<crate::NoteRow> = Vec::new();
-        let coinbase_ok = matches!(source, Source::T(_)) && reveal_senders && !has_t;
+        // ycash6 TransparentCoinbasePolicy: from step 2 of the post-quantum coinbase rule a
+        // transparent recipient no longer keeps the address's mature coinbase out
+        let coinbase_ok = matches!(source, Source::T(_))
+            && reveal_senders
+            && (!has_t || self.coinbase_released_next());
         match source {
             Source::AnyTaddr | Source::T(_) => {
                 if !reveal_senders && !matches!(policy, "AllowLinkingAccountAddresses") {
@@ -830,7 +851,7 @@ impl Wallet {
                 return Err(op_error(code::INVALID_PARAMETER, msg));
             }
             change = got - need;
-            let coinbase = sel_t.iter().any(|c| c.3);
+            let coinbase = sel_t.iter().any(|c| c.3) && !self.coinbase_released_next();
             if coinbase && change > 0 {
                 return Err(op_error(code::WALLET_ERROR, format!("When shielding coinbase funds, the wallet does not allow any change. The proposed transaction would result in {} in change.", money(change))));
             }
@@ -924,6 +945,27 @@ impl Wallet {
                     own: true,
                 });
             }
+        }
+        // Sapling withdraw-only (ycashd TransactionEffects::ApproveAndBuild): refused before any
+        // proof where the Sapling outputs, change included, exceed the notes spent
+        let sapling_out: i64 = outputs
+            .iter()
+            .map(|o| match o {
+                SaplingOut::Shielded { value, .. } | SaplingOut::Change { value } => *value,
+                SaplingOut::Transparent { .. } => 0,
+            })
+            .sum();
+        let sapling_spent: i64 = sel_z.iter().map(|n| n.value as i64).sum();
+        if let Some(m) = crate::withdraw_only::refusal(
+            next.sapling_withdraw_only,
+            next.height,
+            sapling_out,
+            sapling_spent,
+        ) {
+            return Err(op_error(
+                code::WALLET_ERROR,
+                format!("Failed to build transaction: {m}"),
+            ));
         }
         let spends = sapling_spends(&sel_z, paths);
         if n_pq_out > 0 {
@@ -1137,13 +1179,13 @@ impl Wallet {
 
 impl Wallet {
     /// ycash6 `EnsurePQSourceSpendable` (`wallet/rpcwallet.cpp`, beta2 D-2): a post-quantum from
-    /// address spends only once the vault upgrade (and for FN-DSA-512 Falcon) is active at the
+    /// address spends only once PQREADY (and for FN-DSA-512 Falcon) is active at the
     /// next block, only with its key in this wallet, and only unlocked.
     pub(crate) fn ensure_pq_spendable(&self, id: &yew_core::pq::PqKeyId) -> Result<(), RpcError> {
-        if !self.vault_active_next() {
+        if !self.pq_active_next() {
             return Err(RpcError::new(
                 code::INVALID_ADDRESS_OR_KEY,
-                "post-quantum addresses can be spent from only once the vault upgrade is active at the next block",
+                "post-quantum addresses can be spent from only once the PQREADY upgrade is active at the next block",
             ));
         }
         if id.scheme == yew_core::pq::SCHEME_FN_DSA_512 && !self.falcon_next() {
@@ -1292,14 +1334,17 @@ impl Wallet {
                     .map_err(|e| RpcError::new(code::MISC_ERROR, e))?,
                 n: c.vout,
             };
+            // the post-quantum coinbase rule: from step 1 this address's mature coinbase is under no
+            // shielding rule (ycash6 PreparePQTransaction's coinbaseFree), a candidate as any coin
+            let coinbase = c.coinbase && !self.coinbase_waived(&c.script);
             let coin = plan::PqCoin {
                 outpoint: op,
                 value: c.value,
                 script: c.script.clone(),
                 key,
-                coinbase: c.coinbase,
+                coinbase,
             };
-            if c.coinbase {
+            if coinbase {
                 coinbase_coins.push(coin);
             } else {
                 coins.push(coin);

@@ -605,9 +605,9 @@ mod tests {
             assert_eq!(e.0, refuse::KEY_MISMATCH, "{e:?}");
         }
     }
-    /// testnet-yb-fast (Blossom 510,250, Heartwood 510,252, Canopy 510,254, Vault 510,400, from
-    /// librustzcash6's `TEST_NETWORK`): a Sapling spend built for 510,300 (Canopy), 510,400 (the
-    /// Vault block) and 510,421 is an overwintered v4 transaction in the Sapling version group
+    /// testnet-yb-fast (Blossom 510,250, Heartwood 510,252, Canopy 510,254, Vault 510,400, Yugen
+    /// 513,488, from librustzcash6's `TEST_NETWORK`): a Sapling spend built for 510,300 (Canopy),
+    /// 510,400 (the Vault block), 510,421, 513,487 (Vault) and 513,488 (the Yugen block) is an overwintered v4 transaction in the Sapling version group
     /// whose spend authorization verifies over the digest under the height's branch, never under
     /// the Ycash epoch's (`0x374d694f`, what the old testnet heights gave), and whose change is a
     /// ZIP-212 note (lead byte 0x02).
@@ -628,6 +628,8 @@ mod tests {
             (510_300u32, BranchId::Canopy, 0x19bd_2d2fu32),
             (510_400, BranchId::Vault, 0x6d5b_7a31),
             (510_421, BranchId::Vault, 0x6d5b_7a31),
+            (513_487, BranchId::Vault, 0x6d5b_7a31),
+            (513_488, BranchId::Yugen, 0x5947_4e30),
         ] {
             assert_eq!(u32::from(want), id);
             let (spend, anchor) = lone_spend(&change, 500_000, Rseed::AfterZip212([5; 32]), true);

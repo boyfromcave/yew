@@ -170,10 +170,10 @@ impl Wallet {
         let Some(id) = yew_core::pq::pqpkh_of(script) else {
             return Ok(());
         };
-        if !self.vault_active_next() {
+        if !self.pq_active_next() {
             return Err(RpcError::new(
                 code::INVALID_ADDRESS_OR_KEY,
-                "post-quantum addresses can be paid only once the vault upgrade is active at the next block",
+                "post-quantum addresses can be paid only once the PQREADY upgrade is active at the next block",
             ));
         }
         if id.scheme == 2 && !self.falcon_next() {
@@ -228,6 +228,27 @@ impl Wallet {
         self.network != yew_core::params::Network::Regtest
     }
 
+    /// The post-quantum coinbase rule (ycash6 `IsCoinbaseShieldingWaived`, doc/pqready.md): a
+    /// coinbase output paying `script`, spent in the next block, is under no shielding rule: from
+    /// step 2 every one, from step 1 one that pays a post-quantum key hash (TX_PQPKH). The steps
+    /// are the node's ([`crate::ChainFacts::pq_coinbase_steps`]); while unknown, none is waived.
+    pub(crate) fn coinbase_waived(&self, script: &[u8]) -> bool {
+        let Some((step1, step2)) = self.chain.pq_coinbase_steps else {
+            return false;
+        };
+        let next = self.tip_height() + 1;
+        step2.is_some_and(|h| next >= h)
+            || (step1.is_some_and(|h| next >= h) && yew_core::pq::pqpkh_of(script).is_some())
+    }
+
+    /// From step 2 of the post-quantum coinbase rule at the next block no coinbase coin must be
+    /// shielded (ycash6 `IsPQCoinbaseStep2Active`, `CoinbaseReleasedNext`).
+    pub(crate) fn coinbase_released_next(&self) -> bool {
+        self.chain
+            .pq_coinbase_steps
+            .is_some_and(|(_, step2)| step2.is_some_and(|h| self.tip_height() + 1 >= h))
+    }
+
     /// ycash6 `CWallet::PQCoinbaseLeftOut` (beta4 item 7): where coinbase must be shielded, the
     /// mature, unlocked, unspent coinbase this wallet holds at post-quantum addresses (mining rewards
     /// paid by `getcoinbasetemplatefor`), which no transparent send can spend; 0 elsewhere.
@@ -240,6 +261,7 @@ impl Wallet {
             .into_iter()
             .filter(|(c, _)| {
                 c.coinbase
+                    && !self.coinbase_waived(&c.script)
                     && matches!(c.owner, Owner::Pq(..))
                     && !spent.contains(&(c.txid.clone(), c.vout))
             })
@@ -272,7 +294,9 @@ impl Wallet {
                     .map_err(|e| RpcError::new(code::MISC_ERROR, e))?,
                 n: c.vout,
             };
-            v.push((d == 0, op, c.value, c.script.clone(), c.coinbase));
+            // a coinbase the post-quantum coinbase rule has released is selected as any coin
+            let coinbase = c.coinbase && !self.coinbase_waived(&c.script);
+            v.push((d == 0, op, c.value, c.script.clone(), coinbase));
         }
         // SelectCoins' passes: confirmed coins first (nConfMine = 1), the trusted mempool change
         // only when they do not cover the payment; largest first within each
@@ -288,7 +312,7 @@ impl Wallet {
 
     /// ycash6 `CWallet::PQSelectableValue` (beta2 review LOW-2): the post-quantum coins a
     /// coin-selecting send leaves out, counted only where `z_sendmany` from their address would
-    /// spend them (`run_pq_source`): once the vault upgrade is active at the next block, confirmed
+    /// spend them (`run_pq_source`): once PQREADY is active at the next block, confirmed
     /// (its default minconf 1), not coinbase, unlocked, not spent by a mempool transaction of this
     /// wallet, never an output YED holds ([`Wallet::yed_reserved`]), and FN-DSA-512 only once
     /// Falcon is active at the next block.
@@ -297,7 +321,7 @@ impl Wallet {
     /// `z_sendmany` would give for them (`PQSelectableValue(&yedRefusal)`,
     /// `YellowbackInputRefusal`; empty otherwise).
     async fn pq_selectable(&self, node: &dyn Node) -> Result<(i64, String), RpcError> {
-        if !self.vault_active_next() {
+        if !self.pq_active_next() {
             return Ok((0, String::new()));
         }
         let falcon = self.falcon_next();
@@ -310,7 +334,7 @@ impl Wallet {
                 continue;
             };
             if d < 1
-                || c.coinbase
+                || (c.coinbase && !self.coinbase_waived(&c.script))
                 || (scheme == yew_core::pq::SCHEME_FN_DSA_512 && !falcon)
                 || spent.contains(&(c.txid.clone(), c.vout))
             {

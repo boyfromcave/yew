@@ -43,6 +43,7 @@ pub mod shield;
 pub mod state;
 pub mod vaultrpc;
 pub mod watch;
+pub mod withdraw_only;
 pub mod yed;
 pub mod yugendeposit;
 pub mod zfund;
@@ -232,6 +233,25 @@ pub struct Wallet {
 #[derive(Clone, Debug, Default)]
 pub struct ChainFacts {
     pub vault_activation: Option<u32>,
+    /// PQREADY's activation height (`getblockchaininfo.upgrades["50515231"]`): the post-quantum
+    /// schemes and addresses from that height ([`Wallet::pq_active_next`]). A node without the
+    /// slot (before 6.25.0) lists none; the vault upgrade carried them there.
+    pub pqready_activation: Option<u32>,
+    /// The post-quantum coinbase rule's step heights (step 1, step 2) as the node announces them
+    /// in `getcoinbasetemplatefor`'s `pqcoinbase` (ycash6 doc/pqready.md): set only from an answer
+    /// that carries `pqcoinbase`. `None` until one has, and again after an answer without it (the
+    /// node has no rule now). While `None`, every coinbase is treated as before step 1
+    /// ([`Wallet::coinbase_waived`]).
+    pub pq_coinbase_steps: Option<(Option<u32>, Option<u32>)>,
+    /// The tip height at which the step heights were last asked for, whatever the answer: asked
+    /// at most once per tip.
+    pub pq_coinbase_tried_at: Option<u32>,
+    /// The tip height of the last answer that carried `pqcoinbase`; `None` while there is none, so
+    /// the node is asked at every new tip until it announces the rule.
+    pub pq_coinbase_read_at: Option<u32>,
+    /// The node was lost since that answer (a call refused as unreachable or warming up: it may
+    /// have restarted with other heights): the heights are read again at the next tip.
+    pub pq_coinbase_recheck: bool,
     /// The node's other upgrade heights, a `name=height` list for the signer's regtest
     /// parameters ([`upgrades_spec`]).
     pub upgrades: Option<String>,
@@ -280,8 +300,9 @@ pub fn restore_may_close(network: Network, chain: &ChainFacts, now: std::time::I
 
 /// The backend is on the wallet's network (`getblockchaininfo`): on testnet, the testnet-yb-fast
 /// profile (`testnetprofile`, when the node reports it: ycashd and kogany do) with the Vault height
-/// this build compiles in. A node on testnet-yb-slow or testnet-legacy reports `chain` `test` too,
-/// and a wallet following it would sign for the wrong branch: refused.
+/// this build compiles in, and the PQREADY and Yugen heights too where the node lists those slots.
+/// A node on testnet-yb-slow or testnet-legacy reports `chain` `test` too, and a wallet following
+/// it would sign for the wrong branch: refused.
 pub fn check_backend_network(network: Network, info: &serde_json::Value) -> Result<(), RpcError> {
     let Some(profile) = network.testnet_profile() else {
         return Ok(());
@@ -309,6 +330,23 @@ pub fn check_backend_network(network: Network, info: &serde_json::Value) -> Resu
             "it schedules the vault upgrade at {vault:?}, this build at {:?}",
             network.vault_activation_height()
         ));
+    }
+    // PQREADY and Yugen, where the node lists them (a node from before either does not): a
+    // different height would have yewd sign for a branch the node does not expect there
+    for (name, id) in [
+        ("pqready", yew_core::params::PQREADY_BRANCH_ID),
+        ("yugen", yew_core::params::YUGEN_BRANCH_ID),
+    ] {
+        let Some(slot) = info["upgrades"].get(format!("{id:08x}")) else {
+            continue;
+        };
+        let theirs = slot["activationheight"].as_u64();
+        if theirs != network.activation_height(name) {
+            return bad(format!(
+                "it schedules the {name} upgrade at {theirs:?}, this build at {:?}",
+                network.activation_height(name)
+            ));
+        }
     }
     Ok(())
 }
@@ -349,16 +387,18 @@ async fn node_peers(node: &dyn Node) -> u64 {
 /// branch id) as the light library's regtest spec (`YcashNetwork::with_upgrades`): every upgrade
 /// through Canopy, its height, or `none` when the node does not list it (on regtest an upgrade
 /// without `-nuparams` is not active). The vault upgrade travels separately (`vault_height`).
-/// Yugen (`59474e30`, after Vault) is listed too, so a Sapling build for a block at or past its
-/// height signs under the Yugen branch the node expects (decisions Y-W11).
+/// PQREADY (`50515231`, before Vault) and Yugen (`59474e30`, after Vault) are listed too, so a
+/// Sapling build for a block at or past either height signs under the branch the node expects
+/// (decisions Y-W11; ycash6 doc/pqready.md).
 pub fn upgrades_spec(upgrades: &serde_json::Value) -> String {
-    const BRANCHES: [(&str, &str); 7] = [
+    const BRANCHES: [(&str, &str); 8] = [
         ("overwinter", "5ba81b19"),
         ("sapling", "76b809bb"),
         ("ycash", "374d694f"),
         ("blossom", "8e471bd6"),
         ("heartwood", "66314da3"),
         ("canopy", "19bd2d2f"),
+        ("pqready", "50515231"),
         ("yugen", "59474e30"),
     ];
     BRANCHES
@@ -371,6 +411,39 @@ pub fn upgrades_spec(upgrades: &serde_json::Value) -> String {
         )
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// How many tips a read of the post-quantum coinbase step heights stands before the node is asked
+/// again. The heights are the network's (chain parameters, or regtest's `-pqcoinbaseheight`), so
+/// they change only with a node restart: a restart yewd notices (a refused call) is re-read at the
+/// next tip, and this bounds one it did not notice to about two hours of 75-second blocks at one
+/// call per 100 blocks. A verdict that outlives the node's own is a send the node refuses, never a
+/// coin spent early.
+pub const PQ_COINBASE_REREAD_TIPS: u32 = 100;
+
+/// The post-quantum coinbase rule's step heights in a `getcoinbasetemplatefor` (or
+/// `getblocktemplate`) answer: `pqcoinbase.step1height` and `step2height` (-1: the network has
+/// none). `None` when the answer carries no `pqcoinbase` object (the node announces no rule).
+pub fn pq_coinbase_steps(answer: &serde_json::Value) -> Option<(Option<u32>, Option<u32>)> {
+    let pq = answer.get("pqcoinbase").filter(|v| v.is_object())?;
+    let step = |k: &str| pq[k].as_i64().filter(|h| *h >= 0).map(|h| h as u32);
+    Some((step("step1height"), step("step2height")))
+}
+
+/// The addresses yewd names to `getcoinbasetemplatefor` to read `pqcoinbase`: a plain-YEC
+/// SLH-DSA-SHA2-128s address (payable on ycashd and koganyd from PQREADY, at every step: scheme 1
+/// is active from PQREADY), then a P2PKH address (payable at any height before step 2). Each has
+/// an all-zero key hash: the coinbase built for it is read and dropped, never mined, and no wallet
+/// address is shown to the node.
+pub fn pq_coinbase_probe_addresses(network: Network) -> [String; 2] {
+    let id = yew_core::pq::PqKeyId {
+        scheme: yew_core::pq::SCHEME_SLH_DSA_SHA2_128S,
+        hash: [0; 32],
+    };
+    [
+        yew_core::keys::encode_pq_yec(network, &id).unwrap_or_default(),
+        yew_core::keys::encode_p2pkh(network, &[0; 20]),
+    ]
 }
 
 /// The façade's mock clock (H11, F-S4-11): `-mocktime` at start and every `setmocktime` the façade
@@ -1134,7 +1207,17 @@ impl Wallet {
     /// asks the node's index whether any of the wallet's outputs is a YED token (the write-once
     /// "has held YED" marker, beta2; a failing or absent index answer leaves it unset).
     pub async fn sync(&mut self, node: &dyn Node) -> Result<bool, RpcError> {
-        let changed = self.sync_chain(node).await?;
+        let changed = match self.sync_chain(node).await {
+            Ok(c) => c,
+            Err(e) => {
+                if e.code == code::IN_WARMUP {
+                    // the node is unreachable or warming up: it may come back with other
+                    // post-quantum coinbase step heights
+                    self.chain.pq_coinbase_recheck = true;
+                }
+                return Err(e);
+            }
+        };
         self.follow_bundled_deposits(node).await;
         if changed && !self.st.yed_held {
             if let Ok(t) = self.tokens(node).await {
@@ -1226,6 +1309,78 @@ impl Wallet {
         Ok(changed)
     }
 
+    /// [`ChainFacts::pq_coinbase_steps`] from the node's `getcoinbasetemplatefor` (`pqcoinbase`,
+    /// present only on a network with a step 1 height; ycash6 doc/pqready.md), which needs neither
+    /// a wallet nor a miner address on ycashd or koganyd. Not asked before the post-quantum schemes
+    /// are active at the next block (step 1 is at or above PQREADY). Asked at every new tip until
+    /// an answer carries `pqcoinbase`, then again after [`PQ_COINBASE_REREAD_TIPS`] tips, after a
+    /// reorg below the read, or at the next tip once the node was lost
+    /// ([`ChainFacts::pq_coinbase_recheck`]). An answer without `pqcoinbase` clears the heights;
+    /// a failed call (downloading, a stale tip, no answer) leaves the verdict as it was.
+    async fn refresh_pq_coinbase_steps(&mut self, node: &dyn Node, info: &serde_json::Value) {
+        let tip = info["blocks"].as_u64().unwrap_or(0) as u32;
+        let pq = self
+            .chain
+            .pqready_activation
+            .or(self.chain.vault_activation);
+        if pq.is_none_or(|h| h > tip + 1) || self.chain.pq_coinbase_tried_at == Some(tip) {
+            return;
+        }
+        let due = match self.chain.pq_coinbase_read_at {
+            None => true,
+            Some(r) => {
+                self.chain.pq_coinbase_recheck
+                    || tip < r
+                    || tip >= r.saturating_add(PQ_COINBASE_REREAD_TIPS)
+            }
+        };
+        if !due {
+            return;
+        }
+        self.chain.pq_coinbase_tried_at = Some(tip);
+        let hash = match info["bestblockhash"].as_str() {
+            Some(h) => h.to_string(),
+            None => match node::best_hash(node).await {
+                Ok(h) => h,
+                Err(_) => return,
+            },
+        };
+        let template = serde_json::json!({"previousblockhash": hash, "txids": []});
+        let mut answer = Err(());
+        for address in pq_coinbase_probe_addresses(self.network) {
+            match node::call(
+                node,
+                "getcoinbasetemplatefor",
+                serde_json::json!([address, template]),
+            )
+            .await
+            {
+                Ok(a) => {
+                    answer = Ok(a);
+                    break;
+                }
+                // the address kind is not payable at this height (or not known to this node):
+                // try the other
+                Err(NodeError::Rpc { code: c, .. }) if c == code::INVALID_ADDRESS_OR_KEY => {}
+                Err(_) => break,
+            }
+        }
+        let Ok(answer) = answer else {
+            return;
+        };
+        self.chain.pq_coinbase_recheck = false;
+        match pq_coinbase_steps(&answer) {
+            Some(steps) => {
+                self.chain.pq_coinbase_steps = Some(steps);
+                self.chain.pq_coinbase_read_at = Some(tip);
+            }
+            None => {
+                self.chain.pq_coinbase_steps = None;
+                self.chain.pq_coinbase_read_at = None;
+            }
+        }
+    }
+
     async fn refresh_chain(&mut self, node: &dyn Node) -> Result<(), RpcError> {
         let info = node::call(node, "getblockchaininfo", serde_json::json!([])).await?;
         check_backend_network(self.network, &info)?;
@@ -1233,7 +1388,12 @@ impl Wallet {
         self.chain.vault_activation = info["upgrades"][&key]["activationheight"]
             .as_u64()
             .map(|h| h as u32);
+        self.chain.pqready_activation = info["upgrades"]
+            [&format!("{:08x}", yew_core::params::PQREADY_BRANCH_ID)]["activationheight"]
+            .as_u64()
+            .map(|h| h as u32);
         self.chain.upgrades = Some(upgrades_spec(&info["upgrades"]));
+        self.refresh_pq_coinbase_steps(node, &info).await;
         self.chain.synced = node_synced(&info);
         // a restore against a node that does not call itself synced: is it at its header tip
         // (with peers, outside regtest)?
@@ -1981,6 +2141,58 @@ mod tests {
         assert!(check_backend_network(Network::Mainnet, &info("main", None, None)).is_ok());
         assert!(check_backend_network(Network::Regtest, &info("regtest", None, Some(5))).is_ok());
     }
+
+    /// Review A L-2: the PQREADY and Yugen heights are compared where the node lists the slot
+    /// (testnet-yb-fast: PQREADY 510,400, Yugen 513,488); a node without the slot (before either)
+    /// passes as before; another height, or a listed slot with no height, is refused.
+    #[test]
+    fn the_backend_must_schedule_pqready_and_yugen_as_this_build() {
+        use super::{check_backend_network, Network};
+        let info = |pqready: Option<Option<u64>>, yugen: Option<Option<u64>>| {
+            let mut v = serde_json::json!({"chain": "test", "testnetprofile": "fast", "upgrades": {
+                "6d5b7a31": {"name": "Vault", "activationheight": 510_400}}});
+            if let Some(h) = pqready {
+                v["upgrades"]["50515231"] = match h {
+                    Some(h) => serde_json::json!({"name": "PQReady", "activationheight": h}),
+                    None => serde_json::json!({"name": "PQReady"}),
+                };
+            }
+            if let Some(h) = yugen {
+                v["upgrades"]["59474e30"] = match h {
+                    Some(h) => serde_json::json!({"name": "Yugen", "activationheight": h}),
+                    None => serde_json::json!({"name": "Yugen"}),
+                };
+            }
+            v
+        };
+        let t = Network::Testnet;
+        for ok in [
+            info(None, None),
+            info(Some(Some(510_400)), None),
+            info(Some(Some(510_400)), Some(Some(513_488))),
+            info(None, Some(Some(513_488))),
+        ] {
+            assert!(check_backend_network(t, &ok).is_ok(), "{ok}");
+        }
+        for (bad, what) in [
+            (
+                info(Some(Some(510_400)), Some(Some(513_500))),
+                "yugen upgrade at Some(513500)",
+            ),
+            (info(None, Some(None)), "yugen upgrade at None"),
+            (
+                info(Some(Some(510_300)), Some(Some(513_488))),
+                "pqready upgrade at Some(510300)",
+            ),
+        ] {
+            let e = check_backend_network(t, &bad).unwrap_err();
+            assert!(
+                e.message.contains("testnet-yb-fast") && e.message.contains(what),
+                "{}",
+                e.message
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2074,8 +2286,25 @@ mod upgrades_spec_tests {
         });
         assert_eq!(
             super::upgrades_spec(&u),
-            "overwinter=1,sapling=1,ycash=1,blossom=1,heartwood=1,canopy=150,yugen=none"
+            "overwinter=1,sapling=1,ycash=1,blossom=1,heartwood=1,canopy=150,pqready=none,yugen=none"
         );
+        // PQREADY alone at 200, Vault at 210: a Sapling build for block 200 signs under
+        // 0x50515231, 199 under Canopy, 210 under Vault
+        let mut p = u.clone();
+        p["50515231"] = serde_json::json!({"name": "PQReady", "activationheight": 200});
+        let pnet = yew_core::shielded::ycash_network_with_vault(
+            yew_core::params::Network::Regtest,
+            Some(210),
+        )
+        .with_upgrades(&super::upgrades_spec(&p))
+        .unwrap();
+        let pat = |h: u32| {
+            u32::from(pnet.branch_id_at(zcash_protocol::consensus::BlockHeight::from_u32(h)))
+        };
+        assert_eq!(pat(199), 0x19bd_2d2f);
+        assert_eq!(pat(200), 0x5051_5231);
+        assert_eq!(pat(209), 0x5051_5231);
+        assert_eq!(pat(210), 0x6d5b_7a31);
         // Yugen at 240: a Sapling build for block 240 signs under 0x59474e30, 239 under Vault
         let mut y = u.clone();
         y["59474e30"] = serde_json::json!({"name": "Yugen", "activationheight": 240});

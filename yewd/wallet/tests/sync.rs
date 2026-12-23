@@ -137,11 +137,11 @@ async fn read_rpcs_over_the_mock_chain() {
         (e.code, e.message.as_str()),
         (
             -8,
-            "post-quantum addresses need the vault upgrade active at the next block"
+            "post-quantum addresses need the PQREADY upgrade active at the next block"
         )
     );
     // beta2 item 10 (ycash6 c33854654): the type may come first; the old "" + type shape stands;
-    // the arguments are judged before the vault-upgrade check and before any key is issued.
+    // the arguments are judged before the PQREADY check and before any key is issued.
     for args in [
         vec![json!("p2pkh")],
         vec![json!(""), Value::Null],
@@ -158,7 +158,7 @@ async fn read_rpcs_over_the_mock_chain() {
         let e = w.call(&node, "getnewaddress", &args).await.unwrap_err();
         assert_eq!(e.code, -8, "{args:?}");
         assert!(
-            e.message.contains("vault upgrade"),
+            e.message.contains("PQREADY upgrade"),
             "{args:?}: {}",
             e.message
         );

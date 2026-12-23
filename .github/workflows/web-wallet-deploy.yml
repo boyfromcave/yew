@@ -2,7 +2,8 @@
 # https://fastnet-wallet.ycash.team (the infrastructure is managed separately).
 # Copyright (c) 2026 The Ycash developers. MIT licence (LICENSE).
 #
-# In plain words: a click on "Run workflow" (on upgrade/vault) builds the wallet for the fast
+# In plain words: a click on "Run workflow" (on upgrade/vault, or on upgrade/pqready for the
+# 6.25.x fast testnet, whose nodes say rpcversion 14) builds the wallet for the fast
 # testnet, with that network's light-wallet server as its default and a banner saying the coins
 # have no value; a second job, the only one with AWS access, uploads that build and the two Sapling
 # proving files to the wallet's bucket and tells CloudFront to drop its cached copy. Nothing waits:
@@ -29,7 +30,8 @@
 # serves (web/scripts/verify-bundle.sh).
 #
 # AWS access is OIDC only, no stored keys. `deploy` runs in the GitHub environment
-# `web-wallet-deploy` (deployment branch upgrade/vault only). This repository emits GitHub's
+# `web-wallet-deploy` (deployment branches upgrade/vault and upgrade/pqready only; the environment's
+# branch policy must list both, the role's trust names the environment, not the branch). This repository emits GitHub's
 # immutable OIDC subject, and the deploy role trusts exactly
 # repo:boyfromcave@<owner_id>/yew@<repo_id>:environment:web-wallet-deploy (the operations
 # repository's README, "The fast-testnet web wallet"). The role may only write this bucket and
@@ -62,7 +64,11 @@ env:
   VITE_DEFAULT_SERVER: https://fastnet-lightwallet.ycash.team
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/upgrade/vault' && vars.WEB_WALLET_DEPLOY == 'true'
+    # Dispatched by hand from upgrade/vault (a wallet for rpcversion <= 11) or from upgrade/pqready (the
+    # line from 6.25.0-beta6, rpcversion 14: the fast testnet once its nodes run 6.25.x). Nothing else.
+    if: >-
+      github.event_name == 'workflow_dispatch' && vars.WEB_WALLET_DEPLOY == 'true' &&
+      (github.ref == 'refs/heads/upgrade/vault' || github.ref == 'refs/heads/upgrade/pqready')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -141,7 +147,7 @@ jobs:
           hash=$(sha256sum out/dist/BUNDLE-SHA256SUMS | cut -d' ' -f1)
           {
             echo "### fast-testnet web wallet build"
-            echo "commit \`$GITHUB_SHA\`, network \`$VITE_NETWORK\`, server \`$VITE_DEFAULT_SERVER\`"
+            echo "branch \`$GITHUB_REF_NAME\`, commit \`$GITHUB_SHA\`, network \`$VITE_NETWORK\`, server \`$VITE_DEFAULT_SERVER\`"
             echo
             echo "bundle hash (sha256 of BUNDLE-SHA256SUMS): \`$hash\`"
             echo

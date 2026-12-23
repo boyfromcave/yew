@@ -239,8 +239,8 @@ pub fn ycash_network_with_upgrades(
 /// pre-Canopy note plaintext). Regtest is always `Ok` (its heights come from the server).
 ///
 /// Since librustzcash6's `TEST_NETWORK` is testnet-yb-fast (Blossom 510,250, Heartwood 510,252,
-/// Canopy 510,254, Vault 510,400; before it, the old Ycash testnet's 661,610 / 661,622 / 661,634
-/// and no Vault) every network passes. It stays as the tripwire for a later move on one side
+/// Canopy 510,254, Vault 510,400, and since librustzcash6 #31 Yugen 513,488; before it, the old
+/// Ycash testnet's 661,610 / 661,622 / 661,634 and no Vault) every network passes. It stays as the tripwire for a later move on one side
 /// only: fast's Vault height is a placeholder until the testnet's launch ceremony.
 pub fn check_light_params(n: Network) -> Result<(), String> {
     let Some(table) = n.upgrades() else {
@@ -256,7 +256,9 @@ pub fn check_light_params(n: Network) -> Result<(), String> {
             "heartwood" => NetworkUpgrade::Heartwood,
             "canopy" => NetworkUpgrade::Canopy,
             "nu5" => NetworkUpgrade::Nu5,
+            "pqready" => NetworkUpgrade::PqReady,
             "vault" => NetworkUpgrade::Vault,
+            "yugen" => NetworkUpgrade::Yugen,
             other => return Err(format!("unknown upgrade {other:?} in the network table")),
         };
         let theirs = lib.activation_height(nu).map(u64::from);
@@ -264,7 +266,10 @@ pub fn check_light_params(n: Network) -> Result<(), String> {
             &lib,
             BlockHeight::from_u32(u.height.unwrap_or(0) as u32),
         ));
-        if theirs != u.height || (u.height.is_some() && branch != u.branch_id) {
+        // the branch in force at the height, which for two upgrades at one height (PQREADY and
+        // Vault on testnet-yb-fast) is the later one's
+        let ours = u.height.and_then(|h| n.branch_id_at(h));
+        if theirs != u.height || (u.height.is_some() && Some(branch) != ours) {
             return Err(format!(
                 "this build's Sapling parameters for {} do not match the node's: {} activates at \
                  {} in librustzcash6 but at {} on the node; a private transaction built here would \
@@ -2383,10 +2388,11 @@ mod tests {
         assert_eq!(at(ycash_network(Network::Regtest), 10_000), CANOPY);
         for (n, vault_height, last) in [
             (Network::Mainnet, None, CANOPY),
+            // testnet-yb-fast: Vault from 510,400, then Yugen from 513,488 (librustzcash6 #31)
             (
                 Network::Testnet,
                 Some(BlockHeight::from_u32(510_400)),
-                vault,
+                0x5947_4e30,
             ),
         ] {
             let p = ycash_network_with_vault(n, Some(200));
@@ -2394,6 +2400,9 @@ mod tests {
             assert_eq!(p.activation_height(NetworkUpgrade::Vault), vault_height);
             assert_eq!(at(p, 5_000_000), last);
         }
+        let t = ycash_network(Network::Testnet);
+        assert_eq!(at(t, 513_487), vault);
+        assert_eq!(at(t, 513_488), 0x5947_4e30);
     }
 
     /// Real-stack run YEW-REAL finding 0, the plain private arm: Sapling -> Sapling through the
