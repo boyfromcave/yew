@@ -59,6 +59,8 @@ pub const UNSTATED_LAG: u64 = 30;
 const RECHECK: &str = "history_recheck";
 /// Meta: `failures:earliest next attempt` of the re-read.
 const RECHECK_WAIT: &str = "history_recheck_wait";
+/// Meta, with the chain's number: the highest address index the last finished sync read.
+const READ_INDEX: &str = "history_read_index_";
 /// The re-read's bound on transaction bytes over all addresses (they are held until all are read).
 const RECHECK_MAX_BYTES: usize = 64 << 20;
 /// Each request of the re-read is given this long.
@@ -270,10 +272,31 @@ pub async fn sync_with_progress(
     } else {
         (scanned + 1).saturating_sub(REORG_WINDOW).max(birthday)
     };
+    // An address added since the last sync that finished (by a sync that failed, or by a receive
+    // or a change address in between) was never read: its history is read from the birthday.
+    let mut read_index = [0u32; 2];
+    for (chain, read) in (0u32..).zip(read_index.iter_mut()) {
+        let key = format!("{READ_INDEX}{chain}");
+        *read = match wallet.store.meta(&key)?.and_then(|v| v.parse().ok()) {
+            Some(i) => i,
+            None => {
+                // the first sync of this build; the full re-read below covers what is there
+                let i = wallet.store.max_index(chain)?.unwrap_or(0);
+                wallet.store.set_meta(&key, &i.to_string())?;
+                i
+            }
+        };
+    }
+    // A sync that failed may have marked an address used and not added the ones after it.
+    wallet.ensure_gap()?;
     let mut pending: Vec<(String, u64)> = wallet
         .addresses()?
         .into_iter()
-        .map(|a| (a.address_s, window_from))
+        .map(|a| {
+            let read = read_index.get(a.chain as usize);
+            let new = read.is_some_and(|read| a.index > *read);
+            (a.address_s, if new { birthday } else { window_from })
+        })
         .collect();
     let mut seen_txids: HashSet<[u8; 32]> = HashSet::new();
     let mut reach = Reach::default();
@@ -732,6 +755,13 @@ pub async fn sync_with_progress(
     wallet
         .store
         .set_meta("scanned_height", &report.scanned.to_string())?;
+    for chain in 0u32..2 {
+        if let Some(i) = wallet.store.max_index(chain)? {
+            wallet
+                .store
+                .set_meta(&format!("{READ_INDEX}{chain}"), &i.to_string())?;
+        }
+    }
     wallet
         .store
         .set_meta("last_synced_height", &tip.to_string())?;

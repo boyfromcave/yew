@@ -46,6 +46,8 @@ struct Chain {
     states: bool,
     /// Every address question is refused.
     refuses: bool,
+    /// The history of this address is refused.
+    refused: String,
     /// What each answer waits (a phone's round trip).
     latency: Duration,
     /// Height, transaction.
@@ -112,6 +114,9 @@ impl Chain {
                 let r = f.range.unwrap();
                 let (from, to) = (r.start.unwrap().height, r.end.unwrap().height);
                 self.ranges.push((from, to));
+                if f.address == self.refused {
+                    return Err(14);
+                }
                 let Ok(s) = script_of(&f.address) else {
                     return Ok(vec![]); // a post-quantum address: nothing there
                 };
@@ -227,15 +232,8 @@ async fn serve(chain: Shared) -> CompactClient {
     CompactClient::connect(&server).await.unwrap()
 }
 
-/// A wallet with birthday 5, synced to `tip` by a server that is level with the chain.
-async fn wallet(tip: u64, states: bool) -> (Wallet, CompactClient, Shared) {
-    let chain: Shared = Arc::new(Mutex::new(Chain {
-        tip,
-        index: tip,
-        states,
-        ..Default::default()
-    }));
-    let mut c = serve(chain.clone()).await;
+/// A wallet with birthday 5 that never synced.
+fn unsynced() -> (Wallet, TempDir) {
     static N: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
         "yew-index-height-{}-{}",
@@ -244,10 +242,35 @@ async fn wallet(tip: u64, states: bool) -> (Wallet, CompactClient, Shared) {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wallet.sqlite");
-    let mut w = Wallet::open(path.to_str().unwrap(), Network::Regtest, WORDS, "", Some(5)).unwrap();
-    chain.lock().unwrap().dir = TempDir(dir);
+    let w = Wallet::open(path.to_str().unwrap(), Network::Regtest, WORDS, "", Some(5)).unwrap();
+    (w, TempDir(dir))
+}
+
+/// [`unsynced`], synced to `tip` by a server that is level with the chain.
+async fn wallet(tip: u64, states: bool) -> (Wallet, CompactClient, Shared) {
+    let (mut w, dir) = unsynced();
+    let chain: Shared = Arc::new(Mutex::new(Chain {
+        tip,
+        index: tip,
+        states,
+        dir,
+        ..Default::default()
+    }));
+    let mut c = serve(chain.clone()).await;
     sync::sync(&mut w, &mut c, None).await.unwrap();
     (w, c, chain)
+}
+
+/// The same seed with 60 more receive addresses.
+fn further() -> (Wallet, TempDir) {
+    let (w, dir) = unsynced();
+    for i in [19, 39, 59] {
+        w.store
+            .mark_used(&w.addresses().unwrap()[i].hash160)
+            .unwrap();
+        w.ensure_gap().unwrap();
+    }
+    (w, dir)
 }
 
 async fn run(w: &mut Wallet, c: &mut CompactClient) -> SyncReport {
@@ -560,5 +583,43 @@ async fn cost() {
                 t.elapsed().as_millis()
             );
         }
+    }
+}
+
+/// An address added since the last sync that finished has its whole history read, whatever
+/// happened in between: the sync that added it failed on it; the sync failed after it had marked
+/// an address used and before it added any; or a receive screen added it.
+#[tokio::test]
+async fn an_added_address_is_read_from_the_birthday() {
+    let (f, _dir) = further();
+    let address = |i: usize| f.addresses().unwrap()[i].address_s.clone();
+    for refused in [address(22), address(6), String::new()] {
+        let (mut w, mut c, chain) = wallet(100, true).await;
+        let old = pay(&f, 22, YEC, &[]);
+        let used = pay(&w, 5, 2 * YEC, &[]);
+        chain.lock().unwrap().txs.push((40, old.clone()));
+        if refused.is_empty() {
+            w.store
+                .mark_used(&w.addresses().unwrap()[5].hash160)
+                .unwrap();
+            w.ensure_gap().unwrap();
+        } else {
+            {
+                let mut c = chain.lock().unwrap();
+                c.txs.push((110, used));
+                (c.tip, c.index) = (111, 111);
+                c.refused = refused.clone();
+            }
+            sync::sync(&mut w, &mut c, None).await.unwrap_err();
+            chain.lock().unwrap().refused.clear();
+        }
+        run(&mut w, &mut c).await;
+        let r = row(&w, &old).unwrap_or_else(|| panic!("refused {refused:?}: no row"));
+        assert_eq!((r.height, r.yec_delta), (40, YEC));
+        // and once is enough
+        chain.lock().unwrap().ranges.clear();
+        run(&mut w, &mut c).await;
+        let asked = chain.lock().unwrap().ranges.clone();
+        assert!(asked.iter().all(|(from, _)| *from > 40), "{asked:?}");
     }
 }
