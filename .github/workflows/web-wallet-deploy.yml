@@ -50,7 +50,7 @@ on:
   # a run in which both jobs are skipped (the build job requires a manual run, below), which is
   # enough to list it. A push never builds or deploys.
   push:
-    branches: [upgrade/vault]
+    branches: [upgrade/pqready]
     paths: ['.github/workflows/web-wallet-deploy.yml']
 permissions: {}
 concurrency:

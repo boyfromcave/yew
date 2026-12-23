@@ -45,7 +45,7 @@ on:
     # tested by its pull_request run alone, never twice. Documentation-only changes skip the tier;
     # README.md (the Flutter version) and docs/trust.md (check-trust-text.sh) still trigger it.
     branches: [upgrade/pqready]
-    paths: &code-paths ['**', '!**.md', '!docs/**', 'README.md', 'docs/trust.md']
+    paths: &code-paths ['**', '!**.md', '!docs/**', '!contrib/semgrep/findings/**', 'README.md', 'docs/trust.md']
   pull_request:
     branches: [upgrade/pqready]
     paths: *code-paths
