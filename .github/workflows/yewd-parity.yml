@@ -11,8 +11,8 @@
 # The harness (ycash6 qa/rpc-tests/test_framework/kogany.py, YEWD_KOGANY) compares
 # vault_getinfo.statehash and yed_getstatehash at every sync point, so a green run is the evidence.
 #
-# The S5 exit gate's "nightly green for 7 days" is read from this workflow's scheduled run history
-# on upgrade/pqready. Report-only (continue-on-error) until S5's gate is seen green; the
+# The S5 exit gate's "nightly green for 7 days" needs the nightly schedule, which is off (see `on:`).
+# Report-only (continue-on-error) until S5's gate is seen green; the
 # coordinator then removes continue-on-error. Columns 1 and 2 are ycash6's own jobs
 # (yellowback-tests.yml `functional`, the sidecar nightly).
 #
