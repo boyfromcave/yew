@@ -99,8 +99,12 @@ fn build_falcon() {
     b.compile("yew_falcon");
 }
 
-fn main() {
-    build_falcon();
+/// The lightwalletd client stubs: only with the `wallet` feature (the key layer has no network).
+#[cfg(not(feature = "wallet"))]
+fn build_protos() {}
+
+#[cfg(feature = "wallet")]
+fn build_protos() {
     let proto_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../proto");
     let protos =
         ["compact_formats.proto", "service.proto", "yellowback.proto"].map(|f| proto_dir.join(f));
@@ -118,4 +122,9 @@ fn main() {
         .build_transport(false)
         .compile_protos(&protos, &[proto_dir])
         .expect("protoc failed: install protobuf (brew install protobuf / apt install protobuf-compiler)");
+}
+
+fn main() {
+    build_falcon();
+    build_protos();
 }

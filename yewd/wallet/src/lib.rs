@@ -246,11 +246,12 @@ pub struct ChainFacts {
     /// The tip height at which the step heights were last asked for, whatever the answer: asked
     /// at most once per tip.
     pub pq_coinbase_tried_at: Option<u32>,
-    /// The tip height of the last answer that carried `pqcoinbase`; `None` while there is none, so
-    /// the node is asked at every new tip until it announces the rule.
+    /// The tip height of the last answer, with or without `pqcoinbase`: it stands for
+    /// [`PQ_COINBASE_REREAD_TIPS`] tips. `None` until the first.
     pub pq_coinbase_read_at: Option<u32>,
     /// The node was lost since that answer (a call refused as unreachable or warming up: it may
-    /// have restarted with other heights): the heights are read again at the next tip.
+    /// have restarted with other heights): the heights are read again at the next sync, at the same
+    /// tip too.
     pub pq_coinbase_recheck: bool,
     /// The node's other upgrade heights, a `name=height` list for the signer's regtest
     /// parameters ([`upgrades_spec`]).
@@ -416,8 +417,9 @@ pub fn upgrades_spec(upgrades: &serde_json::Value) -> String {
 /// How many tips a read of the post-quantum coinbase step heights stands before the node is asked
 /// again. The heights are the network's (chain parameters, or regtest's `-pqcoinbaseheight`), so
 /// they change only with a node restart: a restart yewd notices (a refused call) is re-read at the
-/// next tip, and this bounds one it did not notice to about two hours of 75-second blocks at one
-/// call per 100 blocks. A verdict that outlives the node's own is a send the node refuses, never a
+/// next sync, and this bounds one it did not notice to about two hours of 75-second blocks at one
+/// call per 100 blocks. An answer without the rule stands as long (no public network has a step
+/// height today), and waives nothing meanwhile. A verdict that outlives the node's own is a send the node refuses, never a
 /// coin spent early.
 pub const PQ_COINBASE_REREAD_TIPS: u32 = 100;
 
@@ -1214,6 +1216,7 @@ impl Wallet {
                     // the node is unreachable or warming up: it may come back with other
                     // post-quantum coinbase step heights
                     self.chain.pq_coinbase_recheck = true;
+                    self.chain.pq_coinbase_tried_at = None;
                 }
                 return Err(e);
             }
@@ -1248,9 +1251,12 @@ impl Wallet {
                     }
                     self.rebuild();
                 }
-                if self.st.restore_pending {
+                if self.st.restore_pending
+                    || (self.chain.pq_coinbase_recheck && self.chain.pq_coinbase_tried_at.is_none())
+                {
                     // a restore closes once the node has the chain, which can happen with no new
-                    // block: ask again
+                    // block: ask again; and a node that was lost is asked once for its coinbase
+                    // step heights, also when it comes back at the same tip
                     self.refresh_chain(node).await?;
                 }
                 changed |= self.restore_done();
@@ -1313,8 +1319,8 @@ impl Wallet {
     /// present only on a network with a step 1 height; ycash6 doc/pqready.md), which needs neither
     /// a wallet nor a miner address on ycashd or koganyd. Not asked before the post-quantum schemes
     /// are active at the next block (step 1 is at or above PQREADY). Asked at every new tip until
-    /// an answer carries `pqcoinbase`, then again after [`PQ_COINBASE_REREAD_TIPS`] tips, after a
-    /// reorg below the read, or at the next tip once the node was lost
+    /// the node answers, then again after [`PQ_COINBASE_REREAD_TIPS`] tips, after a reorg below
+    /// the read, or at the next sync once the node was lost
     /// ([`ChainFacts::pq_coinbase_recheck`]). An answer without `pqcoinbase` clears the heights;
     /// a failed call (downloading, a stale tip, no answer) leaves the verdict as it was.
     async fn refresh_pq_coinbase_steps(&mut self, node: &dyn Node, info: &serde_json::Value) {
@@ -1323,7 +1329,11 @@ impl Wallet {
             .chain
             .pqready_activation
             .or(self.chain.vault_activation);
-        if pq.is_none_or(|h| h > tip + 1) || self.chain.pq_coinbase_tried_at == Some(tip) {
+        if pq.is_none_or(|h| h > tip + 1) {
+            self.chain.pq_coinbase_recheck = false; // nothing read yet that could be out of date
+            return;
+        }
+        if self.chain.pq_coinbase_tried_at == Some(tip) {
             return;
         }
         let due = match self.chain.pq_coinbase_read_at {
@@ -1369,16 +1379,8 @@ impl Wallet {
             return;
         };
         self.chain.pq_coinbase_recheck = false;
-        match pq_coinbase_steps(&answer) {
-            Some(steps) => {
-                self.chain.pq_coinbase_steps = Some(steps);
-                self.chain.pq_coinbase_read_at = Some(tip);
-            }
-            None => {
-                self.chain.pq_coinbase_steps = None;
-                self.chain.pq_coinbase_read_at = None;
-            }
-        }
+        self.chain.pq_coinbase_steps = pq_coinbase_steps(&answer);
+        self.chain.pq_coinbase_read_at = Some(tip);
     }
 
     async fn refresh_chain(&mut self, node: &dyn Node) -> Result<(), RpcError> {

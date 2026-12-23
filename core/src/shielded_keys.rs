@@ -141,6 +141,7 @@ impl SaplingAccount {
     /// The typed extended spending key, for the shielded wallet (`crate::shielded`) only: it
     /// registers the account's viewing key and signs a spend with a transient copy, which is
     /// dropped when the operation ends. Never stored, never handed to the bridge.
+    #[cfg_attr(not(feature = "wallet"), allow(dead_code))]
     pub(crate) fn extended_spending_key(&self) -> ExtendedSpendingKey {
         self.typed()
     }
@@ -194,6 +195,7 @@ impl SaplingAccount {
 
     /// The default address as a typed payment address and the account's external outgoing
     /// viewing key: what a shielding output to the wallet itself is made of (S4).
+    #[cfg_attr(not(feature = "wallet"), allow(dead_code))]
     pub(crate) fn default_output(
         &self,
     ) -> (PaymentAddress, sapling_crypto::keys::OutgoingViewingKey) {
