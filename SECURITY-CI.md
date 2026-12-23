@@ -6,17 +6,17 @@ the same shape in every Yellowback repository:
 
 | Leg | Workflow / job | What it scans | Gate | Where results go |
 |---|---|---|---|---|
-| Semgrep | `semgrep.yml` | Rust core and CLI, shell and Python scripts, workflows, secrets; YEW's own rules (`contrib/semgrep/rules/yew.yaml`) | PR: fails on a **new critical** finding (diff-aware). Push/nightly: report, then `sync` | run summary, code scanning (`semgrep`), at most four rolling PRs `semgrep/<bucket>` |
+| Semgrep | `semgrep.yml` | Rust core and CLI, shell and Python scripts, workflows, secrets; YEW's own rules (`contrib/semgrep/rules/yew.yaml`) | PR: fails on a **new critical** finding (diff-aware). Push to `upgrade/pqready`: report, then `sync` | run summary, code scanning (`semgrep`), at most four rolling PRs `semgrep/<bucket>` |
 | Semgrep rule tests | `secops.yml` `semgrep-rules` | `contrib/semgrep/rules/yew.rs` against `yew.yaml` | fails when a rule stops matching its test cases | run log |
 | CodeQL | `codeql.yml` | `rust` (build-mode none) and `actions`, `security-extended` | never fails a PR on an existing alert; new alerts show on the PR | code scanning (`codeql/<language>`) |
 | Workflow security | `secops.yml` `zizmor` | every workflow and `dependabot.yml` | fails on any finding (default persona) | run summary, code scanning (`zizmor`) |
-| Secrets | `secops.yml` `gitleaks` | PR: the PR's commits; nightly, dispatch, push to `upgrade/vault`: the whole history | fails on a leak not in `.gitleaksignore` | run summary, code scanning (`gitleaks`, redacted) |
+| Secrets | `secops.yml` `gitleaks` | PR: the PR's commits; weekly, dispatch: the whole history | fails on a leak not in `.gitleaksignore` | run summary, code scanning (`gitleaks`, redacted) |
 | Dependency vulnerabilities | `secops.yml` `osv-scanner` | `Cargo.lock`, `yewd/Cargo.lock`, `app/pubspec.lock`, `web/core-wasm/Cargo.lock` (the web wallet's wasm module) and the `web/spike-*` locks (W0 experiments, never shipped) | fails on a known vulnerability not in `osv-scanner.toml` | run summary, code scanning (`osv-scanner`) |
 | Rust advisories | `ci.yml` `audit` (cargo-audit, `scripts/audit.sh`) | `Cargo.lock`, `yewd/Cargo.lock`, `web/core-wasm/Cargo.lock` | fails on an advisory with a reachable fix | run log |
 | Code-scanning triage | `code-scanning.yml` (`contrib/secops/code-scanning-triage.py`) | the open code-scanning alerts | dismisses the alerts listed in `contrib/secops/code-scanning-dismissals.json`; never fails on an open one | run summary (alerts left open), artifact `code-scanning-alerts` |
 | Dependency updates | `.github/dependabot.yml` | cargo, pub, github-actions | security updates only, one grouped PR per ecosystem; version updates off | Dependabot PRs |
 
-Nightly: Semgrep 02:17 UTC, code-scanning triage 03:53 UTC, devnet (hosted) 03:17 UTC, secops 03:43 UTC, CodeQL weekly (Monday 04:29 UTC). Only Semgrep's `sync`
+Nightly: devnet (hosted) 03:17 UTC, only when the tip has no green run yet. Weekly (Thursday): secops 03:43 UTC, code-scanning triage 04:53 UTC. Monthly (day 5): CodeQL 04:29 UTC. Semgrep has no schedule (pinned rules). Only Semgrep's `sync`
 and Dependabot open PRs; everything else reports to code scanning and the run summary.
 
 **Not covered, and why.** Dart (`app/`): Semgrep's Dart support is experimental with no maintained
@@ -55,8 +55,8 @@ reason a reviewer can check, in the file for that tool:
 - **Code scanning (CodeQL and every SARIF upload)**: an entry in
   `contrib/secops/code-scanning-dismissals.json` (tool, rule, path glob, reason `false positive` /
   `won't fix` / `used in tests`, and a comment of at most 280 characters with the argument);
-  `code-scanning.yml` dismisses the matching alerts on a push to `upgrade/vault` that changes the
-  file and nightly, so the decision is in the history rather than only in the web UI.
+  `code-scanning.yml` dismisses the matching alerts on a push to `upgrade/pqready` that changes the
+  file and weekly, so the decision is in the history rather than only in the web UI.
 
 ## Devnet tiers (`devnet-nightly.yml`)
 
@@ -65,7 +65,7 @@ a pull request.
 
 | Job | When | Runner | What runs |
 |---|---|---|---|
-| `hosted` | nightly 03:17 UTC on `upgrade/vault`; dispatch `runner: hosted` from any branch | GitHub-hosted `ubuntu-22.04`, 60 min | node vectors, W1, W2, W4, `q_falcon_*`, `q_pqaddr_*` |
+| `hosted` | nightly 03:17 UTC on `upgrade/pqready`; dispatch `runner: hosted` from any branch | GitHub-hosted `ubuntu-22.04`, 60 min | node vectors, W1, W2, W4, `q_falcon_*`, `q_pqaddr_*` |
 | `self-hosted` | dispatch `runner: self-hosted` on `upgrade/vault` only, no schedule | the owner's `yb-devnet` runner | W1, W2, W4, `q_falcon_*`, `q_pqaddr_*` against the owner's built workspace, no time budget |
 
 Trust rules of the hosted job. `ycashd` is never built there: it is the `node-bin` artifact
@@ -77,7 +77,7 @@ the job and never cached. The only caches are the Sapling parameters (download.z
 sums `zcutil/fetch-params.sh` pins, verified every run) and YEW's own build of the devnet test, each
 saved right after the step that fills it and before any node, lightwalletd or test code runs.
 Every suite runs against Falcon from the vault activation, as mainnet: W2 and W4 send YED to YEW's
-Falcon holder addresses and assert one P2PKH send is refused (`bad-yed-holder`, TOK-PQ). A failure on `upgrade/vault` opens or comments on one issue labelled `devnet-nightly`.
+Falcon holder addresses and assert one P2PKH send is refused (`bad-yed-holder`, TOK-PQ). A failure on `upgrade/pqready` opens or comments on one issue labelled `devnet-nightly`.
 
 ## Repository settings (owner)
 

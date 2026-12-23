@@ -1,7 +1,8 @@
 # YEW CI (plan §6.4; workspace CI/CD design 2026-10-06). The bridge and the proto pin are
 # verified, not trusted (docs/release.md §1). iOS signing is never done in CI.
 #
-# Push / PR tier (every push and pull request on the branches below), four parallel jobs:
+# Push / PR tier (every push and pull request on the branch below), parallel jobs. The two macOS jobs run
+# after a merge and by hand, and on a pull request only when it changes what they alone check (`mac`):
 #   core-linux   fmt, clippy (-D warnings), cargo test; the proto pin against lightwalletd-dd at the
 #                commit proto/PIN records; the node vectors (core/tests/vectors/) against ycash-dd
 #                and ycash6 at the commits core/tests/vectors/PIN records (fails, never skips); the
@@ -39,17 +40,14 @@ name: ci
 
 on:
   push:
-    # The one branch list: harden/yellowback (P1 hardening), upgrade/vault (the network upgrade),
-    # upgrade/vault-in-term (in-term claims, rpcversion 6), upgrade/quantum-vaults (post-quantum owners,
-    # rpcversion 7; proto/PIN names lightwalletd-dd's upgrade/quantum-vaults commit, so lightwalletd-dd
-    # is pushed first), main (the branch of record, AGENTS.md rule 2).
-    # Since 2026-12-02 (CI efficiency): push runs only on the integration branches; a PR branch is
+    # The live line only (2026-12-23, compute): earlier lines run by hand.
+    # Since 2026-12-02 (CI efficiency): push runs only on the live line; a PR branch is
     # tested by its pull_request run alone, never twice. Documentation-only changes skip the tier;
     # README.md (the Flutter version) and docs/trust.md (check-trust-text.sh) still trigger it.
-    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
+    branches: [upgrade/pqready]
     paths: &code-paths ['**', '!**.md', '!docs/**', 'README.md', 'docs/trust.md']
   pull_request:
-    branches: [main, harden/yellowback, upgrade/vault, upgrade/yugen, upgrade/pqready, upgrade/vault-in-term, upgrade/quantum-vaults, vaults/kogany-compat]
+    branches: [upgrade/pqready]
     paths: *code-paths
   workflow_dispatch:
 
@@ -144,8 +142,51 @@ jobs:
       # Reads Cargo.lock only.
       - run: scripts/audit.sh
 
+  # Which macOS jobs a pull request needs (2026-12-23, compute). core: a file with macOS or iOS code, the
+  # iOS build, the toolchain or a dependency. app: the app, the core (the bridge is regenerated from it),
+  # the files its checks read. This workflow: both. Pushes and dispatches run both.
+  mac:
+    name: macOS needed?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      core: ${{ steps.f.outputs.core }}
+      app: ${{ steps.f.outputs.app }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2  # a pull request's merge commit and its first parent, the base
+          persist-credentials: false
+      - id: f
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          core=true app=true
+          if [ "$EVENT" = pull_request ]; then
+            core=false app=false
+            git diff --no-renames --name-only HEAD^1 HEAD > "$RUNNER_TEMP/files"
+            while IFS= read -r f; do
+              case "$f" in
+                .github/workflows/ci.yml|rust-toolchain.toml|Cargo.lock|Cargo.toml|.cargo/*) core=true app=true ;;
+                app/*|README.md|docs/trust.md|scripts/gen-bridge.sh|scripts/check-app-imports.sh|scripts/check-trust-text.sh|*flutter_rust_bridge.yaml) app=true ;;
+                scripts/build-core-ios.sh|scripts/fetch-zcash-params.sh|*/Cargo.toml|*/build.rs) core=true ;;
+              esac
+              case "$f" in core/*) app=true ;; esac
+              # A Rust file with platform code; one the pull request deletes is read from the base.
+              case "$f" in *.rs)
+                if { cat "$f" 2>/dev/null || git show "HEAD^1:$f"; } | grep -E 'target_os|target_vendor|cfg\(unix|cfg!\(unix' >/dev/null; then core=true; fi ;;
+              esac
+            done < "$RUNNER_TEMP/files"
+          fi
+          echo "core=$core" >> "$GITHUB_OUTPUT"; echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "core (macos): $core, app (macos): $app" >> "$GITHUB_STEP_SUMMARY"
+
   core-macos:
     name: core (macos)
+    needs: mac
+    if: needs.mac.outputs.core == 'true'
     runs-on: macos-26
     timeout-minutes: 60
     permissions:
@@ -179,6 +220,8 @@ jobs:
 
   app:
     name: app (macos)
+    needs: mac
+    if: needs.mac.outputs.app == 'true'
     runs-on: macos-26
     timeout-minutes: 45
     permissions:

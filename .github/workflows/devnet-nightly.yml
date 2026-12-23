@@ -31,7 +31,7 @@
 #                pull request (a self-hosted runner must not run workflow code from a fork or an
 #                unmerged branch), and nothing here uses a secret.
 #
-# A failure of the scheduled run (or a dispatch on upgrade/vault) opens (or comments on) one issue
+# A failure of the scheduled run (it is a dispatch on upgrade/pqready) opens (or comments on) one issue
 # labelled `devnet-nightly`; a pull request's run only fails its check.
 #
 # Self-hosted runner prerequisites (owner, once): the runner's environment sets YB_WORKSPACE to the
@@ -43,10 +43,9 @@ name: devnet-nightly
 
 on:
   schedule:
-    - cron: '17 3 * * *'   # upgrade/yugen, by schedule-fanout
-    - cron: '17 3 * * 0'   # upgrade/vault (weekly), by schedule-fanout
+    - cron: '17 3 * * *'   # upgrade/pqready, by schedule-fanout
   pull_request:
-    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
+    branches: [upgrade/pqready]
     paths:
       - 'core/**'
       - 'proto/**'
@@ -79,10 +78,9 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # The scheduled entry point (2026-12-02, CI efficiency). A schedule fires on the default
-  # branch's copy, so this job dispatches the workflow on the branch itself (its own copy and pins):
-  # upgrade/yugen nightly, upgrade/vault weekly (Sunday's cron). A branch whose tip already has a
-  # successful dispatch or scheduled run of this workflow is skipped: one API check, no waiting.
+  # The scheduled entry point (2026-12-02, CI efficiency): dispatches the workflow on upgrade/pqready,
+  # the only branch with scheduled runs (2026-12-20). A tip that already has a successful dispatched
+  # run of this workflow is skipped: one API check, no waiting.
   schedule-fanout:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
@@ -91,21 +89,17 @@ jobs:
       actions: write
       contents: read
     steps:
-      - name: Dispatch on each due branch whose tip has no green run
+      - name: Dispatch on upgrade/pqready unless its tip has a green run
         env:
           GH_TOKEN: ${{ github.token }}
-          WEEKLY: ${{ github.event.schedule == '17 3 * * 0' }}
         run: |
-          branches=upgrade/yugen
-          [ "$WEEKLY" = true ] && branches="upgrade/vault"
-          for b in $branches; do
-            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$b" -q .sha) || { echo "::warning::no branch $b"; continue; }
-            ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/devnet-nightly.yml/runs?head_sha=$sha&status=success&per_page=20" \
-                 -q '[.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "schedule")] | length')
-            if [ "$ok" != 0 ]; then echo "$b $sha already green: skipped"; continue; fi
-            gh workflow run devnet-nightly.yml --repo "$GITHUB_REPOSITORY" --ref "$b" -f runner=hosted \
-              || echo "::warning::could not dispatch devnet-nightly.yml on $b"
-          done
+          b=upgrade/pqready
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$b" -q .sha)
+          # Dispatched runs only: a green scheduled run is this job itself, on the same tip.
+          ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/devnet-nightly.yml/runs?head_sha=$sha&event=workflow_dispatch&status=success&per_page=1" \
+               -q .total_count)
+          if [ "$ok" != 0 ]; then echo "$b $sha already green: skipped"; exit 0; fi
+          gh workflow run devnet-nightly.yml --repo "$GITHUB_REPOSITORY" --ref "$b" -f runner=hosted
 
   hosted:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.runner == 'hosted')
@@ -309,7 +303,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: open or update the devnet-nightly issue
-        if: ${{ failure() && github.ref == 'refs/heads/upgrade/vault' }}
+        if: ${{ failure() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/upgrade/pqready' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
