@@ -124,6 +124,7 @@ fn a_transfer_never_mined_releases_its_notes_at_expiry_and_its_payment_says_so()
         error: None,
         expiry: Some(140),
         tries: 0,
+        tried_at: None,
     }];
     std::fs::create_dir_all(dir.join(PENDING_TX_DIR)).unwrap();
     std::fs::write(dir.join(PENDING_TX_DIR).join(format!("{lost}.hex")), "abcd").unwrap();
@@ -216,6 +217,7 @@ fn a_rewind_reopens_transfers_decided_above_the_fork_with_their_notes() {
         error: Some("not mined".into()),
         expiry: Some(140),
         tries: 0,
+        tried_at: None,
     }];
     e.st.scanned = Some(260);
     e.st.sizes.insert(ACTIVATION, 3);
