@@ -228,8 +228,13 @@ impl Pair {
     /// Finds on-chain packages to static address 0 (§17.4) through the hosts only: per epoch, the
     /// fixed lists of `SYNC_ADDR_SLOTS` keys (own first, then covers), each list the
     /// `PKG_BUCKET_BITS + 1` widths; every entry's path checked against the agreed note root.
+    /// `Ok` only when every list of every epoch of the range was answered, by hosts at or above
+    /// boundary `to`.
     pub fn find_packages(&self, acct: &Account, node_root: &dyn Fn(u32) -> Option<B48>, from: u32, to: u32, branch_id: u32) -> Result<Vec<NoteRec>, String> {
         let r = self.roots()?;
+        if r.h < to {
+            return Err(format!("the hosts are at boundary {}, below {to}: the package lists are not complete", r.h));
+        }
         if let Some(nr) = node_root(r.h) {
             if nr != r.note_root {
                 return Err("host fault: the hosts' note root differs from the node's".into());
@@ -254,10 +259,11 @@ impl Pair {
             for (slot, list) in keys_of_epoch.iter().enumerate() {
                 for &bucket in list {
                     let items = self.a.call("yh_getpackages", json!([epoch, bucket, r.h])).map_err(e)?;
+                    let items = items.as_array().ok_or("host fault: a package list is not a list")?;
                     if slot != 0 {
                         continue; // cover list: downloaded like the own list, then discarded
                     }
-                    for it in items.as_array().cloned().unwrap_or_default() {
+                    for it in items {
                         let entry = hex::decode(it["entry"].as_str().unwrap_or("")).map_err(e)?;
                         let path_b = hex::decode(it["path"].as_str().unwrap_or("")).map_err(e)?;
                         if entry.len() < 54 || path_b.len() != TREE_DEPTH * 3 * 48 {

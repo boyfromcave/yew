@@ -198,6 +198,10 @@ pub struct Store {
     /// the epoch before; the next session reads again from activation).
     #[serde(default)]
     pub host_epochs_version: u32,
+    /// Why the last host session is not complete (it credited nothing and runs again); None
+    /// after a complete one.
+    #[serde(default)]
+    pub sync_incomplete: Option<String>,
     /// Payments to short addresses waiting for the sync session that resolves them (ruling 16).
     #[serde(default)]
     pub pending_sends: Vec<PendingSend>,

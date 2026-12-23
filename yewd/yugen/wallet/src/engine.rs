@@ -609,7 +609,7 @@ impl Engine {
         let i = self.chain_scan()?;
         Ok(json!({"tip": i.tip, "scanned": self.st.scanned, "hosts": self.hosts.is_some(),
                   "last_sync": self.st.host_synced, "next_sync": crate::schedule::next_boundary(i.tip.max(self.st.host_synced.unwrap_or(0))),
-                  "pending_sends": self.pending_json(), "submitted": self.submitted_json()}))
+                  "sync_incomplete": self.st.sync_incomplete, "pending_sends": self.pending_json(), "submitted": self.submitted_json()}))
     }
 
     /// The scheduled sync (spec §17.8; ruling 16). Run by yewd's scheduler only, never on a
@@ -618,64 +618,29 @@ impl Engine {
     /// real ones for the oldest queued payments to short addresses, the rest cover), then the
     /// package buckets of every epoch since the last session (the fixed four lists per epoch);
     /// then the queued payments whose addresses resolved are built and submitted.
+    /// A session counts as run (`host_synced`, `host_epochs_version`) only when every epoch of
+    /// its range was read and the chain's state of every note found is known. Otherwise it
+    /// credits nothing, is an error, and is reported by [`Engine::sync_status`]
+    /// (`sync_incomplete`) until a session is complete; the next one reads the same range.
     pub fn sync(&mut self) -> Result<Value, String> {
         let i = self.chain_scan()?;
-        let Some(p) = &self.hosts else {
+        if self.hosts.is_none() {
             return Ok(json!({"tip": i.tip, "session": false}));
-        };
+        }
         let Some(target) = crate::schedule::due(self.st.host_synced, i.tip, i.activation) else {
             return Ok(json!({"tip": i.tip, "session": false, "last_sync": self.st.host_synced, "next_sync": crate::schedule::next_boundary(i.tip)}));
         };
         // the hosts serve the snapshot of `target` only once they have taken it (§17.5): until
         // then the session waits (the same for every wallet), and the scheduler asks again
-        if p.roots()?.h < target {
-            return Ok(json!({"tip": i.tip, "session": false, "retry": true, "boundary": target}));
-        }
-        // 1. address queries for the oldest waiting payments (needs beyond the count wait)
-        let mut needs: Vec<(u32, u8, [u8; 32])> = Vec::new();
-        for ps in self.st.pending_sends.iter().filter(|x| x.state == "waiting") {
-            if let Ok(YugenAddress { stat: Static::Short(f, sa), .. }) = YugenAddress::decode(&ps.to, self.st.network) {
-                if !self.st.resolved.contains_key(&short_key(f, &sa)) {
-                    needs.push((ps.id, f, sa));
-                }
+        let via_hosts = match self.host_session(&i, target) {
+            Ok(Some(n)) => n,
+            Ok(None) => return Ok(json!({"tip": i.tip, "session": false, "retry": true, "boundary": target})),
+            Err(e) => {
+                self.st.sync_incomplete = Some(e.clone());
+                self.save()?;
+                return Err(e);
             }
-        }
-        let asks: Vec<(u8, [u8; 32])> = needs.iter().map(|(_, f, sa)| (*f, *sa)).collect();
-        let outcomes = p.resolve_session(self.st.network, &asks)?;
-        let mut invalid = Vec::new();
-        for ((id, f, sa), o) in needs.iter().zip(outcomes) {
-            match o {
-                crate::hosts::Resolution::Resolved(a) if a.valid() && a.network == self.st.network => {
-                    self.st.resolved.insert(short_key(*f, sa), hex::encode(a.to_bytes()));
-                }
-                crate::hosts::Resolution::Invalid => invalid.push(*id),
-                _ => {}
-            }
-        }
-        // 2. package buckets for the epochs since the last session
-        let from = crate::hosts::package_from(self.st.host_synced, self.st.host_epochs_version, i.activation);
-        let node = self.node.clone();
-        let node_root = move |h: u32| node.call("yugen_getblockdata", json!([h])).ok().and_then(|v| v["root_after"].as_str().map(h48));
-        let mut via_hosts = 0;
-        match p.find_packages(&self.acct, &node_root, from, target, i.branch_id) {
-            Ok(found) => {
-                for f in found {
-                    if !self.st.notes.iter().any(|n| n.nf == f.nf) {
-                        via_hosts += 1;
-                        self.st.notes.push(f);
-                    }
-                }
-            }
-            Err(e) if e.contains("no boundary yet") => {}
-            Err(e) => return Err(e),
-        }
-        self.st.host_synced = Some(target);
-        self.st.host_epochs_version = crate::hosts::HOST_EPOCHS_VERSION;
-        for ps in self.st.pending_sends.iter_mut().filter(|x| invalid.contains(&x.id)) {
-            ps.state = "invalid-record".into();
-            ps.error = Some("this Yugen address has an invalid record at its hosts".into());
-        }
-        self.save()?;
+        };
         // 3. the payments whose addresses are now known
         let ready: Vec<PendingSend> = self
             .st
@@ -728,6 +693,100 @@ impl Engine {
         }
         Ok(json!({"tip": i.tip, "session": true, "boundary": target, "via_hosts": via_hosts, "sent": sent,
                   "pending_sends": self.pending_json(), "submitted": self.submitted_json()}))
+    }
+
+    /// Steps 1 and 2 of [`Engine::sync`]: the address queries and the package lists up to
+    /// `target`. Returns the number of notes credited, or `None` while the hosts have not taken
+    /// the snapshot of `target`. On an error no note is credited and no range is recorded.
+    fn host_session(&mut self, i: &Info, target: u32) -> Result<Option<usize>, String> {
+        let p = self.hosts.as_ref().ok_or("no mailbox hosts")?;
+        if p.roots()?.h < target {
+            return Ok(None);
+        }
+        // 1. address queries for the oldest waiting payments (needs beyond the count wait)
+        let mut needs: Vec<(u32, u8, [u8; 32])> = Vec::new();
+        for ps in self.st.pending_sends.iter().filter(|x| x.state == "waiting") {
+            if let Ok(YugenAddress { stat: Static::Short(f, sa), .. }) = YugenAddress::decode(&ps.to, self.st.network) {
+                if !self.st.resolved.contains_key(&short_key(f, &sa)) {
+                    needs.push((ps.id, f, sa));
+                }
+            }
+        }
+        let asks: Vec<(u8, [u8; 32])> = needs.iter().map(|(_, f, sa)| (*f, *sa)).collect();
+        let outcomes = p.resolve_session(self.st.network, &asks)?;
+        let mut invalid = Vec::new();
+        for ((id, f, sa), o) in needs.iter().zip(outcomes) {
+            match o {
+                crate::hosts::Resolution::Resolved(a) if a.valid() && a.network == self.st.network => {
+                    self.st.resolved.insert(short_key(*f, sa), hex::encode(a.to_bytes()));
+                }
+                crate::hosts::Resolution::Invalid => invalid.push(*id),
+                _ => {}
+            }
+        }
+        // 2. package buckets for the epochs since the last session
+        let from = crate::hosts::package_from(self.st.host_synced, self.st.host_epochs_version, i.activation);
+        let node = self.node.clone();
+        let node_root = move |h: u32| node.call("yugen_getblockdata", json!([h])).ok().and_then(|v| v["root_after"].as_str().map(h48));
+        let found = p.find_packages(&self.acct, &node_root, from, target, i.branch_id)?;
+        // The chain scan is past these notes' blocks, and may be past a block that spends one (a
+        // rescan, a restore from the seed, another copy of the wallet): the node is asked about
+        // every note not known as spent, all of them before the first is credited.
+        let mut credits = Vec::new();
+        // (a note above `target`, from a host already past it, is the next session's)
+        for f in found.into_iter().filter(|f| f.height <= target) {
+            if !self.st.notes.iter().any(|n| n.nf == f.nf && n.spent_in.is_some()) {
+                let spend = self.spend_on_chain(&f.nf)?;
+                credits.push((f, spend));
+            }
+        }
+        let mut via_hosts = 0;
+        for (f, spend) in credits {
+            let k = match self.st.notes.iter().position(|n| n.nf == f.nf) {
+                Some(k) => k,
+                None => {
+                    via_hosts += 1;
+                    self.st.notes.push(f);
+                    self.st.notes.len() - 1
+                }
+            };
+            if let Some((height, txid)) = spend {
+                let n = &mut self.st.notes[k];
+                n.spent_in = Some(txid);
+                n.spent_height = Some(height);
+                n.pending = None;
+            }
+        }
+        self.st.sync_incomplete = None;
+        self.st.host_synced = Some(target);
+        self.st.host_epochs_version = crate::hosts::HOST_EPOCHS_VERSION;
+        for ps in self.st.pending_sends.iter_mut().filter(|x| invalid.contains(&x.id)) {
+            ps.state = "invalid-record".into();
+            ps.error = Some("this Yugen address has an invalid record at its hosts".into());
+        }
+        self.save()?;
+        Ok(Some(via_hosts))
+    }
+
+    /// The scanned block that spends the note of nullifier `nf` and the spending transfer's
+    /// txid, as the node reports them (`gettransferstatus`, then the block's transfers); `None`
+    /// when no scanned block does (a spend above the scan is applied when its block is
+    /// scanned). An answer that does not decide it is an error, never "unspent".
+    fn spend_on_chain(&self, nf: &str) -> Result<Option<(u32, String)>, String> {
+        let unknown = |m: String| format!("the node did not say whether a found note is spent ({m}): the sync is not complete");
+        let st = self.node.call("gettransferstatus", json!([nf])).map_err(|e| unknown(e.to_string()))?;
+        let height = match st["state"].as_str() {
+            Some("unknown" | "mempool") => return Ok(None),
+            Some("mined") => st["height"].as_u64().ok_or_else(|| unknown("no height".into()))? as u32,
+            _ => return Err(unknown("no state".into())),
+        };
+        if self.st.scanned.is_none_or(|s| height > s) {
+            return Ok(None);
+        }
+        let v = self.node.call("yugen_getblockdata", json!([height])).map_err(|e| unknown(e.to_string()))?;
+        let b = BlockData::from_json(&v).map_err(unknown)?;
+        let hit = b.transfers.iter().find(|(_, t)| t.nf.iter().any(|x| hex::encode(x) == nf));
+        hit.map(|(txid, _)| Some((height, txid.clone()))).ok_or_else(|| unknown(format!("no transfer of block {height} spends it")))
     }
 
     fn pending_json(&self) -> Value {
