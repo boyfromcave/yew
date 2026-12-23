@@ -190,6 +190,13 @@ pub fn apply_block(st: &mut Store, acct: &Account, b: &BlockData, activation: u3
             }
         }
     }
+    if acct.by_hosts {
+        st.keep_spends(b);
+    } else {
+        // every note is found by this scan: nothing is looked up later
+        st.spends.clear();
+        st.spends_from = None;
+    }
     st.sizes.insert(b.height, st.leaves.len() as u64);
     st.scanned = Some(b.height);
     let n = found.len();

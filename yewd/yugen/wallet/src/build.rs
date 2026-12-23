@@ -128,7 +128,7 @@ impl Keyed<'_> {
                     let n = Note { asset: ASSET_YEC, v: *v, auth: addr.auth, nkc: addr.nkc, rho, rcm: note::rcm_static(&rseed) };
                     let plain = Plain { v: *v, rho, rseed, memo: memo.clone() };
                     let sealed = package::seal(&keys.rsk, &addr.ek, &n.cm(), j, bp.branch_id, network, &plain).expect("valid encapsulation key");
-                    let bucket = yugen_ref::address::pkg_bucket(&addr.ek, bp.anchor_height / MAILBOX_EPOCH_BLOCKS);
+                    let bucket = yugen_ref::address::pkg_bucket(&addr.ek, crate::hosts::package_epoch(bp.anchor_height));
                     pkg[idx] = Some([&bucket.to_le_bytes()[..], &sealed].concat());
                     (n, OREC_NOT_OWN)
                 }

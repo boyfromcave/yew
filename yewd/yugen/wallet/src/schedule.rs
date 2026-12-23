@@ -47,9 +47,34 @@ pub fn delay_secs(max: u64) -> u64 {
     u64::from_le_bytes(b) % (max + 1)
 }
 
+/// The pause after a first failed host session, and the longest one, seconds.
+pub const RETRY_MIN_SECS: u64 = 60;
+pub const RETRY_MAX_SECS: u64 = 3600;
+
+/// A pause in which no run was seen for so long (the scheduler asks at least once a minute) is
+/// over: the machine slept, or yewd was stopped or locked, and the hosts' state is news.
+pub const RETRY_GAP_SECS: u64 = 300;
+
+/// The pause before the hosts are asked again after `failures` sessions in a row that got no
+/// further: doubled each time from `RETRY_MIN_SECS` to `RETRY_MAX_SECS`, drawn from the upper
+/// half of that, so that wallets which failed together do not come back together.
+pub fn retry_secs(failures: u32) -> u64 {
+    let c = (RETRY_MIN_SECS << failures.saturating_sub(1).min(16)).min(RETRY_MAX_SECS);
+    c / 2 + delay_secs(c / 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_back_off_to_a_limit_with_jitter() {
+        for (n, c) in [(0, 60), (1, 60), (2, 120), (3, 240), (6, 1920), (7, 3600), (8, 3600), (u32::MAX, 3600)] {
+            let d: std::collections::BTreeSet<u64> = (0..200).map(|_| retry_secs(n)).collect();
+            assert!(d.iter().all(|s| (c / 2..=c).contains(s)), "{n}: {d:?}");
+            assert!(d.len() > 5, "{n}: jitter");
+        }
+    }
 
     #[test]
     fn sessions_only_at_boundaries_once_each() {

@@ -193,6 +193,33 @@ pub struct Store {
     /// The boundary of the last host session (§17.8 item 1); None before the first.
     #[serde(default)]
     pub host_synced: Option<u32>,
+    /// The `hosts::HOST_EPOCHS_VERSION` the host sessions last ran under (0: none
+    /// recorded; the next session reads from activation).
+    #[serde(default)]
+    pub host_epochs_version: u32,
+    /// Why the last host session is not complete (it goes on or runs again); None after a
+    /// complete one.
+    #[serde(default)]
+    pub sync_incomplete: Option<String>,
+    /// The epochs an unfinished host session has read for good; None between sessions, and
+    /// after a rescan or a reorganisation below its boundary.
+    #[serde(default)]
+    pub host_read: Option<HostRead>,
+    /// Where the last run of an unfinished session stopped within an epoch.
+    #[serde(default)]
+    pub host_lists: Option<HostLists>,
+    /// When the hosts are asked again after a session that got no further.
+    #[serde(default)]
+    pub host_retry: Option<HostRetry>,
+    /// The nullifiers of the scanned blocks from height `spends_from` on (wallets with hosts
+    /// only): what tells whether a note the hosts hand over is spent, without naming it to
+    /// the node. By block, each transfer as its txid followed by the first `NF_KEPT` hex
+    /// characters of its two nullifiers. A complete session drops the blocks no later one can
+    /// find a note in.
+    #[serde(default)]
+    pub spends: BTreeMap<u32, Vec<String>>,
+    #[serde(default)]
+    pub spends_from: Option<u32>,
     /// Payments to short addresses waiting for the sync session that resolves them (ruling 16).
     #[serde(default)]
     pub pending_sends: Vec<PendingSend>,
@@ -214,6 +241,61 @@ pub struct Store {
     /// material like the rest of the file.
     #[serde(default)]
     pub rkh: std::cell::RefCell<BTreeMap<String, String>>,
+}
+
+/// The hex characters of a nullifier kept in [`Store::spends`]: 128 bits, beyond any search
+/// for a note whose nullifier only starts like a spent one's.
+pub const NF_KEPT: usize = 32;
+
+/// The progress of a host session over many epochs. Only an epoch no later block can add a
+/// package to is counted ([`crate::hosts::epoch_closed`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRead {
+    /// The first epoch of the session's range.
+    pub first: u32,
+    /// The next epoch to read: `first..next` are read.
+    pub next: u32,
+    /// The boundary they were read at.
+    pub to: u32,
+    /// The hosts they were read from: another pair is asked for all of them again.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+}
+
+/// The progress of a host session within one epoch. An epoch that can still grow was read as of
+/// `at`, so the session ends at the boundary it began with; the next one reads what came later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostLists {
+    /// The first epoch of the session's range, its boundary and its hosts.
+    pub first: u32,
+    pub to: u32,
+    pub hosts: Vec<String>,
+    /// The boundary the lists are asked at (the hosts' own when the session began).
+    pub at: u32,
+    pub epoch: u32,
+    /// The buckets in the order they are asked for, the wallet's own `own` first; `next` of
+    /// them are read.
+    pub lists: Vec<u16>,
+    pub own: usize,
+    pub next: usize,
+}
+
+/// The pause after host sessions that got no further ([`crate::schedule::retry_secs`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRetry {
+    /// The hosts it holds for: other hosts are asked at once.
+    pub hosts: Vec<String>,
+    pub failures: u32,
+    /// Unix time, seconds: when the pause ends, and when it began.
+    pub at: u64,
+    #[serde(default)]
+    pub since: u64,
+    /// Unix time of the last run in the pause: a long gap is a machine that slept.
+    #[serde(default)]
+    pub seen: u64,
+    /// Runs in a row that [`crate::engine::HOSTS_DEADLINE`] ended before one more list was read.
+    #[serde(default)]
+    pub late: u32,
 }
 
 /// A transfer this wallet submitted (third review round, M4): `submitted` until a scanned
@@ -278,6 +360,9 @@ pub struct PendingSend {
     /// Failed attempts so far (a payment fails for good after `QUEUED_TRIES`).
     #[serde(default)]
     pub tries: u32,
+    /// The sync boundary of the last attempt: one attempt per boundary, whatever the hosts do.
+    #[serde(default)]
+    pub tried_at: Option<u32>,
 }
 
 /// The façade's view of the state (fifth review round, H): [`Store::save`] writes it beside
@@ -306,6 +391,42 @@ impl Store {
         let summary = serde_json::json!({"format": SUMMARY_FORMAT, "stamp": *self.stamp.borrow(), "network": self.network, "scanned": self.scanned,
             "host_synced": self.host_synced, "notes": self.notes, "pending_sends": self.pending_sends, "submitted": self.submitted});
         write_private(dir, SUMMARY_FILE, &serde_json::to_vec(&summary)?, false)
+    }
+    /// Keeps the nullifiers of block `height` ([`Store::spends`]).
+    pub fn keep_spends(&mut self, b: &crate::scan::BlockData) {
+        if !b.transfers.is_empty() {
+            let row = |(txid, t): &(String, yugen_ref::transfer::Transfer)| t.nf.iter().fold(txid.clone(), |s, nf| s + &hx(nf)[..NF_KEPT]);
+            self.spends.insert(b.height, b.transfers.iter().map(row).collect());
+        }
+        self.spends_from = Some(self.spends_from.map_or(b.height, |h| h.min(b.height)));
+    }
+    /// The scanned blocks' spends of the notes with nullifiers `nfs` (hex): height and txid by
+    /// nullifier, from [`Store::spends`].
+    pub fn spends_of(&self, nfs: &[String]) -> BTreeMap<String, (u32, String)> {
+        let want: BTreeMap<&str, &String> = nfs.iter().filter_map(|n| Some((n.get(..NF_KEPT)?, n))).collect();
+        let mut out = BTreeMap::new();
+        for (height, rows) in &self.spends {
+            for r in rows {
+                let Some((txid, kept)) = r.len().checked_sub(2 * NF_KEPT).and_then(|k| r.split_at_checked(k)) else { continue };
+                for k in [kept.get(..NF_KEPT), kept.get(NF_KEPT..)].into_iter().flatten() {
+                    if let Some(nf) = want.get(k) {
+                        out.insert(nf.to_string(), (*height, txid.to_string()));
+                    }
+                }
+            }
+        }
+        out
+    }
+    /// The block and the transfer (its place in the block, and which of its two outputs, 1 or
+    /// 2) that appended leaf `pos` to the note tree, by this wallet's own scan; `None` for a leaf
+    /// no transfer appended. The search starts at block `near` when the leaf is above it.
+    pub fn output_at(&self, pos: u64, near: u32) -> Option<(u32, usize, u8)> {
+        let from = if self.size_at(near) <= pos { near } else { 0 };
+        let height = self.sizes.range(from..).find(|(_, s)| **s > pos).map(|(h, _)| *h)?;
+        // the first scanned block's first leaf is the canary
+        let first = self.sizes.range(..height).next_back().map_or(1, |(_, s)| *s);
+        let k = pos.checked_sub(first)?;
+        Some((height, (k / 2) as usize, (k % 2) as u8 + 1))
     }
     pub fn leaf(&self, i: usize) -> B48 {
         h(&self.leaves[i])
