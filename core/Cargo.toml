@@ -105,7 +105,7 @@ zip32 = { version = "=0.2.0", default-features = false }
 # The Ycash Sapling light client (yew-shielded plan S1/S2): compact-block sync from lightwalletd-dd,
 # the note store (`zcash_client_sqlite`), reorg handling, broadcast. The library crate of
 # `boyfromcave/x402-ycash` (`light/`, crate `x402-ycash-light`, lib `x402_ycash_light`), by git rev
-# of its `upgrade/vault` branch (now 3555728, x402-ycash#33's head on upgrade/pqready until merged, moves again when it merges:
+# of its `upgrade/vault` branch (now 3555728, x402-ycash#33's head, in the history of its `upgrade/pqready`:
 # LocalNetwork.pqready, librustzcash6 31e04e18 with TEST_NETWORK's Yugen height; before it b0e7ca5, librustzcash6 97476c8f;
 # before it 192d96e on upgrade/yugen: b91140e + LocalNetwork.yugen, librustzcash6 c7f0a0a0; before it b91140e, x402-ycash#20, its `up/b2-fast-lrz6` until merged: librustzcash6 a4935c51;
 # before it 5d8da72, #18: librustzcash6 6ff87bc9 and rusqlite 0.41; first 8daa6fb: the light library on librustzcash6 4867cf85, regtest
