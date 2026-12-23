@@ -23,9 +23,9 @@ use zeroize::Zeroizing;
 
 use crate::account::Account;
 use crate::coins;
-use crate::node::{clip, clip_to, Rpc};
+use crate::node::{clip, clip_to, ListError, Rpc};
 use crate::scan::{apply_block, BlockData};
-use crate::store::{h, hx, HostRead, HostRetry, NoteRec, PendingSend, Store, Submitted};
+use crate::store::{h, hx, HostLists, HostRead, HostRetry, NoteRec, PendingSend, Store, Submitted};
 use crate::tx::{self, TxIn, TxOut, YugenTx};
 use crate::yaddr::{self, Choice, Static, YugenAddress};
 
@@ -79,13 +79,17 @@ pub struct Engine {
     /// How long one [`Engine::sync`] works on a host session before it stops at the next saved
     /// step and leaves the rest to the next run ([`SESSION_BUDGET`]).
     pub session_budget: Duration,
+    /// When every call to the hosts in one run is over ([`HOSTS_DEADLINE`]).
+    pub hosts_deadline: Duration,
 }
 
 /// A host session's share of one run: a long range is read in many short runs, between which
 /// yewd serves the user's calls (it runs one engine at a time).
 pub const SESSION_BUDGET: Duration = Duration::from_secs(60);
-/// When every call to the hosts in one run is over, counted from the run's start.
-const HOSTS_DEADLINE: Duration = Duration::from_secs(300);
+/// When every call to the hosts in one run is over, from the run's start. Doubled after a run it
+/// ended before one more list was read, at most twice: yewd stops a run at 1,800 s.
+pub const HOSTS_DEADLINE: Duration = Duration::from_secs(300);
+const HOSTS_DEADLINE_DOUBLINGS: u32 = 2;
 
 /// The most notes one sync asks a loopback node about ([`Engine::hold_mempool_spends`]).
 const MEMPOOL_CHECKS: usize = 256;
@@ -172,7 +176,7 @@ impl Engine {
         let acct = Account::from_view(view, table, relay);
         acct.ensure(&[AddrId::stat(0)])?;
         let e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS, must_spend: Vec::new(),
-            bundlers: Vec::new(), bundler_wait: yewd_bundler_client::DEFAULT_WAIT_BLOCKS, last_route: None, session_budget: SESSION_BUDGET };
+            bundlers: Vec::new(), bundler_wait: yewd_bundler_client::DEFAULT_WAIT_BLOCKS, last_route: None, session_budget: SESSION_BUDGET, hosts_deadline: HOSTS_DEADLINE };
         if fresh {
             e.save()?;
         }
@@ -356,6 +360,9 @@ impl Engine {
         if self.st.host_read.as_ref().is_some_and(|p| p.to > f) {
             self.st.host_read = None;
         }
+        if self.st.host_lists.as_ref().is_some_and(|p| p.at > f) {
+            self.st.host_lists = None;
+        }
         if self.st.host_synced.is_some_and(|h| h > f) {
             let b = crate::schedule::boundary(f);
             self.st.host_synced = (b >= activation).then_some(b);
@@ -386,6 +393,7 @@ impl Engine {
         self.st.spends.clear();
         self.st.spends_from = None;
         self.st.host_read = None;
+        self.st.host_lists = None;
         self.st.host_synced = None;
         self.st.scanned = None;
     }
@@ -670,9 +678,9 @@ impl Engine {
     /// A session counts as run (`host_synced`, `host_epochs_version`) only when every epoch of
     /// its range was read. Until then `sync_incomplete` says why (it is written before the
     /// session starts, so a run that is stopped leaves it too). The epochs no later block can
-    /// change are kept as read ([`HostRead`]); one run works `session_budget` on a session and
-    /// the next goes on. A session that got no further is tried again after a growing pause
-    /// ([`crate::schedule::retry_secs`]). The queued payments are worked in every one of these
+    /// change are kept as read ([`HostRead`]), and the place within an epoch ([`HostLists`]); one
+    /// run works `session_budget` on a session and the next goes on. A session that got
+    /// no further is tried again after a growing pause ([`crate::schedule::retry_secs`]). The queued payments are worked in every one of these
     /// cases: they need the address step only, and nothing the hosts do later holds them.
     pub fn sync(&mut self) -> Result<Value, String> {
         let start = Instant::now();
@@ -687,18 +695,29 @@ impl Engine {
         let Some(target) = crate::schedule::due(self.st.host_synced, i.tip, i.activation) else {
             return Ok(json!({"tip": i.tip, "session": false, "last_sync": self.st.host_synced, "next_sync": crate::schedule::next_boundary(i.tip)}));
         };
+        // a session stopped within an epoch goes on, and ends, at the boundary it began with
+        let due = target;
+        let from = crate::hosts::package_from(self.st.host_synced, self.st.host_epochs_version, i.activation);
+        let scanned = self.st.scanned.unwrap_or(0);
+        self.st.host_lists = self.st.host_lists.take().filter(|l| {
+            let epochs = crate::hosts::package_epochs(from, l.to);
+            l.next < l.lists.len() && l.hosts == names && l.first == *epochs.start() && epochs.contains(&l.epoch) && l.to <= due && l.to <= l.at && l.at <= scanned && self.st.host_synced.is_none_or(|h| h < l.to)
+        });
+        let target = self.st.host_lists.as_ref().map_or(due, |l| l.to);
         // (a time further off than the longest pause is a clock that was set back)
         let paused = !slept && self.st.host_retry.as_ref().is_some_and(|x| x.hosts == names && x.at > now && x.at - now <= crate::schedule::RETRY_MAX_SECS);
+        let mut until = start;
         let out = if paused {
             Ok(Session::Waiting(self.st.sync_incomplete.clone().unwrap_or_default()))
         } else if start.elapsed() >= SESSION_BUDGET {
             Ok(Session::Partial(format!("the chain is scanned; the hosts' session of boundary {target} starts in the next run")))
         } else {
-            let failures = self.st.host_retry.as_ref().filter(|x| x.hosts == names).map_or(0, |x| x.failures);
-            self.pause(&names, failures.saturating_add(1));
+            let (failures, late) = self.st.host_retry.as_ref().filter(|x| x.hosts == names).map_or((0, 0), |x| (x.failures, x.late));
+            self.pause(&names, failures.saturating_add(1), late);
             self.st.sync_incomplete = Some(format!("the session of boundary {target} was stopped before its end (the run's time limit, or yewd stopped)"));
             self.save()?;
-            self.host_session(&i, target, start)
+            until = start + self.hosts_deadline * (1 << late.min(HOSTS_DEADLINE_DOUBLINGS));
+            self.host_session(&i, target, start, until)
         };
         if !paused {
             match &out {
@@ -709,8 +728,8 @@ impl Engine {
                 }
                 Ok(Session::Waiting(why)) | Err(why) => {
                     // (no pause on record: the session got further before it failed)
-                    let failures = self.st.host_retry.as_ref().filter(|x| x.hosts == names).map_or(1, |x| x.failures);
-                    self.pause(&names, failures);
+                    let (failures, late) = self.st.host_retry.as_ref().filter(|x| x.hosts == names).map_or((1, 0), |x| (x.failures, x.late));
+                    self.pause(&names, failures, if Instant::now() >= until { late.saturating_add(1) } else { 0 });
                     self.st.sync_incomplete = Some(clip_to(why, REASON_MAX));
                 }
             }
@@ -723,15 +742,15 @@ impl Engine {
         // 3. the payments whose addresses are now known
         let sent = self.work_queue(crate::schedule::boundary(i.tip))?;
         Ok(match out? {
-            Session::Complete(n) => json!({"tip": i.tip, "session": true, "boundary": target, "via_hosts": n, "sent": sent,
+            Session::Complete(n) => json!({"tip": i.tip, "session": true, "retry": target < due, "boundary": target, "via_hosts": n, "sent": sent,
                   "pending_sends": self.pending_json(), "submitted": self.submitted_json()}),
             _ => json!({"tip": i.tip, "session": false, "retry": true, "boundary": target, "sync_incomplete": self.st.sync_incomplete, "sent": sent}),
         })
     }
 
-    fn pause(&mut self, hosts: &[String], failures: u32) {
+    fn pause(&mut self, hosts: &[String], failures: u32, late: u32) {
         let now = unix_now();
-        self.st.host_retry = Some(HostRetry { hosts: hosts.to_vec(), failures, at: now + crate::schedule::retry_secs(failures), since: now, seen: now });
+        self.st.host_retry = Some(HostRetry { hosts: hosts.to_vec(), failures, at: now + crate::schedule::retry_secs(failures), since: now, seen: now, late });
     }
 
     /// Builds and submits the queued payments whose addresses are resolved, each at most once
@@ -798,10 +817,10 @@ impl Engine {
     /// **before** any list is asked for, by reading those blocks again from the node: which
     /// blocks are read never depends on what is found, and no nullifier of a note is sent
     /// anywhere.
-    fn host_session(&mut self, i: &Info, target: u32, start: Instant) -> Result<Session, String> {
+    fn host_session(&mut self, i: &Info, target: u32, start: Instant, until: Instant) -> Result<Session, String> {
         let scanned = self.st.scanned.ok_or("nothing is scanned yet")?;
         let p = self.hosts.as_mut().ok_or("no mailbox hosts")?;
-        p.set_deadline(start + HOSTS_DEADLINE);
+        p.set_deadline(until);
         let names = p.names.clone();
         // the hosts serve the snapshot of `target` only once they have taken it (§17.5)
         let at = p.roots()?.h;
@@ -818,6 +837,7 @@ impl Engine {
         let epochs = crate::hosts::package_epochs(from, target);
         let (first, last) = (*epochs.start(), *epochs.end());
         let next = self.st.host_read.as_ref().filter(|r| r.hosts == names && r.first == first && r.next > first && r.to <= target).map_or(first, |r| r.next);
+        let next = self.st.host_lists.as_ref().map_or(next, |l| l.epoch);
         if !self.fill_spends(next.saturating_mul(MAILBOX_EPOCH_BLOCKS).max(i.activation), i.activation, start)? {
             let lo = self.st.spends_from.unwrap_or(scanned);
             return Ok(Session::Partial(format!("reading the scanned blocks again for their spends: block {lo}, down to {}", i.activation)));
@@ -827,22 +847,55 @@ impl Engine {
             let v = self.node.call("yugen_getblockdata", json!([h])).map_err(err)?;
             Ok(v["root_after"].as_str().map(h48).unwrap_or_else(|| self.st.tree_at(h).root()))
         };
-        let roots = p.package_roots(&note_root, target, scanned)?;
+        let mut roots = p.package_roots(&note_root, target, scanned)?;
+        if let Some(l) = self.st.host_lists.as_ref().filter(|l| l.at != roots.h) {
+            (roots.h, roots.note_root) = (l.at, note_root(l.at)?);
+        }
         let mut credited = 0;
         for epoch in next..=last {
-            let found = self.hosts.as_ref().ok_or("no mailbox hosts")?.epoch_packages(&self.acct, &roots, epoch, i.branch_id, &|x| self.place(x, epoch))?;
+            let mut l = match self.st.host_lists.take() {
+                Some(l) => l,
+                None => {
+                    let (lists, own) = crate::hosts::Pair::epoch_plan(&self.acct, epoch)?;
+                    HostLists { first, to: target, hosts: names.clone(), at: roots.h, epoch, lists, own, next: 0 }
+                }
+            };
+            let (before, mut own) = (l.next, Vec::new());
+            let read = self.hosts.as_ref().ok_or("no mailbox hosts")?.epoch_lists(&roots, &mut l, &|x| self.place(x, epoch), &mut own, &|| start.elapsed() < self.session_budget);
+            // opened only here: this run asks for no more lists of the epoch
+            let found = crate::hosts::Pair::open_own(&self.acct, own, i.branch_id)?;
             credited += self.credit(found, target);
-            if epoch < last && crate::hosts::epoch_closed(epoch, target) {
-                self.st.host_read = Some(HostRead { first, next: epoch + 1, to: target, hosts: names.clone() });
+            let (n, of) = (l.next, l.lists.len());
+            if n > before {
                 self.st.host_retry = None;
+            }
+            if n < of {
+                // a host that refuses may no longer serve this boundary: start the epoch again
+                self.st.host_lists = (!matches!(read, Err(ListError::Refused(_) | ListError::Bad(_)))).then_some(l);
                 self.save()?;
-                if start.elapsed() >= self.session_budget {
+                return match read {
+                    Ok(()) => Ok(Session::Partial(format!("reading the package lists: {n} of {of} of mailbox epoch {epoch}, of {first} to {last}"))),
+                    Err(ListError::Link(m) | ListError::Refused(m) | ListError::Bad(m)) => Err(m),
+                };
+            }
+            if epoch < last {
+                if crate::hosts::epoch_closed(epoch, target) {
+                    self.st.host_read = Some(HostRead { first, next: epoch + 1, to: target, hosts: names.clone() });
+                }
+                let over = start.elapsed() >= self.session_budget;
+                if over {
+                    let (lists, own) = crate::hosts::Pair::epoch_plan(&self.acct, epoch + 1)?;
+                    self.st.host_lists = Some(HostLists { epoch: epoch + 1, lists, own, next: 0, ..l });
+                }
+                self.save()?;
+                if over {
                     return Ok(Session::Partial(format!("reading the package lists: mailbox epoch {epoch} of {first} to {last} is read")));
                 }
             }
         }
         self.st.sync_incomplete = None;
         self.st.host_read = None;
+        self.st.host_lists = None;
         self.st.host_retry = None;
         self.st.host_synced = Some(target);
         self.st.host_epochs_version = crate::hosts::HOST_EPOCHS_VERSION;
@@ -926,11 +979,12 @@ impl Engine {
 
     /// The height of a package entry's output, by this wallet's own scan: the entry's
     /// commitment is the leaf at its position, and its output number, txid and first nullifier
-    /// are those of the transfer that appended it, in a block after the first of `epoch`.
+    /// are those of the transfer that appended it, in a block a package of `epoch` can be in.
     fn place(&self, x: &crate::hosts::Entry, epoch: u32) -> Result<u32, String> {
         let fault = |m: &str| format!("host fault: {m}");
-        let (height, k, j) = self.st.output_at(x.pos).filter(|_| self.st.leaves.get(x.pos as usize).is_some_and(|l| *l == hx(&x.cm))).ok_or_else(|| fault("a package is not in the note tree at its position"))?;
-        if height <= epoch.saturating_mul(MAILBOX_EPOCH_BLOCKS) || self.st.spends_from.is_none_or(|h| h > height) {
+        let (height, k, j) = self.st.output_at(x.pos, epoch.saturating_mul(MAILBOX_EPOCH_BLOCKS)).filter(|_| self.st.leaves.get(x.pos as usize).is_some_and(|l| *l == hx(&x.cm))).ok_or_else(|| fault("a package is not in the note tree at its position"))?;
+        let epoch_end = epoch.saturating_add(1).saturating_mul(MAILBOX_EPOCH_BLOCKS).saturating_add(ANCHOR_WINDOW);
+        if height <= epoch.saturating_mul(MAILBOX_EPOCH_BLOCKS) || height >= epoch_end || self.st.spends_from.is_none_or(|h| h > height) {
             return Err(fault(&format!("a package of block {height} is listed under mailbox epoch {epoch}")));
         }
         let row = self.st.spends.get(&height).and_then(|b| b.get(k));

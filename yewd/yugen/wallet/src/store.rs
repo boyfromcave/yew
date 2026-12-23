@@ -205,6 +205,9 @@ pub struct Store {
     /// after a rescan or a reorganisation below its boundary.
     #[serde(default)]
     pub host_read: Option<HostRead>,
+    /// Where the last run of an unfinished session stopped within an epoch.
+    #[serde(default)]
+    pub host_lists: Option<HostLists>,
     /// When the hosts are asked again after a session that got no further.
     #[serde(default)]
     pub host_retry: Option<HostRetry>,
@@ -259,6 +262,24 @@ pub struct HostRead {
     pub hosts: Vec<String>,
 }
 
+/// The progress of a host session within one epoch. An epoch that can still grow was read as of
+/// `at`, so the session ends at the boundary it began with; the next one reads what came later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostLists {
+    /// The first epoch of the session's range, its boundary and its hosts.
+    pub first: u32,
+    pub to: u32,
+    pub hosts: Vec<String>,
+    /// The boundary the lists are asked at (the hosts' own when the session began).
+    pub at: u32,
+    pub epoch: u32,
+    /// The buckets in the order they are asked for, the wallet's own `own` first; `next` of
+    /// them are read.
+    pub lists: Vec<u16>,
+    pub own: usize,
+    pub next: usize,
+}
+
 /// The pause after host sessions that got no further ([`crate::schedule::retry_secs`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostRetry {
@@ -272,6 +293,9 @@ pub struct HostRetry {
     /// Unix time of the last run in the pause: a long gap is a machine that slept.
     #[serde(default)]
     pub seen: u64,
+    /// Runs in a row that [`crate::engine::HOSTS_DEADLINE`] ended before one more list was read.
+    #[serde(default)]
+    pub late: u32,
 }
 
 /// A transfer this wallet submitted (third review round, M4): `submitted` until a scanned
@@ -395,9 +419,10 @@ impl Store {
     }
     /// The block and the transfer (its place in the block, and which of its two outputs, 1 or
     /// 2) that appended leaf `pos` to the note tree, by this wallet's own scan; `None` for a leaf
-    /// no transfer appended.
-    pub fn output_at(&self, pos: u64) -> Option<(u32, usize, u8)> {
-        let height = self.sizes.iter().find(|(_, s)| **s > pos).map(|(h, _)| *h)?;
+    /// no transfer appended. The search starts at block `near` when the leaf is above it.
+    pub fn output_at(&self, pos: u64, near: u32) -> Option<(u32, usize, u8)> {
+        let from = if self.size_at(near) <= pos { near } else { 0 };
+        let height = self.sizes.range(from..).find(|(_, s)| **s > pos).map(|(h, _)| *h)?;
         // the first scanned block's first leaf is the canary
         let first = self.sizes.range(..height).next_back().map_or(1, |(_, s)| *s);
         let k = pos.checked_sub(first)?;

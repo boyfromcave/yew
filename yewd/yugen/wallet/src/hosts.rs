@@ -24,8 +24,8 @@ use yugen_ref::tree::{leaf_hash, root_from_path, Path as TPath};
 
 use crate::account::Account;
 use crate::dpf;
-use crate::node::{clip, Limits, Rpc};
-use crate::store::{addr_hex, hx, NoteRec};
+use crate::node::{clip, Limits, ListError, Rpc};
+use crate::store::{addr_hex, hx, HostLists, NoteRec};
 use crate::{B32, B48};
 
 /// What a sync session learned about one short address.
@@ -64,8 +64,11 @@ fn unhex<const N: usize>(v: &Value) -> Result<[u8; N], String> {
 fn ask(host: &Rpc, method: &str, params: Value) -> Result<Value, String> {
     host.call(method, params).map_err(|x| clip(&format!("mailbox host {}: {}", host.addr, x)))
 }
-/// The largest answer of a host that is read: thousands of packages in one list.
+/// The largest answer of a host that is read. A package list has its epoch's limit instead
+/// ([`Pair::epoch_lists`]).
 pub const HOST_ANSWER_MAX: usize = 64 << 20;
+/// The longest item of a package list, as text (one with a memo takes about 10,500 bytes).
+const LIST_ITEM_MAX: usize = 1 << 15;
 /// The longest a host may leave a call without a byte.
 const HOST_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -266,44 +269,73 @@ impl Pair {
         Ok(r)
     }
 
-    /// The on-chain packages to static address 0 (§17.4) in one mailbox epoch, through the hosts
-    /// only: the fixed lists of `SYNC_ADDR_SLOTS` keys (own first, then covers), each list the
-    /// `PKG_BUCKET_BITS + 1` widths. `Ok` only when every list was answered with a list.
-    ///
-    /// Every entry of every list, the covers' too, is checked by what is public of it: its path
-    /// against the note root of `r` ([`Pair::package_roots`]), and `place`, the wallet's own
-    /// record of the chain, which gives its height. An entry that fails ends the session at that
-    /// list whoever it is for, and nothing is opened before the last list of the epoch is in:
-    /// what the hosts are asked, and when it ends, does not depend on whose the packages are.
-    pub fn epoch_packages(&self, acct: &Account, r: &Roots, epoch: u32, branch_id: u32, place: &dyn Fn(&Entry) -> Result<u32, String>) -> Result<Vec<NoteRec>, String> {
+    /// The buckets to ask for in one mailbox epoch (§17.4), in order: the `PKG_BUCKET_BITS + 1`
+    /// widths of `SYNC_ADDR_SLOTS` keys, own first, then covers; and how many are own.
+    pub fn epoch_plan(acct: &Account, epoch: u32) -> Result<(Vec<u16>, usize), String> {
         let d = AddrId::stat(0);
         acct.ensure(&[d])?;
         let ak = acct.wallet.address_keys(d);
-        let (dk, ek) = keys::kem_keypair(&ak.kem_d, &ak.kem_z);
+        let (_, ek) = keys::kem_keypair(&ak.kem_d, &ak.kem_z);
         let lists = |full: u16| -> Vec<u16> {
             let mut v: Vec<u16> = (0..=PKG_BUCKET_BITS).map(|b| (((full as u32) >> (PKG_BUCKET_BITS - b)) << (PKG_BUCKET_BITS - b)) as u16).collect();
             v.sort_unstable();
             v.dedup();
             v
         };
-        let mut keys_of_epoch = vec![address::pkg_fetch_buckets(&ek, epoch)];
-        while keys_of_epoch.len() < SYNC_ADDR_SLOTS {
-            keys_of_epoch.push(lists((draw() % (1 << PKG_BUCKET_BITS)) as u16));
+        let mut v = address::pkg_fetch_buckets(&ek, epoch);
+        let own = v.len();
+        for _ in 1..SYNC_ADDR_SLOTS {
+            v.extend(lists((draw() % (1 << PKG_BUCKET_BITS)) as u16));
         }
-        let mut own = Vec::new();
-        for (slot, list) in keys_of_epoch.iter().enumerate() {
-            for &bucket in list {
-                let items = ask(&self.a, "yh_getpackages", json!([epoch, bucket, r.h]))?;
-                for it in items.as_array().ok_or("host fault: a package list is not a list")? {
-                    let x = Entry::parse(it, &r.note_root)?;
-                    let height = place(&x)?;
-                    if slot == 0 {
-                        own.push((x, height)); // (a cover's entry is checked, then discarded)
-                    }
+        Ok((v, own))
+    }
+
+    /// Reads the lists of `l` from `l.next` on, which moves past each one read whole, until
+    /// `more` says no. The entries of the wallet's own lists go to `own` with their heights.
+    ///
+    /// Every entry, the covers' too, is checked by its public parts: its path against the note
+    /// root of `r`, and `place`, the wallet's record of the chain. What the hosts are asked, and
+    /// when it ends, must not depend on whose the packages are: open `own` only after the call.
+    ///
+    /// Memory is bounded by the outputs `place` accepts, each kept once per list.
+    pub fn epoch_lists(&self, r: &Roots, l: &mut HostLists, place: &dyn Fn(&Entry) -> Result<u32, String>, own: &mut Vec<(Entry, u32)>, more: &dyn Fn() -> bool) -> Result<(), ListError> {
+        while let Some(&bucket) = l.lists.get(l.next) {
+            let mut seen = std::collections::HashSet::new();
+            let mut kept = Vec::new();
+            let mine = l.next < l.own;
+            let mut item = |it: Value| -> Result<(), String> {
+                let x = Entry::parse(&it, &r.note_root)?;
+                let height = place(&x)?;
+                if seen.insert(x.pos) && mine {
+                    kept.push((x, height)); // (a cover's entry is checked, then discarded)
                 }
+                Ok(())
+            };
+            let said = |m: String| clip(&format!("mailbox host {}: {m}", self.a.addr));
+            self.a.call_list("yh_getpackages", json!([l.epoch, bucket, r.h]), LIST_ITEM_MAX, &mut item).map_err(|x| match x {
+                ListError::Link(m) => ListError::Link(said(m)),
+                ListError::Refused(m) => ListError::Refused(said(m)),
+                ListError::Bad(m) => ListError::Bad(clip(&m)),
+            })?;
+            own.append(&mut kept);
+            l.next += 1;
+            if !more() {
+                break;
             }
         }
+        Ok(())
+    }
+
+    /// The notes to static address 0 among `own` ([`Pair::epoch_lists`]).
+    pub fn open_own(acct: &Account, own: Vec<(Entry, u32)>, branch_id: u32) -> Result<Vec<NoteRec>, String> {
         let mut out = Vec::new();
+        if own.is_empty() {
+            return Ok(out);
+        }
+        let d = AddrId::stat(0);
+        acct.ensure(&[d])?;
+        let ak = acct.wallet.address_keys(d);
+        let (dk, _) = keys::kem_keypair(&ak.kem_d, &ak.kem_z);
         for (x, height) in own {
             let Some(plain) = package::open(&dk, &x.cm, x.j, branch_id, acct.network(), &x.sealed) else { continue };
             let nt = Note { asset: ASSET_YEC, v: plain.v, auth: acct.auth(d), nkc: ak.nkc_d, rho: plain.rho, rcm: note::rcm_static(&plain.rseed) };
@@ -349,7 +381,7 @@ impl Entry {
     fn parse(it: &Value, note_root: &B48) -> Result<Entry, String> {
         let entry = hex::decode(it["entry"].as_str().unwrap_or("")).map_err(e)?;
         let path_b = hex::decode(it["path"].as_str().unwrap_or("")).map_err(e)?;
-        if entry.len() < 54 || path_b.len() != TREE_DEPTH * 3 * 48 {
+        if ![54 + PKG_SHORT_LEN, 54 + PKG_LONG_LEN].contains(&entry.len()) || path_b.len() != TREE_DEPTH * 3 * 48 {
             return Err("host fault: malformed package entry".into());
         }
         let cm: B48 = entry[..48].try_into().unwrap();

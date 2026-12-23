@@ -682,15 +682,18 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
   `sync_incomplete` (null after a complete session): also while the hosts have not reached the
   session's boundary (shortly after each 16th block that is normal), and after a run that was
   stopped. A long range takes many runs: one works about a minute on it, and keeps the mailbox
-  epochs (1,152 blocks each, 36 requests) that no later block can change; a rescan, or a
-  reorganisation below the boundary they were read at, starts again. After a session that got no
+  epochs (1,152 blocks each, up to 36 lists) that no later block can change and, within an epoch,
+  every list it read whole (a session stopped there ends at the boundary it began with, and the
+  next one follows at once); a rescan, or a reorganisation below the boundary they were read at,
+  starts again. The size limit of a list follows its epoch. After a session that got no
   further the hosts are asked again after 30 to 60 s, then twice as long each time, at most an
   hour. Other hosts (`-yugenhosts`) are asked at once and for the whole range; the same ones
   within about a minute after the machine slept, and after a `yugen_sync` of yours when the pause
   is a minute old (that call itself never asks a host).
 - **A payment waits for a sync that is running** (yewd runs one engine at a time): between two runs
   of a long read it goes first or waits for one run, about a minute, at most about five when a
-  host is slow (every call to the hosts ends 300 s after its run began).
+  host is slow (every call to the hosts ends 300 s after its run began; 600 s, then 1,200 s, after
+  runs in which not one list was read in that time).
 - **What a host hands over is checked against the wallet's own chain scan**: the note is in the
   note tree at its position, that gives its height, and it is spent when a scanned block spends
   it. For this the engine keeps the nullifiers of the scanned blocks (about 130 bytes per
