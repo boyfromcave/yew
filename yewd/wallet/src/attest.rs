@@ -566,7 +566,7 @@ impl Wallet {
                 })?
                 .to_string(),
         };
-        self.refuse_sapling_to_if_withdraw_only(node, &to).await?;
+        self.refuse_sapling_to_if_no_deposit(node, &to).await?;
         // ParseAddressChoice: "" (a fresh key), a transparent address; a Sapling one is the
         // signer's Sapling build (F-S2-8)
         let dest: Option<Vec<u8>> = if to.is_empty() {

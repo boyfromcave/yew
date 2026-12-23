@@ -2500,14 +2500,14 @@ async fn pqready_alone_below_vault() {
     }
 }
 
-/// Sapling withdraw-only (ycash6 doc/yugen-node.md, ycashd's wallet refusals): below the height
+/// Sapling no-deposit (ycash6 doc/yugen-node.md, ycashd's wallet refusals): below the height
 /// the node reports nothing changes; from it a transparent, post-quantum or ANY_TADDR source
 /// paying Sapling, a merge of transparent coins into Sapling and a YED spend to a Sapling `to`
 /// are refused by name before any proof, while Sapling to transparent (with Sapling change) and
 /// Sapling to Sapling still go through with a non-negative value balance.
 #[tokio::test]
-async fn sapling_withdraw_only_refusals() {
-    let mut f = fixture("withdraw-only").await;
+async fn sapling_no_deposit_refusals() {
+    let mut f = fixture("no-deposit").await;
     let zaddr = f.zaddr.clone();
     let ecc = f.ecc.clone();
     let fn_ = f.fn_.clone();
@@ -2515,7 +2515,7 @@ async fn sapling_withdraw_only_refusals() {
     let z2 = text(f.w.call(&f.node, "z_getnewaddress", &[]).await.unwrap());
     // the height is set but not reached: a deposit into Sapling is built as before
     let next = f.node.0.lock().unwrap().blocks.len() as u64;
-    f.node.0.lock().unwrap().sapling_withdraw_only = Some(next + 1);
+    f.node.0.lock().unwrap().sapling_no_deposit = Some(next + 1);
     f.send(&ecc, &[(&zaddr, 2 * COIN)], None, None)
         .await
         .unwrap();
@@ -2526,7 +2526,7 @@ async fn sapling_withdraw_only_refusals() {
     assert_eq!(w, next + 1);
     let named = |amount: &str| {
         format!(
-            "Sapling withdraw-only: from height {w} no transaction may add value to the Sapling pool, and this one would add {amount} (bad-txns-sapling-withdraw-only). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."
+            "Sapling no-deposit: from height {w} no transaction may add value to the Sapling pool, and this one would add {amount} (bad-txns-sapling-no-deposit). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."
         )
     };
     let sent_before = f.node.0.lock().unwrap().sent.len();
@@ -2552,14 +2552,14 @@ async fn sapling_withdraw_only_refusals() {
     assert_eq!(e.code, -8);
     assert!(
         e.message.starts_with(&format!(
-            "Sapling withdraw-only: from height {w} no transaction may add value"
-        )) && e.message.contains("(bad-txns-sapling-withdraw-only)"),
+            "Sapling no-deposit: from height {w} no transaction may add value"
+        )) && e.message.contains("(bad-txns-sapling-no-deposit)"),
         "{}",
         e.message
     );
     // a YED spend or a bond withdrawal paying a Sapling `to`: refused at the call
     let to_named = format!(
-        "bad-address: to: Sapling withdraw-only: from height {w} no transaction may add value to the Sapling pool, so this cannot pay the Sapling address {zaddr} (bad-txns-sapling-withdraw-only); give a transparent address as `to`"
+        "bad-address: to: Sapling no-deposit: from height {w} no transaction may add value to the Sapling pool, so this cannot pay the Sapling address {zaddr} (bad-txns-sapling-no-deposit); give a transparent address as `to`"
     );
     let vault = "11".repeat(32);
     for (m, p) in [
@@ -2592,15 +2592,15 @@ async fn sapling_withdraw_only_refusals() {
     assert_eq!(f.zbalance(&z2).await, COIN / 2);
 }
 
-/// Sapling withdraw-only on a claim completed after its call (ycashd `CompleteClaim` checks again):
+/// Sapling no-deposit on a claim completed after its call (ycashd `CompleteClaim` checks again):
 /// a claim to a Sapling `to` parked with its carrier below the height, completed once the next
 /// block is at the height, fails with the named `bad-address: to:` refusal before anything else.
 #[tokio::test]
-async fn a_parked_claim_to_sapling_meets_the_withdraw_only_height() {
-    let mut f = fixture("withdraw-only-claim").await;
+async fn a_parked_claim_to_sapling_meets_the_no_deposit_height() {
+    let mut f = fixture("no-deposit-claim").await;
     let zaddr = f.zaddr.clone();
     let next = f.node.0.lock().unwrap().blocks.len() as u64;
-    f.node.0.lock().unwrap().sapling_withdraw_only = Some(next + 1);
+    f.node.0.lock().unwrap().sapling_no_deposit = Some(next + 1);
     let vault = "22".repeat(32);
     let carrier = OutPoint {
         txid: [7; 32],
@@ -2638,18 +2638,18 @@ async fn a_parked_claim_to_sapling_meets_the_withdraw_only_height() {
         (
             -8,
             format!(
-                "bad-address: to: Sapling withdraw-only: from height {w} no transaction may add value to the Sapling pool, so this cannot pay the Sapling address {zaddr} (bad-txns-sapling-withdraw-only); give a transparent address as `to`"
+                "bad-address: to: Sapling no-deposit: from height {w} no transaction may add value to the Sapling pool, so this cannot pay the Sapling address {zaddr} (bad-txns-sapling-no-deposit); give a transparent address as `to`"
             )
         )
     );
 }
 
-/// Sapling withdraw-only on `z_shieldcoinbase` from a post-quantum address (ycashd
+/// Sapling no-deposit on `z_shieldcoinbase` from a post-quantum address (ycashd
 /// `ShieldPQCoinbase`): below the height its mature coinbase is shielded into Sapling; from the
 /// height the same call is refused, naming what it would add, and nothing reaches the node.
 #[tokio::test]
-async fn pq_shieldcoinbase_into_sapling_meets_the_withdraw_only_height() {
-    let mut f = fixture("withdraw-only-shield").await;
+async fn pq_shieldcoinbase_into_sapling_meets_the_no_deposit_height() {
+    let mut f = fixture("no-deposit-shield").await;
     let zaddr = f.zaddr.clone();
     let fn_ = f.fn_.clone();
     // two mining rewards at the FN-DSA address, then maturity (101 confirmations)
@@ -2663,7 +2663,7 @@ async fn pq_shieldcoinbase_into_sapling_meets_the_withdraw_only_height() {
     }
     f.w.sync(&f.node).await.unwrap();
     let next = f.node.0.lock().unwrap().blocks.len() as u64;
-    f.node.0.lock().unwrap().sapling_withdraw_only = Some(next + 1);
+    f.node.0.lock().unwrap().sapling_no_deposit = Some(next + 1);
     // below the height: one reward shielded (limit 1)
     let r = call_json(
         &mut f.w,
@@ -2687,8 +2687,8 @@ async fn pq_shieldcoinbase_into_sapling_meets_the_withdraw_only_height() {
     assert_eq!(e.code, -8);
     assert!(
         e.message.starts_with(&format!(
-            "Sapling withdraw-only: from height {w} no transaction may add value to the Sapling pool, and this one would add 4.9"
-        )) && e.message.ends_with("(bad-txns-sapling-withdraw-only). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."),
+            "Sapling no-deposit: from height {w} no transaction may add value to the Sapling pool, and this one would add 4.9"
+        )) && e.message.ends_with("(bad-txns-sapling-no-deposit). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."),
         "{}",
         e.message
     );

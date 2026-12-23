@@ -256,11 +256,9 @@ impl Wallet {
                 ),
             ));
         }
-        // Sapling withdraw-only (ycashd ShieldPQCoinbase, TransactionEffects::SaplingWithdrawOnlyRefusal):
+        // Sapling no-deposit (ycashd ShieldPQCoinbase, TransactionEffects::SaplingNoDepositRefusal):
         // shielding into Sapling adds the shielded value to it
-        if let Some(m) =
-            crate::withdraw_only::refusal(next.sapling_withdraw_only, next.height, net, 0)
-        {
+        if let Some(m) = crate::no_deposit::refusal(next.sapling_no_deposit, next.height, net, 0) {
             return Err(invalid(m));
         }
         // a transparent sender, a shielded recipient

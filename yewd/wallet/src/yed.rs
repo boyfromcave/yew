@@ -833,7 +833,7 @@ impl Wallet {
             .map_err(|_| invalid("vaultTxid must be hexadecimal string of length 64"))?;
         let op = OutPoint { txid, n: 0 };
         let to = p.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        self.refuse_sapling_to_if_withdraw_only(node, &to).await?;
+        self.refuse_sapling_to_if_no_deposit(node, &to).await?;
         // N1: a pending spend is refused before coin selection
         if let Some(sp) = Self::mempool_spender(node, &op).await? {
             return Err(RpcError::new(code::WALLET_ERROR, format!("vault-spend-pending: the vault {txid_s}:0 already has a spend in the mempool ({sp}); wait for it to confirm or expire")));

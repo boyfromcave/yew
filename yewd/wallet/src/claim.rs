@@ -103,7 +103,7 @@ impl Wallet {
         };
         let min_out = bound(4, "minOutZat")?;
         let max_burn = bound(5, "maxBurnCents")?;
-        self.refuse_sapling_to_if_withdraw_only(node, &to).await?;
+        self.refuse_sapling_to_if_no_deposit(node, &to).await?;
         if let Some(sp) = Self::mempool_spender(node, &op).await? {
             return Err(RpcError::new(code::WALLET_ERROR, format!("vault-spend-pending: the vault {txid_s}:0 already has a spend in the mempool ({sp}); wait for it to confirm or expire")));
         }
@@ -215,9 +215,9 @@ impl Wallet {
         pm: &PendingMint,
     ) -> Result<J, RpcError> {
         // Again here (ycashd CompleteClaim): a claim completed after its carrier (wait=false, or
-        // parked) runs a block or more after the call, and the withdraw-only height may have
+        // parked) runs a block or more after the call, and the no-deposit height may have
         // passed meanwhile; it then fails with the named reason
-        self.refuse_sapling_to_if_withdraw_only(node, &a.to).await?;
+        self.refuse_sapling_to_if_no_deposit(node, &a.to).await?;
         let txid = yew_core::tx::txid_from_hex(&a.vault_txid)
             .map_err(|e| RpcError::new(code::MISC_ERROR, e))?;
         let op = OutPoint { txid, n: 0 };

@@ -4,8 +4,8 @@
 # file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
 """
-Sapling withdraw-only in the wallet (ycash6 doc/yugen-node.md "Sapling withdraw-only"; ycash6 #227,
-kogany #79): from the height W the node reports in getblockchaininfo.saplingWithdrawOnly, a wallet
+Sapling no-deposit in the wallet (ycash6 doc/yugen-node.md "Sapling no-deposit"; ycash6 #227,
+kogany #79): from the height W the node reports in getblockchaininfo.saplingNoDeposit, a wallet
 refuses by name, at the call and before any proof, every send that would add value to Sapling, and
 still sends from Sapling (with Sapling change) to transparent and Sapling addresses.
 
@@ -18,14 +18,17 @@ Regtest: Vault 16, Yugen 32, step 2 of the post-quantum coinbase rule 40, W 160;
   below W   a transparent -> Sapling send is built and mined (nextblock false)
   from W    (the tip at W - 1) z_sendmany from a transparent, a post-quantum or ANY_TADDR source to
             Sapling, and z_mergetoaddress of transparent coins into Sapling, are refused at the call
-            (-8, "Sapling withdraw-only: ... (bad-txns-sapling-withdraw-only)"); nothing reaches the
+            (-8, "Sapling no-deposit: ... (bad-txns-sapling-no-deposit)"); nothing reaches the
             node; Sapling -> transparent (with Sapling change) and Sapling -> Sapling are accepted by
             node 1 and mined in W and W + 1, each with a positive Sapling value balance
+
+Up to 6.25.0-beta6 the node says "withdraw-only" (field, option, texts): both spellings of the option are
+given (a node ignores the one it does not know), and either name is accepted from the node.
 
 The Yugen verifier helper must be at <ycash6>/src/yugen-leafverify or $YUGEN_LEAFVERIFY.
 
     YCASH6_QA=<ycash6>/qa/rpc-tests ZCASHD=<ycashd> [YEWD_BIN=<yewd>] \\
-        <venv>/bin/python yewd/qa/yewd_sapling_withdraw_only.py --tmpdir=<dir> --portseed=<n>
+        <venv>/bin/python yewd/qa/yewd_sapling_no_deposit.py --tmpdir=<dir> --portseed=<n>
 """
 
 import os
@@ -56,14 +59,15 @@ UNDER_TEST = 0
 YUGEN_BRANCH_ID = 0x59474E30
 STEP2, W = 40, 160
 FUNDED = 140    # node 1's first coinbase coins are mature (101 confirmations)
-RULE = 'bad-txns-sapling-withdraw-only'
-WALLET_RULE = 'Sapling withdraw-only: from height %d no transaction may add value to the Sapling pool' % W
+YEWD = bool(os.environ.get('YEWD_BIN'))
+# The names of the rule a wallet may use: yewd always the new one, a ycashd wallet its own.
+NAMES = ['no-deposit'] if YEWD else ['no-deposit', 'withdraw-only']
 ARGS = list(YCASH_UPGRADE_ARGS) + [
     nuparams(VAULT_BRANCH_ID, 16), nuparams(YUGEN_BRANCH_ID, 32),
     '-yugenverifier=' + yugen_helper('YUGEN_LEAFVERIFY', 'yugen-leafverify'),
-    '-pqcoinbaseonlyheight=%d' % STEP2, '-saplingwithdrawonlyheight=%d' % W,
+    '-pqcoinbaseonlyheight=%d' % STEP2, '-saplingnodepositheight=%d' % W,
+    '-saplingwithdrawonlyheight=%d' % W,
 ]
-YEWD = bool(os.environ.get('YEWD_BIN'))
 
 _start_node = util.start_node
 
@@ -83,7 +87,7 @@ def _start_node_one_pair(i, *a, **kw):
 util.start_node = _start_node_one_pair
 
 
-class YewdSaplingWithdrawOnly(BitcoinTestFramework):
+class YewdSaplingNoDeposit(BitcoinTestFramework):
 
     def __init__(self):
         super().__init__()
@@ -121,10 +125,19 @@ class YewdSaplingWithdrawOnly(BitcoinTestFramework):
         except JSONRPCException as e:
             msg = e.error['message']
             assert_equal(e.error['code'], -8)
-            assert msg.startswith(WALLET_RULE) and RULE in msg, '%s: %r' % (label, msg)
+            assert any(msg.startswith('Sapling %s: from height %d no transaction may add value to the Sapling pool'
+                                      % (name, W)) and 'bad-txns-sapling-%s' % name in msg
+                       for name in NAMES), '%s: %r' % (label, msg)
             print('    refused   %s: %s' % (label, msg[:110]))
             return
         raise AssertionError('%s: not refused at the call' % label)
+
+    def reported(self):
+        """The node's no-deposit object, under the new name or (up to 6.25.0-beta6) the old one."""
+        info = self.nodes[0].getblockchaininfo()
+        name = 'saplingNoDeposit' if 'saplingNoDeposit' in info else 'saplingWithdrawOnly'
+        print('    the node reports %s' % name)
+        return info[name]
 
     def value_balance(self, txid):
         """The Sapling value balance of a transaction node 1 holds in its mempool (it was accepted)."""
@@ -148,7 +161,7 @@ class YewdSaplingWithdrawOnly(BitcoinTestFramework):
         self.mine_to(FUNDED + 1)
 
         print('== below W')
-        assert_equal(n0.getblockchaininfo()['saplingWithdrawOnly'], {'height': W, 'nextblock': False})
+        assert_equal(self.reported(), {'height': W, 'nextblock': False})
         dep = self.send(taddr, zaddr, Decimal('4'), 'transparent -> Sapling below W')
         assert self.value_balance(dep) < 0
         self.mine_to(FUNDED + 2)
@@ -156,7 +169,7 @@ class YewdSaplingWithdrawOnly(BitcoinTestFramework):
 
         print('== from W (the tip at W - 1)')
         self.mine_to(W - 1)
-        assert_equal(n0.getblockchaininfo()['saplingWithdrawOnly'], {'height': W, 'nextblock': True})
+        assert_equal(self.reported(), {'height': W, 'nextblock': True})
         pool = set(n1.getrawmempool())
         amount = [{'address': zaddr, 'amount': Decimal('0.25')}]
         self.refused(lambda: n0.z_sendmany(taddr, amount, 1, None, 'AllowFullyTransparent'),
@@ -184,4 +197,4 @@ class YewdSaplingWithdrawOnly(BitcoinTestFramework):
 
 
 if __name__ == '__main__':
-    YewdSaplingWithdrawOnly().main()
+    YewdSaplingNoDeposit().main()
