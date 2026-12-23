@@ -149,6 +149,18 @@ pub fn generate_mnemonic(words: usize) -> Result<String, KeyError> {
     Ok(m.to_string())
 }
 
+/// The English mnemonic of caller-supplied entropy: 16 bytes give 12 words, 32 bytes give 24.
+/// For a caller that draws (or mixes) its own randomness, such as an offline key generator;
+/// [`generate_mnemonic`] is the same encoding over the OS RNG.
+pub fn mnemonic_from_entropy(entropy: &[u8]) -> Result<String, KeyError> {
+    if entropy.len() != 16 && entropy.len() != 32 {
+        return Err(KeyError::Mnemonic("entropy must be 16 or 32 bytes".into()));
+    }
+    let m = bip39::Mnemonic::from_entropy_in(bip39::Language::English, entropy)
+        .map_err(|e| KeyError::Mnemonic(e.to_string()))?;
+    Ok(m.to_string())
+}
+
 // ---------------------------------------------------------------------------------------------
 // BIP32
 
@@ -675,6 +687,24 @@ pub fn unhex(s: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    /// BIP39's reference vectors (the all-zero and all-0x7f entropies), and the length rule.
+    #[test]
+    fn mnemonic_from_entropy_matches_the_bip39_vectors() {
+        assert_eq!(
+            mnemonic_from_entropy(&[0u8; 16]).unwrap(),
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        );
+        assert_eq!(
+            mnemonic_from_entropy(&[0x7f; 32]).unwrap(),
+            "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title"
+        );
+        let phrase = mnemonic_from_entropy(&[0x42; 32]).unwrap();
+        assert_eq!(phrase.split(' ').count(), 24);
+        assert!(seed_from_mnemonic(&phrase, "").is_ok());
+        assert!(mnemonic_from_entropy(&[0u8; 20]).is_err());
+        assert!(mnemonic_from_entropy(&[]).is_err());
+    }
+
     use super::*;
 
     /// Decode a BIP32 `xprv` (78 bytes: version, depth, fingerprint, child, chain code,

@@ -112,7 +112,9 @@ then the package lists of every epoch since the last session; at most 96 periods
 (`schedule.rs`). A payment to a short address not resolved before is queued (`{"status": "pending",
 "next_sync"}`) and built at the session that resolves it; resolved addresses are cached, so a later
 payment pays at once. `yugen_sync` no longer runs a session (chain scan and schedule state only);
-`yugen_getbalances` gives `spendable`, `pending` (found, not yet anchored, or change), `outgoing_pending`.
+`yugen_getbalances` gives `spendable`, `pending` (found, not yet anchored, or change), `outgoing_pending`
+(payments waiting for a session and, since beta7, the notes held by sends not yet mined, whole: the
+change of such a send is in it until the send is mined; ycashd counts the waiting payments only).
 The chain scan of the wallet's own node is not a host message and still runs on every call.
 
 Not yet (spec §17.8 items not built, unchanged from Y-W8): §17.3 path queries (8 per session; a full

@@ -2288,11 +2288,11 @@ async fn a_post_quantum_coinbase_is_free_from_step_1() {
 }
 
 /// Review M-1/M-2: how yewd reads the step heights. An answer without `pqcoinbase` is "no rule
-/// yet": nothing is waived and the node is asked again at the next tip (once per tip). Heights
-/// that appear later are picked up without a restart. A failed call leaves the verdict as it
-/// was; a node lost (a refused sync) is asked again at the next tip; a read stands for 100 tips;
+/// yet": nothing is waived. An answer, with the rule or without, stands for 100 tips. A failed
+/// call leaves the verdict as it was and is made again at the next tip; a node lost (a refused
+/// sync) is asked again at the next sync, at the same tip too; a reorg below the read asks again;
 /// an answer without `pqcoinbase` clears the heights. An address the node refuses (`-5`) is
-/// followed by the P2PKH probe.
+/// followed by the P2PKH probe, whose answer is used.
 #[tokio::test]
 async fn the_coinbase_step_heights_are_read_again() {
     let mut f = fixture("pqcoinbase-reread").await;
@@ -2304,19 +2304,29 @@ async fn the_coinbase_step_heights_are_read_again() {
             .answers
             .insert("getcoinbasetemplatefor".into(), a);
     };
-    // no rule: asked at every tip, once per tip
-    set(&f, Ok(json!({"height": 3, "addresstype": "pq"})));
+    // no answer yet: asked at every tip, once per tip
+    set(&f, Err((-10, "Ycash is downloading blocks...".into())));
     let n = coinbase_asks(&f);
     f.mine_sync().await;
     assert_eq!(coinbase_asks(&f), n + 1);
-    assert_eq!(f.w.chain.pq_coinbase_steps, None);
+    f.w.sync(&f.node).await.unwrap();
+    assert_eq!(coinbase_asks(&f), n + 1, "not again at the same tip");
+    // no rule: the answer stands
+    set(&f, Ok(json!({"height": 3, "addresstype": "pq"})));
     f.mine_sync().await;
     assert_eq!(coinbase_asks(&f), n + 2, "asked again at the next tip");
-    f.w.sync(&f.node).await.unwrap();
-    assert_eq!(coinbase_asks(&f), n + 2, "not again at the same tip");
-    // the heights appear (a node upgraded under a running yewd): picked up at the next tip
+    assert_eq!(f.w.chain.pq_coinbase_steps, None);
+    let no_rule_at = f.w.tip_height();
+    // the heights appear (a node upgraded under a running yewd): picked up after 100 tips
     set(&f, Ok(pq_coinbase_answer(50, None)));
+    for _ in 0..99 {
+        f.mine_sync().await;
+    }
+    assert_eq!(f.w.tip_height(), no_rule_at + 99);
+    assert_eq!(coinbase_asks(&f), n + 2, "no probe per tip without a rule");
+    assert_eq!(f.w.chain.pq_coinbase_steps, None);
     f.mine_sync().await;
+    assert_eq!(coinbase_asks(&f), n + 3);
     assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(50), None)));
     let read_at = f.w.tip_height();
     // within 100 tips: not asked
@@ -2324,11 +2334,14 @@ async fn the_coinbase_step_heights_are_read_again() {
     let n = coinbase_asks(&f);
     f.mine_sync().await;
     assert_eq!(coinbase_asks(&f), n);
-    // the node is lost: asked at the next tip; a failed call keeps the verdict and asks again
+    // the node is lost and comes back at the same tip: asked at the next sync, once; a failed
+    // call keeps the verdict and asks again at the next tip
     f.node.0.lock().unwrap().fail_syncs = 1;
     assert_eq!(f.w.sync(&f.node).await.unwrap_err().code, -28);
-    f.mine_sync().await;
-    assert_eq!(coinbase_asks(&f), n + 1);
+    f.w.sync(&f.node).await.unwrap();
+    assert_eq!(coinbase_asks(&f), n + 1, "the same tip");
+    f.w.sync(&f.node).await.unwrap();
+    assert_eq!(coinbase_asks(&f), n + 1, "once per tip");
     assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(50), None)));
     f.mine_sync().await;
     assert_eq!(coinbase_asks(&f), n + 2, "still owed");
@@ -2337,9 +2350,11 @@ async fn the_coinbase_step_heights_are_read_again() {
     f.mine_sync().await;
     assert_eq!(f.w.chain.pq_coinbase_steps, None);
     assert!(f.w.tip_height() > read_at);
-    // read again, then not before 100 tips
+    // the node is lost again: the heights are read at the same tip, then not before 100 tips
     set(&f, Ok(pq_coinbase_answer(60, Some(70))));
-    f.mine_sync().await;
+    f.node.0.lock().unwrap().fail_syncs = 1;
+    assert_eq!(f.w.sync(&f.node).await.unwrap_err().code, -28);
+    f.w.sync(&f.node).await.unwrap();
     let read_at = f.w.tip_height();
     assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(60), Some(70))));
     set(&f, Ok(pq_coinbase_answer(61, Some(71))));
@@ -2364,20 +2379,44 @@ async fn the_coinbase_step_heights_are_read_again() {
     f.node.0.lock().unwrap().fail_syncs = 1;
     let _ = f.w.sync(&f.node).await;
     f.mine_sync().await;
-    let c = f.node.0.lock().unwrap();
-    let probes: Vec<&str> = c
+    let probes: Vec<String> = f
+        .node
+        .0
+        .lock()
+        .unwrap()
         .asked
         .iter()
         .filter(|(m, _)| m == "getcoinbasetemplatefor")
         .rev()
         .take(2)
-        .map(|(_, p)| p[0].as_str().unwrap())
+        .map(|(_, p)| p[0].as_str().unwrap().to_string())
         .collect();
     let [pq, p2pkh] = yewd_wallet::pq_coinbase_probe_addresses(Network::Regtest);
     assert!(pq.starts_with("rqs"), "{pq}");
-    assert_eq!(probes, [p2pkh.as_str(), pq.as_str()]);
-    drop(c);
+    assert_eq!(probes, [p2pkh.clone(), pq.clone()]);
     assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(61), Some(71))));
+    // the post-quantum address refused, the P2PKH one answered: that answer is used
+    f.node.0.lock().unwrap().answers.insert(
+        format!("getcoinbasetemplatefor {p2pkh}"),
+        Ok(pq_coinbase_answer(62, Some(72))),
+    );
+    f.mine_sync().await;
+    assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(62), Some(72))));
+    let read_at = f.w.tip_height();
+    // a reorg below the read: asked again
+    let n = coinbase_asks(&f);
+    f.mine_sync().await;
+    assert_eq!(coinbase_asks(&f), n, "the read stands");
+    f.node.0.lock().unwrap().answers.insert(
+        format!("getcoinbasetemplatefor {pq}"),
+        Ok(pq_coinbase_answer(63, Some(73))),
+    );
+    f.node.disconnect_to(read_at as usize - 3);
+    f.node.mine(vec![coinbase(read_at - 2, vec![0x51], 7)], 1);
+    f.w.sync(&f.node).await.unwrap();
+    assert_eq!(f.w.tip_height(), read_at - 2);
+    assert_eq!(coinbase_asks(&f), n + 1, "below the read");
+    assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(63), Some(73))));
 }
 
 /// Review L-1: PQREADY active alone, below Vault (the node lists `50515231` and no Vault height):

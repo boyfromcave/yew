@@ -109,7 +109,8 @@ pub struct Chain {
     pub fail_syncs: u32,
     /// Copied into `fail_syncs` when `sendrawtransaction` accepts (a sync failing right after).
     pub fail_syncs_after_send: u32,
-    /// Fixed answers for methods the mock does not model (an `Err` is the node's `(code, message)`).
+    /// Fixed answers for methods the mock does not model (an `Err` is the node's `(code, message)`),
+    /// by method, or by `"<method> <first parameter>"`, which goes first.
     pub answers: std::collections::HashMap<String, Result<Value, (i64, String)>>,
     /// Every raw block read (`getblock <hash> 0`), by height, in order.
     pub block_reads: Vec<usize>,
@@ -448,7 +449,14 @@ impl Node for MockNode {
                         }
                     }
                 }
-                m => match c.answers.get(m) {
+                m => match c
+                    .answers
+                    .get(&format!(
+                        "{m} {}",
+                        p.first().and_then(|x| x.as_str()).unwrap_or("")
+                    ))
+                    .or_else(|| c.answers.get(m))
+                {
                     Some(Ok(v)) => v.clone(),
                     Some(Err((code, message))) => {
                         return Err(NodeError::Rpc {

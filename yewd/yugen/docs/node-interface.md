@@ -69,7 +69,8 @@ the W-RPC calls, which both serve with one shape.
   `z_listaddresses`.
 - `z_getbalance <yq…> (minconf inZat)`, `z_gettotalbalance` (`yugen` in `total`, `yugen_pending`,
   `yugen_outgoing_pending`, `yugen_error`; the fields appear where Yugen has a height on the
-  backend, `yugen_getinfo.activation_height`).
+  backend, `yugen_getinfo.activation_height`). `yugen_outgoing_pending` is wider than ycashd's: it
+  also counts the notes held by sends not yet mined, with their change.
 - `z_listunspent` (`"pool": "yugen"` rows; a Yugen-only filter lists only them, a mixed filter is
   refused), `z_listreceivedbyaddress <yq…>`, `listtransactions` (merged by confirmations before the
   paging, no rows with `asOfHeight`), `gettransaction` (a `yugen` object; a Yugen-only txid answers

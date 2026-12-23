@@ -404,3 +404,27 @@ fn a_held_pending_spend_always_expires() {
     assert_eq!(held_expiry(Some(700), 500), 700);
     assert_eq!(held_expiry(None, 500), 500 + yugen_ref::params::ANCHOR_WINDOW);
 }
+
+/// beta6: while a send is in flight (unmined; at a bundler or as a leaf) the notes it holds are
+/// outgoing-pending, so the account never shows 0 with nothing pending.
+#[test]
+fn an_in_flight_send_is_outgoing_pending() {
+    let dir = std::env::temp_dir().join(format!("yewd-yugen-inflight-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seed = [9u8; 32];
+    let keys = ViewKeys::from_json(&common::bundle(&seed)).unwrap();
+    let tip = Arc::new(AtomicU32::new(130));
+    let (r, _subs) = relay(&seed, tip.clone());
+    let node = Rpc::relayed(r.another().unwrap(), true);
+    let mut e = Engine::open_view(&dir, node, 2, &keys, Some(r)).unwrap();
+    let held = "dd".repeat(32);
+    e.st.notes = vec![note("n1", Some(&held), Some(140))];
+    e.st.submitted = vec![sub(&held, 140, None)];
+    std::fs::create_dir_all(dir.join(PENDING_TX_DIR)).unwrap();
+    std::fs::write(dir.join(PENDING_TX_DIR).join(format!("{held}.hex")), "abcd").unwrap();
+    let b = e.balances().unwrap();
+    assert_eq!(b["spendable"].as_f64(), Some(0.0), "{b}");
+    assert_eq!(b["pending"].as_f64(), Some(0.0), "{b}");
+    assert_eq!(b["outgoing_pending"].as_f64(), Some(yewd_yugen::coins(5)), "the held note is outgoing-pending: {b}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
