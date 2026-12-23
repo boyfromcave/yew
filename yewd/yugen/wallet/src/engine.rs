@@ -81,11 +81,11 @@ pub struct Engine {
     pub session_budget: Duration,
 }
 
-/// A host session's share of one run: a third of yewd's default `-yugentimeout`, so a long range
-/// is read in several runs and none of them is stopped by that limit.
-pub const SESSION_BUDGET: Duration = Duration::from_secs(600);
+/// A host session's share of one run: a long range is read in many short runs, between which
+/// yewd serves the user's calls (it runs one engine at a time).
+pub const SESSION_BUDGET: Duration = Duration::from_secs(60);
 /// When every call to the hosts in one run is over, counted from the run's start.
-const HOSTS_DEADLINE: Duration = Duration::from_secs(1200);
+const HOSTS_DEADLINE: Duration = Duration::from_secs(300);
 
 /// The most notes one sync asks a loopback node about ([`Engine::hold_mempool_spends`]).
 const MEMPOOL_CHECKS: usize = 256;
@@ -648,7 +648,12 @@ impl Engine {
     }
 
     /// The status of the fixed sync schedule and the balances (no host session).
+    /// A user's `yugen_sync`: it also ends a pause that began at least `RETRY_MIN_SECS` ago, so
+    /// the scheduler's next run (within about a minute, at its random time) asks the hosts again.
     pub fn sync_status(&mut self) -> Result<Value, String> {
+        if let Some(x) = self.st.host_retry.as_mut().filter(|x| unix_now().abs_diff(x.since) >= crate::schedule::RETRY_MIN_SECS) {
+            x.at = 0; // (the scan below saves it)
+        }
         let i = self.chain_scan()?;
         Ok(json!({"tip": i.tip, "scanned": self.st.scanned, "hosts": self.hosts.is_some(),
                   "last_sync": self.st.host_synced, "next_sync": crate::schedule::next_boundary(i.tip.max(self.st.host_synced.unwrap_or(0))),
@@ -671,6 +676,9 @@ impl Engine {
     /// cases: they need the address step only, and nothing the hosts do later holds them.
     pub fn sync(&mut self) -> Result<Value, String> {
         let start = Instant::now();
+        // (`seen` is saved by the scan)
+        let now = unix_now();
+        let slept = self.st.host_retry.as_mut().is_some_and(|x| now.saturating_sub(std::mem::replace(&mut x.seen, now)) > crate::schedule::RETRY_GAP_SECS);
         let i = self.chain_scan()?;
         let Some(p) = &self.hosts else {
             return Ok(json!({"tip": i.tip, "session": false}));
@@ -679,9 +687,8 @@ impl Engine {
         let Some(target) = crate::schedule::due(self.st.host_synced, i.tip, i.activation) else {
             return Ok(json!({"tip": i.tip, "session": false, "last_sync": self.st.host_synced, "next_sync": crate::schedule::next_boundary(i.tip)}));
         };
-        let now = unix_now();
         // (a time further off than the longest pause is a clock that was set back)
-        let paused = self.st.host_retry.as_ref().is_some_and(|x| x.hosts == names && x.at > now && x.at - now <= crate::schedule::RETRY_MAX_SECS);
+        let paused = !slept && self.st.host_retry.as_ref().is_some_and(|x| x.hosts == names && x.at > now && x.at - now <= crate::schedule::RETRY_MAX_SECS);
         let out = if paused {
             Ok(Session::Waiting(self.st.sync_incomplete.clone().unwrap_or_default()))
         } else if start.elapsed() >= SESSION_BUDGET {
@@ -711,6 +718,7 @@ impl Engine {
         }
         if matches!(out, Ok(Session::Complete(_))) {
             self.hold_mempool_spends();
+            self.save()?;
         }
         // 3. the payments whose addresses are now known
         let sent = self.work_queue(crate::schedule::boundary(i.tip))?;
@@ -722,7 +730,8 @@ impl Engine {
     }
 
     fn pause(&mut self, hosts: &[String], failures: u32) {
-        self.st.host_retry = Some(HostRetry { hosts: hosts.to_vec(), failures, at: unix_now() + crate::schedule::retry_secs(failures) });
+        let now = unix_now();
+        self.st.host_retry = Some(HostRetry { hosts: hosts.to_vec(), failures, at: now + crate::schedule::retry_secs(failures), since: now, seen: now });
     }
 
     /// Builds and submits the queued payments whose addresses are resolved, each at most once
@@ -793,6 +802,7 @@ impl Engine {
         let scanned = self.st.scanned.ok_or("nothing is scanned yet")?;
         let p = self.hosts.as_mut().ok_or("no mailbox hosts")?;
         p.set_deadline(start + HOSTS_DEADLINE);
+        let names = p.names.clone();
         // the hosts serve the snapshot of `target` only once they have taken it (§17.5)
         let at = p.roots()?.h;
         if at < target {
@@ -807,7 +817,7 @@ impl Engine {
         let from = crate::hosts::package_from(self.st.host_synced, self.st.host_epochs_version, i.activation);
         let epochs = crate::hosts::package_epochs(from, target);
         let (first, last) = (*epochs.start(), *epochs.end());
-        let next = self.st.host_read.as_ref().filter(|r| r.first == first && r.next > first && r.to <= target).map_or(first, |r| r.next);
+        let next = self.st.host_read.as_ref().filter(|r| r.hosts == names && r.first == first && r.next > first && r.to <= target).map_or(first, |r| r.next);
         if !self.fill_spends(next.saturating_mul(MAILBOX_EPOCH_BLOCKS).max(i.activation), i.activation, start)? {
             let lo = self.st.spends_from.unwrap_or(scanned);
             return Ok(Session::Partial(format!("reading the scanned blocks again for their spends: block {lo}, down to {}", i.activation)));
@@ -820,10 +830,10 @@ impl Engine {
         let roots = p.package_roots(&note_root, target, scanned)?;
         let mut credited = 0;
         for epoch in next..=last {
-            let found = self.hosts.as_ref().ok_or("no mailbox hosts")?.epoch_packages(&self.acct, &roots, epoch, i.branch_id)?;
-            credited += self.credit(found, epoch, target)?;
+            let found = self.hosts.as_ref().ok_or("no mailbox hosts")?.epoch_packages(&self.acct, &roots, epoch, i.branch_id, &|x| self.place(x, epoch))?;
+            credited += self.credit(found, target);
             if epoch < last && crate::hosts::epoch_closed(epoch, target) {
-                self.st.host_read = Some(HostRead { first, next: epoch + 1, to: target });
+                self.st.host_read = Some(HostRead { first, next: epoch + 1, to: target, hosts: names.clone() });
                 self.st.host_retry = None;
                 self.save()?;
                 if start.elapsed() >= self.session_budget {
@@ -914,27 +924,29 @@ impl Engine {
         Ok(true)
     }
 
-    /// Credits the notes the hosts handed over for `epoch`, each checked against this wallet's
-    /// own scan: its commitment is the leaf at its position, the block that appended that leaf
-    /// is its height, and it is spent when a scanned block spends it. All are checked before the
-    /// first is credited. Returns the number of new notes.
-    fn credit(&mut self, found: Vec<NoteRec>, epoch: u32, target: u32) -> Result<usize, String> {
-        let mut notes = Vec::new();
-        for mut f in found {
-            let height = self.st.height_of(f.pos).filter(|_| self.st.leaves.get(f.pos as usize).is_some_and(|l| *l == hx(&f.note().cm())));
-            f.height = height.ok_or("host fault: a package's note is not in the note tree at its position")?;
-            // (a note above `target`, from hosts already past it, is the next session's)
-            if f.height > target || self.st.notes.iter().any(|n| n.nf == f.nf && n.spent_in.is_some()) {
-                continue;
-            }
-            if f.height <= epoch.saturating_mul(MAILBOX_EPOCH_BLOCKS) || self.st.spends_from.is_none_or(|h| h > f.height) {
-                return Err(format!("host fault: a package of block {} is listed under mailbox epoch {epoch}", f.height));
-            }
-            notes.push(f);
+    /// The height of a package entry's output, by this wallet's own scan: the entry's
+    /// commitment is the leaf at its position, and its output number, txid and first nullifier
+    /// are those of the transfer that appended it, in a block after the first of `epoch`.
+    fn place(&self, x: &crate::hosts::Entry, epoch: u32) -> Result<u32, String> {
+        let fault = |m: &str| format!("host fault: {m}");
+        let (height, k, j) = self.st.output_at(x.pos).filter(|_| self.st.leaves.get(x.pos as usize).is_some_and(|l| *l == hx(&x.cm))).ok_or_else(|| fault("a package is not in the note tree at its position"))?;
+        if height <= epoch.saturating_mul(MAILBOX_EPOCH_BLOCKS) || self.st.spends_from.is_none_or(|h| h > height) {
+            return Err(fault(&format!("a package of block {height} is listed under mailbox epoch {epoch}")));
         }
-        if notes.is_empty() {
-            return Ok(0);
+        let row = self.st.spends.get(&height).and_then(|b| b.get(k));
+        if j != x.j || !row.is_some_and(|r| r.starts_with(&(hx(&x.txid) + &hx(&x.nf1)[..crate::store::NF_KEPT]))) {
+            return Err(fault(&format!("a package of block {height} does not name its transfer")));
         }
+        Ok(height)
+    }
+
+    /// Credits the notes the hosts handed over, checked against the wallet's own scan when they
+    /// were read ([`Engine::place`]); one is spent when a scanned block spends it. Returns the
+    /// number of new notes.
+    fn credit(&mut self, found: Vec<NoteRec>, target: u32) -> usize {
+        // (a note above `target`, from hosts already past it, is the next session's)
+        let notes: Vec<NoteRec> = found.into_iter().filter(|f| f.height <= target && !self.st.notes.iter().any(|n| n.nf == f.nf && n.spent_in.is_some())).collect();
+        // (the record is read with no note too: the time to the next epoch's lists is the same)
         let spends = self.st.spends_of(&notes.iter().map(|f| f.nf.clone()).collect::<Vec<_>>());
         let mut new = 0;
         for f in notes {
@@ -953,7 +965,7 @@ impl Engine {
                 n.pending = None;
             }
         }
-        Ok(new)
+        new
     }
 
     /// A note another copy of this wallet is spending: pending when the node has the spend in

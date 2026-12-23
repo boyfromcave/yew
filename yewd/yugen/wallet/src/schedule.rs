@@ -51,6 +51,10 @@ pub fn delay_secs(max: u64) -> u64 {
 pub const RETRY_MIN_SECS: u64 = 60;
 pub const RETRY_MAX_SECS: u64 = 3600;
 
+/// A pause in which no run was seen for so long (the scheduler asks at least once a minute) is
+/// over: the machine slept, or yewd was stopped or locked, and the hosts' state is news.
+pub const RETRY_GAP_SECS: u64 = 300;
+
 /// The pause before the hosts are asked again after `failures` sessions in a row that got no
 /// further: doubled each time from `RETRY_MIN_SECS` to `RETRY_MAX_SECS`, drawn from the upper
 /// half of that, so that wallets which failed together do not come back together.

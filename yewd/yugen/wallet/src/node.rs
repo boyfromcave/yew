@@ -145,6 +145,8 @@ pub struct Limits {
     pub idle: Duration,
     /// When every call of this run must be over.
     pub until: Option<Instant>,
+    /// The largest answer read, bytes.
+    pub max: usize,
 }
 
 impl Limits {
@@ -267,10 +269,10 @@ impl Rpc {
             (Some(cfg), true) => {
                 let name = ServerName::try_from(ep.host.clone()).map_err(|e| RpcError { code: -1, message: format!("{}: {e}", self.addr) })?;
                 let conn = rustls::ClientConnection::new(cfg.clone(), name).map_err(|e| RpcError { code: -1, message: format!("{}: {e}", self.addr) })?;
-                exchange(rustls::StreamOwned::new(conn, s), &req, self.limits.and_then(|l| l.until)).map_err(io)?
+                exchange(rustls::StreamOwned::new(conn, s), &req, self.limits).map_err(io)?
             }
             (_, true) => return Err(RpcError { code: -1, message: format!("{}: no TLS configuration", self.addr) }),
-            _ => exchange(s, &req, self.limits.and_then(|l| l.until)).map_err(io)?,
+            _ => exchange(s, &req, self.limits).map_err(io)?,
         };
         let text = String::from_utf8_lossy(&resp);
         let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
@@ -303,8 +305,8 @@ impl Rpc {
 /// Writes `req` and reads the answer to the end of the connection. Over TLS a peer that closes
 /// without `close_notify` is accepted only when the answer is complete (its `Content-Length`, or
 /// the last chunk), so a truncated answer is never taken for a whole one. An answer that is not
-/// whole at `until` is an error, however steadily it arrives.
-fn exchange<S: Read + Write>(mut s: S, req: &str, until: Option<Instant>) -> std::io::Result<Vec<u8>> {
+/// whole within `limits` (its time, its size) is an error, however steadily it arrives.
+fn exchange<S: Read + Write>(mut s: S, req: &str, limits: Option<Limits>) -> std::io::Result<Vec<u8>> {
     s.write_all(req.as_bytes())?;
     s.flush()?;
     let mut resp = Vec::new();
@@ -320,7 +322,10 @@ fn exchange<S: Read + Write>(mut s: S, req: &str, until: Option<Instant>) -> std
             }
             Err(e) => return Err(e),
         }
-        if until.is_some_and(|t| Instant::now() >= t) {
+        if limits.is_some_and(|l| resp.len() > l.max) {
+            return Err(std::io::Error::other("the answer is too large"));
+        }
+        if limits.and_then(|l| l.until).is_some_and(|t| Instant::now() >= t) {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the answer was not complete in time"));
         }
     }

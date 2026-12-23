@@ -254,6 +254,9 @@ pub struct HostRead {
     pub next: u32,
     /// The boundary they were read at.
     pub to: u32,
+    /// The hosts they were read from: another pair is asked for all of them again.
+    #[serde(default)]
+    pub hosts: Vec<String>,
 }
 
 /// The pause after host sessions that got no further ([`crate::schedule::retry_secs`]).
@@ -262,8 +265,13 @@ pub struct HostRetry {
     /// The hosts it holds for: other hosts are asked at once.
     pub hosts: Vec<String>,
     pub failures: u32,
-    /// Unix time, seconds.
+    /// Unix time, seconds: when the pause ends, and when it began.
     pub at: u64,
+    #[serde(default)]
+    pub since: u64,
+    /// Unix time of the last run in the pause: a long gap is a machine that slept.
+    #[serde(default)]
+    pub seen: u64,
 }
 
 /// A transfer this wallet submitted (third review round, M4): `submitted` until a scanned
@@ -385,9 +393,15 @@ impl Store {
         }
         out
     }
-    /// The block that appended leaf `pos` to the note tree, by this wallet's own scan.
-    pub fn height_of(&self, pos: u64) -> Option<u32> {
-        self.sizes.iter().find(|(_, s)| **s > pos).map(|(h, _)| *h)
+    /// The block and the transfer (its place in the block, and which of its two outputs, 1 or
+    /// 2) that appended leaf `pos` to the note tree, by this wallet's own scan; `None` for a leaf
+    /// no transfer appended.
+    pub fn output_at(&self, pos: u64) -> Option<(u32, usize, u8)> {
+        let height = self.sizes.iter().find(|(_, s)| **s > pos).map(|(h, _)| *h)?;
+        // the first scanned block's first leaf is the canary
+        let first = self.sizes.range(..height).next_back().map_or(1, |(_, s)| *s);
+        let k = pos.checked_sub(first)?;
+        Some((height, (k / 2) as usize, (k % 2) as u8 + 1))
     }
     pub fn leaf(&self, i: usize) -> B48 {
         h(&self.leaves[i])

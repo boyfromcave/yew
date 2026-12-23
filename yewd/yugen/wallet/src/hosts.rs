@@ -64,6 +64,8 @@ fn unhex<const N: usize>(v: &Value) -> Result<[u8; N], String> {
 fn ask(host: &Rpc, method: &str, params: Value) -> Result<Value, String> {
     host.call(method, params).map_err(|x| clip(&format!("mailbox host {}: {}", host.addr, x)))
 }
+/// The largest answer of a host that is read: thousands of packages in one list.
+pub const HOST_ANSWER_MAX: usize = 64 << 20;
 /// The longest a host may leave a call without a byte.
 const HOST_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -127,7 +129,7 @@ impl Pair {
                 Some(t) => r.with_tls(t.clone()),
                 None => r,
             };
-            r.limits = Some(Limits { idle: HOST_IDLE, until: None });
+            r.limits = Some(Limits { idle: HOST_IDLE, until: None, max: HOST_ANSWER_MAX });
             Ok(r)
         };
         let (a, b) = (host(&names[0])?, host(&names[1])?);
@@ -243,7 +245,7 @@ impl Pair {
     /// Every call to the hosts from now on must be over at `until`.
     pub fn set_deadline(&mut self, until: std::time::Instant) {
         for h in [&mut self.a, &mut self.b] {
-            h.limits = Some(Limits { idle: HOST_IDLE, until: Some(until) });
+            h.limits = Some(Limits { idle: HOST_IDLE, until: Some(until), max: HOST_ANSWER_MAX });
         }
     }
 
@@ -266,10 +268,14 @@ impl Pair {
 
     /// The on-chain packages to static address 0 (§17.4) in one mailbox epoch, through the hosts
     /// only: the fixed lists of `SYNC_ADDR_SLOTS` keys (own first, then covers), each list the
-    /// `PKG_BUCKET_BITS + 1` widths; every entry's path checked against the note root of `r`
-    /// ([`Pair::package_roots`]). `Ok` only when every list was answered with a list. The height
-    /// of a note is left 0: the wallet's own scan knows it by the note's position.
-    pub fn epoch_packages(&self, acct: &Account, r: &Roots, epoch: u32, branch_id: u32) -> Result<Vec<NoteRec>, String> {
+    /// `PKG_BUCKET_BITS + 1` widths. `Ok` only when every list was answered with a list.
+    ///
+    /// Every entry of every list, the covers' too, is checked by what is public of it: its path
+    /// against the note root of `r` ([`Pair::package_roots`]), and `place`, the wallet's own
+    /// record of the chain, which gives its height. An entry that fails ends the session at that
+    /// list whoever it is for, and nothing is opened before the last list of the epoch is in:
+    /// what the hosts are asked, and when it ends, does not depend on whose the packages are.
+    pub fn epoch_packages(&self, acct: &Account, r: &Roots, epoch: u32, branch_id: u32, place: &dyn Fn(&Entry) -> Result<u32, String>) -> Result<Vec<NoteRec>, String> {
         let d = AddrId::stat(0);
         acct.ensure(&[d])?;
         let ak = acct.wallet.address_keys(d);
@@ -280,65 +286,81 @@ impl Pair {
             v.dedup();
             v
         };
-        let mut out = Vec::new();
         let mut keys_of_epoch = vec![address::pkg_fetch_buckets(&ek, epoch)];
         while keys_of_epoch.len() < SYNC_ADDR_SLOTS {
             keys_of_epoch.push(lists((draw() % (1 << PKG_BUCKET_BITS)) as u16));
         }
+        let mut own = Vec::new();
         for (slot, list) in keys_of_epoch.iter().enumerate() {
             for &bucket in list {
                 let items = ask(&self.a, "yh_getpackages", json!([epoch, bucket, r.h]))?;
-                let items = items.as_array().ok_or("host fault: a package list is not a list")?;
-                if slot != 0 {
-                    continue; // cover list: downloaded like the own list, then discarded
-                }
-                for it in items {
-                    let entry = hex::decode(it["entry"].as_str().unwrap_or("")).map_err(e)?;
-                    let path_b = hex::decode(it["path"].as_str().unwrap_or("")).map_err(e)?;
-                    if entry.len() < 54 || path_b.len() != TREE_DEPTH * 3 * 48 {
-                        return Err("host fault: malformed package entry".into());
+                for it in items.as_array().ok_or("host fault: a package list is not a list")? {
+                    let x = Entry::parse(it, &r.note_root)?;
+                    let height = place(&x)?;
+                    if slot == 0 {
+                        own.push((x, height)); // (a cover's entry is checked, then discarded)
                     }
-                    let cm: B48 = entry[..48].try_into().unwrap();
-                    let j = entry[48];
-                    let pos = u64::from_le_bytes([entry[49], entry[50], entry[51], entry[52], entry[53], 0, 0, 0]);
-                    let mut path: TPath = [[[0u8; 48]; 3]; TREE_DEPTH];
-                    for (k, c) in path_b.chunks(48).enumerate() {
-                        path[k / 3][k % 3] = c.try_into().unwrap();
-                    }
-                    if root_from_path(&leaf_hash(&cm), pos, &path) != r.note_root {
-                        return Err("host fault: a package entry's path does not reach the agreed note root".into());
-                    }
-                    if !(1..=2).contains(&j) {
-                        continue;
-                    }
-                    let nf1: B32 = unhex(&it["nf1"])?;
-                    let Some(plain) = package::open(&dk, &cm, j, branch_id, acct.network(), &entry[54..]) else { continue };
-                    let nt = Note { asset: ASSET_YEC, v: plain.v, auth: acct.auth(d), nkc: ak.nkc_d, rho: plain.rho, rcm: note::rcm_static(&plain.rseed) };
-                    if plain.rho != note::rho_out(&nf1, j) || nt.cm() != cm {
-                        continue;
-                    }
-                    let nf = note::nullifier(&acct.nk_d(d), &nt.rho, &nt.cm());
-                    out.push(NoteRec {
-                        d: addr_hex(d),
-                        v: nt.v,
-                        auth: hx(&nt.auth),
-                        nkc: hx(&nt.nkc),
-                        rho: hx(&nt.rho),
-                        rcm: hx(&nt.rcm),
-                        pos,
-                        height: 0,
-                        txid: hx(&unhex::<32>(&it["txid"])?),
-                        nf: hx(&nf),
-                        spent_in: None,
-                        spent_height: None,
-                        pending: None,
-                        pending_expiry: None,
-                        applied: true,
-                        memo: (!plain.memo.is_empty()).then(|| hx(&plain.memo)),
-                    });
                 }
             }
         }
+        let mut out = Vec::new();
+        for (x, height) in own {
+            let Some(plain) = package::open(&dk, &x.cm, x.j, branch_id, acct.network(), &x.sealed) else { continue };
+            let nt = Note { asset: ASSET_YEC, v: plain.v, auth: acct.auth(d), nkc: ak.nkc_d, rho: plain.rho, rcm: note::rcm_static(&plain.rseed) };
+            if plain.rho != note::rho_out(&x.nf1, x.j) || nt.cm() != x.cm {
+                continue;
+            }
+            let nf = note::nullifier(&acct.nk_d(d), &nt.rho, &nt.cm());
+            out.push(NoteRec {
+                d: addr_hex(d),
+                v: nt.v,
+                auth: hx(&nt.auth),
+                nkc: hx(&nt.nkc),
+                rho: hx(&nt.rho),
+                rcm: hx(&nt.rcm),
+                pos: x.pos,
+                height,
+                txid: hx(&x.txid),
+                nf: hx(&nf),
+                spent_in: None,
+                spent_height: None,
+                pending: None,
+                pending_expiry: None,
+                applied: true,
+                memo: (!plain.memo.is_empty()).then(|| hx(&plain.memo)),
+            });
+        }
         Ok(out)
+    }
+}
+
+/// An entry of a package list: the output it belongs to, all public, and the sealed package.
+pub struct Entry {
+    pub cm: B48,
+    /// Which output of its transfer, 1 or 2.
+    pub j: u8,
+    pub pos: u64,
+    pub nf1: B32,
+    pub txid: B32,
+    sealed: Vec<u8>,
+}
+
+impl Entry {
+    fn parse(it: &Value, note_root: &B48) -> Result<Entry, String> {
+        let entry = hex::decode(it["entry"].as_str().unwrap_or("")).map_err(e)?;
+        let path_b = hex::decode(it["path"].as_str().unwrap_or("")).map_err(e)?;
+        if entry.len() < 54 || path_b.len() != TREE_DEPTH * 3 * 48 {
+            return Err("host fault: malformed package entry".into());
+        }
+        let cm: B48 = entry[..48].try_into().unwrap();
+        let pos = u64::from_le_bytes([entry[49], entry[50], entry[51], entry[52], entry[53], 0, 0, 0]);
+        let mut path: TPath = [[[0u8; 48]; 3]; TREE_DEPTH];
+        for (k, c) in path_b.chunks(48).enumerate() {
+            path[k / 3][k % 3] = c.try_into().unwrap();
+        }
+        if root_from_path(&leaf_hash(&cm), pos, &path) != *note_root {
+            return Err("host fault: a package entry's path does not reach the agreed note root".into());
+        }
+        Ok(Entry { cm, j: entry[48], pos, nf1: unhex(&it["nf1"])?, txid: unhex(&it["txid"])?, sealed: entry[54..].to_vec() })
     }
 }
