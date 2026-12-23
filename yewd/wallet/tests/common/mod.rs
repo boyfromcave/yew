@@ -75,9 +75,9 @@ pub struct Chain {
     pub vault_height: Option<u64>,
     /// PQREADY's activation height `getblockchaininfo` reports (`50515231`; none: not listed).
     pub pqready_height: Option<u64>,
-    /// The Sapling withdraw-only height `getblockchaininfo.saplingWithdrawOnly` reports (none:
+    /// The Sapling no-deposit height `getblockchaininfo.saplingNoDeposit` reports (none:
     /// the object is absent, as on a node without it).
-    pub sapling_withdraw_only: Option<u64>,
+    pub sapling_no_deposit: Option<u64>,
     /// Every call the mock received, with its parameters, in order.
     pub asked: Vec<(String, Value)>,
     /// The Sapling outputs of each block, by height.
@@ -307,8 +307,8 @@ impl Node for MockNode {
                             v["consensus"]["nextblock"] = json!("50515231");
                         }
                     }
-                    if let Some(h) = c.sapling_withdraw_only {
-                        v["saplingWithdrawOnly"] =
+                    if let Some(h) = c.sapling_no_deposit {
+                        v["saplingNoDeposit"] =
                             json!({"height": h, "nextblock": tip as u64 + 1 >= h});
                     }
                     v["bestblockhash"] = json!(c.blocks[tip].0);

@@ -257,8 +257,7 @@ impl Facade {
             };
         }
         // the ycashd wallet's Yugen account shapes (kogany Yugen M5 Y12, M5-Q9): answered or
-        // merged before the table's arity check, which is the beta3 table's (z_getnewaddress
-        // "yugen" {"onetime": true} has two arguments on the Yugen line)
+        // merged before the table's arity check
         if !self.wallet.disabled && crate::yugen_account::handles(&method) {
             if let Ok(p) = params_of(env.params) {
                 if let Some(r) = crate::yugen_account::call(&method, p).await {

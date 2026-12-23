@@ -118,7 +118,7 @@ class GenTable(BitcoinTestFramework):
             skip = not_forwarded()
             listed = [l.split()[0] for l in n.help().splitlines() if l.strip() and not l.startswith('==')]
             fwd = {}
-            for m in sorted(set(listed) - skip):
+            for m in sorted(m for m in set(listed) - skip if not m.startswith('yugen_')):  # the Yugen wallet's own (yugen.rs)
                 text = n.help(m)
                 lo, hi, tail = probe(n, m, text)
                 if lo is None:

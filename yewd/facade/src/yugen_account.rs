@@ -719,19 +719,19 @@ fn fee_refusal(p: &[Value], what: &str) -> RpcResult<()> {
     }
 }
 
-/// Sapling withdraw-only (ycashd `z_sendmany` from the Yugen account, `yewd_wallet::withdraw_only`):
+/// Sapling no-deposit (ycashd `z_sendmany` from the Yugen account, `yewd_wallet::no_deposit`):
 /// a payment to a Sapling address is a withdrawal to a transparent hop and a deposit into Sapling,
 /// refused by name (before anything is withdrawn) where the node's next block is at or above its
-/// `getblockchaininfo.saplingWithdrawOnly.height`. Read from the node at each call.
-pub(crate) async fn refuse_to_sapling_if_withdraw_only(amount_zat: u64) -> RpcResult<()> {
+/// `getblockchaininfo.saplingNoDeposit.height`. Read from the node at each call.
+pub(crate) async fn refuse_to_sapling_if_no_deposit(amount_zat: u64) -> RpcResult<()> {
     let i = node("getblockchaininfo", json!([])).await?;
     let next = i["blocks"].as_u64().unwrap_or(0).saturating_add(1);
     let next = u32::try_from(next).unwrap_or(u32::MAX);
-    let w = yewd_wallet::withdraw_only::height_of(&i);
-    match w.filter(|_| yewd_wallet::withdraw_only::active(w, next)) {
+    let w = yewd_wallet::no_deposit::height_of(&i);
+    match w.filter(|_| yewd_wallet::no_deposit::active(w, next)) {
         Some(w) => Err((
             -8,
-            yewd_wallet::withdraw_only::message(w, i64::try_from(amount_zat).unwrap_or(i64::MAX)),
+            yewd_wallet::no_deposit::message(w, i64::try_from(amount_zat).unwrap_or(i64::MAX)),
         )),
         None => Ok(()),
     }
@@ -829,7 +829,7 @@ async fn account_sendmany(p: Vec<Value>) -> RpcResult<J> {
         };
     yugen_active_next().await?;
     if matches!(kind, Kind::Sapling) {
-        refuse_to_sapling_if_withdraw_only(amount).await?;
+        refuse_to_sapling_if_no_deposit(amount).await?;
     }
     let ctx = json!({"fromaddress": p[0], "amounts": p[1]});
     // sixth review round, 4(b): the recipient's {"pay_while_undecided": true}
@@ -1729,7 +1729,7 @@ mod tests {
         })
     }
 
-    /// The node's tip and withdraw-only height the mock backend answers `getblockchaininfo` with.
+    /// The node's tip and no-deposit height the mock backend answers `getblockchaininfo` with.
     static MOCK_TIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static MOCK_W: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1754,7 +1754,7 @@ mod tests {
                             let mut info = json!({"blocks": MOCK_TIP.load(Ordering::SeqCst)});
                             let w = MOCK_W.load(Ordering::SeqCst);
                             if w > 0 {
-                                info["saplingWithdrawOnly"] = json!({"height": w,
+                                info["saplingNoDeposit"] = json!({"height": w,
                                 "nextblock": MOCK_TIP.load(Ordering::SeqCst) + 1 >= w});
                             }
                             let out = json!({"result": info, "error": null, "id": rq["id"]});
@@ -1775,27 +1775,27 @@ mod tests {
         )));
     }
 
-    /// Sapling withdraw-only on the Yugen -> Sapling paths (`z_sendmany` from the Yugen account,
+    /// Sapling no-deposit on the Yugen -> Sapling paths (`z_sendmany` from the Yugen account,
     /// `yugen_send`): the height is read from the node at each call; from it the payment is
     /// refused by name before anything is withdrawn (the wallet is never asked), and a boundary
     /// met between the withdrawal and the Sapling leg names the withdrawal and the hop address.
     #[tokio::test]
-    async fn yugen_to_sapling_meets_the_withdraw_only_height() {
+    async fn yugen_to_sapling_meets_the_no_deposit_height() {
         use std::sync::atomic::Ordering;
         mock_backend().await;
         // no height: nothing to refuse
         MOCK_TIP.store(500, Ordering::SeqCst);
-        assert_eq!(refuse_to_sapling_if_withdraw_only(25_000_000).await, Ok(()));
+        assert_eq!(refuse_to_sapling_if_no_deposit(25_000_000).await, Ok(()));
         // below the height (the next block is 159)
         MOCK_W.store(160, Ordering::SeqCst);
         MOCK_TIP.store(158, Ordering::SeqCst);
-        assert_eq!(refuse_to_sapling_if_withdraw_only(25_000_000).await, Ok(()));
+        assert_eq!(refuse_to_sapling_if_no_deposit(25_000_000).await, Ok(()));
         // the next block is the height: account_sendmany's check, and to_sapling's before the
         // withdrawal (its wallet is never called)
         MOCK_TIP.store(159, Ordering::SeqCst);
-        let named = (-8, yewd_wallet::withdraw_only::message(160, 25_000_000));
+        let named = (-8, yewd_wallet::no_deposit::message(160, 25_000_000));
         assert_eq!(
-            refuse_to_sapling_if_withdraw_only(25_000_000).await,
+            refuse_to_sapling_if_no_deposit(25_000_000).await,
             Err(named.clone())
         );
         let wallet = |m: String, _p: Vec<Value>| async move {

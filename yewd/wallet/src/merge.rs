@@ -433,16 +433,13 @@ impl Wallet {
                 }
             }
         }
-        // Sapling withdraw-only (ycashd z_mergetoaddress, TransactionEffects::SaplingWithdrawOnlyRefusal):
+        // Sapling no-deposit (ycashd z_mergetoaddress, TransactionEffects::SaplingNoDepositRefusal):
         // a merge into Sapling of more than the Sapling notes it spends; a merge of Sapling notes
         // alone into Sapling is allowed (its fee comes out of them)
         if dest.is_err() {
-            if let Some(m) = crate::withdraw_only::refusal(
-                next.sapling_withdraw_only,
-                next.height,
-                net,
-                merged_z,
-            ) {
+            if let Some(m) =
+                crate::no_deposit::refusal(next.sapling_no_deposit, next.height, net, merged_z)
+            {
                 return Err(invalid(m));
             }
         }

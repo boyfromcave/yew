@@ -40,13 +40,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  # kogany upgrade/pqready at a3fae43dd (rpcversion 14; its kogany-bin push run holds koganyd-bin)
-  KOGANY_REF: a3fae43dd4b1c3b35f97a2ea5e02699133808b44
+  # kogany upgrade/pqready at f4b64b936 (rpcversion 14; its kogany-bin push run holds koganyd-bin)
+  KOGANY_REF: f4b64b936393829d6ae56421a6e7d8aa20b25107
   YCASH6_REPO: boyfromcave/ycash6
-  # ycash6 upgrade/pqready at 0378051b2 (6.25.0-beta6, rpcversion 14; its node-bin needs a successful push run of
+  # ycash6 upgrade/pqready at 55a5b9593 (#252, rpcversion 14; its node-bin needs a successful push run of
   # yellowback-tests.yml there); moves with KOGANY_REF (the one ycash6 pin here: node-bin, qa/ and zcutil all
   # come from this commit)
-  YCASH6_REF: 0378051b2a9324d14c214f262285993e2fbf91f1
+  YCASH6_REF: 55a5b9593d993a38ea1f7ba84aea7d947acb412d
 
 jobs:
   parity:
