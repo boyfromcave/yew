@@ -12,7 +12,7 @@
 # vault_getinfo.statehash and yed_getstatehash at every sync point, so a green run is the evidence.
 #
 # The S5 exit gate's "nightly green for 7 days" is read from this workflow's scheduled run history
-# on vaults/kogany-compat. Report-only (continue-on-error) until S5's gate is seen green; the
+# on upgrade/pqready. Report-only (continue-on-error) until S5's gate is seen green; the
 # coordinator then removes continue-on-error. Columns 1 and 2 are ycash6's own jobs
 # (yellowback-tests.yml `functional`, the sidecar nightly).
 #
@@ -23,8 +23,7 @@ name: yewd-parity
 
 on:
   schedule:
-    - cron: '41 4 * * *'   # upgrade/yugen, by schedule-fanout
-    - cron: '41 4 * * 0'   # upgrade/vault (weekly), by schedule-fanout
+    - cron: '41 4 * * *'   # upgrade/pqready, by schedule-fanout
   workflow_dispatch:
     inputs:
       rounds:
@@ -40,19 +39,18 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  # kogany upgrade/vault at the beta4 P1 merge (09a4c1408, #49: tag v2, rpcversion 11)
-  KOGANY_REF: 09a4c14084411c92af275994fc3b2e61d0f57118
+  # kogany upgrade/pqready at a3fae43dd (rpcversion 14; its kogany-bin push run holds koganyd-bin)
+  KOGANY_REF: a3fae43dd4b1c3b35f97a2ea5e02699133808b44
   YCASH6_REPO: boyfromcave/ycash6
-  # ycash6 upgrade/vault at 01ec39628 (#151, after the beta4 P1 merge d50e3b843; its node-bin needs a successful push run of
+  # ycash6 upgrade/pqready at 0378051b2 (6.25.0-beta6, rpcversion 14; its node-bin needs a successful push run of
   # yellowback-tests.yml there); moves with KOGANY_REF (the one ycash6 pin here: node-bin, qa/ and zcutil all
   # come from this commit)
-  YCASH6_REF: 01ec39628ee24a58c68aa4bd0c7a2c28dd096d25
+  YCASH6_REF: 0378051b2a9324d14c214f262285993e2fbf91f1
 
 jobs:
-  # The scheduled entry point (2026-12-02, CI efficiency). A schedule fires on the default
-  # branch's copy, so this job dispatches the workflow on the branch itself (its own copy and pins):
-  # upgrade/yugen nightly, upgrade/vault weekly (Sunday's cron). A branch whose tip already has a
-  # successful dispatch or scheduled run of this workflow is skipped: one API check, no waiting.
+  # The scheduled entry point (2026-12-02, CI efficiency): dispatches the workflow on upgrade/pqready,
+  # the only branch with scheduled runs (2026-12-20). A tip that already has a successful dispatched
+  # run of this workflow is skipped: one API check, no waiting.
   schedule-fanout:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
@@ -61,21 +59,17 @@ jobs:
       actions: write
       contents: read
     steps:
-      - name: Dispatch on each due branch whose tip has no green run
+      - name: Dispatch on upgrade/pqready unless its tip has a green run
         env:
           GH_TOKEN: ${{ github.token }}
-          WEEKLY: ${{ github.event.schedule == '41 4 * * 0' }}
         run: |
-          branches=upgrade/yugen
-          [ "$WEEKLY" = true ] && branches="upgrade/vault"
-          for b in $branches; do
-            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$b" -q .sha) || { echo "::warning::no branch $b"; continue; }
-            ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/yewd-parity.yml/runs?head_sha=$sha&status=success&per_page=20" \
-                 -q '[.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "schedule")] | length')
-            if [ "$ok" != 0 ]; then echo "$b $sha already green: skipped"; continue; fi
-            gh workflow run yewd-parity.yml --repo "$GITHUB_REPOSITORY" --ref "$b" \
-              || echo "::warning::could not dispatch yewd-parity.yml on $b"
-          done
+          b=upgrade/pqready
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$b" -q .sha)
+          # Dispatched runs only: a green scheduled run is this job itself, on the same tip.
+          ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/yewd-parity.yml/runs?head_sha=$sha&event=workflow_dispatch&status=success&per_page=1" \
+               -q .total_count)
+          if [ "$ok" != 0 ]; then echo "$b $sha already green: skipped"; exit 0; fi
+          gh workflow run yewd-parity.yml --repo "$GITHUB_REPOSITORY" --ref "$b"
 
   parity:
     if: github.event_name == 'workflow_dispatch'
