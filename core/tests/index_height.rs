@@ -19,7 +19,7 @@ use yew_core::net::tls::Server;
 use yew_core::net::{rpc, CompactClient};
 use yew_core::params::Network;
 use yew_core::script;
-use yew_core::store::HistoryRow;
+use yew_core::store::{HistoryRow, MintKind, MintRow, MintState};
 use yew_core::sync::{self, SyncReport};
 use yew_core::tx::{OutPoint, Transaction, TxIn, TxOut};
 use yew_core::wallet::{Wallet, WalletError};
@@ -79,6 +79,11 @@ struct Chain {
     refuses: bool,
     /// The history of this address is refused.
     refused: String,
+    /// Questions answered by another server, with this height: the history of an address, histories
+    /// `"from the birthday"`, `"coins"`, `"pq coins"`.
+    behind: HashMap<String, u64>,
+    /// The height the last answer was made at.
+    read: u64,
     /// Requests are refused from this one on (0 = never); this one after its messages were sent.
     stop: usize,
     /// Post-quantum addresses are refused, as by a server that does not index them.
@@ -128,8 +133,12 @@ impl Chain {
         let script_of =
             |a: &str| match yew_core::keys::parse_address(Network::Regtest, a).map(|a| a.kind) {
                 Ok(yew_core::keys::AddressKind::P2pkh(h)) => Ok(script::p2pkh_script(&h)),
-                _ => Err(()),
+                _ => yew_core::keys::parse_pq_yec_address(Network::Regtest, a)
+                    .map(|id| yew_core::pq::pqpkh_script(&id).unwrap())
+                    .map_err(|_| ()),
             };
+        let level = |c: &Chain, key: &str| c.behind.get(key).copied().unwrap_or(c.index);
+        self.read = self.index;
         match method {
             "GetLightdInfo" => Ok(vec![rpc::LightdInfo {
                 chain_name: "regtest".into(),
@@ -158,6 +167,10 @@ impl Chain {
                 let r = f.range.unwrap();
                 let (from, to) = (r.start.unwrap().height, r.end.unwrap().height);
                 self.ranges.push((from, to));
+                self.read = level(self, &f.address);
+                if from <= 5 {
+                    self.read = self.read.min(level(self, "from the birthday"));
+                }
                 if f.address == self.refused {
                     return Err(14);
                 }
@@ -168,13 +181,13 @@ impl Chain {
                     return Ok(messages.clone());
                 }
                 let Ok(s) = script_of(&f.address) else {
-                    return Ok(vec![]); // a post-quantum address: nothing there
+                    return Ok(vec![]);
                 };
                 let outs = self.outputs();
                 Ok(self
                     .txs
                     .iter()
-                    .filter(|(h, _)| (from..=to.min(self.index)).contains(h))
+                    .filter(|(h, _)| (from..=to.min(self.read)).contains(h))
                     .filter(|(_, t)| {
                         t.vout.iter().any(|o| o.script_pubkey == s)
                             || t.vin.iter().any(|i| {
@@ -190,7 +203,9 @@ impl Chain {
                 if self.no_pq && a.addresses.iter().any(|a| pq(a)) {
                     return Err(3);
                 }
-                let read = || self.txs.iter().filter(|(h, _)| *h <= self.index);
+                let of_pq = a.addresses.iter().any(|a| pq(a));
+                self.read = level(self, if of_pq { "pq coins" } else { "coins" });
+                let read = || self.txs.iter().filter(|(h, _)| *h <= self.read);
                 let mut l = rpc::GetAddressUtxosReplyList::default();
                 for address in &a.addresses {
                     let Ok(s) = script_of(address) else { continue };
@@ -261,7 +276,7 @@ fn listen(chain: Shared) -> Server {
                             let states = c.states && method.contains("ddress");
                             let cut =
                                 c.stop != 0 && c.requests == c.stop && method != "GetTransaction";
-                            (a, c.index, states, c.latency, cut)
+                            (a, c.read, states, c.latency, cut)
                         };
                         tokio::time::sleep(latency).await;
                         let head = http::Response::builder()
@@ -571,7 +586,7 @@ async fn the_history_is_read_again_once() {
         w.store
             .upsert_history(&HistoryRow {
                 height: 0,
-                yec_delta: 0,
+                yec_delta: if states { 0 } else { 2 * YEC },
                 verdict: "expired".into(),
                 label: "expired".into(),
                 labelled: true,
@@ -1029,4 +1044,369 @@ async fn a_falcon_token_with_vault_owner_change() {
         (got.height, got.yec_delta),
         (104, 3 * YEC + yew_core::params::TOKEN_VALUE)
     );
+}
+
+/// `value` to the post-quantum (SLH-DSA) address of own key number `to`.
+fn pay_pq(w: &Wallet, to: usize, value: i64) -> Transaction {
+    let mut t = pay(w, to, value, &[]);
+    let id = w.pq_owner_id(w.addresses().unwrap()[to].index);
+    t.vout[0].script_pubkey = yew_core::pq::pqpkh_script(&id).unwrap();
+    t
+}
+
+fn pq_address(w: &Wallet, i: usize) -> String {
+    let id = w.pq_owner_id(w.addresses().unwrap()[i].index);
+    yew_core::keys::encode_pq_yec(Network::Regtest, &id).unwrap()
+}
+
+/// `t`, broadcast by this wallet: its record, its row, and `coin` locked by it.
+fn broadcast(w: &Wallet, t: &Transaction, coin: &Transaction, delta: i64) {
+    let id = t.txid().unwrap();
+    w.store
+        .insert_pending_tx(&id, &t.serialize().unwrap(), t.expiry_height.into())
+        .unwrap();
+    let reason = format!("spent-by:{}", yew_core::tx::txid_hex(&id));
+    w.store.lock(&out(coin), &reason, 0).unwrap();
+    w.store
+        .upsert_history(&HistoryRow {
+            txid: id,
+            height: 0,
+            pending: true,
+            yec_delta: delta,
+            ..row(w, coin).unwrap()
+        })
+        .unwrap();
+}
+
+/// One of the answers of a sync comes from a server that is behind the others: only the blocks
+/// that one had read count, and what it left out is found later.
+#[tokio::test]
+async fn one_answer_that_is_behind() {
+    let (w, _c, chain) = wallet(100, true).await;
+    let old = pay(&w, 0, YEC, &[]);
+    let pq = pay_pq(&w, 1, 2 * YEC);
+    let address = w.addresses().unwrap()[0].address_s.clone();
+    let slh = pq_address(&w, 1);
+    drop((w, chain));
+    for (question, missed) in [
+        (address, Some(&old)),
+        (slh, Some(&pq)),
+        ("coins".into(), None),
+        ("pq coins".into(), None),
+    ] {
+        let (mut w, mut c, chain) = wallet(100, true).await;
+        {
+            let mut c = chain.lock().unwrap();
+            c.txs = vec![(106, old.clone()), (107, pq.clone())];
+            (c.tip, c.index) = (120, 120);
+            c.behind.insert(question.clone(), 104);
+        }
+        run(&mut w, &mut c).await;
+        assert_eq!(scanned(&w), 104, "{question}");
+        for t in [&old, &pq] {
+            let left_out = missed.is_some_and(|m| m == t);
+            assert_eq!(row(&w, t).is_none(), left_out, "{question}");
+        }
+        chain.lock().unwrap().behind.clear();
+        run(&mut w, &mut c).await;
+        assert_eq!(row(&w, &old).unwrap().yec_delta, YEC);
+        assert_eq!(row(&w, &pq).unwrap().yec_delta, 2 * YEC, "{question}");
+        assert_eq!(scanned(&w), 120);
+    }
+}
+
+/// An own payment near its expiry, on a server that is behind: it is not given up, and its coin not
+/// offered again, before its last block was read; with a server that does not say how far it had
+/// read, not before 30 blocks more. The same for a mint's carrier.
+#[tokio::test]
+async fn an_expiry_the_server_has_not_read() {
+    for states in [true, false] {
+        let (mut w, mut c, chain) = wallet(100, states).await;
+        let coin = pay(&w, 0, 5 * YEC, &[]);
+        {
+            let mut c = chain.lock().unwrap();
+            c.txs = vec![(101, coin.clone())];
+            (c.tip, c.index) = (102, 102);
+        }
+        run(&mut w, &mut c).await;
+        let mut t = pay(&w, 1, 4 * YEC, &[out(&coin)]);
+        t.expiry_height = 142;
+        broadcast(&w, &t, &coin, -YEC);
+        let gone = [9; 32];
+        w.store.insert_mint(&carrier(gone, 142)).unwrap();
+        {
+            let mut c = chain.lock().unwrap();
+            c.txs.push((140, t.clone()));
+            (c.tip, c.index) = (145, 138);
+        }
+        run(&mut w, &mut c).await;
+        let r = row(&w, &t).unwrap();
+        assert!(r.pending && r.label != "expired", "states {states}: {r:?}");
+        assert_eq!(yec(&w), 0, "states {states}: the coin is spent");
+        assert_eq!(w.store.locks().unwrap().len(), 1);
+        let state = |w: &Wallet| w.store.mints().unwrap()[0].state;
+        assert_eq!(state(&w), MintState::CarrierSent, "states {states}");
+        {
+            let mut c = chain.lock().unwrap();
+            (c.tip, c.index) = (150, 150);
+        }
+        run(&mut w, &mut c).await;
+        let r = row(&w, &t).unwrap();
+        assert_eq!((r.height, r.yec_delta, r.pending), (140, -YEC, false));
+        assert_eq!(yec(&w), 4 * YEC);
+        {
+            let mut c = chain.lock().unwrap();
+            (c.tip, c.index) = (173, 173);
+        }
+        run(&mut w, &mut c).await;
+        assert_eq!(state(&w), MintState::Failed, "states {states}: in the end");
+    }
+}
+
+/// A mint whose carrier `txid` was broadcast.
+fn carrier(txid: [u8; 32], expiry_height: u32) -> MintRow {
+    MintRow {
+        id: 0,
+        kind: MintKind::Mint,
+        state: MintState::CarrierSent,
+        created_height: 102,
+        cents: 10_000,
+        lock_blocks: 48,
+        term_class: "A".into(),
+        ref_height: 100,
+        lock_height: 148,
+        claim_height: 172,
+        collateral_zat: YEC,
+        fee_zat: 0,
+        payee: String::new(),
+        attest_fee_zat: 0,
+        attest_payee: String::new(),
+        residual_zat: 0,
+        bundle: vec![],
+        bundle_seqs: String::new(),
+        carrier_hash160: [1; 20],
+        owner_hash160: [2; 20],
+        carrier_txid: txid,
+        carrier_vout: 0,
+        main_txid: [0; 32],
+        sweep_txid: [0; 32],
+        expiry_height,
+        vault_txid: [0; 32],
+        owner: None,
+        note: String::new(),
+    }
+}
+
+/// The next server is behind the last one. Its list of coins says nothing about later blocks: a coin
+/// the history shows spent there is not offered again, one received there stays, public and
+/// post-quantum.
+#[tokio::test]
+async fn a_list_of_coins_that_is_behind() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let (x, y) = (pay(&w, 0, YEC, &[]), pay(&w, 1, 2 * YEC, &[]));
+    {
+        let mut c = chain.lock().unwrap();
+        c.txs = vec![(101, x.clone()), (102, y.clone())];
+        (c.tip, c.index) = (102, 102);
+    }
+    run(&mut w, &mut c).await;
+    // an own payment, and a spend made with the same seed elsewhere
+    let own = pay(&w, 2, YEC / 2, &[out(&x)]);
+    broadcast(&w, &own, &x, -YEC / 2);
+    let other = pay(&w, 3, YEC / 4, &[out(&y)]);
+    let pq = pay_pq(&w, 4, 7 * YEC);
+    {
+        let mut c = chain.lock().unwrap();
+        c.txs.extend([(107, own), (108, other), (108, pq.clone())]);
+        (c.tip, c.index) = (110, 110);
+    }
+    run(&mut w, &mut c).await;
+    let coins = |w: &Wallet| {
+        let mut v: Vec<_> = (w.store.utxos().unwrap().into_iter())
+            .map(|u| (u.outpoint.txid, u.value, u.class))
+            .collect();
+        v.sort_by_key(|u| u.0);
+        v
+    };
+    let (before, history) = (coins(&w), rows(&w));
+    assert_eq!(before.len(), 3);
+    assert_eq!(yec(&w), 3 * YEC / 4);
+    for index in [105, 107] {
+        chain.lock().unwrap().index = index;
+        run(&mut w, &mut c).await;
+        assert_eq!(scanned(&w), index);
+        assert_eq!(coins(&w), before, "index {index}");
+        assert_eq!(yec(&w), 3 * YEC / 4, "index {index}");
+        assert_eq!(rows(&w), history, "index {index}");
+    }
+    // a reorganisation takes the later blocks away: the coins are back, the received ones gone, also
+    // when only the histories cover it
+    {
+        let mut c = chain.lock().unwrap();
+        c.txs.truncate(2);
+        (c.tip, c.index) = (111, 111);
+        c.behind = [("coins".into(), 105), ("pq coins".into(), 105)].into();
+    }
+    run(&mut w, &mut c).await;
+    assert_eq!(yec(&w), 3 * YEC);
+    assert_eq!(coins(&w).len(), 2);
+}
+
+/// A list of coins that is ahead of the histories: the coin is gone from it, its spend not seen
+/// yet. The lock stays with the payment, so a list that is behind does not offer the coin again.
+#[tokio::test]
+async fn a_lock_stays_while_its_payment_is_pending() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let coin = pay(&w, 0, YEC, &[]);
+    {
+        let mut c = chain.lock().unwrap();
+        c.txs = vec![(101, coin.clone())];
+        (c.tip, c.index) = (102, 102);
+    }
+    run(&mut w, &mut c).await;
+    let t = pay(&w, 1, YEC / 2, &[out(&coin)]);
+    broadcast(&w, &t, &coin, -YEC / 2);
+    {
+        let mut c = chain.lock().unwrap();
+        c.txs.push((104, t));
+        (c.tip, c.index) = (104, 103);
+        c.behind.insert("coins".into(), 104);
+    }
+    run(&mut w, &mut c).await;
+    chain.lock().unwrap().behind.clear();
+    run(&mut w, &mut c).await;
+    assert_eq!(yec(&w), 0, "the coin is spent");
+    chain.lock().unwrap().index = 104;
+    run(&mut w, &mut c).await;
+    assert_eq!(yec(&w), YEC / 2);
+    assert!(w.store.locks().unwrap().is_empty());
+}
+
+/// Two syncs of one file: the one that started first stops, and neither loses a row.
+#[tokio::test]
+async fn two_syncs_of_one_file() {
+    let (w, c, chain) = wallet(100, true).await;
+    let t = pay(&w, 0, YEC, &[]);
+    {
+        let mut c = chain.lock().unwrap();
+        c.txs = vec![(105, t.clone())];
+        (c.tip, c.index) = (130, 130);
+        c.latency = Duration::from_millis(5);
+        c.requests = 0;
+    }
+    let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+    let open = || Wallet::open(path.to_str().unwrap(), Network::Regtest, WORDS, "", None).unwrap();
+    let (mut a, mut b) = (open(), open());
+    let (mut ca, mut cb) = (c.clone(), c);
+    let first = sync::sync(&mut a, &mut ca, None);
+    let second = async {
+        while chain.lock().unwrap().requests < 12 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        sync::sync(&mut b, &mut cb, None).await
+    };
+    let (first, second) = tokio::join!(first, second);
+    let e = first.unwrap_err().to_string();
+    assert!(e.contains("another sync"), "{e}");
+    second.unwrap();
+    let r = row(&w, &t).unwrap();
+    assert_eq!((r.height, r.pending), (105, false));
+}
+
+/// The re-read is not done while its server is behind what this sync had read.
+#[tokio::test]
+async fn a_re_read_from_a_server_that_is_behind() {
+    let (mut w, mut c, chain, [missed, _, spend]) = older(true).await;
+    let behind = ("from the birthday".to_string(), 39);
+    chain.lock().unwrap().behind.extend([behind]);
+    assert!(run(&mut w, &mut c).await.history_unchecked);
+    assert!(row(&w, &missed).is_none());
+    chain.lock().unwrap().behind.clear();
+    w.store.set_meta("history_recheck_wait", "").unwrap();
+    assert!(!run(&mut w, &mut c).await.history_unchecked);
+    assert_eq!(row(&w, &missed).unwrap().height, 40);
+    assert_eq!(row(&w, &spend).unwrap().yec_delta, -1000);
+}
+
+/// A use the re-read finds extends the gap, and the new addresses are read by it too.
+#[tokio::test]
+async fn a_re_read_that_finds_more_addresses() {
+    let (f, _dir) = further();
+    let (mut w, mut c, chain, _) = older(true).await;
+    let (used, last) = (pay(&f, 15, YEC, &[]), pay(&f, 30, YEC, &[]));
+    chain
+        .lock()
+        .unwrap()
+        .txs
+        .extend([(42, used), (43, last.clone())]);
+    assert!(!run(&mut w, &mut c).await.history_unchecked);
+    assert_eq!(row(&w, &last).expect("past the gap").height, 43);
+}
+
+/// While a server does not look up post-quantum addresses, their history is not counted as read: it
+/// is read from the birthday by a server that does, before the first re-read and after it.
+#[tokio::test]
+async fn post_quantum_history_is_made_up_for() {
+    for done in [false, true] {
+        let (mut w, mut c, chain) = wallet(30, true).await;
+        let t = pay_pq(&w, 2, YEC);
+        {
+            let mut c = chain.lock().unwrap();
+            c.txs = vec![(40, t.clone())];
+            c.no_pq = true;
+            (c.tip, c.index) = (100, 100);
+        }
+        if !done {
+            w.store.set_meta("history_recheck", "").unwrap();
+        }
+        let r = run(&mut w, &mut c).await;
+        assert!(r.pq_unindexed && !r.history_unchecked);
+        assert!(row(&w, &t).is_none());
+        chain.lock().unwrap().no_pq = false;
+        assert!(!run(&mut w, &mut c).await.history_unchecked);
+        let r = row(&w, &t).unwrap_or_else(|| panic!("done {done}: no row"));
+        assert_eq!((r.height, r.yec_delta), (40, YEC));
+    }
+}
+
+/// A row knows that its transaction carries data, or has a shielded part.
+#[tokio::test]
+async fn a_row_keeps_what_its_transaction_has() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let mut data = pay(&w, 0, YEC, &[]);
+    data.vout.push(TxOut {
+        value: 0,
+        script_pubkey: vec![0x6a, 2, 7, 7],
+    });
+    let plain = pay(&w, 0, 2 * YEC, &[]);
+    // the same with one Sapling output: 948 bytes, and the binding signature
+    let mut raw = plain.serialize().unwrap();
+    let end = raw.len() - 3; // no spends, no outputs, no joinsplits
+    raw.truncate(end);
+    raw.extend([0, 1]);
+    raw.extend([0; 948]);
+    raw.push(0);
+    raw.extend([0; 64]);
+    let (parsed, shielded) = Transaction::parse(&raw).unwrap();
+    assert!(parsed.shielded.any());
+    let messages = [
+        (101, data.serialize().unwrap()),
+        (102, plain.serialize().unwrap()),
+        (103, raw),
+    ];
+    {
+        let mut c = chain.lock().unwrap();
+        let encode = |(height, data)| rpc::RawTransaction { data, height }.encode_to_vec();
+        let address = w.addresses().unwrap()[0].address_s.clone();
+        c.bulk.insert(address, messages.map(encode).to_vec());
+        (c.tip, c.index) = (104, 104);
+    }
+    run(&mut w, &mut c).await;
+    let has = |txid: [u8; 32]| {
+        let r = w.store.history_row(&txid).unwrap().unwrap();
+        (r.has_payload, r.shielded)
+    };
+    assert_eq!(has(data.txid().unwrap()), (true, false));
+    assert_eq!(has(plain.txid().unwrap()), (false, false));
+    assert_eq!(has(shielded), (false, true));
 }

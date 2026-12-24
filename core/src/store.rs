@@ -40,6 +40,9 @@ pub enum StoreError {
     /// A stored value did not parse (class name, number).
     #[error("corrupt store: {0}")]
     Corrupt(String),
+    /// Another sync of the same file started ([`Store::begin_found`]).
+    #[error("another sync of this wallet file started; this one stopped")]
+    OtherSync,
 }
 
 /// The schema version this build writes and reads.
@@ -519,6 +522,7 @@ CREATE TABLE IF NOT EXISTS found_txs (id INTEGER PRIMARY KEY, txid BLOB NOT NULL
 CREATE TABLE IF NOT EXISTS pending_txs (txid BLOB PRIMARY KEY, raw BLOB NOT NULL, expiry_height INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS own_outputs (txid BLOB NOT NULL, n INTEGER NOT NULL, value INTEGER NOT NULL, hash160 BLOB NOT NULL, PRIMARY KEY (txid, n));
 CREATE TABLE IF NOT EXISTS own_tokens (txid BLOB NOT NULL, n INTEGER NOT NULL, cents INTEGER NOT NULL, PRIMARY KEY (txid, n));
+CREATE TABLE IF NOT EXISTS spent_outputs (txid BLOB NOT NULL, n INTEGER NOT NULL, spender BLOB NOT NULL, PRIMARY KEY (txid, n, spender));
 CREATE TABLE IF NOT EXISTS spent_tokens (spender BLOB NOT NULL, txid BLOB NOT NULL, n INTEGER NOT NULL, cents INTEGER NOT NULL, PRIMARY KEY (spender, txid, n));
 CREATE TABLE IF NOT EXISTS mints (
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, state TEXT NOT NULL,
@@ -768,10 +772,12 @@ impl Store {
         &self,
         f: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(StoreError::from)?;
+        // Immediate: another opener of the file waits here, not half-way through `f`.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(StoreError::from)?;
         let v = f()?;
         tx.commit().map_err(StoreError::from)?;
         Ok(v)
@@ -917,6 +923,29 @@ impl Store {
     }
 
     // ---- found_txs: what a running sync has read so far, saved to history when it has read all
+
+    /// Start a run: forget what other runs found, and make them stop ([`Store::check_found`]).
+    /// Returns the run's name.
+    pub fn begin_found(&self) -> Result<String, StoreError> {
+        self.atomically(|| {
+            self.clear_found()?;
+            let run: String = self
+                .conn
+                .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+            self.set_meta("found_run", &run)?;
+            Ok(run)
+        })
+    }
+
+    /// Fails when another run started after `run`: the table is not this one's any more. To be
+    /// called in the transaction that reads or writes the table.
+    pub fn check_found(&self, run: &str) -> Result<(), StoreError> {
+        if self.meta("found_run")?.as_deref() == Some(run) {
+            Ok(())
+        } else {
+            Err(StoreError::OtherSync)
+        }
+    }
 
     /// Forget every found transaction.
     pub fn clear_found(&self) -> Result<(), StoreError> {
@@ -1311,6 +1340,26 @@ impl Store {
             params![op.txid.as_slice(), op.n, value, hash160.as_slice()],
         )?;
         Ok(())
+    }
+
+    /// Remember that the confirmed transaction `spender` spent an own output.
+    pub fn insert_spent_output(&self, op: &OutPoint, spender: &[u8; 32]) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO spent_outputs (txid, n, spender) VALUES (?1, ?2, ?3)",
+            params![op.txid.as_slice(), op.n, spender.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Does the history hold a spend of `op` that confirmed above `height`?
+    pub fn spent_above(&self, op: &OutPoint, height: u64) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM spent_outputs s JOIN history h ON h.txid = s.spender
+                 WHERE s.txid = ?1 AND s.n = ?2 AND h.pending = 0 AND h.height > ?3",
+            )?
+            .exists(params![op.txid.as_slice(), op.n, height as i64])?)
     }
 
     /// The value of an own output, if known.
