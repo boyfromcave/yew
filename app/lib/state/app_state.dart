@@ -53,6 +53,10 @@ class AppState extends ChangeNotifier {
 
   /// The last sync's note that the history is still to be read once more; empty when it was.
   String historyNote = '';
+
+  /// The last sync's note that the server was behind the chain: up to which block the balance is
+  /// known; empty when it was level.
+  String behindNote = '';
   String? lastError;
   WalletSettings settings = const WalletSettings();
   Balances balances = const Balances(
@@ -278,6 +282,7 @@ class AppState extends ChangeNotifier {
           shieldedNote = e.shieldedMessage;
           pqUnindexed = e.pqUnindexed;
           historyNote = e.historyNote;
+          behindNote = e.behindNote;
         }
         if (e.stage == SyncStage.probing || e.stage == SyncStage.done) {
           yellowbackUsable = e.yellowbackUsable;

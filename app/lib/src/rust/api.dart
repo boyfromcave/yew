@@ -2766,6 +2766,10 @@ class SyncEvent {
   /// ([`crate::sync::HISTORY_UNCHECKED_NOTE`]), else empty.
   final String historyNote;
 
+  /// On `Done`: the line to show in place of the height synced to while the server is behind
+  /// the chain ([`crate::sync::SyncReport::behind_note`]), else empty.
+  final String behindNote;
+
   const SyncEvent({
     required this.stage,
     required this.message,
@@ -2778,6 +2782,7 @@ class SyncEvent {
     required this.shieldedMessage,
     required this.pqUnindexed,
     required this.historyNote,
+    required this.behindNote,
   });
 
   @override
@@ -2792,7 +2797,8 @@ class SyncEvent {
       shieldedSendable.hashCode ^
       shieldedMessage.hashCode ^
       pqUnindexed.hashCode ^
-      historyNote.hashCode;
+      historyNote.hashCode ^
+      behindNote.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2809,7 +2815,8 @@ class SyncEvent {
           shieldedSendable == other.shieldedSendable &&
           shieldedMessage == other.shieldedMessage &&
           pqUnindexed == other.pqUnindexed &&
-          historyNote == other.historyNote;
+          historyNote == other.historyNote &&
+          behindNote == other.behindNote;
 }
 
 /// A stage of [`sync_now`].

@@ -298,6 +298,7 @@ class _SendScreenState extends State<SendScreen> {
                     }),
             ),
             const SizedBox(height: 16),
+            if (app.behindNote.isNotEmpty) Text(app.behindNote, key: const Key('server-behind'), style: t.bodySmall),
             Text(
               _asset == Asset.yed
                   ? '${formatYed(app.balances.yedCents)} YED available'

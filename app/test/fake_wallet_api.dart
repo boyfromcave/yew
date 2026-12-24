@@ -577,6 +577,7 @@ class FakeWalletApi implements WalletApi {
   /// The fake sync's `Done` reports a server that cannot index post-quantum addresses.
   bool pqUnindexed = false;
   String historyNote = '';
+  String behindNote = '';
   List<PqSource> pqSourcesAnswer = const [];
   Object? pqPreviewError;
   Object? pqConfirmError;
@@ -720,9 +721,9 @@ class FakeWalletApi implements WalletApi {
     calls.add('sync');
     if (syncController != null) return syncController!.stream;
     return Stream.fromIterable([
-      const SyncEvent(stage: SyncStage.connecting, message: 'Connecting', tip: 0, syncHeight: 0, yellowbackUsable: false, percent: 0, shieldedHeight: 0, shieldedSendable: false, shieldedMessage: '', pqUnindexed: false, historyNote: ''),
-      SyncEvent(stage: SyncStage.probing, message: 'Yellowback service present', tip: 484, syncHeight: 0, yellowbackUsable: yellowbackPresent, percent: 0, shieldedHeight: 0, shieldedSendable: false, shieldedMessage: '', pqUnindexed: false, historyNote: ''),
-      SyncEvent(stage: SyncStage.done, message: 'Synced to 484', tip: 484, syncHeight: 484, yellowbackUsable: yellowbackPresent, percent: 100, shieldedHeight: 0, shieldedSendable: false, shieldedMessage: '', pqUnindexed: pqUnindexed, historyNote: historyNote),
+      const SyncEvent(stage: SyncStage.connecting, message: 'Connecting', tip: 0, syncHeight: 0, yellowbackUsable: false, percent: 0, shieldedHeight: 0, shieldedSendable: false, shieldedMessage: '', pqUnindexed: false, historyNote: '', behindNote: ''),
+      SyncEvent(stage: SyncStage.probing, message: 'Yellowback service present', tip: 484, syncHeight: 0, yellowbackUsable: yellowbackPresent, percent: 0, shieldedHeight: 0, shieldedSendable: false, shieldedMessage: '', pqUnindexed: false, historyNote: '', behindNote: ''),
+      SyncEvent(stage: SyncStage.done, message: 'Synced to 484', tip: 484, syncHeight: 484, yellowbackUsable: yellowbackPresent, percent: 100, shieldedHeight: 0, shieldedSendable: false, shieldedMessage: '', pqUnindexed: pqUnindexed, historyNote: historyNote, behindNote: behindNote),
     ]);
   }
 

@@ -113,7 +113,7 @@ async function main() {
     const r = currentRoute(); const body = h("div");
     shell(r.name, body);
     switch (r.name) {
-      case "send": unsub = renderSend(body, send); break;
+      case "send": unsub = renderSend(body, send, () => home.state.behindNote); break;
       case "move": unsub = renderMove(body, move); break;
       case "receive": unsub = renderReceive(body, receive); break;
       case "history": unsub = renderHistory(body, history); break;

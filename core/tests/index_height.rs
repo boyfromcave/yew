@@ -15,11 +15,12 @@ use std::time::{Duration, Instant};
 
 use prost::Message;
 use tonic::codegen::http;
+use yew_core::build::terms::VaultTerms;
 use yew_core::net::tls::Server;
 use yew_core::net::{rpc, CompactClient};
 use yew_core::params::Network;
 use yew_core::script;
-use yew_core::store::{HistoryRow, MintKind, MintRow, MintState};
+use yew_core::store::{HistoryRow, IntentState, MintKind, MintRow, MintState};
 use yew_core::sync::{self, SyncReport};
 use yew_core::tx::{OutPoint, Transaction, TxIn, TxOut};
 use yew_core::wallet::{Wallet, WalletError};
@@ -82,14 +83,23 @@ struct Chain {
     /// Questions answered by another server, with this height: the history of an address, histories
     /// `"from the birthday"`, `"coins"`, `"pq coins"`.
     behind: HashMap<String, u64>,
-    /// The height the last answer was made at.
+    /// The one of these questions whose answer does not say a height.
+    silent: String,
+    /// The height the last answer was made at, and whether it says so.
     read: u64,
+    says: bool,
+    /// The answer to this request waits until `hold` is 0 again.
+    hold: usize,
+    held: bool,
     /// Requests are refused from this one on (0 = never); this one after its messages were sent.
     stop: usize,
     /// Post-quantum addresses are refused, as by a server that does not index them.
     no_pq: bool,
     /// The tokens the Yellowback service lists.
     tokens: Vec<rpc::YedToken>,
+    /// The vault the Yellowback service knows.
+    vault: Option<rpc::YedVault>,
+    price: i64,
     /// Ready messages of the history of an address, before `txs`.
     bulk: HashMap<String, Vec<Vec<u8>>>,
     /// What each answer waits (a phone's round trip).
@@ -99,6 +109,8 @@ struct Chain {
     /// `GetTaddressTxids` ranges asked, and all bytes sent.
     ranges: Vec<(u64, u64)>,
     requests: usize,
+    /// The method of each request.
+    methods: Vec<String>,
     /// `GetAddressUtxos` questions.
     lists: usize,
     bytes: usize,
@@ -131,6 +143,7 @@ impl Chain {
         if self.stop != 0 && self.requests > self.stop && method != "GetTransaction" {
             return Err(14);
         }
+        self.methods.push(method.into());
         let pq = |a: &str| yew_core::keys::parse_pq_yec_address(Network::Regtest, a).is_ok();
         let script_of =
             |a: &str| match yew_core::keys::parse_address(Network::Regtest, a).map(|a| a.kind) {
@@ -141,6 +154,7 @@ impl Chain {
             };
         let level = |c: &Chain, key: &str| c.behind.get(key).copied().unwrap_or(c.index);
         self.read = self.index;
+        self.says = self.states;
         match method {
             "GetLightdInfo" => Ok(vec![rpc::LightdInfo {
                 chain_name: "regtest".into(),
@@ -170,7 +184,9 @@ impl Chain {
                 let (from, to) = (r.start.unwrap().height, r.end.unwrap().height);
                 self.ranges.push((from, to));
                 self.read = level(self, &f.address);
+                self.says &= f.address != self.silent;
                 if from <= 5 {
+                    self.says &= self.silent != "from the birthday";
                     self.read = self.read.min(level(self, "from the birthday"));
                 }
                 if f.address == self.refused {
@@ -241,8 +257,13 @@ impl Chain {
                     .filter(|t| a.addresses.contains(&t.address));
                 Ok(own.map(|t| t.encode_to_vec()).collect())
             }
+            "GetVault" => Ok(vec![self.vault.clone().ok_or(12u32)?.encode_to_vec()]),
             "GetTxInfo" => Ok(vec![rpc::YedTxInfo::default().encode_to_vec()]),
-            "GetPrice" => Ok(vec![rpc::YedPrice::default().encode_to_vec()]),
+            "GetPrice" => Ok(vec![rpc::YedPrice {
+                p_mint: self.price,
+                ..Default::default()
+            }
+            .encode_to_vec()]),
             _ => Err(12),
         }
     }
@@ -271,18 +292,22 @@ fn listen(chain: Shared) -> Server {
                             let _ = b.flow_control().release_capacity(d.len());
                             body.extend_from_slice(&d);
                         }
-                        let (answer, index, states, latency, cut) = {
+                        let (answer, index, states, latency, cut, number) = {
                             let mut c = chain.lock().unwrap();
                             let a = c.answer(&method, &body[5..]);
                             if let Ok(m) = &a {
                                 c.bytes += m.iter().map(|x| x.len() + 5).sum::<usize>();
                             }
-                            let states = c.states && method.contains("ddress");
+                            let states = c.says && method.contains("ddress");
                             let cut =
                                 c.stop != 0 && c.requests == c.stop && method != "GetTransaction";
-                            (a, c.read, states, c.latency, cut)
+                            (a, c.read, states, c.latency, cut, c.requests)
                         };
                         tokio::time::sleep(latency).await;
+                        while chain.lock().unwrap().hold == number {
+                            chain.lock().unwrap().held = true;
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
                         let head = http::Response::builder()
                             .header("content-type", "application/grpc")
                             .body(())
@@ -1669,6 +1694,7 @@ async fn a_coin_that_moved() {
     run(&mut w, &mut c).await;
     assert_eq!(row(&w, &t).unwrap().height, 106);
     assert_eq!(yec(&w), YEC);
+    assert_eq!(w.store.utxos().unwrap()[0].height, 106);
 }
 
 /// Addresses another opener of the file adds while a sync asks for the coins: that sync does not
@@ -1775,4 +1801,518 @@ async fn a_falcon_token_that_is_spent() {
         let r = sync::sync(&mut w, &mut c, Some(&mut yb)).await.unwrap();
         assert_eq!(r.yed.0, yed, "index {index}");
     }
+}
+
+/// `t`, spending its inputs with a post-quantum key.
+fn signed_pq(mut t: Transaction) -> Transaction {
+    for i in &mut t.vin {
+        i.script_sig = yew_core::pq::pqpkh_script_sig(&[1; 700], &[2; 32]).unwrap();
+    }
+    t
+}
+
+fn state(w: &Wallet, t: &Transaction) -> (u64, bool, String) {
+    let r = row(w, t).unwrap();
+    (r.height, r.pending, r.label)
+}
+
+/// A server that refuses post-quantum addresses says nothing about payments of post-quantum keys and
+/// to them: none expires, with its record and its lock, until another server's history of these
+/// addresses was read. A payment between public addresses expires as always.
+#[tokio::test]
+async fn a_refused_question_is_not_an_answer() {
+    for mined in [true, false] {
+        let (mut w, mut c, chain) = wallet(100, true).await;
+        let (coin, public) = (pay_pq(&w, 0, 5 * YEC), pay(&w, 1, YEC, &[]));
+        let (mixed, released) = (pay(&w, 2, 3 * YEC, &[]), pay(&w, 6, YEC / 2, &[]));
+        let (other, last) = (pay(&w, 7, YEC / 4, &[]), pay(&w, 8, YEC / 4, &[]));
+        let all = [&coin, &public, &mixed, &released, &other, &last];
+        chain.lock().unwrap().txs = all.map(|t| (101, t.clone())).to_vec();
+        at(&chain, 102, 102);
+        run(&mut w, &mut c).await;
+        assert_eq!(yec(&w), 5 * YEC);
+        // change to the source; from a post-quantum coin to a public address; a release's payout to
+        // an owner key; between public addresses
+        let mut back = pay_pq(&w, 0, 4 * YEC);
+        back.vin = vec![TxIn::new(out(&coin))];
+        let out_of = signed_pq(pay(&w, 3, 2 * YEC, &[out(&mixed)]));
+        let payout = pay_pq(&w, 4, YEC / 4);
+        let ordinary = pay(&w, 5, YEC / 2, &[out(&public)]);
+        // of no own key
+        let mut foreign = pay(&w, 0, YEC / 8, &[]);
+        foreign.vout[0].script_pubkey = script::p2pkh_script(&[7; 20]);
+        // from a public address to a post-quantum one, with public change
+        let mut both = pay(&w, 8, YEC / 8, &[out(&last)]);
+        both.vout.extend(pay_pq(&w, 9, YEC / 16).vout);
+        let mut sent = vec![
+            (signed_pq(back), &coin),
+            (out_of, &mixed),
+            (payout, &released),
+            (foreign, &other),
+            (both, &last),
+            (ordinary, &public),
+        ];
+        for (t, coin) in &mut sent {
+            t.expiry_height = 142;
+            broadcast(&w, t, coin, -YEC);
+        }
+        // a mint whose main transaction is the first one
+        let mint = w.store.insert_mint(&carrier([9; 32], 142)).unwrap();
+        let main = sent[0].0.txid().unwrap();
+        (w.store
+            .set_mint_state(mint, MintState::MainSent, Some(&main), None, ""))
+        .unwrap();
+        let mint = |w: &Wallet| w.store.mint(mint).unwrap().unwrap().state;
+        {
+            let mut c = chain.lock().unwrap();
+            c.no_pq = true;
+            if mined {
+                c.txs
+                    .extend(sent[..3].iter().map(|(t, _)| (104, t.clone())));
+            }
+        }
+        for tip in [143, 150, 200] {
+            at(&chain, tip, tip);
+            assert!(run(&mut w, &mut c).await.pq_unindexed);
+            for (n, (t, _)) in sent[..5].iter().enumerate() {
+                // the public address shows the second one
+                if mined && n == 1 {
+                    assert_eq!(state(&w, t).0, 104);
+                    continue;
+                }
+                let s = state(&w, t);
+                assert!(
+                    s.1 && s.2 != "expired",
+                    "mined {mined}, tip {tip}, {n}: {s:?}"
+                );
+                let id = t.txid().unwrap();
+                assert!(w.store.pending_txs().unwrap().iter().any(|p| p.0 == id));
+                let lock = format!("spent-by:{}", yew_core::tx::txid_hex(&id));
+                assert!(w.store.locks().unwrap().iter().any(|l| l.reason == lock));
+            }
+            assert_eq!(state(&w, &sent[5].0).2, "expired", "tip {tip}");
+            assert_eq!(mint(&w), MintState::MainSent, "tip {tip}");
+        }
+        chain.lock().unwrap().no_pq = false;
+        for tip in [201, 202] {
+            at(&chain, tip, tip);
+            run(&mut w, &mut c).await;
+            for (n, (t, _)) in sent[..5].iter().enumerate() {
+                let s = state(&w, t);
+                if mined && n < 3 {
+                    assert_eq!((s.0, s.1), (104, false), "tip {tip}, {n}: {s:?}");
+                } else if tip == 201 {
+                    assert!(s.1, "read first: {n}: {s:?}");
+                } else {
+                    assert_eq!(s.2, "expired", "{n}");
+                }
+            }
+        }
+        let end = [MintState::Lapsed, MintState::Done][usize::from(mined)];
+        assert_eq!(mint(&w), end);
+        assert!(w.store.pending_txs().unwrap().is_empty());
+        assert!(w.store.locks().unwrap().is_empty());
+    }
+}
+
+/// Confirmed rows, while the server refuses post-quantum addresses: one only they show stays, one
+/// that a public address no longer shows is pending again. Also in the re-read.
+#[tokio::test]
+async fn a_refused_question_sets_back_no_row() {
+    for recheck in [false, true] {
+        let (mut w, mut c, chain) = wallet(100, true).await;
+        let (public, pq) = (pay(&w, 0, YEC, &[]), pay_pq(&w, 1, 2 * YEC));
+        chain.lock().unwrap().txs = vec![(104, public.clone()), (104, pq.clone())];
+        at(&chain, 105, 105);
+        run(&mut w, &mut c).await;
+        chain.lock().unwrap().txs.clear();
+        chain.lock().unwrap().no_pq = true;
+        if recheck {
+            w.store.set_meta("history_recheck", "").unwrap();
+        }
+        // a server that is far behind says as little about it
+        for tip in [106, 107, 3] {
+            at(&chain, tip, tip);
+            assert!(run(&mut w, &mut c).await.pq_unindexed);
+            assert_eq!(state(&w, &pq).0, 104, "tip {tip}");
+            assert_eq!(state(&w, &public).0, 0, "tip {tip}");
+        }
+        chain.lock().unwrap().no_pq = false;
+        at(&chain, 108, 108);
+        run(&mut w, &mut c).await;
+        assert_eq!(state(&w, &pq).0, 0);
+    }
+}
+
+/// A payment an earlier build recorded does not expire before the history was read again: that build
+/// may have counted its block as read.
+#[tokio::test]
+async fn nothing_expires_before_the_re_read() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let coin = pay(&w, 0, YEC, &[]);
+    chain.lock().unwrap().txs = vec![(101, coin.clone())];
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    let mut t = pay(&w, 1, YEC / 2, &[out(&coin)]);
+    t.expiry_height = 142;
+    broadcast(&w, &t, &coin, -YEC / 2);
+    chain.lock().unwrap().txs.push((110, t.clone()));
+    // it had read to 130, but not found it; the first re-read fails
+    w.store.set_meta("scanned_height", "130").unwrap();
+    w.store.set_meta("history_recheck", "").unwrap();
+    at(&chain, 150, 150);
+    let behind = ("from the birthday".to_string(), 100);
+    chain.lock().unwrap().behind.extend([behind]);
+    assert!(run(&mut w, &mut c).await.history_unchecked);
+    assert!(state(&w, &t).1);
+    assert_eq!(w.store.locks().unwrap().len(), 1);
+    chain.lock().unwrap().behind.clear();
+    w.store.set_meta("history_recheck_wait", "").unwrap();
+    run(&mut w, &mut c).await;
+    assert_eq!(state(&w, &t).0, 110);
+    run(&mut w, &mut c).await;
+    assert_eq!(yec(&w), YEC / 2);
+}
+
+/// Answers with a height and one without: the lowest bound counts, and the re-read is not done by a
+/// server that does not state enough.
+#[tokio::test]
+async fn stated_and_unstated_heights() {
+    for (stated, all) in [(105, 105), (195, 170)] {
+        let (mut w, mut c, chain) = wallet(100, true).await;
+        {
+            let mut c = chain.lock().unwrap();
+            c.behind.insert("coins".into(), stated);
+            c.silent = w.addresses().unwrap()[3].address_s.clone();
+        }
+        at(&chain, 200, 200);
+        assert_eq!(run(&mut w, &mut c).await.scanned, all);
+        assert_eq!(scanned(&w), all);
+    }
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    w.store.set_meta("history_recheck", "").unwrap();
+    chain.lock().unwrap().silent = "from the birthday".into();
+    at(&chain, 110, 110);
+    assert!(run(&mut w, &mut c).await.history_unchecked);
+}
+
+/// Everything in the wallet file.
+fn dump(path: &std::path::Path) -> Vec<String> {
+    let file = rusqlite::Connection::open(path).unwrap();
+    let names: Vec<String> = file
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut all = Vec::new();
+    for name in names {
+        let mut q = file.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+        let n = q.column_count();
+        let mut rows = q.query([]).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            let v: Vec<_> = (0..n).map(|i| r.get_ref(i).unwrap()).collect();
+            all.push(format!("{name} {v:?}"));
+        }
+    }
+    all.sort();
+    all
+}
+
+/// Another opener of the file syncs, start to end, while this sync waits for one of its answers: each
+/// in turn, but of many alike only the first. This one then stops and writes nothing more.
+#[tokio::test]
+async fn an_overtaken_sync_writes_nothing() {
+    let value = yew_core::params::TOKEN_VALUE;
+    let (w, _, chain) = wallet(100, true).await;
+    w.store.set_meta("pq_terms", "1000 1 1").unwrap(); // Falcon is active
+    let mut w = reopen(w, &chain);
+    let mut ca = serve(chain.clone()).await;
+    let holder = w.falcon_holder_id(&w.addresses().unwrap()[1]).unwrap();
+    let mut token = pay(&w, 1, value, &[]);
+    token.vout[0].script_pubkey = yew_core::pq::pqpkh_script(&holder).unwrap();
+    let coins = [
+        pay(&w, 0, 5 * YEC, &[]),
+        pay(&w, 2, 2 * YEC, &[]),
+        pay_pq(&w, 4, YEC),
+    ];
+    let listed = rpc::YedToken {
+        txid: yew_core::tx::txid_hex(&token.txid().unwrap()),
+        cents: 500,
+        value_zat: value,
+        height: 101,
+        address: yew_core::keys::encode_pq_yellowback(Network::Regtest, &holder).unwrap(),
+        ..Default::default()
+    };
+    chain.lock().unwrap().txs = vec![(101, coins[0].clone())];
+    at(&chain, 102, 102);
+    run(&mut w, &mut ca).await;
+    let mut lapsed = pay(&w, 3, YEC, &[out(&coins[0])]);
+    lapsed.expiry_height = 103;
+    broadcast(&w, &lapsed, &coins[0], -YEC);
+    w.store.insert_mint(&carrier([9; 32], 103)).unwrap();
+    w.store.set_meta("history_recheck", "p2pkh").unwrap();
+    // above what the first one's server has read
+    let spend = pay(&w, 5, 2 * YEC, &[out(&coins[1])]);
+    let history = |upto: u64| {
+        let [_, b, q] = coins.clone();
+        let mut v = vec![
+            (101, coins[0].clone()),
+            (101, token.clone()),
+            (102, b),
+            (102, q),
+        ];
+        v.extend((upto >= 108).then(|| (108, spend.clone())));
+        v
+    };
+    let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+    drop(w);
+    let saved = std::fs::read(&path).unwrap();
+    let open = || Wallet::open(path.to_str().unwrap(), Network::Regtest, WORDS, "", None).unwrap();
+    let mut holds = vec![0]; // first a sync that nobody overtakes
+    let mut n = 0;
+    while let Some(&hold) = holds.get(n) {
+        n += 1;
+        for end in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+        }
+        std::fs::write(&path, &saved).unwrap();
+        let (mut w, mut b) = (open(), open());
+        {
+            let mut c = chain.lock().unwrap();
+            (c.txs, c.tokens) = (history(105), vec![listed.clone()]);
+            (c.tip, c.index, c.requests, c.hold) = (105, 105, 0, hold);
+            c.methods.clear();
+            c.held = false;
+        }
+        let other: Shared = Arc::new(Mutex::new(Chain {
+            tip: 110,
+            index: 110,
+            states: true,
+            price: 2,
+            txs: history(110),
+            ..Default::default()
+        }));
+        let connect = yew_core::net::YellowbackClient::connect;
+        let mut ya = connect(&listen(chain.clone())).await.unwrap();
+        let mut cb = serve(other.clone()).await;
+        let mut yb = connect(&listen(other)).await.unwrap();
+        let (done, after) = (Cell::new(false), std::cell::RefCell::new(None));
+        let first = async {
+            let r = sync::sync(&mut w, &mut ca, Some(&mut ya)).await;
+            done.set(true);
+            r
+        };
+        let second = async {
+            while !chain.lock().unwrap().held && !done.get() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if !done.get() {
+                sync::sync(&mut b, &mut cb, Some(&mut yb)).await.unwrap();
+                *after.borrow_mut() = Some(dump(&path));
+                chain.lock().unwrap().hold = 0;
+            }
+        };
+        let (first, ()) = tokio::join!(first, second);
+        let Some(after) = after.into_inner() else {
+            first.unwrap();
+            let methods = &chain.lock().unwrap().methods;
+            holds.extend((2..=methods.len()).filter(|i| methods[i - 1] != methods[i - 2]));
+            assert!(holds.len() > 10, "{methods:?}");
+            continue;
+        };
+        let now = dump(&path);
+        match first {
+            // It asks for the tip before it starts to read.
+            Ok(_) => assert!(hold <= 3, "request {hold}"),
+            Err(e) => {
+                assert!(
+                    e.to_string().contains("another sync"),
+                    "request {hold}: {e}"
+                );
+                assert_eq!(now, after, "request {hold}");
+            }
+        }
+    }
+}
+
+/// A server that states a height more than a few blocks below the tip: the report says how far the
+/// balance is known.
+#[tokio::test]
+async fn how_far_the_balance_is_known() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    for (index, note) in [(110, false), (107, false), (106, true), (80, true)] {
+        at(&chain, 110, index);
+        let r = run(&mut w, &mut c).await;
+        assert_eq!(r.behind, note.then_some(index), "index {index}");
+        let text = r.behind_note();
+        assert_eq!(
+            text.contains(&format!("up to block {index} of 110.")),
+            note,
+            "{text}"
+        );
+        assert_eq!(text.is_empty(), !note);
+    }
+    chain.lock().unwrap().states = false;
+    assert_eq!(run(&mut w, &mut c).await.behind, None);
+}
+
+/// A main transaction whose last block the server had not read is not given up, nor one whose
+/// payment is still pending; one read to its last block only after the next.
+#[tokio::test]
+async fn a_mint_and_a_payment_at_their_last_block() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let coin = pay(&w, 0, 5 * YEC, &[]);
+    chain.lock().unwrap().txs = vec![(101, coin.clone())];
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    let mut main = pay(&w, 1, 4 * YEC, &[out(&coin)]);
+    main.expiry_height = 142;
+    broadcast(&w, &main, &coin, -YEC);
+    let id = w.store.insert_mint(&carrier([9; 32], 142)).unwrap();
+    let sent = main.txid().unwrap();
+    (w.store
+        .set_mint_state(id, MintState::MainSent, Some(&sent), None, ""))
+    .unwrap();
+    let mint = |w: &Wallet| w.store.mint(id).unwrap().unwrap().state;
+    for (tip, index) in [(150, 138), (150, 142)] {
+        at(&chain, tip, index);
+        run(&mut w, &mut c).await;
+        assert_eq!(mint(&w), MintState::MainSent, "index {index}");
+        assert!(state(&w, &main).1, "index {index}");
+    }
+    at(&chain, 150, 143);
+    run(&mut w, &mut c).await;
+    assert_eq!(mint(&w), MintState::Lapsed);
+    assert_eq!(state(&w, &main).2, "expired");
+    // the same without a record of the payment
+    w.store.set_meta("scanned_height", "138").unwrap();
+    (w.store
+        .set_mint_state(id, MintState::MainSent, None, None, ""))
+    .unwrap();
+    at(&chain, 150, 142);
+    run(&mut w, &mut c).await;
+    assert_eq!(mint(&w), MintState::MainSent);
+}
+
+/// An address that the gap adds during a sync is read from the birthday by that sync.
+#[tokio::test]
+async fn an_address_added_during_a_sync() {
+    let (f, _dir) = further();
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let (used, old) = (pay(&f, 15, YEC, &[]), pay(&f, 30, YEC, &[]));
+    chain.lock().unwrap().txs = vec![(43, old.clone()), (110, used)];
+    at(&chain, 111, 111);
+    run(&mut w, &mut c).await;
+    assert_eq!(row(&w, &old).expect("read").height, 43);
+}
+
+/// The last 10 blocks read are read again, and no more.
+#[tokio::test]
+async fn the_blocks_read_again() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let (first, before) = (pay(&w, 0, YEC, &[]), pay(&w, 1, YEC, &[]));
+    chain.lock().unwrap().txs = vec![(90, before.clone()), (91, first.clone())];
+    at(&chain, 101, 101);
+    run(&mut w, &mut c).await;
+    assert_eq!(row(&w, &first).expect("read again").height, 91);
+    assert!(row(&w, &before).is_none());
+}
+
+/// A coin in the last block a list covers, and gone from the list: it is spent.
+#[tokio::test]
+async fn a_coin_spent_in_the_last_block_read() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let coin = pay(&w, 0, YEC, &[]);
+    chain.lock().unwrap().txs = vec![(105, coin.clone())];
+    at(&chain, 105, 105);
+    run(&mut w, &mut c).await;
+    assert_eq!(yec(&w), YEC);
+    let mut spend = pay(&w, 0, YEC, &[out(&coin)]);
+    spend.vout.clear();
+    chain.lock().unwrap().txs.push((105, spend));
+    at(&chain, 106, 105);
+    run(&mut w, &mut c).await;
+    assert_eq!(yec(&w), 0);
+}
+
+/// 50,000 transactions of one address are taken, and not one more.
+#[tokio::test]
+async fn the_most_transactions_of_an_address() {
+    let (w, mut c, chain) = wallet(100, true).await;
+    let address = w.addresses().unwrap()[0].address_s.clone();
+    for n in [50_000, 50_001] {
+        let message = Chain::raw(9, &pay(&w, 0, YEC, &[]));
+        (chain.lock().unwrap().bulk).insert(address.clone(), vec![message; n]);
+        match c.taddress_txs(&address, 1, 100).await {
+            Ok(txs) => assert_eq!((n, txs.len()), (50_000, 50_000)),
+            Err(e) => {
+                assert!(e.to_string().contains("transactions for one"), "{e}");
+                assert_eq!(n, 50_001);
+            }
+        }
+    }
+}
+
+/// A Yellowback node that has not read the block of a claim says nothing about its intent.
+#[tokio::test]
+async fn an_intent_the_node_has_not_read() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let labelled = pay(&w, 0, YEC, &[]);
+    chain.lock().unwrap().txs = vec![(100, labelled.clone())];
+    run(&mut w, &mut c).await;
+    let intent = yew_core::store::IntentRow {
+        outpoint: OutPoint {
+            txid: [8; 32],
+            n: 1,
+        },
+        vault_txid: [7; 32],
+        role: "claimant".into(),
+        value: YEC,
+        recipient_script: vec![],
+        intent_script: vec![],
+        delay: 10,
+        height: 90,
+        state: IntentState::Pending,
+        spend_txid: [0; 32],
+        pq_spend_txid: [0; 32],
+        note: String::new(),
+        refund: Default::default(),
+    };
+    w.store.upsert_intent(&intent).unwrap();
+    chain.lock().unwrap().vault = Some(rpc::YedVault {
+        status: "ACTIVE".into(),
+        ..Default::default()
+    });
+    let mut yb = yew_core::net::YellowbackClient::connect(&listen(chain))
+        .await
+        .unwrap();
+    let terms = VaultTerms {
+        attestor_set_id: [0; 32],
+        claim_delay: 10,
+        grace: 0,
+    };
+    let run = w.store.begin_found().unwrap();
+    for (height, state) in [(89, IntentState::Pending), (90, IntentState::Cancelled)] {
+        (sync::refresh_intents(&w, &run, &mut yb, &terms, height).await).unwrap();
+        let now = w.store.intents().unwrap().remove(0);
+        assert_eq!(now.state, state, "node at {height}");
+    }
+    // An overtaken sync does not mark it, nor label a transaction.
+    w.store.upsert_intent(&intent).unwrap();
+    let unlabelled = HistoryRow {
+        has_payload: true,
+        labelled: false,
+        pending: false,
+        ..row(&w, &labelled).unwrap()
+    };
+    w.store.upsert_history(&unlabelled).unwrap();
+    w.store.begin_found().unwrap();
+    let r = sync::refresh_intents(&w, &run, &mut yb, &terms, 90).await;
+    assert!(r.unwrap_err().to_string().contains("another sync"));
+    let r = sync::label_history(&w, &run, &mut yb).await;
+    assert!(r.unwrap_err().to_string().contains("another sync"));
+    assert_eq!(w.store.intents().unwrap(), [intent]);
+    assert_eq!(row(&w, &labelled).unwrap(), unlabelled);
 }

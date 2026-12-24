@@ -139,6 +139,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     child: Text(
                       app.syncing
                           ? '${app.syncMessage} · ${app.syncPercent}%'
+                          : app.behindNote.isNotEmpty
+                          ? 'server is behind'
                           : (b.syncHeight > 0
                                 ? 'synced to ${b.syncHeight}'
                                 : 'not synced'),
@@ -275,6 +277,7 @@ class _YecSplit extends StatelessWidget {
           ),
         ],
         if (app.pqUnindexed) note(app.api.pqUnindexedNote(), const Key('pq-unindexed')),
+        if (app.behindNote.isNotEmpty) note(app.behindNote, const Key('server-behind')),
         if (app.historyNote.isNotEmpty) note(app.historyNote, const Key('history-unchecked')),
         if (b.yecPqZat > 0 && b.pqCoins.isNotEmpty)
           InkWell(

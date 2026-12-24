@@ -18,6 +18,8 @@ export interface SyncResult {
   pq_unindexed?: boolean; pq_note?: string;
   /** Says that the history is still to be read once more; empty when it was. */
   history_note?: string;
+  /** The server is behind the chain: says up to which block the balance is known; else empty. */
+  behind_note?: string;
 }
 export interface Progress { scanned_height: number; tip_height: number; percent: number; enhancing: boolean }
 export interface ProgressEvent { phase: string; pct: number; height: number; tip: number }

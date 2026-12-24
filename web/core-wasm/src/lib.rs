@@ -688,6 +688,8 @@ struct SyncResult {
     /// [`yew_core::sync::HISTORY_UNCHECKED_NOTE`] while the history is still to be read once
     /// more, else empty.
     history_note: String,
+    /// [`yew_core::sync::SyncReport::behind_note`]: empty unless the server is behind.
+    behind_note: String,
 }
 
 /// One sync to the server's tip (`api::sync_now`): the transparent side (addresses, YED,
@@ -753,6 +755,7 @@ pub async fn sync() -> Result<JsValue, JsValue> {
                 } else {
                     String::new()
                 },
+                behind_note: r.behind_note(),
                 history_note: if r.history_unchecked {
                     yew_core::sync::HISTORY_UNCHECKED_NOTE.to_string()
                 } else {

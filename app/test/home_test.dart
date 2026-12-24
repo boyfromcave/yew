@@ -94,6 +94,18 @@ void main() {
     );
   });
 
+  testWidgets('a server that is behind is said on Home and Send', (tester) async {
+    final h = Harness(withWallet: true);
+    h.api.behindNote = 'balance known up to block 80 of 484';
+    await h.pump(tester);
+    expect((tester.widget(find.byKey(const Key('server-behind'))) as Text).data, h.api.behindNote);
+    expect(find.textContaining('synced to'), findsNothing);
+    await tester.tap(find.byKey(const Key('send')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('asset-toggle')), findsOneWidget);
+    expect((tester.widget(find.byKey(const Key('server-behind')).last) as Text).data, h.api.behindNote);
+  });
+
   testWidgets('YEC at an own post-quantum address shows apart from the balance and moves to the wallet', (tester) async {
     final h = Harness(withWallet: true);
     final coin = '${'c0' * 32}:0';

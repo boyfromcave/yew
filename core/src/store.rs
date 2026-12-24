@@ -523,6 +523,8 @@ CREATE TABLE IF NOT EXISTS pending_txs (txid BLOB PRIMARY KEY, raw BLOB NOT NULL
 CREATE TABLE IF NOT EXISTS own_outputs (txid BLOB NOT NULL, n INTEGER NOT NULL, value INTEGER NOT NULL, hash160 BLOB NOT NULL, PRIMARY KEY (txid, n));
 CREATE TABLE IF NOT EXISTS own_tokens (txid BLOB NOT NULL, n INTEGER NOT NULL, cents INTEGER NOT NULL, PRIMARY KEY (txid, n));
 CREATE TABLE IF NOT EXISTS spent_outputs (txid BLOB NOT NULL, n INTEGER NOT NULL, spender BLOB NOT NULL, PRIMARY KEY (txid, n, spender));
+CREATE INDEX IF NOT EXISTS spent_outputs_spender ON spent_outputs (spender);
+CREATE TABLE IF NOT EXISTS p2pkh_listed (txid BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS spent_tokens (spender BLOB NOT NULL, txid BLOB NOT NULL, n INTEGER NOT NULL, cents INTEGER NOT NULL, PRIMARY KEY (spender, txid, n));
 CREATE TABLE IF NOT EXISTS mints (
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, state TEXT NOT NULL,
@@ -766,12 +768,15 @@ impl Store {
         Ok(s)
     }
 
-    /// Run `f` in one SQLite transaction: all of its writes or none. `f` must not reach a method
-    /// that opens a transaction of its own.
+    /// Run `f` in one SQLite transaction: all of its writes or none. Inside another `atomically`,
+    /// `f` is part of that one: its error must end that one too.
     pub fn atomically<T, E: From<StoreError>>(
         &self,
         f: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
+        if !self.conn.is_autocommit() {
+            return f();
+        }
         // Immediate: another opener of the file waits here, not half-way through `f`.
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
@@ -924,7 +929,7 @@ impl Store {
 
     // ---- found_txs: what a running sync has read so far, saved to history when it has read all
 
-    /// Start a run: forget what other runs found, and make them stop ([`Store::check_found`]).
+    /// Start a run: forget what other runs found, and make them stop ([`Store::in_run`]).
     /// Returns the run's name.
     pub fn begin_found(&self) -> Result<String, StoreError> {
         self.atomically(|| {
@@ -937,14 +942,19 @@ impl Store {
         })
     }
 
-    /// Fails when another run started after `run`: the table is not this one's any more. To be
-    /// called in the transaction that reads or writes the table.
-    pub fn check_found(&self, run: &str) -> Result<(), StoreError> {
-        if self.meta("found_run")?.as_deref() == Some(run) {
-            Ok(())
-        } else {
-            Err(StoreError::OtherSync)
-        }
+    /// [`Store::atomically`] for the writes of the sync `run`: none when another run started after
+    /// it.
+    pub fn in_run<T, E: From<StoreError>>(
+        &self,
+        run: &str,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.atomically(|| {
+            if self.meta("found_run")?.as_deref() != Some(run) {
+                return Err(StoreError::OtherSync.into());
+            }
+            f()
+        })
     }
 
     /// Forget every found transaction.
@@ -1027,10 +1037,14 @@ impl Store {
 
     /// Replace the whole UTXO table with `utxos` (the server's set, classified).
     pub fn replace_utxos(&mut self, utxos: &[Utxo]) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM utxos", [])?;
+        self.atomically(|| self.put_utxos(utxos))
+    }
+
+    /// [`Store::replace_utxos`] within a transaction ([`Store::atomically`]).
+    pub(crate) fn put_utxos(&self, utxos: &[Utxo]) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM utxos", [])?;
         {
-            let mut st = tx.prepare(
+            let mut st = self.conn.prepare(
                 "INSERT INTO utxos (txid, n, address, script, value, height, class, cents) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for u in utxos {
@@ -1046,7 +1060,6 @@ impl Store {
                 ])?;
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -1340,6 +1353,22 @@ impl Store {
             params![op.txid.as_slice(), op.n, value, hash160.as_slice()],
         )?;
         Ok(())
+    }
+
+    /// Remember that a server listed `txid` under an own P2PKH address.
+    pub fn insert_p2pkh_listed(&self, txid: &[u8; 32]) -> Result<(), StoreError> {
+        self.conn
+            .prepare_cached("INSERT OR IGNORE INTO p2pkh_listed (txid) VALUES (?1)")?
+            .execute([txid.as_slice()])?;
+        Ok(())
+    }
+
+    /// Was `txid` ever listed under an own P2PKH address?
+    pub fn is_p2pkh_listed(&self, txid: &[u8; 32]) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM p2pkh_listed WHERE txid = ?1")?
+            .exists([txid.as_slice()])?)
     }
 
     /// Remember that the confirmed transaction `spender` spent `op`.
@@ -2558,6 +2587,39 @@ mod tests {
         s.set_provenance(&op, "still YED", 2).unwrap();
         assert_eq!(s.provenance(&op, 2).unwrap().as_deref(), Some("still YED"));
         assert_eq!(s.provenance(&op, 3).unwrap(), None);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a transaction spends is looked up through an index, also in a file from before it.
+    #[test]
+    fn spends_have_an_index() {
+        let dir = std::env::temp_dir().join(format!("yew-spends-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.sqlite");
+        let p = path.to_str().unwrap();
+        let op = OutPoint {
+            txid: [1; 32],
+            n: 2,
+        };
+        {
+            let s = Store::open(p).unwrap();
+            s.conn
+                .execute_batch("DROP INDEX spent_outputs_spender;")
+                .unwrap();
+            s.insert_spent_output(&op, &[3; 32]).unwrap();
+        }
+        let s = Store::open(p).unwrap();
+        assert!(s.has_spends(&[3; 32]).unwrap() && !s.has_spends(&[1; 32]).unwrap());
+        let plan: String = s
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM spent_outputs WHERE spender = x'03'",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("spent_outputs_spender"), "{plan}");
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

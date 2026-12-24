@@ -2995,6 +2995,7 @@ impl SseDecode for crate::api::SyncEvent {
         let mut var_shieldedMessage = <String>::sse_decode(deserializer);
         let mut var_pqUnindexed = <bool>::sse_decode(deserializer);
         let mut var_historyNote = <String>::sse_decode(deserializer);
+        let mut var_behindNote = <String>::sse_decode(deserializer);
         return crate::api::SyncEvent {
             stage: var_stage,
             message: var_message,
@@ -3007,6 +3008,7 @@ impl SseDecode for crate::api::SyncEvent {
             shielded_message: var_shieldedMessage,
             pq_unindexed: var_pqUnindexed,
             history_note: var_historyNote,
+            behind_note: var_behindNote,
         };
     }
 }
@@ -4156,6 +4158,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::SyncEvent {
             self.shielded_message.into_into_dart().into_dart(),
             self.pq_unindexed.into_into_dart().into_dart(),
             self.history_note.into_into_dart().into_dart(),
+            self.behind_note.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -5140,6 +5143,7 @@ impl SseEncode for crate::api::SyncEvent {
         <String>::sse_encode(self.shielded_message, serializer);
         <bool>::sse_encode(self.pq_unindexed, serializer);
         <String>::sse_encode(self.history_note, serializer);
+        <String>::sse_encode(self.behind_note, serializer);
     }
 }
 
