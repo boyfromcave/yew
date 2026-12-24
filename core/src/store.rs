@@ -515,6 +515,7 @@ CREATE TABLE IF NOT EXISTS history (
   yed_delta INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT '',
   verdict TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '',
   labelled INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS found_txs (id INTEGER PRIMARY KEY, txid BLOB NOT NULL UNIQUE, height INTEGER NOT NULL, shielded INTEGER NOT NULL, tx BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_txs (txid BLOB PRIMARY KEY, raw BLOB NOT NULL, expiry_height INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS own_outputs (txid BLOB NOT NULL, n INTEGER NOT NULL, value INTEGER NOT NULL, hash160 BLOB NOT NULL, PRIMARY KEY (txid, n));
 CREATE TABLE IF NOT EXISTS own_tokens (txid BLOB NOT NULL, n INTEGER NOT NULL, cents INTEGER NOT NULL, PRIMARY KEY (txid, n));
@@ -592,6 +593,20 @@ DELETE FROM vaults WHERE owner_scheme = 0;
 ALTER TABLE mints DROP COLUMN owner_pubkey;
 ALTER TABLE vaults DROP COLUMN owner_pubkey;
 ";
+
+/// A transaction a running sync has read ([`Store::next_found`]).
+pub struct FoundRow {
+    /// The row's number.
+    pub id: i64,
+    /// The transaction id.
+    pub txid: [u8; 32],
+    /// The height the server gave.
+    pub height: u64,
+    /// The transaction has a shielded part (not kept in `tx`).
+    pub shielded: bool,
+    /// The transparent part, as `sync::collect` reduced it.
+    pub tx: Vec<u8>,
+}
 
 /// The owner columns of a row: `(scheme, hash)`, `(0, x'')` for none.
 fn owner_cols(o: Option<&crate::pq::PqKeyId>) -> (i64, Vec<u8>) {
@@ -901,7 +916,85 @@ impl Store {
             .optional()?)
     }
 
+    // ---- found_txs: what a running sync has read so far, saved to history when it has read all
+
+    /// Forget every found transaction.
+    pub fn clear_found(&self) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM found_txs", [])?;
+        Ok(())
+    }
+
+    /// Keep a found transaction (the first one of a txid stays).
+    pub fn insert_found(
+        &self,
+        txid: &[u8; 32],
+        height: u64,
+        shielded: bool,
+        tx: &[u8],
+    ) -> Result<(), StoreError> {
+        self.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO found_txs (txid, height, shielded, tx) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![txid.as_slice(), height as i64, shielded, tx])?;
+        Ok(())
+    }
+
+    /// Is `txid` among the found transactions?
+    pub fn is_found(&self, txid: &[u8; 32]) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM found_txs WHERE txid = ?1")?
+            .exists([txid.as_slice()])?)
+    }
+
+    /// The number of found transactions.
+    pub fn found_count(&self) -> Result<usize, StoreError> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM found_txs", [], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    /// The first found transaction after row `id` (0 = from the start).
+    pub fn next_found(&self, id: i64) -> Result<Option<FoundRow>, StoreError> {
+        let row = self
+            .conn
+            .prepare_cached(
+                "SELECT id, txid, height, shielded, tx FROM found_txs WHERE id > ?1 ORDER BY id LIMIT 1",
+            )?
+            .query_row([id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            })
+            .optional()?;
+        row.map(|(id, txid, height, shielded, tx)| {
+            Ok(FoundRow {
+                id,
+                txid: arr32(&txid)?,
+                height: height as u64,
+                shielded,
+                tx,
+            })
+        })
+        .transpose()
+    }
+
     // ---- utxos
+
+    /// Remove one UTXO row (its spend confirmed).
+    pub fn remove_utxo(&self, op: &OutPoint) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM utxos WHERE txid = ?1 AND n = ?2",
+            params![op.txid.as_slice(), op.n],
+        )?;
+        Ok(())
+    }
 
     /// Replace the whole UTXO table with `utxos` (the server's set, classified).
     pub fn replace_utxos(&mut self, utxos: &[Utxo]) -> Result<(), StoreError> {

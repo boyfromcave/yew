@@ -6,7 +6,9 @@
 //! lightwalletd (HTTP/2, gRPC framing, trailers) serves a small chain; its index can lag, refuse,
 //! follow a reorganisation, and say or not say how far it has read (`address-index-height`).
 
-use std::collections::BTreeMap;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,6 +27,35 @@ use yew_core::wallet::{Wallet, WalletError};
 const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon \
                      abandon abandon about";
 const YEC: i64 = 100_000_000;
+
+/// Counts what each thread holds, and the most it held.
+struct Counting;
+
+thread_local! {
+    static HELD: Cell<isize> = const { Cell::new(0) };
+    static MOST: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(n: isize) {
+    let _ = HELD.try_with(|h| {
+        h.set(h.get() + n);
+        let _ = MOST.try_with(|m| m.set(m.get().max(h.get())));
+    });
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        count(l.size() as isize);
+        System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        count(-(l.size() as isize));
+        System.dealloc(p, l)
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
 
 /// The wallet's directory, removed with the test.
 #[derive(Default)]
@@ -48,6 +79,14 @@ struct Chain {
     refuses: bool,
     /// The history of this address is refused.
     refused: String,
+    /// Requests are refused from this one on (0 = never); this one after its messages were sent.
+    stop: usize,
+    /// Post-quantum addresses are refused, as by a server that does not index them.
+    no_pq: bool,
+    /// The tokens the Yellowback service lists.
+    tokens: Vec<rpc::YedToken>,
+    /// Ready messages of the history of an address, before `txs`.
+    bulk: HashMap<String, Vec<Vec<u8>>>,
     /// What each answer waits (a phone's round trip).
     latency: Duration,
     /// Height, transaction.
@@ -56,7 +95,7 @@ struct Chain {
     ranges: Vec<(u64, u64)>,
     requests: usize,
     bytes: usize,
-    dir: TempDir,
+    _dir: TempDir,
 }
 
 impl Chain {
@@ -80,7 +119,12 @@ impl Chain {
 
     /// The messages of the answer, or a gRPC status.
     fn answer(&mut self, method: &str, body: &[u8]) -> Result<Vec<Vec<u8>>, u32> {
-        self.requests += 1;
+        // Not a stop: the origin of a coin is asked again later, and the coin is held until then.
+        self.requests += usize::from(self.stop == 0 || method != "GetTransaction");
+        if self.stop != 0 && self.requests > self.stop && method != "GetTransaction" {
+            return Err(14);
+        }
+        let pq = |a: &str| yew_core::keys::parse_pq_yec_address(Network::Regtest, a).is_ok();
         let script_of =
             |a: &str| match yew_core::keys::parse_address(Network::Regtest, a).map(|a| a.kind) {
                 Ok(yew_core::keys::AddressKind::P2pkh(h)) => Ok(script::p2pkh_script(&h)),
@@ -117,6 +161,12 @@ impl Chain {
                 if f.address == self.refused {
                     return Err(14);
                 }
+                if self.no_pq && pq(&f.address) {
+                    return Err(3);
+                }
+                if let Some(messages) = self.bulk.get(&f.address) {
+                    return Ok(messages.clone());
+                }
                 let Ok(s) = script_of(&f.address) else {
                     return Ok(vec![]); // a post-quantum address: nothing there
                 };
@@ -137,6 +187,9 @@ impl Chain {
             }
             "GetAddressUtxos" => {
                 let a = rpc::GetAddressUtxosArg::decode(body).unwrap();
+                if self.no_pq && a.addresses.iter().any(|a| pq(a)) {
+                    return Err(3);
+                }
                 let read = || self.txs.iter().filter(|(h, _)| *h <= self.index);
                 let mut l = rpc::GetAddressUtxosReplyList::default();
                 for address in &a.addresses {
@@ -162,6 +215,15 @@ impl Chain {
                 }
                 Ok(vec![l.encode_to_vec()])
             }
+            "GetAddressTokens" => {
+                let a = rpc::YedAddressList::decode(body).unwrap();
+                let own = self
+                    .tokens
+                    .iter()
+                    .filter(|t| a.addresses.contains(&t.address));
+                Ok(own.map(|t| t.encode_to_vec()).collect())
+            }
+            "GetPrice" => Ok(vec![rpc::YedPrice::default().encode_to_vec()]),
             _ => Err(12),
         }
     }
@@ -169,10 +231,13 @@ impl Chain {
 
 type Shared = Arc<Mutex<Chain>>;
 
-async fn serve(chain: Shared) -> CompactClient {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+/// Serve `chain` on a thread of its own, so a test's thread holds only what the wallet holds.
+fn listen(chain: Shared) -> Server {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
-    tokio::spawn(async move {
+    let serve = async move {
+        let l = tokio::net::TcpListener::from_std(l).unwrap();
         while let Ok((s, _)) = l.accept().await {
             let chain = chain.clone();
             tokio::spawn(async move {
@@ -187,13 +252,16 @@ async fn serve(chain: Shared) -> CompactClient {
                             let _ = b.flow_control().release_capacity(d.len());
                             body.extend_from_slice(&d);
                         }
-                        let (answer, index, states, latency) = {
+                        let (answer, index, states, latency, cut) = {
                             let mut c = chain.lock().unwrap();
                             let a = c.answer(&method, &body[5..]);
                             if let Ok(m) = &a {
                                 c.bytes += m.iter().map(|x| x.len() + 5).sum::<usize>();
                             }
-                            (a, c.index, c.states && method.contains("ddress"), c.latency)
+                            let states = c.states && method.contains("ddress");
+                            let cut =
+                                c.stop != 0 && c.requests == c.stop && method != "GetTransaction";
+                            (a, c.index, states, c.latency, cut)
                         };
                         tokio::time::sleep(latency).await;
                         let head = http::Response::builder()
@@ -208,9 +276,10 @@ async fn serve(chain: Shared) -> CompactClient {
                                     let mut f = vec![0u8];
                                     f.extend_from_slice(&(m.len() as u32).to_be_bytes());
                                     f.extend_from_slice(&m);
-                                    s.send_data(f.into(), false).unwrap();
+                                    let _ = s.send_data(f.into(), false);
                                 }
-                                trailers.insert("grpc-status", "0".parse().unwrap());
+                                let status = if cut { "14" } else { "0" };
+                                trailers.insert("grpc-status", status.parse().unwrap());
                                 if states {
                                     trailers.insert(
                                         "address-index-height",
@@ -222,14 +291,24 @@ async fn serve(chain: Shared) -> CompactClient {
                                 trailers.insert("grpc-status", code.to_string().parse().unwrap());
                             }
                         }
-                        s.send_trailers(trailers).unwrap();
+                        let _ = s.send_trailers(trailers);
                     });
                 }
             });
         }
+    };
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(serve)
     });
-    let server = Server::parse(&format!("127.0.0.1:{port}"), true).unwrap();
-    CompactClient::connect(&server).await.unwrap()
+    Server::parse(&format!("127.0.0.1:{port}"), true).unwrap()
+}
+
+async fn serve(chain: Shared) -> CompactClient {
+    CompactClient::connect(&listen(chain)).await.unwrap()
 }
 
 /// A wallet with birthday 5 that never synced.
@@ -253,11 +332,11 @@ async fn wallet(tip: u64, states: bool) -> (Wallet, CompactClient, Shared) {
         tip,
         index: tip,
         states,
-        dir,
+        _dir: dir,
         ..Default::default()
     }));
     let mut c = serve(chain.clone()).await;
-    sync::sync(&mut w, &mut c, None).await.unwrap();
+    run(&mut w, &mut c).await;
     (w, c, chain)
 }
 
@@ -520,10 +599,10 @@ async fn the_history_is_read_again_once() {
 #[tokio::test]
 async fn a_re_read_that_fails_changes_nothing() {
     let (mut w, mut c, chain, [missed, _, spend]) = older(true).await;
-    // more than the memory bound: 65 MiB of history (an output script of 1 MiB each)
+    // more than one address may have: 65 MiB of history (an output script of 1 MiB each)
     let kept = chain.lock().unwrap().txs.clone();
     for i in 0..65u8 {
-        let mut t = pay(&w, 3 + usize::from(i % 2), YEC, &[out(&missed)]);
+        let mut t = pay(&w, 3, YEC, &[out(&missed)]);
         t.lock_time = i.into();
         t.vout.push(TxOut {
             value: 0,
@@ -622,4 +701,332 @@ async fn an_added_address_is_read_from_the_birthday() {
         let asked = chain.lock().unwrap().ranges.clone();
         assert!(asked.iter().all(|(from, _)| *from > 40), "{asked:?}");
     }
+}
+
+/// The wallet file opened again, as after a stop.
+fn reopen(w: Wallet, chain: &Shared) -> Wallet {
+    drop(w);
+    let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+    Wallet::open(path.to_str().unwrap(), Network::Regtest, WORDS, "", None).unwrap()
+}
+
+/// A used seed: a spend of several own addresses with change to one a new wallet has not derived
+/// yet, and a payment only found when that change extends the gap.
+fn used_seed(f: &Wallet) -> (Vec<(u64, Transaction)>, [Transaction; 2]) {
+    let a = pay(f, 1, YEC, &[]);
+    let b = pay(f, 2, 2 * YEC, &[]);
+    let used = pay(f, 5, 7 * YEC, &[]);
+    let spend = pay(f, 22, YEC / 2, &[out(&a), out(&b)]);
+    let last = pay(f, 41, 4 * YEC, &[]);
+    let txs = vec![
+        (20, a),
+        (21, b),
+        (22, used),
+        (30, spend.clone()),
+        (31, last.clone()),
+    ];
+    (txs, [spend, last])
+}
+
+/// A wallet that never synced and a server level with a chain of `txs`.
+async fn restored(txs: Vec<(u64, Transaction)>) -> (Wallet, CompactClient, Shared) {
+    let (w, dir) = unsynced();
+    let chain: Shared = Arc::new(Mutex::new(Chain {
+        tip: 100,
+        index: 100,
+        states: true,
+        txs,
+        _dir: dir,
+        ..Default::default()
+    }));
+    let c = serve(chain.clone()).await;
+    (w, c, chain)
+}
+
+/// The first sync of a used seed saves the whole amount of every spend, and change to an address
+/// not derived yet extends the gap.
+#[tokio::test]
+async fn a_restore_saves_whole_amounts() {
+    let (f, _dir) = further();
+    let (txs, [spend, last]) = used_seed(&f);
+    let (mut w, mut c, _chain) = restored(txs).await;
+    run(&mut w, &mut c).await;
+    assert_eq!(row(&w, &spend).unwrap().yec_delta, YEC / 2 - 3 * YEC);
+    assert_eq!(row(&w, &last).expect("past the change").yec_delta, 4 * YEC);
+    assert_eq!(yec(&w), 11 * YEC + YEC / 2);
+}
+
+/// A file an earlier build wrote, with a part of an amount and a label made from it: the re-read
+/// corrects the amount, and the label is asked for again.
+#[tokio::test]
+async fn a_wrong_amount_of_an_earlier_build_is_corrected() {
+    let (f, _dir) = further();
+    let (txs, [spend, _]) = used_seed(&f);
+    let (mut w, mut c, _chain) = restored(txs).await;
+    run(&mut w, &mut c).await;
+    w.store
+        .upsert_history(&HistoryRow {
+            yec_delta: -YEC,
+            yed_delta: -5,
+            kind: "transfer".into(),
+            label: "sent $0.05".into(),
+            labelled: true,
+            ..row(&w, &spend).unwrap()
+        })
+        .unwrap();
+    w.store.set_meta("history_recheck", "").unwrap();
+    run(&mut w, &mut c).await;
+    let r = row(&w, &spend).unwrap();
+    assert_eq!(r.yec_delta, YEC / 2 - 3 * YEC);
+    assert!(!r.labelled, "asked again: {r:?}");
+}
+
+/// The rows a user sees: transaction, height, amount, pending.
+type Rows = Vec<([u8; 32], u64, i64, bool)>;
+
+fn rows(w: &Wallet) -> Rows {
+    let all = w.store.history().unwrap().into_iter();
+    let mut v: Rows = all
+        .map(|r| (r.txid, r.height, r.yec_delta, r.pending))
+        .collect();
+    v.sort();
+    v
+}
+
+/// Stop a sync at each of its requests in turn, half of an answer read, and open the file again:
+/// what is there is the state before (`rows`, `yec`) or the one after, and only a sync that
+/// finished counts blocks as read. Returns the number of stops.
+async fn stop_everywhere(
+    mut w: Wallet,
+    c: &mut CompactClient,
+    chain: &Shared,
+    after: &Rows,
+    balance: i64,
+) -> (Wallet, usize) {
+    let before = (rows(&w), yec(&w), scanned(&w));
+    assert_ne!(&before.0, after);
+    let mut saved = 0;
+    for stop in 1.. {
+        {
+            let mut c = chain.lock().unwrap();
+            (c.requests, c.stop) = (0, stop);
+        }
+        let done = sync::sync(&mut w, c, None).await.is_ok();
+        w = reopen(w, chain);
+        let now = rows(&w);
+        if done {
+            assert_eq!((&now, yec(&w)), (after, balance));
+            chain.lock().unwrap().stop = 0;
+            assert!(saved > 0, "no stop came after the history was saved");
+            return (w, stop - 1);
+        }
+        assert!(now == before.0 || now == *after, "stop {stop}: {now:?}");
+        saved += usize::from(now == *after);
+        assert_eq!((yec(&w), scanned(&w)), (before.1, before.2), "stop {stop}");
+    }
+    unreachable!()
+}
+
+/// A first sync that stops anywhere leaves no part of an amount behind, and the next one is whole.
+#[tokio::test]
+async fn a_restore_that_stops_anywhere() {
+    let (f, _dir) = further();
+    let (txs, [spend, last]) = used_seed(&f);
+    let t = |i: usize| txs[i].1.txid().unwrap();
+    let mut after = vec![
+        (t(0), 20, YEC, false),
+        (t(1), 21, 2 * YEC, false),
+        (t(2), 22, 7 * YEC, false),
+        (spend.txid().unwrap(), 30, YEC / 2 - 3 * YEC, false),
+        (last.txid().unwrap(), 31, 4 * YEC, false),
+    ];
+    after.sort();
+    let (w, mut c, chain) = restored(txs).await;
+    let (_, stops) = stop_everywhere(w, &mut c, &chain, &after, 11 * YEC + YEC / 2).await;
+    assert!(stops > 60, "{stops}");
+}
+
+/// The same for a later sync, with an own payment that confirms: its coin is not offered again,
+/// whatever the sync still had to do.
+#[tokio::test]
+async fn a_later_sync_that_stops_anywhere() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let coin = pay(&w, 0, YEC, &[]);
+    let (x, y) = (pay(&w, 1, 2 * YEC, &[]), pay(&w, 2, 3 * YEC, &[]));
+    {
+        let mut c = chain.lock().unwrap();
+        c.txs = vec![(97, coin.clone()), (98, x.clone()), (99, y.clone())];
+    }
+    run(&mut w, &mut c).await;
+    let mut own = pay(&w, 3, YEC / 4, &[out(&coin)]);
+    own.expiry_height = 130;
+    let id = own.txid().unwrap();
+    w.store
+        .insert_pending_tx(&id, &own.serialize().unwrap(), 130)
+        .unwrap();
+    let reason = format!("spent-by:{}", yew_core::tx::txid_hex(&id));
+    w.store.lock(&out(&coin), &reason, 130).unwrap();
+    // and a spend made with the same seed elsewhere
+    let other = pay(&w, 4, YEC / 2, &[out(&x), out(&y)]);
+    let mut after = rows(&w);
+    after.push((id, 105, YEC / 4 - YEC, false));
+    after.push((other.txid().unwrap(), 106, YEC / 2 - 5 * YEC, false));
+    after.sort();
+    {
+        let mut c = chain.lock().unwrap();
+        c.txs.extend([(105, own), (106, other)]);
+        (c.tip, c.index) = (110, 110);
+    }
+    assert_eq!(yec(&w), 5 * YEC);
+    let (w, stops) = stop_everywhere(w, &mut c, &chain, &after, 3 * YEC / 4).await;
+    assert!(stops > 60, "{stops}");
+    assert_eq!(scanned(&w), 110);
+}
+
+/// Saving the history that fails half-way (a full disk) saves nothing of it.
+#[tokio::test]
+async fn a_save_that_fails_saves_nothing() {
+    let (f, _dir) = further();
+    let (txs, _) = used_seed(&f);
+    let (mut w, mut c, chain) = restored(txs).await;
+    let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+    let file = rusqlite::Connection::open(path).unwrap();
+    file.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON history WHEN (SELECT COUNT(*) FROM history) = 3
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    let e = sync::sync(&mut w, &mut c, None).await.unwrap_err();
+    assert!(e.to_string().contains("disk full"), "{e}");
+    assert!(rows(&w).is_empty());
+    file.execute_batch("DROP TRIGGER full").unwrap();
+    run(&mut w, &mut c).await;
+    assert_eq!(rows(&w).len(), 5);
+}
+
+/// What a stopped sync had read is not saved by the next one: the chain changed in between. Also
+/// when the stop came after the history was saved.
+#[tokio::test]
+async fn a_reorganisation_after_a_stop() {
+    let (f, _dir) = further();
+    let (txs, _) = used_seed(&f);
+    // the last address question of a first sync, and the coins' question after the history is saved
+    let (mut w, mut c, chain) = restored(txs.clone()).await;
+    run(&mut w, &mut c).await;
+    let histories = chain.lock().unwrap().ranges.len() + 2;
+    for (stop, saved) in [(histories, false), (histories + 1, true)] {
+        let gone = pay(&f, 3, 9 * YEC, &[]);
+        let mut with = txs.clone();
+        with.push((90, gone.clone()));
+        let (mut w, mut c, chain) = restored(with).await;
+        chain.lock().unwrap().stop = stop;
+        sync::sync(&mut w, &mut c, None).await.unwrap_err();
+        assert_eq!(row(&w, &gone).is_some(), saved, "stop {stop}");
+        {
+            let mut c = chain.lock().unwrap();
+            c.txs.pop();
+            c.stop = 0;
+        }
+        let mut w = reopen(w, &chain);
+        run(&mut w, &mut c).await;
+        let r = row(&w, &gone);
+        assert!(r.as_ref().is_none_or(|r| r.pending), "stop {stop}: {r:?}");
+        assert_eq!(yec(&w), 11 * YEC + YEC / 2);
+    }
+}
+
+/// A sync holds a few chunks of the history in memory, however long it is: 36 MiB here.
+#[tokio::test]
+async fn a_long_history_is_not_held_in_memory() {
+    const MIB: isize = 1 << 20;
+    let (mut w, dir) = unsynced();
+    let mut bulk = HashMap::new();
+    for a in 0..3 {
+        let mut t = pay(&w, a, YEC, &[]);
+        for i in 0..30_000u32 {
+            let mut h = [a as u8; 20];
+            h[..4].copy_from_slice(&i.to_le_bytes());
+            t.vout.push(TxOut {
+                value: 1,
+                script_pubkey: script::p2pkh_script(&h),
+            });
+        }
+        let messages = (0..12u32).map(|i| {
+            t.lock_time = i;
+            Chain::raw(20 + u64::from(i), &t)
+        });
+        bulk.insert(
+            w.addresses().unwrap()[a].address_s.clone(),
+            messages.collect(),
+        );
+    }
+    let chain: Shared = Arc::new(Mutex::new(Chain {
+        tip: 100,
+        index: 100,
+        states: true,
+        bulk,
+        _dir: dir,
+        ..Default::default()
+    }));
+    let mut c = serve(chain).await;
+    // the first sync, then the re-read, which asks four addresses at a time
+    for (what, limit) in [("sync", 10), ("re-read", 20)] {
+        let start = HELD.get();
+        MOST.set(start);
+        run(&mut w, &mut c).await;
+        let most = MOST.get() - start;
+        println!("MEMORY {what}: {} KiB", most >> 10);
+        assert!(most < limit * MIB, "{what}: {most} bytes held");
+        let all = w.store.history().unwrap();
+        assert_eq!(all.len(), 36);
+        assert!(all.iter().all(|r| r.yec_delta == YEC));
+        w.store.set_meta("history_recheck", "").unwrap();
+    }
+}
+
+/// A Falcon token whose transaction also pays the wallet's vault owner key, on a server that does
+/// not index post-quantum addresses: the row counts both outputs.
+#[tokio::test]
+async fn a_falcon_token_with_vault_owner_change() {
+    let (w, mut c, chain) = wallet(100, true).await;
+    w.store.set_meta("pq_terms", "1000 1 1").unwrap(); // Falcon is active
+    let mut w = reopen(w, &chain);
+    let a = w.addresses().unwrap()[0].clone();
+    let holder = w.falcon_holder_id(&a).unwrap();
+    let mut t = pay(&w, 0, 0, &[]);
+    t.vout.clear();
+    for (value, id) in [
+        (yew_core::params::TOKEN_VALUE, holder),
+        (3 * YEC, w.pq_owner_id(a.index)),
+    ] {
+        t.vout.push(TxOut {
+            value,
+            script_pubkey: yew_core::pq::pqpkh_script(&id).unwrap(),
+        });
+    }
+    {
+        let mut c = chain.lock().unwrap();
+        c.no_pq = true;
+        c.tokens.push(rpc::YedToken {
+            txid: yew_core::tx::txid_hex(&t.txid().unwrap()),
+            cents: 500,
+            value_zat: yew_core::params::TOKEN_VALUE,
+            height: 104,
+            address: yew_core::keys::encode_pq_yellowback(Network::Regtest, &holder).unwrap(),
+            ..Default::default()
+        });
+        c.txs.push((104, t.clone()));
+        (c.tip, c.index) = (105, 105);
+    }
+    let mut yb = yew_core::net::YellowbackClient::connect(&listen(chain.clone()))
+        .await
+        .unwrap();
+    let r = sync::sync(&mut w, &mut c, Some(&mut yb)).await.unwrap();
+    assert!(r.pq_unindexed);
+    assert_eq!(r.yed.0, 500);
+    let got = row(&w, &t).unwrap();
+    assert_eq!(
+        (got.height, got.yec_delta),
+        (104, 3 * YEC + yew_core::params::TOKEN_VALUE)
+    );
 }

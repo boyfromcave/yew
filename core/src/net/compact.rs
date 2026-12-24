@@ -82,6 +82,9 @@ fn index_height(m: &tonic::metadata::MetadataMap) -> Option<u64> {
     m.get(INDEX_HEIGHT_KEY)?.to_str().ok()?.parse().ok()
 }
 
+/// Transaction bytes of a history answer handed on at a time, so a long one is never held whole.
+const TX_CHUNK: usize = 2 << 20;
+
 /// Page size for `GetAddressUtxos` (`maxEntries`; 0 means unlimited on the server, but a page
 /// keeps memory bounded on a phone).
 const UTXO_PAGE: u32 = 1000;
@@ -244,6 +247,25 @@ impl CompactClient {
         start: u64,
         end: u64,
     ) -> Result<(Vec<RawTx>, Option<u64>), NetError> {
+        let mut out = Vec::new();
+        let read = self
+            .taddress_txs_each(address, start, end, |mut txs| {
+                out.append(&mut txs);
+                Ok::<(), NetError>(())
+            })
+            .await?;
+        Ok((out, read))
+    }
+
+    /// [`CompactClient::taddress_txs_read`], in chunks of about [`TX_CHUNK`] bytes as they arrive.
+    /// Chunks taken before an error are part of an answer that is not complete.
+    pub async fn taddress_txs_each<E: From<NetError>>(
+        &mut self,
+        address: &str,
+        start: u64,
+        end: u64,
+        mut take: impl FnMut(Vec<RawTx>) -> Result<(), E>,
+    ) -> Result<Option<u64>, E> {
         let filter = rpc::TransparentAddressBlockFilter {
             address: address.to_string(),
             range: Some(rpc::BlockRange {
@@ -257,34 +279,49 @@ impl CompactClient {
                 }),
             }),
         };
-        let reply = self.inner.get_taddress_txids(filter).await?;
+        let reply = self
+            .inner
+            .get_taddress_txids(filter)
+            .await
+            .map_err(NetError::from)?;
         // An answer without a message may carry its trailers in the headers ("trailers-only").
         let in_headers = index_height(reply.metadata());
         let mut stream = reply.into_inner();
-        let mut out = Vec::new();
-        let mut bytes = 0usize;
-        while let Some(t) = stream.message().await? {
+        let mut chunk = Vec::new();
+        let (mut count, mut bytes, mut held) = (0usize, 0usize, 0usize);
+        while let Some(t) = stream.message().await.map_err(NetError::from)? {
             // Bounded per call (audit G-7): the server, not the chain, decides what it streams.
             bytes = bytes.saturating_add(t.data.len());
-            if out.len() >= limits::MAX_TXS_PER_ADDRESS {
+            count += 1;
+            if count > limits::MAX_TXS_PER_ADDRESS {
                 return Err(NetError::TooLarge {
                     what: "transactions for one address",
                     limit: limits::MAX_TXS_PER_ADDRESS,
-                });
+                }
+                .into());
             }
             if bytes > limits::MAX_TX_BYTES_PER_ADDRESS {
                 return Err(NetError::TooLarge {
                     what: "transaction bytes for one address",
                     limit: limits::MAX_TX_BYTES_PER_ADDRESS,
-                });
+                }
+                .into());
             }
-            out.push(RawTx {
+            held += t.data.len();
+            chunk.push(RawTx {
                 data: t.data,
                 height: t.height,
             });
+            if held >= TX_CHUNK {
+                take(std::mem::take(&mut chunk))?;
+                held = 0;
+            }
         }
-        let trailers = stream.trailers().await?;
-        Ok((out, trailers.as_ref().and_then(index_height).or(in_headers)))
+        if !chunk.is_empty() {
+            take(chunk)?;
+        }
+        let trailers = stream.trailers().await.map_err(NetError::from)?;
+        Ok(trailers.as_ref().and_then(index_height).or(in_headers))
     }
 
     /// `GetTaddressBalance`: the server's `sum(nValue)` over the addresses — display and
