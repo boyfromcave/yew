@@ -99,6 +99,8 @@ struct Chain {
     /// `GetTaddressTxids` ranges asked, and all bytes sent.
     ranges: Vec<(u64, u64)>,
     requests: usize,
+    /// `GetAddressUtxos` questions.
+    lists: usize,
     bytes: usize,
     _dir: TempDir,
 }
@@ -199,6 +201,7 @@ impl Chain {
                     .collect())
             }
             "GetAddressUtxos" => {
+                self.lists += 1;
                 let a = rpc::GetAddressUtxosArg::decode(body).unwrap();
                 if self.no_pq && a.addresses.iter().any(|a| pq(a)) {
                     return Err(3);
@@ -238,6 +241,7 @@ impl Chain {
                     .filter(|t| a.addresses.contains(&t.address));
                 Ok(own.map(|t| t.encode_to_vec()).collect())
             }
+            "GetTxInfo" => Ok(vec![rpc::YedTxInfo::default().encode_to_vec()]),
             "GetPrice" => Ok(vec![rpc::YedPrice::default().encode_to_vec()]),
             _ => Err(12),
         }
@@ -999,6 +1003,19 @@ async fn a_long_history_is_not_held_in_memory() {
     }
 }
 
+/// The chain's tip and the index's height.
+fn at(chain: &Shared, tip: u64, index: u64) {
+    let mut c = chain.lock().unwrap();
+    (c.tip, c.index) = (tip, index);
+}
+
+/// The file an older build leaves: it kept no spends. (What it had read is read again.)
+fn forget_spends(chain: &Shared) {
+    let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+    let file = rusqlite::Connection::open(path).unwrap();
+    file.execute("DELETE FROM spent_outputs", []).unwrap();
+}
+
 /// A Falcon token whose transaction also pays the wallet's vault owner key, on a server that does
 /// not index post-quantum addresses: the row counts both outputs.
 #[tokio::test]
@@ -1409,4 +1426,353 @@ async fn a_row_keeps_what_its_transaction_has() {
     assert_eq!(has(data.txid().unwrap()), (true, false));
     assert_eq!(has(plain.txid().unwrap()), (false, false));
     assert_eq!(has(shielded), (false, true));
+}
+
+/// Made-up heights. A spend of an own coin is not believed above the tip the same server names, nor
+/// against a list of coins that covers its height. With a false tip too, it holds until an honest
+/// server names a tip more than [`sync::AHEAD`] below, or has read the block; the same for a coin
+/// that does not exist.
+async fn made_up_heights(spend: bool, states: bool) {
+    // the tip and the height the wrong server names; the honest tip at which the wallet is right
+    for (tip, height, right) in [
+        (103, 95, 103),
+        (103, 103, 103),
+        (103, 104, 103),
+        (103, 5_000, 103),
+        (103, 1_000_000_000, 103),
+        (1_000_000_000, 5_000, 104),
+        (1_000_000_000, 1_000_000_000, 104),
+        (160, 140, 150),
+    ] {
+        // a coin in a block the list covers is simply gone from the next list
+        if !spend && height <= 103 || !states && height == 1_000_000_000 {
+            continue;
+        }
+        // a server that does not say counts as 30 blocks behind
+        let more = if states { 0 } else { sync::UNSTATED_LAG };
+        let right = right + if height > 103 { 0 } else { more };
+        let at_all = format!("tip {tip} height {height} states {states} spend {spend}");
+        let (mut w, mut c, chain) = wallet(100, states).await;
+        let coin = pay(&w, 0, YEC, &[]);
+        chain.lock().unwrap().txs = vec![(101, coin.clone())];
+        at(&chain, 102, 102);
+        run(&mut w, &mut c).await;
+        let from: &[OutPoint] = if spend { &[out(&coin)] } else { &[] };
+        let lie = pay(&w, 0, 7 * YEC, from);
+        let address = w.addresses().unwrap()[0].address_s.clone();
+        let answer = vec![Chain::raw(101, &coin), Chain::raw(height, &lie)];
+        chain.lock().unwrap().bulk.insert(address, answer);
+        if !spend {
+            chain.lock().unwrap().txs.push((height, lie.clone()));
+        }
+        at(&chain, tip, tip.max(height));
+        run(&mut w, &mut c).await;
+        if spend && right == 103 {
+            assert_eq!(yec(&w), YEC, "{at_all}: at once");
+        }
+        chain.lock().unwrap().bulk.clear();
+        chain.lock().unwrap().txs.truncate(1);
+        for h in [104, 150 + more] {
+            at(&chain, h, h);
+            run(&mut w, &mut c).await;
+            if h >= right {
+                assert_eq!(yec(&w), YEC, "{at_all}: honest at {h}");
+            }
+            assert_eq!(scanned(&w), h - more, "{at_all}");
+        }
+        assert_eq!(row(&w, &coin).unwrap().height, 101, "{at_all}");
+        if height > 103 {
+            let r = row(&w, &lie);
+            assert!(r.is_none_or(|r| r.pending && r.height == 0), "{at_all}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn made_up_spends() {
+    made_up_heights(true, true).await;
+}
+
+#[tokio::test]
+async fn made_up_spends_not_said() {
+    made_up_heights(true, false).await;
+}
+
+#[tokio::test]
+async fn made_up_coins() {
+    made_up_heights(false, true).await;
+}
+
+#[tokio::test]
+async fn made_up_coins_not_said() {
+    made_up_heights(false, false).await;
+}
+
+/// A tip above the chain, once: what the wrong server left out is read from an honest one, if the
+/// chain is not there yet.
+#[tokio::test]
+async fn a_false_tip() {
+    for tip in [141, 5_000] {
+        false_tip(tip).await;
+    }
+}
+
+async fn false_tip(tip: u64) {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let t = pay(&w, 0, YEC, &[]);
+    at(&chain, tip, tip);
+    run(&mut w, &mut c).await;
+    chain.lock().unwrap().txs = vec![(102, t.clone())];
+    at(&chain, 130, 130);
+    // also after a sync that stops
+    chain.lock().unwrap().stop = 50;
+    sync::sync(&mut w, &mut c, None).await.unwrap_err();
+    chain.lock().unwrap().stop = 0;
+    run(&mut w, &mut c).await;
+    assert_eq!(row(&w, &t).expect("read").height, 102);
+    assert_eq!((yec(&w), scanned(&w)), (YEC, 130));
+}
+
+/// A server that is behind the last one and does not say so: a spend it has not read stays, its coin
+/// is not offered again, and the change stays, sync after sync.
+#[tokio::test]
+async fn behind_and_not_said() {
+    for own in [true, false] {
+        for states in [true, false] {
+            let (mut w, mut c, chain) = wallet(100, states).await;
+            let coin = pay(&w, 0, 5 * YEC, &[]);
+            chain.lock().unwrap().txs = vec![(101, coin.clone())];
+            at(&chain, 102, 102);
+            run(&mut w, &mut c).await;
+            let mut t = pay(&w, 1, 4 * YEC, &[out(&coin)]);
+            t.expiry_height = 142;
+            if own {
+                broadcast(&w, &t, &coin, -YEC);
+            }
+            chain.lock().unwrap().txs.push((107, t.clone()));
+            at(&chain, 110, 110);
+            run(&mut w, &mut c).await;
+            for tip in [110, 111, 112] {
+                at(&chain, tip, 105);
+                run(&mut w, &mut c).await;
+                let r = row(&w, &t).unwrap();
+                assert_eq!((r.height, r.pending), (107, false), "own {own} {states}");
+                assert_eq!(yec(&w), 4 * YEC, "own {own} states {states}");
+            }
+            at(&chain, 113, 113);
+            run(&mut w, &mut c).await;
+            assert_eq!(yec(&w), 4 * YEC);
+        }
+    }
+}
+
+/// Spends an older build saved count: at once, when the first server after the update is behind, and
+/// after the re-read, though their rows do not change.
+#[tokio::test]
+async fn spends_saved_by_an_older_build() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let coin = pay(&w, 0, 5 * YEC, &[]);
+    let t = pay(&w, 1, 4 * YEC, &[out(&coin)]);
+    chain.lock().unwrap().txs = vec![(101, coin.clone()), (107, t.clone())];
+    at(&chain, 110, 110);
+    run(&mut w, &mut c).await;
+    forget_spends(&chain);
+    w.store.set_meta("history_recheck", "").unwrap();
+    at(&chain, 111, 105);
+    assert!(!run(&mut w, &mut c).await.history_unchecked);
+    assert_eq!(yec(&w), 4 * YEC, "at once");
+    // read on to 130, so that no later sync reads 107 again by itself
+    at(&chain, 130, 130);
+    run(&mut w, &mut c).await;
+    forget_spends(&chain);
+    w.store.set_meta("history_recheck", "").unwrap();
+    assert!(!run(&mut w, &mut c).await.history_unchecked);
+    let kept = w.store.has_spends(&t.txid().unwrap());
+    assert!(kept.unwrap(), "by the re-read");
+    at(&chain, 131, 105);
+    run(&mut w, &mut c).await;
+    assert_eq!(yec(&w), 4 * YEC);
+}
+
+/// The transaction of such a row cannot be had: the sync goes on. The re-read sets back a row that is
+/// not on the chain, wherever it is.
+#[tokio::test]
+async fn a_row_that_is_not_on_the_chain() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let (a, b) = (pay(&w, 0, YEC, &[]), pay(&w, 1, YEC, &[]));
+    chain.lock().unwrap().txs = vec![(60, a.clone()), (107, b.clone())];
+    w.store.set_meta("scanned_height", "50").unwrap();
+    at(&chain, 110, 110);
+    run(&mut w, &mut c).await;
+    chain.lock().unwrap().txs.clear();
+    forget_spends(&chain);
+    at(&chain, 110, 105);
+    run(&mut w, &mut c).await;
+    assert_eq!(row(&w, &b).unwrap().height, 107);
+    assert_eq!(row(&w, &a).unwrap().height, 60);
+    w.store.set_meta("history_recheck", "").unwrap();
+    at(&chain, 111, 111);
+    assert!(!run(&mut w, &mut c).await.history_unchecked);
+    for t in [&a, &b] {
+        let r = row(&w, t).unwrap();
+        assert_eq!((r.height, r.pending), (0, true));
+    }
+}
+
+/// An address only the list of coins shows as used, in the sync that ends with the re-read: the gap
+/// after it is read as well.
+#[tokio::test]
+async fn a_re_read_after_a_coin_that_extends_the_gap() {
+    let (f, _dir) = further();
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let (used, last) = (pay(&f, 15, YEC, &[]), pay(&f, 30, YEC, &[]));
+    chain.lock().unwrap().txs = vec![(43, last.clone()), (110, used)];
+    chain.lock().unwrap().behind.insert("coins".into(), 110);
+    at(&chain, 110, 109);
+    w.store.set_meta("history_recheck", "").unwrap();
+    assert!(!run(&mut w, &mut c).await.history_unchecked);
+    assert_eq!(row(&w, &last).expect("past the gap").height, 43);
+}
+
+/// A spend is recorded while the server does not look up post-quantum addresses, so one of the
+/// coins it spends is not known yet. A server that is behind lists that coin: it is spent.
+#[tokio::test]
+async fn a_spend_before_its_coin_is_known() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let (x, q) = (pay(&w, 0, YEC, &[]), pay_pq(&w, 1, 2 * YEC));
+    let t = pay(&w, 2, 2 * YEC, &[out(&x), out(&q)]);
+    chain.lock().unwrap().txs = vec![(101, x), (102, q.clone()), (107, t)];
+    chain.lock().unwrap().no_pq = true;
+    at(&chain, 110, 110);
+    run(&mut w, &mut c).await;
+    assert!(row(&w, &q).is_none());
+    chain.lock().unwrap().no_pq = false;
+    at(&chain, 111, 105);
+    run(&mut w, &mut c).await;
+    let coins = w.store.utxos().unwrap();
+    assert!(coins.iter().all(|u| u.outpoint != out(&q)), "{coins:?}");
+    assert_eq!(yec(&w), 2 * YEC);
+}
+
+/// A coin whose transaction moved to a later block, and a list of coins that covers only its old
+/// height.
+#[tokio::test]
+async fn a_coin_that_moved() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let t = pay(&w, 0, YEC, &[]);
+    chain.lock().unwrap().txs = vec![(103, t.clone())];
+    at(&chain, 105, 105);
+    run(&mut w, &mut c).await;
+    chain.lock().unwrap().txs = vec![(106, t.clone())];
+    chain.lock().unwrap().behind.insert("coins".into(), 104);
+    at(&chain, 107, 107);
+    run(&mut w, &mut c).await;
+    assert_eq!(row(&w, &t).unwrap().height, 106);
+    assert_eq!(yec(&w), YEC);
+}
+
+/// Addresses another opener of the file adds while a sync asks for the coins: that sync does not
+/// count them as read.
+#[tokio::test]
+async fn addresses_added_by_another_opener() {
+    let (f, _dir) = further();
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let t = pay(&f, 30, YEC, &[]);
+    {
+        let mut c = chain.lock().unwrap();
+        c.txs = vec![(50, t.clone())];
+        (c.tip, c.index) = (130, 130);
+        c.latency = Duration::from_millis(20);
+        c.lists = 0;
+    }
+    let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+    let b = Wallet::open(path.to_str().unwrap(), Network::Regtest, WORDS, "", None).unwrap();
+    let other = async {
+        while chain.lock().unwrap().lists == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let used = b.addresses().unwrap()[15].hash160;
+        b.store.mark_used(&used).unwrap();
+        b.ensure_gap().unwrap();
+    };
+    let (report, ()) = tokio::join!(sync::sync(&mut w, &mut c, None), other);
+    report.unwrap();
+    chain.lock().unwrap().latency = Duration::ZERO;
+    at(&chain, 200, 200);
+    run(&mut w, &mut c).await;
+    assert_eq!(row(&w, &t).expect("read").height, 50);
+    assert_eq!(yec(&w), YEC);
+}
+
+/// What the first of two syncs still reads does not get into the second one's table: here a payment
+/// that only the first one's server has.
+#[tokio::test]
+async fn two_syncs_do_not_mix() {
+    let (w, ca, chain) = wallet(100, true).await;
+    let x = pay(&w, 19, YEC, &[]);
+    let (tip, index, states) = (130, 130, true);
+    let latency = Duration::from_millis(5);
+    {
+        let mut c = chain.lock().unwrap();
+        (c.tip, c.index, c.latency, c.requests) = (tip, index, latency, 0);
+        c.txs = vec![(125, x.clone())];
+    }
+    let cb = serve(Arc::new(Mutex::new(Chain {
+        tip,
+        index,
+        states,
+        latency,
+        ..Default::default()
+    })))
+    .await;
+    let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+    let open = || Wallet::open(path.to_str().unwrap(), Network::Regtest, WORDS, "", None).unwrap();
+    let ((mut a, mut ca), (mut b, mut cb)) = ((open(), ca), (open(), cb));
+    let second = async {
+        while chain.lock().unwrap().requests < 8 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        sync::sync(&mut b, &mut cb, None).await
+    };
+    let (first, second) = tokio::join!(sync::sync(&mut a, &mut ca, None), second);
+    first.unwrap_err();
+    second.unwrap();
+    assert!(row(&w, &x).is_none());
+}
+
+/// A Falcon token spent in a block the present server has not read: its service lists it still.
+#[tokio::test]
+async fn a_falcon_token_that_is_spent() {
+    let (w, mut c, chain) = wallet(100, true).await;
+    w.store.set_meta("pq_terms", "1000 1 1").unwrap(); // Falcon is active
+    let mut w = reopen(w, &chain);
+    let a = w.addresses().unwrap()[0].clone();
+    let holder = w.falcon_holder_id(&a).unwrap();
+    let value = yew_core::params::TOKEN_VALUE;
+    let mut t = pay(&w, 0, value, &[]);
+    t.vout[0].script_pubkey = yew_core::pq::pqpkh_script(&holder).unwrap();
+    let token = rpc::YedToken {
+        txid: yew_core::tx::txid_hex(&t.txid().unwrap()),
+        cents: 500,
+        value_zat: value,
+        height: 101,
+        address: yew_core::keys::encode_pq_yellowback(Network::Regtest, &holder).unwrap(),
+        ..Default::default()
+    };
+    let spend = pay(&w, 1, value, &[out(&t)]);
+    let mut yb = yew_core::net::YellowbackClient::connect(&listen(chain.clone()))
+        .await
+        .unwrap();
+    chain.lock().unwrap().txs = vec![(101, t), (107, spend)];
+    for (tip, index, yed) in [(103, 103, 500), (110, 110, 0), (111, 105, 0)] {
+        at(&chain, tip, index);
+        let listed = if index < 107 {
+            vec![token.clone()]
+        } else {
+            vec![]
+        };
+        chain.lock().unwrap().tokens = listed;
+        let r = sync::sync(&mut w, &mut c, Some(&mut yb)).await.unwrap();
+        assert_eq!(r.yed.0, yed, "index {index}");
+    }
 }

@@ -1342,13 +1342,21 @@ impl Store {
         Ok(())
     }
 
-    /// Remember that the confirmed transaction `spender` spent an own output.
+    /// Remember that the confirmed transaction `spender` spent `op`.
     pub fn insert_spent_output(&self, op: &OutPoint, spender: &[u8; 32]) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT OR IGNORE INTO spent_outputs (txid, n, spender) VALUES (?1, ?2, ?3)",
             params![op.txid.as_slice(), op.n, spender.as_slice()],
         )?;
         Ok(())
+    }
+
+    /// Is it known what `spender` spends?
+    pub fn has_spends(&self, spender: &[u8; 32]) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM spent_outputs WHERE spender = ?1")?
+            .exists([spender.as_slice()])?)
     }
 
     /// Does the history hold a spend of `op` that confirmed above `height`?

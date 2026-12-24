@@ -54,6 +54,11 @@ pub const REORG_WINDOW: u64 = 10;
 /// its node, and for 5 minutes (4 blocks on average, 22 allowed here) after the node's last word.
 pub const UNSTATED_LAG: u64 = 30;
 
+/// A height more than this above the tip of the present server is not believed, whoever stated it:
+/// an honest server is not that far behind the last one, and a made-up height must not hide or add
+/// a coin for longer than the chain needs to get there and be read.
+pub const AHEAD: u64 = 100;
+
 /// Meta: the full re-read of the history ([`recheck_history`]). Absent = due, `p2pkh` = done
 /// but for the post-quantum addresses (the server could not look them up), `done`.
 const RECHECK: &str = "history_recheck";
@@ -141,10 +146,17 @@ impl Reach {
         }
     }
 
-    /// The height every answer covered, at most `tip`; `None` when one of them did not say.
-    fn height(&self, tip: u64) -> Option<u64> {
-        (!self.unstated).then(|| self.lowest.unwrap_or(tip).min(tip))
+    /// The height every answer covered. Above it the server said nothing: what the wallet knows
+    /// from there stays.
+    fn height(&self, tip: u64) -> u64 {
+        let stated = (!self.unstated).then_some(self.lowest.unwrap_or(tip));
+        covered(stated, tip)
     }
+}
+
+/// The height an answer covers: as stated, at most `tip`; [`UNSTATED_LAG`] below it when not.
+fn covered(stated: Option<u64>, tip: u64) -> u64 {
+    stated.map_or(tip.saturating_sub(UNSTATED_LAG), |h| h.min(tip))
 }
 
 /// Progress of step 2c (review YEW-REVIEW-5 L1): `(fetched, to_fetch)` creating transactions.
@@ -219,7 +231,12 @@ pub async fn sync_with_progress(
         .set_meta("branch_id", &format!("{:08x}", branch_id))?;
     wallet.set_vault_activation(activation)?;
     let birthday = wallet.birthday()?;
-    let scanned = wallet.store.meta_u64("scanned_height")?;
+    let mut scanned = wallet.store.meta_u64("scanned_height")?;
+    if scanned > tip.saturating_add(REORG_WINDOW) {
+        // An earlier tip was false, or this one is: read everything again.
+        scanned = 0;
+        wallet.store.set_meta("scanned_height", "0")?;
+    }
     let mut report = SyncReport {
         tip,
         branch_id,
@@ -287,6 +304,7 @@ pub async fn sync_with_progress(
     }
     // A sync that failed may have marked an address used and not added the ones after it.
     wallet.ensure_gap()?;
+    let mut asked: HashSet<String> = HashSet::new();
     let mut pending: Vec<(String, u64)> = wallet
         .addresses()?
         .into_iter()
@@ -346,6 +364,7 @@ pub async fn sync_with_progress(
             Vec::new()
         };
         for (address, from) in pending.drain(..) {
+            asked.insert(address.clone());
             report.addresses += 1;
             // lightwalletd refuses a range starting at 0 ("Start and end are expected to be
             // greater than zero"); a birthday of 0 means "from the first block".
@@ -355,7 +374,7 @@ pub async fn sync_with_progress(
             }
             let read = client
                 .taddress_txs_each(&address, from, tip, |txs| {
-                    any_new_use |= collect(wallet, &run, txs, &own, &own_pq)?;
+                    any_new_use |= collect(wallet, &run, tip, txs, &own, &own_pq)?;
                     Ok::<(), WalletError>(())
                 })
                 .await?;
@@ -369,7 +388,7 @@ pub async fn sync_with_progress(
             report.pq_addresses += 1;
             let answer = client
                 .taddress_txs_each(&address, from, tip, |txs| {
-                    any_new_use |= collect(wallet, &run, txs, &own, &own_pq)?;
+                    any_new_use |= collect(wallet, &run, tip, txs, &own, &own_pq)?;
                     Ok::<(), WalletError>(())
                 })
                 .await;
@@ -384,11 +403,16 @@ pub async fn sync_with_progress(
             }
         }
         if any_new_use {
-            let created = wallet.ensure_gap()?;
-            pending = created
-                .into_iter()
-                .map(|a| (a.address_s, birthday))
-                .collect();
+            wallet.ensure_gap()?;
+        }
+        // Every address not asked yet, also one that another opener of the file added.
+        for a in wallet.addresses()? {
+            if let Some(read) = read_index.get_mut(a.chain as usize) {
+                *read = (*read).max(a.index);
+            }
+            if !asked.contains(&a.address_s) {
+                pending.push((a.address_s, birthday));
+            }
         }
     }
     let _ = GAP_LIMIT; // the gap rule lives in Wallet::ensure_gap
@@ -399,11 +423,9 @@ pub async fn sync_with_progress(
     // pending until a later sync sees it mined, rather than confirmed at a height it is not at.
     // Its locks and own outputs are untouched: the UTXO set below is re-read in full anyway.
     // A row above what the server had read is left as it is: the server said nothing about it.
-    // Also in a first sync: one that stopped may have saved rows. With a server that does not say
-    // how far it had read, the row is set back too: pending is the careful answer, and the next
-    // sync reads its block again.
-    let window = window_from..=reach.height(tip).unwrap_or(tip);
-    save_history(wallet, &run, &HashMap::new(), Some(window))?;
+    // Also in a first sync: one that stopped may have saved rows.
+    let window = window_from..=reach.height(tip);
+    save_history(wallet, &run, tip, &HashMap::new(), Some(window))?;
 
     // 4a. The token set (D-W-8): the only source of class TOKEN.
     let own = wallet.own_hashes()?;
@@ -454,7 +476,7 @@ pub async fn sync_with_progress(
     let mut flagged_coinbase: HashSet<OutPoint> = HashSet::new();
     let (mut listed, read) = client.address_utxos_read(&addresses, birthday).await?;
     reach.note(read);
-    listed.extend(unread_coins(wallet, &listed, read, false)?);
+    listed.extend(unread_coins(wallet, &listed, covered(read, tip), false)?);
     let mut utxos: Vec<Utxo> = listed
         .into_iter()
         .map(|u| {
@@ -497,7 +519,7 @@ pub async fn sync_with_progress(
         match client.address_utxos_read(&pq_addrs, birthday).await {
             Ok((mut list, read)) => {
                 reach.note(read);
-                list.extend(unread_coins(wallet, &list, read, true)?);
+                list.extend(unread_coins(wallet, &list, covered(read, tip), true)?);
                 for u in list {
                     let outpoint = OutPoint {
                         txid: u.txid,
@@ -531,12 +553,22 @@ pub async fn sync_with_progress(
             Err(e) => return Err(e.into()),
         }
     }
-    // What the server had read, for everything concluded from an absence below. One that does not
-    // say may have been [`UNSTATED_LAG`] behind.
-    let read = reach
-        .height(tip)
-        .unwrap_or(tip.saturating_sub(UNSTATED_LAG));
-    // A coin whose spend the history holds, in a block this server had not read, is spent.
+    // What the server had read, for everything concluded from an absence below.
+    let read = reach.height(tip);
+    // A coin whose spend the history holds, in a block this server had not read, is spent. An
+    // earlier build kept the row of such a spend, not what it spends: that is fetched.
+    for row in wallet.store.history()? {
+        if row.pending || row.height <= read || wallet.store.has_spends(&row.txid)? {
+            continue;
+        }
+        // A server that does not have it does not stop the sync.
+        if let Ok(Some((raw, _))) = client.get_transaction(&row.txid).await {
+            let (tx, txid) = Transaction::parse(&raw)?;
+            if txid == row.txid {
+                note_spends(wallet, &tx, &txid)?;
+            }
+        }
+    }
     for rows in [&mut utxos, &mut pq_rows, &mut falcon_rows] {
         let mut spent = HashSet::new();
         for u in rows.iter() {
@@ -760,12 +792,11 @@ pub async fn sync_with_progress(
     wallet
         .store
         .set_meta("scanned_height", &report.scanned.to_string())?;
-    for chain in 0u32..2 {
-        if let Some(i) = wallet.store.max_index(chain)? {
-            wallet
-                .store
-                .set_meta(&format!("{READ_INDEX}{chain}"), &i.to_string())?;
-        }
+    // The addresses this sync asked for: the coins below may have added some since.
+    for (chain, i) in read_index.iter().enumerate() {
+        wallet
+            .store
+            .set_meta(&format!("{READ_INDEX}{chain}"), &i.to_string())?;
     }
     wallet
         .store
@@ -788,7 +819,7 @@ pub async fn sync_with_progress(
             .and_then(|(f, n)| Some((f.parse::<u32>().ok()?, n.parse::<i64>().ok()?)))
             .unwrap_or((0, 0));
         if next <= now {
-            if recheck_history(wallet, client, pq, report.scanned)
+            if recheck_history(wallet, client, pq, tip, report.scanned)
                 .await
                 .is_ok()
             {
@@ -820,6 +851,7 @@ async fn recheck_history(
     wallet: &Wallet,
     client: &CompactClient,
     pq: bool,
+    tip: u64,
     end: u64,
 ) -> Result<(), WalletError> {
     let from = wallet.birthday()?.max(1);
@@ -829,6 +861,8 @@ async fn recheck_history(
     }
     let run = wallet.store.begin_found()?;
     loop {
+        // The gap rule: a use found here, or by the list of coins, may bring more addresses.
+        wallet.ensure_gap()?;
         let own = wallet.own_hashes()?;
         let (_, own_pq) = plain_pq_keys(wallet)?;
         let mut addresses: Vec<String> = wallet
@@ -847,7 +881,6 @@ async fn recheck_history(
         if addresses.is_empty() {
             break;
         }
-        let mut new_use = false;
         for batch in addresses.chunks(CHECK_CONCURRENCY) {
             let answers = join_all(
                 batch
@@ -856,32 +889,24 @@ async fn recheck_history(
                         let mut c = client.clone();
                         let (run, own, own_pq) = (&run, &own, &own_pq);
                         async move {
-                            let mut used = false;
                             let each = c.taddress_txs_each(a, from, end, |txs| {
-                                used |= collect(wallet, run, txs, own, own_pq)?;
-                                Ok::<(), WalletError>(())
+                                collect(wallet, run, end, txs, own, own_pq).map(|_| ())
                             });
-                            let read = within(RECHECK_TIMEOUT, each).await;
-                            read.map(|r| r.map(|read| (used, read)))
+                            within(RECHECK_TIMEOUT, each).await
                         }
                     })
                     .collect(),
             )
             .await;
             for answer in answers {
-                let (used, read) = answer
+                let read = answer
                     .ok_or_else(|| WalletError::Other("history re-read: timeout".into()))??;
                 if read.is_some_and(|h| h < end) {
                     return Err(WalletError::Other(
                         "history re-read: the server is behind".into(),
                     ));
                 }
-                new_use |= used;
             }
-        }
-        // The gap rule: a use found here may bring more addresses, read in the next round.
-        if new_use {
-            wallet.ensure_gap()?;
         }
     }
 
@@ -891,20 +916,19 @@ async fn recheck_history(
         .into_iter()
         .map(|r| (r.txid, r))
         .collect();
-    save_history(wallet, &run, &rows, None)
+    // Every own address was asked for the whole range: a row not found is not on the chain.
+    let window = pq.then_some(from..=end);
+    save_history(wallet, &run, tip, &rows, window)
 }
 
-/// The stored coins from blocks above the height `read` a server states for its list of coins:
-/// the list says nothing about them. Only those whose transaction is still confirmed.
+/// The stored coins from blocks above `read`, the height a list of coins covers: the list says
+/// nothing about them. Only those whose transaction is confirmed, by the height it has now.
 fn unread_coins(
     wallet: &Wallet,
     listed: &[crate::net::compact::Utxo],
-    read: Option<u64>,
+    read: u64,
     pq: bool,
 ) -> Result<Vec<crate::net::compact::Utxo>, WalletError> {
-    let Some(read) = read else {
-        return Ok(Vec::new());
-    };
     let mut kept = Vec::new();
     for u in wallet.store.utxos()? {
         let from_list = !matches!(
@@ -915,10 +939,11 @@ fn unread_coins(
                 | UtxoClass::UnknownP2sh
                 | UtxoClass::Foreign
         );
-        if u.height <= read
-            || !from_list
+        let Some(height) = confirmed_height(wallet, &u.outpoint.txid)?.filter(|h| *h > read) else {
+            continue;
+        };
+        if !from_list
             || crate::pq::pqpkh_of(&u.script).is_some() != pq
-            || confirmed_height(wallet, &u.outpoint.txid)?.is_none()
             || listed
                 .iter()
                 .any(|l| (l.txid, l.index) == (u.outpoint.txid, u.outpoint.n))
@@ -931,7 +956,7 @@ fn unread_coins(
             index: u.outpoint.n,
             script: u.script,
             value_zat: u.value,
-            height: u.height,
+            height,
             coinbase: matches!(u.class, UtxoClass::Coinbase | UtxoClass::PqCoinbase),
         });
     }
@@ -940,10 +965,12 @@ fn unread_coins(
 
 /// Take in a part of one address's history: mark the own addresses used, and keep each transaction
 /// once in the wallet file (`found_txs`), without what its row does not need. Nothing the user sees
-/// changes. Returns whether an address was newly marked used.
+/// changes. A transaction above `to`, the last block asked for, is made up and left out. Returns
+/// whether an address was newly marked used.
 fn collect(
     wallet: &Wallet,
     run: &str,
+    to: u64,
     txs: Vec<crate::net::compact::RawTx>,
     own: &HashSet<[u8; 20]>,
     own_pq: &HashMap<crate::pq::PqKeyId, [u8; 20]>,
@@ -952,6 +979,9 @@ fn collect(
         wallet.store.check_found(run)?;
         let mut newly_used = false;
         for raw in txs {
+            if raw.height > to && raw.height != u64::MAX {
+                continue;
+            }
             let (mut tx, txid) = Transaction::parse(&raw.data)?;
             // Also for one already found: the own addresses may be more by now.
             newly_used |= mark_own_use(wallet, &tx, own, own_pq)?;
@@ -1003,10 +1033,12 @@ fn each_found(
 
 /// Save the rows of all found transactions, all or none, once every own address is known. A row that
 /// is already in `known` with the same height and amount is left alone. A confirmed row in `window`
-/// that was not found again is pending again. Ends the run.
+/// that was not found again is pending again, and so is one too far above `tip` ([`AHEAD`]). Ends the
+/// run.
 fn save_history(
     wallet: &Wallet,
     run: &str,
+    tip: u64,
     known: &HashMap<[u8; 32], HistoryRow>,
     window: Option<std::ops::RangeInclusive<u64>>,
 ) -> Result<(), WalletError> {
@@ -1024,23 +1056,21 @@ fn save_history(
                 .get(txid)
                 .is_some_and(|r| !r.pending && r.height == height && r.yec_delta == delta)
             {
-                return Ok(());
+                // an earlier build did not keep them
+                return note_spends(wallet, tx, txid);
             }
             record_transaction(wallet, tx, txid, height, &own, &own_pq)?;
             Ok(())
         })?;
-        if let Some(window) = window {
-            for row in wallet.store.history()? {
-                if !row.pending
-                    && window.contains(&row.height)
-                    && !wallet.store.is_found(&row.txid)?
-                {
-                    wallet.store.upsert_history(&HistoryRow {
-                        height: 0,
-                        pending: true,
-                        ..row
-                    })?;
-                }
+        for row in wallet.store.history()? {
+            let left = window.as_ref().is_some_and(|w| w.contains(&row.height))
+                && !wallet.store.is_found(&row.txid)?;
+            if !row.pending && (left || row.height > tip.saturating_add(AHEAD)) {
+                wallet.store.upsert_history(&HistoryRow {
+                    height: 0,
+                    pending: true,
+                    ..row
+                })?;
             }
         }
         Ok(wallet.store.clear_found()?)
@@ -2050,6 +2080,15 @@ fn mark_own_use(
     Ok(newly_used)
 }
 
+/// Remember what the confirmed `tx` spends. Every input: that a coin is an own one may be found out
+/// later.
+fn note_spends(wallet: &Wallet, tx: &Transaction, txid: &[u8; 32]) -> Result<(), WalletError> {
+    for i in &tx.vin {
+        wallet.store.insert_spent_output(&i.prevout, txid)?;
+    }
+    Ok(())
+}
+
 /// Record one transaction touching an own address: history row, own outputs, used marks,
 /// pending-transaction confirmation. Returns whether an address was newly marked used.
 fn record_transaction(
@@ -2074,11 +2113,7 @@ fn record_transaction(
     }
     let confirmed = height != 0 && height != u64::MAX;
     if confirmed {
-        for i in &tx.vin {
-            if wallet.store.own_output_value(&i.prevout)?.is_some() {
-                wallet.store.insert_spent_output(&i.prevout, txid)?;
-            }
-        }
+        note_spends(wallet, tx, txid)?;
     }
     if confirmed
         && wallet
