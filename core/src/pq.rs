@@ -980,6 +980,14 @@ mod tests {
             assert_eq!(pqpkh_of(&t), None, "{op_n:#x}");
             assert_eq!(pq_coin_of(&t), None, "{op_n:#x}");
         }
+        // the first byte pushes 32 bytes and no other number, whatever the scheme
+        for spk in [&s, &pqpkh_script(&falcon).unwrap(), &b] {
+            for first in (0..=0xff).filter(|f| *f != 0x20) {
+                let mut t = spk.clone();
+                t[0] = first;
+                assert_eq!((pqpkh_of(&t), pq_coin_of(&t)), (None, None), "{first:#x}");
+            }
+        }
         let mut d = s[..33].to_vec();
         d.extend_from_slice(&[0x01, 0x01, 0xc2]);
         assert_eq!(pqpkh_of(&d), None);

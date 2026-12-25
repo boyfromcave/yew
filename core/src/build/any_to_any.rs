@@ -815,6 +815,19 @@ mod tests {
         assert_eq!(dust_threshold(&pq_script(2, 0)), 498);
         // ycash6 `GetPQDustThreshold`: `CTxOut::GetDustThreshold` for what the `Solver` does not know
         assert_eq!(dust_threshold(&pq_script(3, 0)), 57);
+        let multisig = crate::script::pq_multisig_script(&[0; 32]);
+        assert_eq!(dust_threshold(&multisig), 57);
+        // nothing here spends either, so both get the P2PKH size
+        for (spk, size) in [
+            (p2pkh.clone(), 108),
+            (pq_script(1, 0), 7_938),
+            (pq_script(2, 0), 1_577),
+            (pq_script(3, 0), 108),
+            (multisig, 108),
+        ] {
+            assert_eq!(script_sig_size(&spk), size, "{spk:02x?}");
+            assert_eq!(crate::tx::script_sig_size_bound(&spk), size, "{spk:02x?}");
+        }
         assert_eq!(pq_input_size(1), crate::params::pq_spend_input_size(1));
         assert_eq!(checked_total([MAX_MONEY].into_iter()), Ok(MAX_MONEY));
         assert_eq!(
