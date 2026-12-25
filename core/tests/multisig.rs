@@ -768,6 +768,16 @@ async fn the_gate_checks_a_finished_spend() {
         &|tx| tx.vin[0].script_sig = sig.clone(),
         "policy and signatures",
     );
+    // a coin of another followed account, or one whose script is not known
+    for script in [Some(other.script()), None] {
+        let check = gate::check_with_scripts(
+            path,
+            &raw,
+            |_| Some(UtxoClass::PqMultisig),
+            |_| script.clone(),
+        );
+        assert!(error(check).contains("only that address's coins"));
+    }
     // a coin of another class
     let check = gate::check_with_scripts(
         path,
