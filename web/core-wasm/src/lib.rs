@@ -391,9 +391,7 @@ impl Session {
         if self.has_prover() {
             return Ok(());
         }
-        let cached = sapling_params::cached()
-            .await
-            .map_err(params_err)?;
+        let cached = sapling_params::cached().await.map_err(params_err)?;
         match cached {
             Some((spend, output)) => self
                 .wallet
