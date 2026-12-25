@@ -992,12 +992,13 @@ pub async fn sync_with_progress(
                     .set_history_label(txid, 0, "", "", label, true)?;
             }
         }
-        if !multisig_refused {
-            for a in &accounts {
-                wallet
-                    .store
-                    .set_meta(&multisig_read_key(&a.policy_hash), "1")?;
-            }
+        // After a refusal the blocks of this sync count as read, but not for these addresses: the
+        // next answer is asked for from the birthday again.
+        let state = if multisig_refused { "" } else { "1" };
+        for a in &accounts {
+            wallet
+                .store
+                .set_meta(&multisig_read_key(&a.policy_hash), state)?;
         }
 
         // review YEW-REVIEW-8 L2: a staged mint funding is locked to its row while the row is in a
