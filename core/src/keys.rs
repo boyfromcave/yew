@@ -1084,6 +1084,50 @@ mod tests {
         assert_eq!(pq_scheme_name(4), None);
     }
 
+    /// Bonsai and Falcon multisig addresses are read and never paid: each parser of a payable
+    /// address refuses them with their own error.
+    #[test]
+    fn bonsai_and_multisig_addresses_are_refused_where_one_is_paid() {
+        let id = crate::pq::PqKeyId {
+            scheme: 3,
+            hash: [0x42; 32],
+        };
+        for net in [Network::Mainnet, Network::Testnet, Network::Regtest] {
+            let bonsai = encode_pq_yec(net, &id).unwrap();
+            let multisig = encode_pq_multisig(net, &[0x42; 32]);
+            for (a, dest) in [
+                (&bonsai, YecDestination::Pq(id)),
+                (&multisig, YecDestination::PqMultisig([0x42; 32])),
+            ] {
+                assert_eq!(decode_yec_destination(net, a).unwrap(), dest);
+                let own = |e: &KeyError| match dest {
+                    YecDestination::Pq(_) => matches!(e, KeyError::BonsaiAddress(s) if s == a),
+                    _ => matches!(e, KeyError::PqMultisigAddress(s) if s == a),
+                };
+                for (parser, refused) in [
+                    ("yec", parse_yec_destination(net, a).map(|_| ())),
+                    ("yed", parse_yed_destination(net, a).map(|_| ())),
+                    ("address", parse_address(net, a).map(|_| ())),
+                ] {
+                    assert!(
+                        refused.as_ref().is_err_and(own),
+                        "{parser} {a}: {refused:?}"
+                    );
+                }
+            }
+            let refused = parse_pq_yec_address(net, &bonsai);
+            assert!(
+                matches!(refused, Err(KeyError::BonsaiAddress(_))),
+                "{refused:?}"
+            );
+            let refused = parse_pq_yec_address(net, &multisig);
+            assert!(
+                matches!(refused, Err(KeyError::WrongNetwork(..))),
+                "{refused:?}"
+            );
+        }
+    }
+
     /// YEC destinations (D-Q-20/D-Q-21/D-9, clients C-10): `sqf…`/`sqs…` (test `tq…`, regtest
     /// `rq…`) pays a `TX_PQPKH`; a 53-character `ybf…`/`ybs…` (`yt…`, `yr…`) is refused (Falcon: a
     /// YED holder whose YEC form is `sqf…`; SLH-DSA: a vault owner); the 20-byte forms parse as
