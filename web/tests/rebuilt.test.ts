@@ -11,10 +11,11 @@
 import { describe, expect, it } from "vitest";
 import { MOCK_SEED, MockCore } from "../src/mock";
 import { kindOf } from "../src/core";
+import { formatYec } from "../src/format";
 import { HomeVm } from "../src/vm/home";
 import { SendVm } from "../src/vm/send";
 import { renderHome } from "../src/screens/home";
-import { pqRebuiltCard } from "../src/screens/send";
+import { pqRebuiltCard, renderSend } from "../src/screens/send";
 
 const PQ = "rqfMockMiner000000000000000000000000000000000000000000";
 const TO = "s1PublicRecipient0000000000000000000";
@@ -90,6 +91,25 @@ describe("send: a refused shared signature", () => {
     vm.acceptFee(); await vm.confirm();
     expect(core.log.at(-1)).toBe(`confirm_rebuilt ${id} fee=${r.preview.feeZat} ack=${ownAck}`);
     expect(core.broadcasts).toEqual([id]); expect(vm.state.error).toBe("");
+  });
+  it("the send screen draws the notice above the rebuilt send, a slider that names the new fee, and keeps it off until an unusual fee is accepted", async () => {
+    const core = await open(); core.refusesShared = true; core.unusualRebuiltFee = "Unusual fee: the rebuilt one.";
+    const vm = await previewed(core); const first = vm.state.pq!;
+    const root = document.createElement("div"); const unsub = renderSend(root, vm);
+    const slider = () => root.querySelector<HTMLInputElement>("input.slide")!;
+    // the first preview: no notice, the slider names the amount
+    vm.set({}); expect(root.querySelector('[data-card="pq-rebuilt"]')).toBeNull();
+    expect(slider().getAttribute("aria-label")).toBe(`Slide to send ${formatYec(first.amountZat)} YEC`);
+    await vm.confirm(); const r = vm.state.rebuilt!;
+    const card = root.querySelector('[data-card="pq-rebuilt"]')!; expect(card).not.toBeNull();
+    expect(card.querySelector('[data-rebuilt="notice"]')?.textContent).toBe(r.notice);
+    const label = slider().getAttribute("aria-label")!;
+    expect(label).toMatch(/^Slide to send at the new fee of 0\.001\d* YEC$/); expect(root.querySelector(".slide-label")?.textContent).toBe(label);
+    // the rebuilt send's unusual fee: the slider is off until that fee is accepted on the screen
+    expect(root.textContent).toContain("Unusual fee: the rebuilt one."); expect(slider().disabled).toBe(true);
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Pay this fee")!.click();
+    expect(slider().disabled).toBe(false); expect(core.broadcasts).toHaveLength(0);
+    unsub();
   });
   it("any other refusal is shown as it is: nothing is fetched, kept or sent again", async () => {
     const core = await open(); const vm = await previewed(core); const id = vm.state.pq!.previewId;

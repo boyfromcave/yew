@@ -2439,10 +2439,18 @@ mod tests {
                 .map(|(at, _)| at)
                 .collect();
             assert_eq!(calls.len(), 1, "{file}: one place broadcasts");
-            // the error of that call, within the same function
-            let after = &text[calls[0]..];
-            let end = after.find("\n}\n").expect("the function's end");
-            assert!(after[..end].contains(helper), "{file}: {helper}");
+            // the error of that call, within the same function; the CLI hands the call to its
+            // loop, which holds the helper
+            let body = |from: usize| {
+                let after = &text[from..];
+                &after[..after.find("\n}\n").expect("the function's end")]
+            };
+            let mut within = body(calls[0]);
+            if file == "core/cli/src/main.rs" {
+                assert!(within.contains("send_loop("), "{file}: the loop");
+                within = body(text.find("async fn send_loop(").expect("the loop"));
+            }
+            assert!(within.contains(helper), "{file}: {helper}");
             assert!(text.contains("answer_refusal("), "{file}");
             assert!(text.contains("require_rebuilt_fee("), "{file}");
         }

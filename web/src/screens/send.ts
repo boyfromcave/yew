@@ -54,8 +54,6 @@ export function renderSend(root: HTMLElement, vm: SendVm, behindNote: () => stri
 /** A private (ys1…) recipient paid from the public balance (WEB-REAL MEDIUM-4): what the chain shows. */
 export const publicToPrivateNote = "Paid from your public balance: the amount and the public address it comes from are visible on the chain; the recipient's address and the message are not.";
 
-/** A post-quantum send's preview (app/lib/widgets/preview_card.dart PqSendPreviewCard): the fee, the
- *  signed size and the signing time ("not measured" where the platform has no clock: the browser). */
 /** Above the preview of a send the core signed again (`rebuilt: …`): the core's notice (the server's words,
  *  that nothing was sent), then the new fee against the first and every amount that changed. */
 export function pqRebuiltCard(r: PqSendRebuilt): HTMLElement {
@@ -68,6 +66,8 @@ export function pqRebuiltCard(r: PqSendRebuilt): HTMLElement {
     h("p", { "data-rebuilt": "notice" }, r.notice), rows.map(([k, v]) => h("div", { class: "row", "data-rebuilt": k.toLowerCase() }, h("span", null, k), h("span", null, v))));
 }
 
+/** A post-quantum send's preview (app/lib/widgets/preview_card.dart PqSendPreviewCard): the fee, the
+ *  signed size and the signing time ("not measured" where the platform has no clock: the browser). */
 export function pqPreviewCard(p: PqSendPreview): HTMLElement {
   const ms = p.signMillis;
   const signing = formatSigning(ms);

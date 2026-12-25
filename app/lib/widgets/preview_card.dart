@@ -142,10 +142,6 @@ class YedPreviewCard extends StatelessWidget {
   }
 }
 
-/// The preview of a send from an own post-quantum address (beta2 D-8): the fee is priced on the
-/// transaction's size, and a post-quantum signature is large (SLH-DSA ~7.9 KB, FN-DSA-512 ~1.6 KB
-/// per input), so the card shows the size and the signing time next to the fee, before the
-/// slider. The change goes back to the source address.
 /// Above the preview of a send the core signed again (ErrorKind.sendRebuilt): the core's notice
 /// (the server's words, that nothing was sent), then the new fee against the first and every
 /// amount that changed.
@@ -182,6 +178,10 @@ class PqRebuiltNotice extends StatelessWidget {
   }
 }
 
+/// The preview of a send from an own post-quantum address (beta2 D-8): the fee is priced on the
+/// transaction's size, and a post-quantum signature is large (SLH-DSA ~7.9 KB, FN-DSA-512 ~1.6 KB
+/// per input), so the card shows the size and the signing time next to the fee, before the
+/// slider. The change goes back to the source address.
 class PqSendPreviewCard extends StatelessWidget {
   const PqSendPreviewCard(this.p, {super.key});
   final PqSendPreviewInfo p;

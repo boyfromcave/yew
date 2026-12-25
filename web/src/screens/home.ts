@@ -12,9 +12,6 @@ export function termsRefusedText(why: string): string {
   return `The FN-DSA-512 and YED balances cannot be computed: this server's fee terms were refused (${why}). Use another server.`;
 }
 
-/** beta4: the mining rewards, apart from every balance: immature ones with the blocks left; the mature ones of
- *  one address moved to Sapling at the exact amount, from a public or a post-quantum address (the latter proved
- *  in this browser with the cached parameters, offered for download when missing). */
 /** A reward move the core signed again after the server refused its shared signature: the core's notice, the
  *  new amount and fee against the first, and a button of its own. Nothing was sent. */
 function rewardRebuilt(vm: HomeVm, r: PqSendRebuilt): HTMLElement {
@@ -25,6 +22,9 @@ function rewardRebuilt(vm: HomeVm, r: PqSendRebuilt): HTMLElement {
     h("div", { class: "actions" }, h("button", { "data-reward": "confirm-rebuilt", on: { click: () => vm.confirmRewardRebuilt() } }, "Move at the new fee"), h("button", { class: "secondary", "data-reward": "cancel-rebuilt", on: { click: () => vm.cancelReward() } }, "Cancel")));
 }
 
+/** beta4: the mining rewards, apart from every balance: immature ones with the blocks left; the mature ones of
+ *  one address moved to Sapling at the exact amount, from a public or a post-quantum address (the latter proved
+ *  in this browser with the cached parameters, offered for download when missing). */
 function rewardsCard(vm: HomeVm): HTMLElement | null {
   const s = vm.state;
   // the card stays while a move is previewed or its result shown (the last reward's move empties the list)
