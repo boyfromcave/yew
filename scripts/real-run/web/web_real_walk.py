@@ -88,6 +88,11 @@ def phase_sends():
             print('THIRD-PARTY sapling received by node 1:', [(x.get('amount'), x.get('memoStr')) for x in got], flush=True)
 
 
+def error_card():
+    """The text of the error card; it shows no kind label (network:, params:)."""
+    return wd.js("return document.querySelector('.card.error')?.innerText ?? ''")
+
+
 def fetch_from(src, tag, secs=300):
     d.nav('Home')
     wd.click("//header//a[text()='Settings']")
@@ -103,11 +108,11 @@ def fetch_from(src, tag, secs=300):
     time.sleep(1)
     while time.time() - t0 < secs:
         t = wd.body_text()
-        if 'Ready (' in t or ('Fetch (52 MB)' in t and ('network:' in t or 'params:' in t)):
+        if 'Ready (' in t or ('Fetch (52 MB)' in t and error_card()):
             break
         time.sleep(0.5)
     d.shot('params-' + tag)
-    msg = [x for x in wd.body_text().splitlines() if x.startswith(('network:', 'params:', 'Ready'))]
+    msg = [x for x in wd.body_text().splitlines() if x.startswith('Ready')] + error_card().splitlines()
     print('PARAMS', tag, round(time.time() - t0, 1), 's', [m[:300] for m in msg], flush=True)
     return msg
 
