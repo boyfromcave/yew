@@ -82,8 +82,10 @@ impl MultisigDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coins::UtxoClass;
     use crate::params::Network;
     use crate::store::Store;
+    use crate::tx::OutPoint;
 
     #[test]
     fn answers_not_in_this_build() {
@@ -96,6 +98,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.as_bytes(), [1]);
+        let policy = MultisigPolicy::for_test(1, &[[1; 32]]);
+        let coin = Utxo {
+            outpoint: OutPoint {
+                txid: [2; 32],
+                n: 0,
+            },
+            address: String::new(),
+            script: crate::script::pq_multisig_script(&[3; 32]),
+            value: 50_000,
+            height: 1,
+            class: UtxoClass::PqMultisig,
+            cents: 0,
+        };
+        let out = TxOut {
+            value: 40_000,
+            script_pubkey: crate::script::p2pkh_script(&[4; 20]),
+        };
+        assert_eq!(
+            MultisigDraft::new(&policy, &[coin], &[out], 10_000, 100, 0x5051_5231),
+            Err(NOT_IN_BUILD)
+        );
         assert_eq!(MultisigDraft::parse(&[]), Err(NOT_IN_BUILD));
         assert_eq!(d.view(), Err(NOT_IN_BUILD));
         assert_eq!(d.sign(&w, CosignerKeyRef::new(0)), Err(NOT_IN_BUILD));

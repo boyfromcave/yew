@@ -17,6 +17,9 @@ pub const MAX_KEYS: usize = 16;
 /// The largest k a standard spend can carry (`pqfeatures.multisig.maxk`).
 pub const MAX_STANDARD_K: usize = 5;
 
+/// The most bytes of a draft's container (`maxcontainer` of the node's `pq_multisig_static.json`).
+pub const MAX_CONTAINER: usize = 2_097_152;
+
 /// `PQMultisigPolicy`, serialized `k ‖ n ‖ keyHash_1 .. keyHash_n`: 1 <= k <= n <= [`MAX_KEYS`],
 /// hashes strictly ascending.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +34,14 @@ impl MultisigPolicy {
     /// The policy of `k` signatures by the Falcon keys of these hashes, in any order.
     pub fn new(_k: usize, _key_hashes: &[[u8; 32]]) -> Result<MultisigPolicy, PqError> {
         Err(NOT_IN_BUILD)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(k: u8, key_hashes: &[[u8; 32]]) -> MultisigPolicy {
+        MultisigPolicy {
+            k,
+            key_hashes: key_hashes.to_vec(),
+        }
     }
 
     /// `ParsePQMultisigPolicy`: refuses a policy that is not well formed.
@@ -75,10 +86,7 @@ mod tests {
 
     #[test]
     fn answers_not_in_this_build() {
-        let p = MultisigPolicy {
-            k: 1,
-            key_hashes: vec![[1; 32]],
-        };
+        let p = MultisigPolicy::for_test(1, &[[1; 32]]);
         assert_eq!((p.k(), p.key_hashes()), (1, &[[1; 32]][..]));
         assert_eq!(MultisigPolicy::new(1, &[[1; 32]]), Err(NOT_IN_BUILD));
         assert_eq!(MultisigPolicy::parse(&[]), Err(NOT_IN_BUILD));
