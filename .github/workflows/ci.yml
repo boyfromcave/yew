@@ -622,6 +622,14 @@ jobs:
       - name: the bundle names the commit it was built from
         working-directory: web
         run: grep -lF "$GITHUB_SHA" dist/assets/index-*.js
+      # The browser half of the private sending files' download (fetch, its time limit, the cancel), in
+      # Chrome against answers the test writes: no server, no node.
+      - name: the files' download in Chrome
+        working-directory: web
+        env:
+          CC_wasm32_unknown_unknown: clang-18
+          AR_wasm32_unknown_unknown: llvm-ar-18
+        run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" wasm-pack test --headless --chrome --release core-wasm --test params
       - name: verify the served bundle (sums + SRI)
         working-directory: web
         run: |
