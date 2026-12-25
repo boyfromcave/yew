@@ -135,6 +135,34 @@ void main() {
     expect(find.byKey(const Key('reward-rebuilt-dialog')), findsNothing);
   });
 
+  testWidgets(
+    'home: any other refusal of a reward move is shown as it is and nothing is asked again',
+    (tester) async {
+      final h = Harness(withWallet: true);
+      h.api.miningRewardsAnswer = const [reward];
+      const expiring = 'send rejected (-26): tx-expiring-soon';
+      h.api.pqConfirmError = const YewError(
+        kind: ErrorKind.network,
+        message: expiring,
+      );
+      await h.pump(tester);
+      await tester.ensureVisible(
+        find.byKey(const Key('reward-move-$fakePqFalcon')),
+      );
+      await tester.tap(find.byKey(const Key('reward-move-$fakePqFalcon')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('reward-move-confirm')));
+      await tester.pumpAndSettle();
+      expect(find.text(expiring), findsOneWidget);
+      expect(find.byKey(const Key('reward-rebuilt-dialog')), findsNothing);
+      expect(h.api.calls.where((c) => c.startsWith('pqRebuilt')), isEmpty);
+      expect(
+        h.api.calls.where((c) => c.startsWith('pqConfirmRebuilt')),
+        isEmpty,
+      );
+    },
+  );
+
   testWidgets('home: no mining reward, no card', (tester) async {
     final h = Harness(withWallet: true);
     await h.pump(tester);
