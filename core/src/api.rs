@@ -2759,22 +2759,66 @@ pub fn pq_send_confirm(
                 }
             };
             ensure_conn(o).await?;
-            let Open { wallet, conn, .. } = o;
+            let Open {
+                wallet,
+                conn,
+                previews,
+                params_dir,
+                ..
+            } = o;
             let conn = conn.as_mut().expect("connected");
-            let (txid, v) = crate::build::pq_send::broadcast(
+            let sent = crate::build::pq_send::broadcast(
                 wallet,
                 &mut conn.compact,
                 &mut conn.validator,
                 &p,
                 accept_unusual_fee.as_deref(),
             )
-            .await?;
+            .await;
+            let (txid, v) = match sent {
+                Ok(sent) => sent,
+                Err(e) => {
+                    let at = (conn.tip, conn.branch_id);
+                    return Err(pq_send_refused(
+                        wallet, params_dir, previews, preview_id, &p, e, at,
+                    ));
+                }
+            };
             Ok(SendResult {
                 txid,
                 verdict: v.map(|v| v.verdict).unwrap_or_default(),
             })
         })
     })
+}
+
+/// [`pq_send_confirm`] after `e`, the broadcast's error for the preview `p` it took. A refused
+/// shared send (`build::pq_send::shared_refused`) is built again with one signature per input, at
+/// `at` (the tip and the next block's branch), and kept under the same id: the error's text names
+/// the new fee, and a second confirm sends it. A rebuild whose fee needs its own acknowledgement
+/// is not kept (the caller could not give it), and any other error passes unchanged.
+fn pq_send_refused(
+    wallet: &Wallet,
+    params_dir: &std::path::Path,
+    previews: &mut HashMap<String, Preview>,
+    preview_id: String,
+    p: &crate::build::pq_send::PqSendPreview,
+    e: WalletError,
+    at: (u64, u32),
+) -> YewError {
+    use crate::build::pq_send;
+    let side = match p.path {
+        crate::gate::Path::PqToSapling(_) => pq_send::SaplingSide::of(wallet, params_dir).ok(),
+        _ => None,
+    };
+    let rebuilt = pq_send::rebuild_refused(wallet, side.as_ref(), p, &e, at.0, at.1)
+        .filter(|q| q.fee_guard.ack.is_none());
+    let mut refusal = YewError::from(e);
+    if let Some(q) = rebuilt {
+        refusal.message = pq_send::rebuilt_notice(p, &q);
+        previews.insert(preview_id, Preview::Pq(Box::new(q)));
+    }
+    refusal
 }
 
 /// Broadcast a YEC preview through the gate (D-W-5). A private send is proved and signed
@@ -4851,5 +4895,90 @@ mod tests {
             .is_empty());
         assert_eq!(format_yec(21_000), "0.00021000");
         assert!(!core_version().is_empty());
+    }
+
+    /// [`pq_send_confirm`] and a shared send the server refuses: the send is kept under the same
+    /// id, signed again with one signature per input, and the error says so with both fees. Once
+    /// only; another error, and a rebuild whose fee needs its own acknowledgement, keep nothing.
+    #[test]
+    fn a_refused_shared_send_is_kept_rebuilt_under_its_id() {
+        use crate::build::pq_send;
+        use crate::params::VAULT_BRANCH_ID;
+        let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let mut w = Wallet::from_parts(store, Network::Regtest, &seed, None).unwrap();
+        let mut terms = w.pq_terms();
+        terms.falcon_active = true;
+        w.set_pq_terms_for_test(terms);
+        let id = *w.own_falcon_holders().unwrap().keys().min().unwrap();
+        let from = keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+        let utxos: Vec<crate::coins::Utxo> = (1u8..4)
+            .map(|i| crate::coins::Utxo {
+                outpoint: crate::tx::OutPoint {
+                    txid: [i; 32],
+                    n: 0,
+                },
+                address: from.clone(),
+                script: crate::pq::pqpkh_script(&id).unwrap(),
+                value: 10 * params::COIN,
+                height: 10,
+                class: UtxoClass::PqOwned,
+                cents: 0,
+            })
+            .collect();
+        w.store.replace_utxos(&utxos).unwrap();
+        let to = keys::encode_p2pkh(Network::Regtest, &[0x42; 20]);
+        let zat = 15 * params::COIN;
+        let p = pq_send::build_sharing_for_test(&w, &from, &to, zat, 100, VAULT_BRANCH_ID);
+        assert!(p.shared && p.fee_guard.ack.is_none());
+        let refused = || {
+            WalletError::Net(NetError::SendRejected {
+                code: -26,
+                message: "pq-shared-signature-not-yet".into(),
+            })
+        };
+        let dir = std::path::Path::new("unused");
+        let at = (100, VAULT_BRANCH_ID);
+        let key = "q1".to_string();
+        let mut previews = HashMap::new();
+        let y = pq_send_refused(&w, dir, &mut previews, key.clone(), &p, refused(), at);
+        let Some(Preview::Pq(q)) = previews.get(&key) else {
+            panic!("the rebuild is not kept: {y}");
+        };
+        assert!(!q.shared && q.fee > p.fee && q.inputs == p.inputs && q.txid != p.txid);
+        assert_eq!(y.kind, YewError::from(refused()).kind);
+        assert_eq!(y.message, pq_send::rebuilt_notice(&p, q));
+        // the dry run's refusal too
+        let gate = WalletError::Gate(GateError::Refused {
+            valid: false,
+            verdict: "not-ok".into(),
+            burned: 0,
+            would_be_rejected: true,
+            unconfirmed_inputs: 0,
+        });
+        let mut again = HashMap::new();
+        let y = pq_send_refused(&w, dir, &mut again, key.clone(), &p, gate, at);
+        assert!(y.kind == ErrorKind::Gate && again.contains_key(&key));
+        // once: the rebuild refused in its turn is gone, with the server's words
+        let q = (**q).clone();
+        let mut none = HashMap::new();
+        let y = pq_send_refused(&w, dir, &mut none, key.clone(), &q, refused(), at);
+        assert!(none.is_empty());
+        assert_eq!(y, YewError::from(refused()));
+        // another error: nothing is rebuilt
+        let unknown = || WalletError::Other("server replied x for txid y".into());
+        let y = pq_send_refused(&w, dir, &mut none, key.clone(), &p, unknown(), at);
+        assert!(none.is_empty());
+        assert_eq!(y, YewError::from(unknown()));
+        // a rebuild whose fee is flagged is not kept: its acknowledgement could not be given
+        let mut t = w.pq_terms();
+        t.fee_rate_zat_per_kb = params::MAX_PLAIN_FEE_RATE_ZAT_PER_KB;
+        w.set_pq_terms_for_test(t);
+        w.set_fee_reference_for_test(50_000);
+        let flagged = pq_send::rebuild_refused(&w, None, &p, &refused(), at.0, at.1);
+        assert!(flagged.is_some_and(|q| q.fee_guard.ack.is_some()));
+        let y = pq_send_refused(&w, dir, &mut none, key, &p, refused(), at);
+        assert!(none.is_empty());
+        assert_eq!(y, YewError::from(refused()));
     }
 }

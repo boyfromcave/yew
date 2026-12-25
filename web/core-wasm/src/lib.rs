@@ -72,7 +72,11 @@ fn shielded_err(e: ShieldedError) -> JsValue {
 
 /// The contract's kind of a core error (`api.rs`'s `From<WalletError> for YewError`).
 fn wallet_err(e: WalletError) -> JsValue {
-    let kind = match &e {
+    err(wallet_kind(&e), e)
+}
+
+fn wallet_kind(e: &WalletError) -> &'static str {
+    match e {
         WalletError::Gate(_) => "gate",
         WalletError::Net(_) => "network",
         WalletError::Store(_) => "store",
@@ -85,8 +89,37 @@ fn wallet_err(e: WalletError) -> JsValue {
         | WalletError::Transfer(_)
         | WalletError::Mint(_)
         | WalletError::Other(_) => "build",
+    }
+}
+
+/// [`confirm`] after `e`, the broadcast's error for the post-quantum preview `p` it took
+/// (`api.rs`'s `pq_send_refused`). A refused shared send is built again with one signature per
+/// input, at `at` (the tip and the next block's branch), and kept under the same id: the error's
+/// text names the new fee, and a second confirm sends it. A rebuild whose fee needs its own
+/// acknowledgement is not kept, and any other error passes unchanged.
+fn pq_send_refused(
+    wallet: &Wallet,
+    previews: &mut HashMap<String, Preview>,
+    preview_id: String,
+    p: &yew_core::build::pq_send::PqSendPreview,
+    e: WalletError,
+    at: (u64, u32),
+) -> JsValue {
+    use yew_core::build::pq_send;
+    let side = match p.path {
+        yew_core::gate::Path::PqToSapling(_) => pq_send::SaplingSide::loaded(wallet).ok(),
+        _ => None,
     };
-    err(kind, e)
+    let rebuilt = pq_send::rebuild_refused(wallet, side.as_ref(), p, &e, at.0, at.1)
+        .filter(|q| q.fee_guard.ack.is_none());
+    match rebuilt {
+        Some(q) => {
+            let refusal = err(wallet_kind(&e), pq_send::rebuilt_notice(p, &q));
+            previews.insert(preview_id, Preview::Pq(Box::new(q)));
+            refusal
+        }
+        None => wallet_err(e),
+    }
 }
 
 fn store_err(e: yew_core::store::StoreError) -> JsValue {
@@ -1905,17 +1938,28 @@ pub async fn confirm(
                 }
                 Preview::Pq(p) => {
                     s.ensure_conn().await?;
-                    let Session { wallet, conn, .. } = &mut *s;
+                    let Session {
+                        wallet,
+                        conn,
+                        previews,
+                        ..
+                    } = &mut *s;
                     let conn = conn.as_mut().expect("connected");
-                    let (txid, v) = yew_core::build::pq_send::broadcast(
+                    let sent = yew_core::build::pq_send::broadcast(
                         wallet,
                         &mut conn.compact,
                         &mut conn.validator,
                         &p,
                         accept_unusual_fee.as_deref(),
                     )
-                    .await
-                    .map_err(wallet_err)?;
+                    .await;
+                    let (txid, v) = match sent {
+                        Ok(sent) => sent,
+                        Err(e) => {
+                            let at = (conn.tip, conn.branch_id);
+                            return Err(pq_send_refused(wallet, previews, preview_id, &p, e, at));
+                        }
+                    };
                     dto::SendResult {
                         txid,
                         verdict: v.map(|v| v.verdict).unwrap_or_default(),

@@ -195,6 +195,31 @@ pub fn build_pq_reward_move(
     build(wallet, side, from, to, 0, tip, branch_id, true, share_from)
 }
 
+/// [`build_pq_send`] as from a first-use height at or below the next block (tests of the shells:
+/// no network has such a height).
+#[cfg(test)]
+pub(crate) fn build_sharing_for_test(
+    wallet: &Wallet,
+    from: &str,
+    to: &str,
+    amount: i64,
+    tip: u64,
+    branch_id: u32,
+) -> PqSendPreview {
+    build(
+        wallet,
+        None,
+        from,
+        to,
+        amount,
+        tip,
+        branch_id,
+        false,
+        Some(0),
+    )
+    .expect("a send")
+}
+
 /// The first height whose block may hold a shared signature of this wallet; `None`: never share.
 fn share_from(wallet: &Wallet) -> Option<u64> {
     wallet
@@ -240,6 +265,35 @@ pub fn rebuild_alone(
         ));
     }
     Ok(q)
+}
+
+/// What a shell does with `e`, [`broadcast`]'s error for `p`: `Some` is the refused shared send
+/// ([`shared_refused`]) built again ([`rebuild_alone`]), to be shown ([`rebuilt_notice`]) and
+/// confirmed like any other preview. `None`: `e` stands, as for any other error and for a
+/// rebuild that fails.
+pub fn rebuild_refused(
+    wallet: &Wallet,
+    sapling: Option<&SaplingSide>,
+    p: &PqSendPreview,
+    e: &WalletError,
+    tip: u64,
+    branch_id: u32,
+) -> Option<PqSendPreview> {
+    if !shared_refused(p, e) {
+        return None;
+    }
+    rebuild_alone(wallet, sapling, p, tip, branch_id).ok()
+}
+
+/// What the shell says in place of the refusal of `p` when it holds `q`, its rebuild
+/// ([`rebuild_refused`]): nothing was sent, and the new fee.
+pub fn rebuilt_notice(p: &PqSendPreview, q: &PqSendPreview) -> String {
+    use crate::build::any_to_any::format_money;
+    format!(
+        "Nothing was sent: the server does not accept one signature for several coins of an address yet. The send was signed again, each coin by itself: the fee is {} YEC instead of {} YEC. Confirm again to send it.",
+        format_money(q.fee),
+        format_money(p.fee)
+    )
 }
 
 /// The exact amount of a reward move: the plan over `coins` (all coinbase) whose one Sapling
@@ -1741,6 +1795,78 @@ mod tests {
         }
         let e = rebuild_alone(&w, None, &elsewhere, 100, VAULT_BRANCH_ID).unwrap_err();
         assert!(e.to_string().contains("coins changed"), "{e}");
+    }
+
+    /// What the shells call after a failed broadcast: the rebuild for a refused shared send, with
+    /// a notice that names both fees; nothing for another error, for a send that shares nothing
+    /// and for a rebuild that fails.
+    #[test]
+    fn a_refusal_is_answered_with_the_rebuild() {
+        use crate::net::NetError;
+        let (w, from, _) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
+        let p = send(&w, &from, 2_500_000, Some(101));
+        let refused = || {
+            WalletError::Net(NetError::SendRejected {
+                code: -26,
+                message: "pq-shared-signature-not-yet".into(),
+            })
+        };
+        let at = |p: &PqSendPreview, e: &WalletError| {
+            rebuild_refused(&w, None, p, e, 100, VAULT_BRANCH_ID)
+        };
+        let q = at(&p, &refused()).expect("rebuilt");
+        assert!(!q.shared && q.fee > p.fee && q.inputs == p.inputs);
+        assert_eq!((q.amount, &q.to, &q.from), (p.amount, &p.to, &p.from));
+        let notice = rebuilt_notice(&p, &q);
+        let fees = format!(
+            "the fee is {} YEC instead of {} YEC",
+            crate::build::any_to_any::format_money(q.fee),
+            crate::build::any_to_any::format_money(p.fee)
+        );
+        assert!(
+            notice.starts_with("Nothing was sent") && notice.contains(&fees),
+            "{notice}"
+        );
+        // an unknown outcome: the first send may be on its way
+        assert_eq!(at(&p, &other("server replied x for txid y")), None);
+        // once: the rebuild shares nothing
+        assert_eq!(at(&q, &refused()), None);
+        // a rebuild that fails leaves the refusal
+        let mut elsewhere = p.clone();
+        for u in &mut elsewhere.inputs {
+            u.outpoint.n = 9;
+        }
+        assert_eq!(at(&elsewhere, &refused()), None);
+    }
+
+    /// Every shell that broadcasts a post-quantum send answers its refusal with the rebuild: the
+    /// one place of each that calls [`broadcast`] passes the error to [`rebuild_refused`].
+    #[test]
+    fn every_shell_rebuilds_a_refused_shared_send() {
+        for (file, text, helper) in [
+            ("api.rs", include_str!("../api.rs"), "pq_send_refused("),
+            (
+                "web/core-wasm/src/lib.rs",
+                include_str!("../../../web/core-wasm/src/lib.rs"),
+                "pq_send_refused(",
+            ),
+            (
+                "core/cli/src/main.rs",
+                include_str!("../../cli/src/main.rs"),
+                "pq_rebuilt(",
+            ),
+        ] {
+            let calls: Vec<usize> = text
+                .match_indices("pq_send::broadcast(")
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(calls.len(), 1, "{file}: one place broadcasts");
+            // the error of that call, within the same function
+            let after = &text[calls[0]..];
+            let end = after.find("\n}\n").expect("the function's end");
+            assert!(after[..end].contains(helper), "{file}: {helper}");
+            assert!(text.contains("rebuild_refused("), "{file}");
+        }
     }
 
     /// Two YED tokens of one Falcon holder are signed one by one, and a mint funded from three

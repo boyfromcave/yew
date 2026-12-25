@@ -259,6 +259,49 @@ async fn synced_both(o: &Opts) -> (Wallet, CompactClient, Validator, sync::SyncR
     (w, c, v, r)
 }
 
+/// Broadcast the post-quantum send `p`, built at `r`. A shared send the server refuses is signed
+/// again with one signature per input ([`pq_rebuilt`]), printed and sent; that one's refusal ends
+/// the run.
+async fn send_pq(
+    w: &Wallet,
+    c: &mut CompactClient,
+    v: &mut Validator,
+    side: Option<&yew_core::build::pq_send::SaplingSide>,
+    mut p: yew_core::build::pq_send::PqSendPreview,
+    r: &sync::SyncReport,
+) -> String {
+    loop {
+        let ack = p.fee_guard.ack.clone();
+        match yew_core::build::pq_send::broadcast(w, c, v, &p, ack.as_deref()).await {
+            Ok((txid, _)) => return txid,
+            Err(e) => {
+                p = fail(pq_rebuilt(w, side, &p, e, r.tip, r.branch_id));
+                print_pq_preview(&p);
+            }
+        }
+    }
+}
+
+/// The answer to `e`, the broadcast's error for `p`: a refused shared send built again with one
+/// signature per input (`build::pq_send::rebuild_refused`), with a line that says so; any other
+/// error, and the refusal of a send that shares nothing, is returned.
+fn pq_rebuilt(
+    w: &Wallet,
+    side: Option<&yew_core::build::pq_send::SaplingSide>,
+    p: &yew_core::build::pq_send::PqSendPreview,
+    e: yew_core::wallet::WalletError,
+    tip: u64,
+    branch_id: u32,
+) -> Result<yew_core::build::pq_send::PqSendPreview, yew_core::wallet::WalletError> {
+    match yew_core::build::pq_send::rebuild_refused(w, side, p, &e, tip, branch_id) {
+        Some(q) => {
+            println!("refused: {e}; nothing was sent. Signing again, each coin by itself");
+            Ok(q)
+        }
+        None => Err(e),
+    }
+}
+
 fn print_pq_preview(p: &yew_core::build::pq_send::PqSendPreview) {
     let tx = yew_core::tx::Transaction::parse(&p.raw).map(|(t, _)| t);
     println!(
@@ -558,41 +601,33 @@ async fn main() {
                 _ => usage(),
             };
             let (w, mut c, mut v, r) = synced_both(&o).await;
-            let p = if yew_core::shielded_keys::is_sapling_address(w.network, &to) {
-                let side = fail(yew_core::build::pq_send::SaplingSide::of(
+            let side = yew_core::shielded_keys::is_sapling_address(w.network, &to).then(|| {
+                fail(yew_core::build::pq_send::SaplingSide::of(
                     &w,
                     &params_dir(&o),
-                ));
-                fail(yew_core::build::pq_send::build_pq_to_sapling(
+                ))
+            });
+            let p = match &side {
+                Some(side) => fail(yew_core::build::pq_send::build_pq_to_sapling(
                     &w,
-                    &side,
+                    side,
                     &from,
                     &to,
                     zat,
                     r.tip,
                     r.branch_id,
-                ))
-            } else {
-                fail(yew_core::build::pq_send::build_pq_send(
+                )),
+                None => fail(yew_core::build::pq_send::build_pq_send(
                     &w,
                     &from,
                     &to,
                     zat,
                     r.tip,
                     r.branch_id,
-                ))
+                )),
             };
             print_pq_preview(&p);
-            let (txid, _) = fail(
-                yew_core::build::pq_send::broadcast(
-                    &w,
-                    &mut c,
-                    &mut v,
-                    &p,
-                    p.fee_guard.ack.as_deref(),
-                )
-                .await,
-            );
+            let txid = send_pq(&w, &mut c, &mut v, side.as_ref(), p, &r).await;
             println!("sent {txid}");
         }
         // beta4: move the mature mining rewards of an own address to the own Sapling address at
@@ -615,16 +650,7 @@ async fn main() {
                     r.branch_id,
                 ));
                 print_pq_preview(&p);
-                let (txid, _) = fail(
-                    yew_core::build::pq_send::broadcast(
-                        &w,
-                        &mut c,
-                        &mut v,
-                        &p,
-                        p.fee_guard.ack.as_deref(),
-                    )
-                    .await,
-                );
+                let txid = send_pq(&w, &mut c, &mut v, Some(&side), p, &r).await;
                 println!("sent {txid}");
             } else {
                 let plan = fail(yew_core::build::yec_move::plan_reward_shield(
@@ -1243,5 +1269,68 @@ async fn main() {
             eprintln!("unknown command `{other}`");
             usage()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yew_core::build::pq_send;
+    use yew_core::coins::Utxo;
+    use yew_core::net::NetError;
+    use yew_core::wallet::WalletError;
+
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const VAULT: u32 = yew_core::params::VAULT_BRANCH_ID;
+
+    /// `pq-send` and `reward-move` after a refusal: a shared send comes back signed again with
+    /// one signature per input, over the same coins, and is not rebuilt a second time; any other
+    /// error, and the refusal of a send that shares nothing, is returned as it is.
+    #[test]
+    fn a_refused_shared_send_is_rebuilt_once() {
+        let seed = yew_core::keys::seed_from_mnemonic(PHRASE, "").unwrap();
+        let store = yew_core::store::Store::open_in_memory().unwrap();
+        let mut w = Wallet::from_parts(store, Network::Regtest, &seed, None).unwrap();
+        let id = *w.own_pq_owners().unwrap().keys().min().unwrap();
+        let from = yew_core::keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+        let utxos: Vec<Utxo> = (1u8..3)
+            .map(|i| Utxo {
+                outpoint: yew_core::tx::OutPoint {
+                    txid: [i; 32],
+                    n: 0,
+                },
+                address: from.clone(),
+                script: yew_core::pq::pqpkh_script(&id).unwrap(),
+                value: 30_000_000,
+                height: 10,
+                class: UtxoClass::PqOwned,
+                cents: 0,
+            })
+            .collect();
+        w.store.replace_utxos(&utxos).unwrap();
+        let to = yew_core::keys::encode_p2pkh(Network::Regtest, &[0x42; 20]);
+        // no network shares yet: the send has one signature per input
+        let alone = pq_send::build_pq_send(&w, &from, &to, 40_000_000, 100, VAULT).unwrap();
+        assert!(!alone.shared && alone.inputs.len() == 2);
+        let refused = || {
+            WalletError::Net(NetError::SendRejected {
+                code: -26,
+                message: "pq-shared-signature-not-yet".into(),
+            })
+        };
+        let e = pq_rebuilt(&w, None, &alone, refused(), 100, VAULT).unwrap_err();
+        assert_eq!(e.to_string(), refused().to_string());
+        // as a shared send would come back from the server
+        let shared = pq_send::PqSendPreview {
+            shared: true,
+            ..alone.clone()
+        };
+        let q = pq_rebuilt(&w, None, &shared, refused(), 100, VAULT).unwrap();
+        assert!(!q.shared && q.inputs == shared.inputs && q.amount == shared.amount);
+        assert!(pq_rebuilt(&w, None, &q, refused(), 100, VAULT).is_err());
+        // an unknown outcome is no refusal
+        let unknown = WalletError::Other("server replied x for txid y".into());
+        let e = pq_rebuilt(&w, None, &shared, unknown, 100, VAULT).unwrap_err();
+        assert_eq!(e.to_string(), "server replied x for txid y");
     }
 }
