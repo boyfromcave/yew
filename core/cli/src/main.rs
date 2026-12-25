@@ -1470,6 +1470,10 @@ mod tests {
         ];
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
         assert_eq!(body.matches("p = ").count(), 1);
-        assert!(body.contains("let ack = p.fee_guard.ack.clone();"));
+        // the acknowledgement is read anew in every turn: the rebuilt send's own, never one kept
+        // from the first send
+        assert!(at("loop {") < at("let ack = p.fee_guard.ack.clone();"));
+        assert!(at("let ack = p.fee_guard.ack.clone();") < at(&broadcast));
+        assert_eq!(body.matches("fee_guard.ack").count(), 1);
     }
 }
