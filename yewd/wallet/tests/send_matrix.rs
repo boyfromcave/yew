@@ -2709,8 +2709,10 @@ async fn pq_shieldcoinbase_into_sapling_meets_the_no_deposit_height() {
 
 /// `signrawtransaction` beside a shared post-quantum signature (`yew_core::pq_shared`): an empty
 /// input whose coin has the script of a lower input signed with `SIGHASH_PQ_SHARED` is a member
-/// and stays empty, the other inputs of the wallet are signed, and the answer is complete. An
-/// empty input beside an ordinary signature of its address is unsigned, and is signed.
+/// and stays empty, and the other inputs of the wallet are signed. This node verifies nothing,
+/// so the answer is yewd's own: the leader's signature here is an ordinary one with its last byte
+/// changed, which does not hold, so the answer is not complete and names the member. An empty
+/// input beside an ordinary signature of its address is unsigned, and is signed.
 #[tokio::test]
 async fn signrawtransaction_leaves_a_shared_member_empty() {
     use yew_core::pq::{self, SCHEME_FN_DSA_512};
@@ -2753,7 +2755,7 @@ async fn signrawtransaction_leaves_a_shared_member_empty() {
     let (sig, pk) = pq::parse_pqpkh_script_sig(&ordinary).unwrap();
     assert_eq!(sig.len(), pq::sig_size(SCHEME_FN_DSA_512) + 1);
     assert_eq!(sig.last(), Some(&1));
-    // input 0 leads a shared signature (the node checks it, not yewd): input 1 is its member
+    // input 0 is marked as the leader of a shared signature: input 1 is left as its member
     let mut marked = sig.clone();
     *marked.last_mut().unwrap() = SIGHASH_PQ_SHARED;
     let leader = pq::pqpkh_script_sig(&marked, &pk).unwrap();
@@ -2763,9 +2765,19 @@ async fn signrawtransaction_leaves_a_shared_member_empty() {
     assert_eq!(out.vin[0].script_sig, leader);
     assert!(out.vin[1].script_sig.is_empty(), "the member was signed");
     assert!(!out.vin[2].script_sig.is_empty(), "the ECC input");
-    assert!(complete);
+    // the marked signature does not verify as a shared one, and no node says otherwise
+    assert!(!complete);
+    let hex_in = hex::encode(shared.serialize().unwrap());
+    let v = call_json(&mut f.w, &f.node, "signrawtransaction", &[json!(hex_in)]).await;
+    let unsigned: Vec<i64> = v["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["vout"].as_i64().unwrap())
+        .collect();
+    assert_eq!(unsigned, vec![0], "the member's outpoint");
     // signed again, it is unchanged
-    assert_eq!(sign(&mut f, &out).await, (out.clone(), true));
+    assert_eq!(sign(&mut f, &out).await, (out.clone(), false));
     // beside an ordinary signature the empty input is unsigned: it gets its own
     let mut half = tx.clone();
     half.vin[0].script_sig = ordinary.clone();
@@ -2774,4 +2786,89 @@ async fn signrawtransaction_leaves_a_shared_member_empty() {
     let (sig, _) = pq::parse_pqpkh_script_sig(&out.vin[1].script_sig).expect("signed");
     assert_eq!(sig.last(), Some(&1));
     assert!(complete && !out.vin[2].script_sig.is_empty());
+}
+
+/// `signrawtransaction` on a node that verifies nothing, for a transaction with a shared signature
+/// of a foreign key and one more input. While that input's coin is unknown (the node writes such a
+/// coin as the null output, value -1) no input has a role: the group's member is reported
+/// unsigned, though its leader's signature was made over a coin of value 0 in that place. Once the
+/// coin is known and the signature covers it, the same shape is complete.
+#[tokio::test]
+async fn signrawtransaction_gives_no_role_beside_an_unknown_coin() {
+    use yew_core::pq::{self, PqKey, SCHEME_FN_DSA_512};
+    use yew_core::pq_shared;
+    use yew_core::tx::{Transaction, TxIn, TxOut};
+    // the mock node's next block, with Vault active
+    const BRANCH: u32 = 0x6d5b_7a31;
+    let mut f = fixture("signraw-unknown").await;
+    let key = PqKey::from_seed(SCHEME_FN_DSA_512, &[4u8; 48]).unwrap();
+    let script = pq::pqpkh_script(&key.id()).unwrap();
+    let other = yew_core::script::p2pkh_script(&[0x77; 20]);
+    let pays: Vec<Vec<u8>> = [&script, &script, &other]
+        .into_iter()
+        .zip(30u32..)
+        .map(|(s, n)| payment(OutPoint { txid: [9; 32], n }, s.clone(), COIN))
+        .collect();
+    // the two coins of the foreign key are in a block; the third coin is not
+    f.node.mine(
+        vec![coinbase(2, vec![0x51], 0), pays[0].clone(), pays[1].clone()],
+        0,
+    );
+    f.w.sync(&f.node).await.unwrap();
+    let mut tx = Transaction::new_v4();
+    for raw in &pays {
+        let txid = Transaction::parse(raw).unwrap().0.txid().unwrap();
+        tx.vin.push(TxIn::new(OutPoint { txid, n: 0 }));
+    }
+    tx.vout.push(TxOut {
+        value: 3 * COIN - 100_000,
+        script_pubkey: addr_script(&f.ecc),
+    });
+    tx.expiry_height = 50;
+    let coin = |s: &[u8], value| TxOut {
+        value,
+        script_pubkey: s.to_vec(),
+    };
+    async fn answer(f: &mut Fix, tx: &Transaction) -> (bool, Vec<usize>) {
+        let hex_in = hex::encode(tx.serialize().unwrap());
+        let v = call_json(&mut f.w, &f.node, "signrawtransaction", &[json!(hex_in)]).await;
+        let unsigned = v["errors"].as_array().cloned().unwrap_or_default();
+        let ids: Vec<String> = unsigned
+            .iter()
+            .map(|e| e["txid"].as_str().unwrap().to_string())
+            .collect();
+        let at = tx
+            .vin
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| ids.contains(&yew_core::tx::txid_hex(&i.prevout.txid)))
+            .map(|(n, _)| n)
+            .collect();
+        (v["complete"].as_bool().unwrap(), at)
+    }
+    // signed as if the unknown coin were worth nothing: the group holds for that signer only
+    let mut blind = tx.clone();
+    let assumed = [coin(&script, COIN), coin(&script, COIN), coin(&[], 0)];
+    pq_shared::sign_group(&mut blind, &assumed, &key, BRANCH).unwrap();
+    blind.vin[2].script_sig = vec![0x51];
+    pq_shared::verify_leader(
+        &blind,
+        &pq_shared::compute(&blind, &assumed).unwrap().unwrap(),
+        0,
+        &script,
+        BRANCH,
+    )
+    .unwrap();
+    assert_eq!(answer(&mut f, &blind).await, (false, vec![1]));
+    // the coin in a block, the signature over it: complete
+    f.node
+        .mine(vec![coinbase(3, vec![0x51], 0), pays[2].clone()], 0);
+    f.w.sync(&f.node).await.unwrap();
+    let mut whole = tx.clone();
+    let spent = [coin(&script, COIN), coin(&script, COIN), coin(&other, COIN)];
+    pq_shared::sign_group(&mut whole, &spent, &key, BRANCH).unwrap();
+    whole.vin[2].script_sig = vec![0x51];
+    assert_eq!(answer(&mut f, &whole).await, (true, vec![]));
+    // and the signature made without it no longer holds
+    assert_eq!(answer(&mut f, &blind).await, (false, vec![1]));
 }
