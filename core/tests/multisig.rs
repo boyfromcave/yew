@@ -43,6 +43,8 @@ struct Chain {
     refuses_multisig: bool,
     /// What `GetTransaction` gives for a txid instead of the transaction; empty: an error.
     lies: HashMap<[u8; 32], Vec<u8>>,
+    /// The coins of this transaction are named as mining rewards.
+    coinbase: Option<[u8; 32]>,
     /// The code `SendTransaction` refuses with (0: it accepts).
     send_error: i32,
     sent: Vec<Transaction>,
@@ -155,7 +157,7 @@ impl Chain {
                                     script: s.clone(),
                                     value_zat: o.value,
                                     height: *h,
-                                    ..Default::default()
+                                    coinbase: self.coinbase == Some(txid),
                                 });
                             }
                         }
@@ -860,6 +862,49 @@ async fn coins_and_locks_over_time() {
     t.sync(0).await;
     assert_eq!(t.balance(0), 3 * YEC - YEC / 2 - d.view().fee);
     assert!(t.w[0].store.locks().unwrap().is_empty());
+}
+
+/// The full re-read of the history after an update asks for the shared address too, so its rows
+/// stand; with a server that refuses it they stand as well.
+#[tokio::test]
+async fn the_history_is_read_again() {
+    let mut t = Three::new().await;
+    t.mine(&t.funding(9, &[YEC]));
+    t.sync(0).await;
+    let rows = t.w[0].store.history().unwrap();
+    assert_eq!(rows.len(), 1);
+    for refuses in [true, false] {
+        t.chain.lock().unwrap().refuses_multisig = refuses;
+        t.w[0].store.set_meta("history_recheck", "").unwrap();
+        let r = t.sync(0).await;
+        assert!(!r.history_unchecked);
+        assert_eq!(t.w[0].store.history().unwrap(), rows, "{refuses}");
+        assert_eq!(
+            t.w[0].store.meta("history_recheck").unwrap().unwrap(),
+            "done"
+        );
+    }
+    // a block that a reorganisation dropped takes the coin and the row with it
+    t.chain.lock().unwrap().txs.clear();
+    t.sync(0).await;
+    assert_eq!(t.balance(0), 0);
+    assert!(t.w[0].store.history().unwrap()[0].pending);
+}
+
+/// A mining reward cannot be spent to an address: it is not offered, also not while the index is
+/// behind.
+#[tokio::test]
+async fn a_mining_reward_is_not_offered() {
+    let mut t = Three::new().await;
+    let reward = t.funding(9, &[YEC]);
+    t.chain.lock().unwrap().coinbase = Some(reward.txid().unwrap());
+    t.mine(&reward);
+    for index in [101, 100] {
+        t.chain.lock().unwrap().index = index;
+        t.sync(0).await;
+        assert_eq!(t.balance(0), 0);
+        assert_eq!(t.w[0].store.utxos().unwrap()[0].class, UtxoClass::Held);
+    }
 }
 
 /// An address followed later: its history and coins are read from the start, or from the height the
