@@ -17,7 +17,15 @@
 //!           | vaults | redeem <vaultTxid> | claimable | claim <vaultTxid>
 //!           | intents | release <txid:n>
 //!           | pq-address [--slh] | pq-send <from> <to> <zat> | rewards | reward-move <from>
+//!           | multisig-key | multisig-create <k> <key> <key> ... | multisig-import <file> [--watch-only] [--label L]
+//!           | multisig-list | multisig-new <address> <to> <zat> <file> [--subtract-fee] | multisig-show <file>
+//!           | multisig-sign <file> [--accept ACK] | multisig-combine <out> <file> ... | multisig-send <file> [--accept ACK]
 //! ```
+//!
+//! Falcon multisig: each co-signer gives the address of `multisig-key`; `multisig-create` prints the
+//! account file, which everyone imports. A payment is a text file: `multisig-new` writes it, each
+//! co-signer looks at it (`multisig-show`) and signs it in place, `multisig-combine` joins the copies.
+//! Multisig is used from the height this build knows; on regtest `--multisig-height H` gives it.
 //!
 //! W4: `mint-start` funds the carrier and prints the mint id; after one block, `sync` (or any
 //! syncing command) advances the row to CARRIER_CONFIRMED and `mint-finish <id>` sends the
@@ -41,6 +49,8 @@ use yew_core::build::yec_private::{self, Funding};
 use yew_core::build::yed_transfer;
 use yew_core::coins::UtxoClass;
 use yew_core::gate::Validator;
+use yew_core::multisig::MultisigPolicy;
+use yew_core::multisig_send::{self as ms, MultisigDraft};
 use yew_core::net::{Availability, CompactClient, Server, YellowbackClient};
 use yew_core::params::Network;
 use yew_core::store::{MintRow, MintState};
@@ -58,6 +68,7 @@ struct Opts {
     passphrase: Option<String>,
     birthday: Option<u64>,
     params: Option<String>,
+    multisig_height: Option<u64>,
     rest: Vec<String>,
 }
 
@@ -74,6 +85,10 @@ fn usage() -> ! {
          \x20         | vaults | redeem <vaultTxid> | claimable | claim <vaultTxid>\n\
          \x20         | intents | release <txid:n>\n\
          \x20         | pq-address [--slh] | pq-send <from> <to> <zat> | rewards | reward-move <from>\n\
+         \x20         | multisig-key | multisig-create <k> <key> <key> ... | multisig-import <file> [--watch-only] [--label L]\n\
+         \x20         | multisig-list | multisig-new <address> <to> <zat> <file> [--subtract-fee] | multisig-show <file>\n\
+         \x20         | multisig-sign <file> [--accept ACK] | multisig-combine <out> <file> ... | multisig-send <file> [--accept ACK]\n\
+         regtest only: --multisig-height H (the first block that may hold a multisig payment)\n\
          seed: --seed-file or the YEW_SEED environment variable (a BIP39 mnemonic);\n\
          passphrase: --passphrase or YEW_PASSPHRASE (default empty)."
     );
@@ -91,6 +106,7 @@ fn parse_opts() -> Opts {
         passphrase: None,
         birthday: None,
         params: None,
+        multisig_height: None,
         rest: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -125,12 +141,23 @@ fn parse_opts() -> Opts {
             "--birthday" => {
                 o.birthday = Some(value("--birthday").parse().unwrap_or_else(|_| usage()))
             }
+            "--multisig-height" => {
+                o.multisig_height = Some(
+                    value("--multisig-height")
+                        .parse()
+                        .unwrap_or_else(|_| usage()),
+                )
+            }
             "-h" | "--help" => usage(),
             _ => o.rest.push(a),
         }
     }
     if o.plain && o.network != Network::Regtest {
         eprintln!("--plain is refused outside regtest (plan §3.5: TLS required outside regtest)");
+        exit(2);
+    }
+    if o.multisig_height.is_some() && o.network != Network::Regtest {
+        eprintln!("--multisig-height is refused outside regtest");
         exit(2);
     }
     o
@@ -277,6 +304,64 @@ fn print_pq_preview(p: &yew_core::build::pq_send::PqSendPreview) {
         tx.as_ref().map(|t| t.vout.len()).unwrap_or(usize::MAX),
         txid_hex(&p.txid)
     );
+}
+
+/// A container file, read for this network. A file longer than any container is not read.
+fn read_draft(network: Network, path: &str) -> MultisigDraft {
+    let size = fail(std::fs::metadata(path)).len();
+    if size > ms::MAX_CONTAINER_TEXT as u64 + 2 {
+        fail::<()>(Err(format!("{path} is too large")));
+    }
+    let text = fail(std::fs::read_to_string(path));
+    fail(MultisigDraft::from_text(network, text.trim_end()))
+}
+
+fn write_draft(path: &str, d: &MultisigDraft) {
+    fail(std::fs::write(path, format!("{}\n", d.to_text())));
+}
+
+/// Everything a co-signer must see before signing.
+fn print_draft(network: Network, d: &MultisigDraft) {
+    let v = d.view();
+    println!("from      {}", v.policy.address(network));
+    for (op, amount) in &v.inputs {
+        println!("coin      {} {}", yec(*amount), op.display());
+    }
+    for out in &v.outputs {
+        println!(
+            "{:<9} {} to {}",
+            if v.is_change(out) { "change" } else { "pays" },
+            yec(out.value),
+            ms::output_address(network, &out.script_pubkey)
+        );
+    }
+    println!("fee       {}", yec(v.fee));
+    match v.expiry_height {
+        0 => println!("expiry    never expires"),
+        h => println!("expiry    block {h}"),
+    }
+    let names = |places: &[usize]| {
+        let all: Vec<String> = places
+            .iter()
+            .map(|i| v.policy.key_address(network, *i))
+            .collect();
+        all.join(" ")
+    };
+    println!(
+        "signed    {} of {} {}",
+        v.signers.len(),
+        v.policy.k(),
+        names(&v.signers)
+    );
+    if !v.invalid_signers.is_empty() {
+        println!("INVALID   {}", names(&v.invalid_signers));
+    }
+}
+
+/// The value of `--name` behind the command.
+fn option_after<'a>(o: &'a Opts, name: &str) -> Option<&'a str> {
+    let at = o.rest.iter().position(|a| a == name)?;
+    Some(o.rest.get(at + 1).unwrap_or_else(|| usage()))
 }
 
 fn mint_line(m: &MintRow) -> String {
@@ -1238,6 +1323,128 @@ async fn main() {
                 "release {sent} sent (node dry run: verdict {} valid {} type {:?})",
                 val.verdict, val.valid, val.tx_type
             );
+        }
+        "multisig-key" => {
+            let (key, address) = fail(ms::new_cosigner_key(&open_wallet(&o)));
+            println!("{address}");
+            println!("co-signer key {}", key.index());
+        }
+        // the account file, on standard output
+        "multisig-create" => {
+            let k = parse_id(o.rest.get(1));
+            let keys = o.rest.get(2..).unwrap_or_default();
+            let policy = fail(MultisigPolicy::create(o.network, k, keys));
+            println!("{}", policy.to_record(o.network));
+        }
+        "multisig-import" => {
+            let path = o.rest.get(1).unwrap_or_else(|| usage());
+            let record = fail(std::fs::read_to_string(path));
+            let options = ms::ImportOptions {
+                label: option_after(&o, "--label").unwrap_or_default().to_string(),
+                birthday: o.birthday,
+                watch_only: o.rest.iter().any(|a| a == "--watch-only"),
+                ..Default::default()
+            };
+            let a = fail(ms::import_account(&open_wallet(&o), &record, &options));
+            println!(
+                "{} {} of {} {}",
+                a.address,
+                a.policy.k(),
+                a.policy.n(),
+                a.own_key
+                    .map_or("watch-only".into(), |k| format!("own key {}", k.index()))
+            );
+        }
+        "multisig-list" => {
+            let (w, _, _, r) = synced(&o).await;
+            if r.pq_unindexed {
+                println!("{}", sync::PQ_UNINDEXED_NOTE);
+            }
+            for a in fail(ms::accounts(&w)) {
+                println!(
+                    "{} {} of {} {} in {} coins, {} in payments under way {}",
+                    a.address,
+                    a.policy.k(),
+                    a.policy.n(),
+                    yec(a.balance),
+                    a.coins,
+                    yec(a.locked),
+                    a.label
+                );
+                println!("{}", a.policy.to_record(w.network));
+            }
+        }
+        "multisig-new" => {
+            let (from, to, zat, path) =
+                match (o.rest.get(1), o.rest.get(2), o.rest.get(3), o.rest.get(4)) {
+                    (Some(f), Some(t), Some(z), Some(p)) => {
+                        (f, t, z.parse::<i64>().unwrap_or_else(|_| usage()), p)
+                    }
+                    _ => usage(),
+                };
+            let (w, _, _, _) = synced(&o).await;
+            let next = fail(ms::NextBlock::of(&w, o.multisig_height));
+            let policy = fail(yew_core::keys::parse_pq_multisig_address(w.network, from));
+            let options = ms::SpendOptions {
+                subtract_fee: o.rest.iter().any(|a| a == "--subtract-fee"),
+                ..Default::default()
+            };
+            let p = fail(ms::build_spend(
+                &w,
+                &policy,
+                &[(to.clone(), zat)],
+                &options,
+                &next,
+            ));
+            print_draft(w.network, &p.draft);
+            fail(ms::keep_spend(&w, &p));
+            write_draft(path, &p.draft);
+            println!("wrote {path}");
+        }
+        "multisig-show" => {
+            let path = o.rest.get(1).unwrap_or_else(|| usage());
+            print_draft(o.network, &read_draft(o.network, path));
+        }
+        "multisig-sign" => {
+            let path = o.rest.get(1).unwrap_or_else(|| usage());
+            let mut d = read_draft(o.network, path);
+            let (w, c, _, _) = synced(&o).await;
+            let next = fail(ms::NextBlock::of(&w, o.multisig_height));
+            print_draft(w.network, &d);
+            let guard = fail(ms::guard(&w, &d));
+            if let (Some(note), Some(ack)) = (guard.note, guard.ack) {
+                println!("{note}\nto accept it: --accept {ack}");
+            }
+            let accept = option_after(&o, "--accept");
+            let added = fail(ms::sign(&w, &c, &mut d, &next, accept).await);
+            write_draft(path, &d);
+            let v = d.view();
+            println!(
+                "signed with {added} key(s): {} of {}",
+                v.signers.len(),
+                v.policy.k()
+            );
+        }
+        "multisig-combine" => {
+            let (out, files) = match o.rest.get(1..) {
+                Some([out, files @ ..]) if !files.is_empty() => (out, files),
+                _ => usage(),
+            };
+            let drafts: Vec<MultisigDraft> =
+                files.iter().map(|f| read_draft(o.network, f)).collect();
+            let d = fail(MultisigDraft::combine_all(&drafts));
+            write_draft(out, &d);
+            print_draft(o.network, &d);
+        }
+        "multisig-send" => {
+            let path = o.rest.get(1).unwrap_or_else(|| usage());
+            let d = read_draft(o.network, path);
+            let (w, mut c, mut v, _) = synced(&o).await;
+            let next = fail(ms::NextBlock::of(&w, o.multisig_height));
+            print_draft(w.network, &d);
+            let accept = option_after(&o, "--accept");
+            let (txid, _) = fail(ms::send(&w, &mut c, &mut v, &d, &next, accept).await);
+            println!("sent {txid}");
         }
         other => {
             eprintln!("unknown command `{other}`");
