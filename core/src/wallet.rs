@@ -131,6 +131,8 @@ pub struct Wallet {
     /// Regtest only: the node's `-pqbonsaiheight`, when the shell was told it
     /// ([`Wallet::set_regtest_bonsai_height`]). Not kept in the file.
     regtest_bonsai_height: std::sync::Mutex<Option<u64>>,
+    /// The indices whose cached Bonsai id was compared with the key since this wallet was opened.
+    bonsai_checked: std::sync::Mutex<std::collections::HashSet<u32>>,
     /// Why the last server's terms were refused ([`Wallet::note_server_params`]), `None` once a
     /// server's terms were accepted: a post-quantum send refuses with it rather than price itself
     /// on older terms (review YEW-REVIEW-3 M1).
@@ -177,10 +179,14 @@ impl CosignerKeyRef {
     }
 }
 
-/// Signatures added to the on-chain count of a Bonsai key when its counter starts: half its limit.
-/// The chain does not show what was signed and never confirmed, nor what another copy of the phrase
-/// signs. With half, one store makes at most 2^20 signatures with a key, so any two stores together
-/// stay within the 2^21; the half that is left is far more than a wallet key spends coins.
+/// Signatures added to the count of a Bonsai key's signatures the wallet was shown, when its
+/// counter starts and whenever it is lifted: half its limit. The chain does not show what was signed
+/// and never handed out, nor what another copy of the phrase signs meanwhile. With half, one store
+/// makes at most 2^20 signatures with a key, so two stores of this wallet stay within the 2^21
+/// together. Three or more that a server hides the spends from, or a node wallet with the same
+/// phrase (it starts 1,024 above the chain and does not follow it), are outside that guarantee:
+/// the count is a lower bound. The key weakens slowly past its limit, with no cliff, and the half
+/// that is left is far more than a wallet key spends coins.
 pub const BONSAI_RESTORE_MARGIN: u64 = 1 << 20;
 
 /// A counted Bonsai signature ([`Wallet::sign_bonsai_digest`]).
@@ -372,6 +378,7 @@ impl Wallet {
             pq_terms: std::sync::Mutex::new(stored_terms),
             terms_refused: std::sync::Mutex::new(None),
             regtest_bonsai_height: std::sync::Mutex::new(None),
+            bonsai_checked: std::sync::Mutex::new(std::collections::HashSet::new()),
             shielded: None,
         };
         w.ensure_gap()?;
@@ -665,10 +672,31 @@ impl Wallet {
         Ok(id)
     }
 
+    /// What a cached Bonsai id that is not its key's is answered with. Not "delete the cache": a
+    /// new file also forgets what the key signed and never confirmed.
+    fn wrong_cached_bonsai_id(index: u32) -> WalletError {
+        WalletError::Other(format!(
+            "the cached Bonsai id of key {index} does not match its key: the wallet file is damaged. Restore it from a backup, or from the phrase after its Bonsai coins were moved"
+        ))
+    }
+
     /// The Bonsai address (`tqb…`/`rqb…`) of [`Wallet::bonsai_key_id`]. Not to be shown before the
-    /// server's `pqfeatures.bonsai.nextblock` is true: a coin sent there earlier cannot be spent.
+    /// block [`Wallet::bonsai_first_use_height`]: a coin sent there earlier cannot be spent. The
+    /// cached id is checked against the key here, once for each open wallet: an address of a
+    /// changed cache would be one the wallet cannot spend from.
     pub fn bonsai_address(&self, index: u32) -> Result<String, WalletError> {
         let id = self.bonsai_key_id(index)?;
+        let mut checked = self
+            .bonsai_checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !checked.contains(&index) {
+            if crate::bonsai::BonsaiKey::derive(&self.pq_root, index).id() != id {
+                return Err(Wallet::wrong_cached_bonsai_id(index));
+            }
+            checked.insert(index);
+        }
+        drop(checked);
         keys::encode_pq_yec(self.network, &id)
             .ok_or_else(|| WalletError::Other("no Bonsai address on this network".into()))
     }
@@ -813,6 +841,28 @@ impl Wallet {
         Ok(self.store.pq_sig_counter(id)?.unwrap_or(start))
     }
 
+    /// Refuses unless the own Bonsai key `id` has `wanted` signatures left: asked before the first
+    /// input of a transaction is signed, so that a refusal at a later one has not used up the
+    /// signatures of those before it.
+    pub fn bonsai_signatures_left(
+        &self,
+        id: &crate::pq::PqKeyId,
+        wanted: usize,
+    ) -> Result<(), WalletError> {
+        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+        let counter = self
+            .store
+            .pq_sig_counter(id)?
+            .ok_or(StoreError::SignatureLimit("it has no signature counter"))?;
+        if limit.saturating_sub(counter.used) < wanted as u64 {
+            return Err(StoreError::SignatureLimit(
+                "it has not enough signatures left for every input",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Sign the 32-byte sighash `digest` with the own Bonsai key `id`, for the block after `tip`:
     /// the signature (no hashtype), the public key, and the signature's number, which is on disk
     /// before the signature is made. Refused, and nothing counted, before Bonsai's first block.
@@ -839,9 +889,7 @@ impl Wallet {
             .ok_or_else(|| WalletError::Other("not a Bonsai key of this wallet".into()))?;
         let key = crate::bonsai::BonsaiKey::derive(&self.pq_root, index);
         if key.id() != *id {
-            return Err(WalletError::Other(format!(
-                "the cached Bonsai id of key {index} does not match its key; delete the wallet cache and resync"
-            )));
+            return Err(Wallet::wrong_cached_bonsai_id(index));
         }
         let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
         // Nothing between here and the signature may give the number back, an error included.
@@ -1866,7 +1914,20 @@ mod tests {
         let before = w.store.pq_sig_counter(&wrong).unwrap();
         let e = w.sign_bonsai_digest(&wrong, &[1; 32], 100).unwrap_err();
         assert!(e.to_string().contains("does not match its key"), "{e}");
+        assert!(!e.to_string().contains("delete"), "{e}");
         assert_eq!(w.store.pq_sig_counter(&wrong).unwrap(), before);
+        // nor is an address shown that the wallet could not spend from
+        for index in [0, 1] {
+            let shown = w.bonsai_address(index).unwrap_err();
+            assert_eq!(
+                shown.to_string(),
+                e.to_string().replace("key 0", &format!("key {index}"))
+            );
+        }
+        // a right one is checked once and shown
+        let third = w.bonsai_address(2).unwrap();
+        assert_eq!(w.bonsai_address(2).unwrap(), third);
+        assert!(w.bonsai_checked.lock().unwrap().contains(&2));
     }
 
     /// The server's terms survive an offline reopen; mainnet and testnet are Falcon from day one

@@ -388,6 +388,10 @@ fn build(
             started,
         );
     }
+    if matches!(key, CoinKey::Bonsai) {
+        // all the inputs or none: a refusal at a later input would have used the earlier ones'
+        wallet.bonsai_signatures_left(&id, p.selected.len())?;
+    }
     for (i, c) in p.selected.iter().enumerate() {
         sign_own_coin(
             wallet, &mut tx, i, &id, &key, &c.script, c.value, tip, branch_id,
@@ -936,6 +940,26 @@ mod tests {
         let (tx, _) = Transaction::parse(&p.raw).unwrap();
         let paid = crate::pq::pqpkh_of(&tx.vout[0].script_pubkey);
         assert_eq!(paid, Some(w.bonsai_key_id(1).unwrap()));
+    }
+
+    /// A send of two inputs from a key with one signature left is refused before the first input
+    /// is signed: the last signature is not used up for a transaction that is never made.
+    #[test]
+    fn bonsai_inputs_are_signed_all_or_none() {
+        let branch = params::PQREADY_BRANCH_ID;
+        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+        let (w, id, from) = bonsai_wallet(&[3_000_000, 2_000_000]);
+        let start = crate::store::PqSigCounter {
+            used: limit - 1,
+            exact: false,
+        };
+        w.store.start_pq_sig_counter(&id, start).unwrap();
+        let e = build_pq_send(&w, &from, &ecc_to(), 4_000_000, 100, branch).unwrap_err();
+        assert!(e.to_string().contains("not enough signatures left"), "{e}");
+        assert_eq!(signatures(&w, &id), Some(limit - 1), "none was used");
+        // one input still goes
+        build_pq_send(&w, &from, &ecc_to(), 1_000_000, 100, branch).unwrap();
+        assert_eq!(signatures(&w, &id), Some(limit));
     }
 
     /// What a Bonsai source does not do, and none of it uses a signature: another wallet's address,

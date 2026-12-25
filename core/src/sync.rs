@@ -441,7 +441,10 @@ pub async fn sync_with_progress(
                         Ok::<(), WalletError>(())
                     })
                     .await;
-                // a signature in the last blocks: the count needs every one before it too
+                // A signature in the last blocks: the whole history is read again, as before the
+                // signatures were kept as they are read. One answer holds at most 64 MiB
+                // (`MAX_TX_BYTES_PER_ADDRESS`), about 8,000 Bonsai inputs at one address: a key with more
+                // ends the sync here, with the error of the answer.
                 if answer.is_ok() && !spends.txs.is_empty() && from > birthday.max(1) {
                     from = birthday.max(1);
                     continue;

@@ -113,7 +113,7 @@ impl BonsaiKey {
     /// The signature (no hashtype) over a 32-byte sighash. The caller has counted it: only the
     /// wallet, after `Store::reserve_pq_signature`.
     pub(crate) fn sign(&self, msg: &[u8; 32]) -> Result<Vec<u8>, SignerFault> {
-        self.sign_with(msg, |_, _| {})
+        self.sign_with(msg, |_, _| Ok(()))
     }
 
     /// Signs twice and applies [`release`]. `after_run` sees the signature of run 1 and of run 2
@@ -121,21 +121,29 @@ impl BonsaiKey {
     fn sign_with(
         &self,
         msg: &[u8; 32],
-        after_run: impl Fn(u8, &mut [u8; SIGNATURE_BYTES]),
+        after_run: impl Fn(u8, &mut [u8; SIGNATURE_BYTES]) -> Result<(), SignerFault>,
     ) -> Result<Vec<u8>, SignerFault> {
         let run = |number| {
-            let mut sig = self.0.sign(msg, CONTEXT).map_err(|_| SignerFault)?;
-            after_run(number, &mut sig);
+            let mut sig = Run(self.0.sign(msg, CONTEXT).map_err(|_| SignerFault)?);
+            after_run(number, &mut sig.0)?;
             Ok(sig)
         };
-        let (mut first, mut second) = (run(1)?, run(2)?);
-        let released = release(&self.public_key(), msg, &first, &second);
-        if released.is_err() {
-            // a faulty run may have put secrets in it
-            wipe(&mut first);
-            wipe(&mut second);
-        }
-        released
+        let first = run(1)?;
+        let second = run(2)?;
+        release(&self.public_key(), msg, &first.0, &second.0)
+    }
+}
+
+/// What one run of the signer made. A faulty run may have put secrets in it, so it is wiped when it
+/// goes, whatever ended the signing: the release rule, an error of the other run, an unwind (as the
+/// node's `sign_with`, which holds both runs in `Zeroizing`).
+struct Run([u8; SIGNATURE_BYTES]);
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+        #[cfg(test)]
+        tests::RUNS_DROPPED.with(|d| d.borrow_mut().push(self.0.iter().all(|b| *b == 0)));
     }
 }
 
@@ -216,11 +224,60 @@ mod tests {
                 if run == spoiled {
                     sig[SIGNATURE_BYTES / 2] ^= 1;
                 }
+                Ok(())
             });
             assert_eq!(r, Err(SignerFault), "run {spoiled}");
         }
-        let both = key.sign_with(&msg, |_, sig| sig[SIGNATURE_BYTES / 2] ^= 1);
+        let both = key.sign_with(&msg, |_, sig| {
+            sig[SIGNATURE_BYTES / 2] ^= 1;
+            Ok(())
+        });
         assert_eq!(both, Err(SignerFault), "both runs");
+    }
+
+    thread_local! {
+        /// For each run's signature that was dropped on this thread: whether it was all zero then.
+        pub(super) static RUNS_DROPPED: std::cell::RefCell<Vec<bool>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Every run's signature is wiped when the signing ends: after a release, after runs that
+    /// disagree, when the second run fails after the first one succeeded, and on an unwind.
+    #[test]
+    fn every_run_is_wiped_however_the_signing_ends() {
+        let key = BonsaiKey::from_seed(&[7; SEED_SIZE], BonsaiMode::Regular);
+        let msg = [9; 32];
+        let dropped = || RUNS_DROPPED.with(|d| std::mem::take(&mut *d.borrow_mut()));
+        dropped();
+        key.sign(&msg).unwrap();
+        assert_eq!(dropped(), [true, true], "released");
+        let spoiled = key.sign_with(&msg, |run, sig| {
+            sig[0] ^= run;
+            Ok(())
+        });
+        assert_eq!((spoiled, dropped()), (Err(SignerFault), vec![true, true]));
+        for failing in [1, 2] {
+            let fails = |run, _: &mut [u8; SIGNATURE_BYTES]| {
+                if run == failing {
+                    return Err(SignerFault);
+                }
+                Ok(())
+            };
+            assert_eq!(key.sign_with(&msg, fails), Err(SignerFault));
+            assert_eq!(
+                dropped(),
+                vec![true; failing as usize],
+                "run {failing} fails"
+            );
+        }
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            key.sign_with(&msg, |run, _| {
+                assert_eq!(run, 1, "the second run dies");
+                Ok(())
+            })
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(dropped(), [true, true], "unwound");
     }
 
     /// The release rule on what a skipping signer would make: valid for consensus, not canonical.

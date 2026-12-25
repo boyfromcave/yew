@@ -565,6 +565,8 @@ pub struct PqSigCounter {
     /// Signatures made, or begun.
     pub used: u64,
     /// `false` when the key may have signed elsewhere (a restored seed): `used` is a lower bound.
+    /// The wallet never writes `true` and nothing reads it yet: a phrase that is new looks like one
+    /// restored. A shell cannot tell from it how much of the key's life is used (CL-14).
     pub exact: bool,
 }
 
@@ -781,7 +783,11 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Store, StoreError> {
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        // `synchronous=FULL` is SQLite's default, but only of a build that left it so: a commit,
+        // such as a signature count, is on the drive before it returns.
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+        )?;
         if cfg!(any(target_os = "ios", target_os = "macos")) {
             full_fsync(&conn)?;
         }
@@ -2545,6 +2551,18 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(read("synchronous"), 2);
+        // set by the store, not left to the default of the SQLite it was built with
+        for level in ["OFF", "NORMAL"] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!("PRAGMA synchronous={level};"))
+                .unwrap();
+            let opened = Store::init(conn).unwrap();
+            let now: i64 = opened
+                .conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(now, 2, "{level}");
+        }
         let apple = cfg!(any(target_os = "ios", target_os = "macos"));
         assert_eq!(read("fullfsync"), i64::from(apple));
         full_fsync(&s.conn).unwrap();
