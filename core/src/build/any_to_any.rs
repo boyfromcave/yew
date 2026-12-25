@@ -15,6 +15,7 @@
 //! ycash-dd 8e67b2a35's PQ fee cap, byte for byte, with yewd's two additions (the checked
 //! recipient total, review L2; the unsettled fee).
 
+use std::collections::HashSet;
 use std::fmt;
 
 use crate::params::{zip317_conventional_fee, ZIP317_INPUT_SIZE, ZIP317_OUTPUT_SIZE};
@@ -226,6 +227,29 @@ pub fn shape_size<'a>(
             36 + compact(n) + n + 4
         })
         .sum();
+    shape_of(n_in, in_bytes, outputs, spends, outs)
+}
+
+/// [`shape_size`] of post-quantum coins with one signature per address: 41 bytes for each further
+/// input of a group ([`crate::pq_shared::group_input_bytes`]).
+fn shared_shape_size(
+    input_scripts: &[&[u8]],
+    outputs: &[(Vec<u8>, i64)],
+    outs: usize,
+) -> Result<(usize, i64), PlanError> {
+    let in_bytes =
+        crate::pq_shared::group_input_bytes(input_scripts).map_err(|_| PlanError::CannotShare)?;
+    Ok(shape_of(input_scripts.len(), in_bytes, outputs, 0, outs))
+}
+
+/// The size and the conventional fee of `n_in` inputs of `in_bytes` bytes together.
+fn shape_of(
+    n_in: usize,
+    in_bytes: usize,
+    outputs: &[(Vec<u8>, i64)],
+    spends: usize,
+    outs: usize,
+) -> (usize, i64) {
     let out_bytes: usize = outputs
         .iter()
         .map(|o| 8 + compact(o.0.len()) + o.0.len())
@@ -278,6 +302,8 @@ pub struct TypeSplit {
     pub transparent: i64,
     /// The `TX_PQPKH` part by scheme number (index 1 SLH-DSA, 2 FN-DSA-512; 0 unused).
     pub pq: [i64; 3],
+    /// The Falcon multisig part.
+    pub multisig: i64,
 }
 
 impl TypeSplit {
@@ -289,12 +315,14 @@ impl TypeSplit {
             if let Some(slot) = self.pq.get_mut(id.scheme as usize) {
                 *slot += value;
             }
+        } else if crate::script::pq_multisig_hash(script).is_some() {
+            self.multisig += value;
         }
     }
 
-    /// The post-quantum part of every registered scheme.
+    /// The post-quantum part: every registered scheme and Falcon multisig.
     pub fn pq_total(&self) -> i64 {
-        self.pq[1] + self.pq[2]
+        self.pq[1] + self.pq[2] + self.multisig
     }
 
     /// The ECC (P2PKH and any other non-PQ script) part.
@@ -302,7 +330,7 @@ impl TypeSplit {
         self.transparent - self.pq_total()
     }
 
-    /// The part of `scheme` (0 outside the registry).
+    /// The part of `scheme` (0 outside the registry); multisig coins are in none.
     pub fn scheme(&self, scheme: u8) -> i64 {
         self.pq.get(scheme as usize).copied().unwrap_or(0)
     }
@@ -405,6 +433,8 @@ pub enum PlanError {
     TooManySigops(usize),
     /// The fee did not settle in 16 rounds.
     Unsettled,
+    /// A coin that cannot share a signature in a plan that shares.
+    CannotShare,
     /// The privacy policy does not permit the shape.
     Policy {
         /// The policy given.
@@ -476,6 +506,9 @@ impl fmt::Display for PlanError {
             PlanError::Unsettled => {
                 f.write_str("Could not settle the fee of this post-quantum spend")
             }
+            PlanError::CannotShare => {
+                f.write_str("The selected coins cannot share a post-quantum signature")
+            }
             PlanError::Policy { policy, required } => write!(
                 f,
                 "Failed to build transaction: The specified privacy policy, {policy}, does not permit the creation of the requested transaction. Select {required} or weaker to allow this transaction to be constructed."
@@ -507,6 +540,7 @@ impl PlanError {
             | PlanError::TooManyInputs(_)
             | PlanError::TooManySigops(_)
             | PlanError::Unsettled
+            | PlanError::CannotShare
             | PlanError::Policy { .. }
             | PlanError::EstimateShort { .. } => -4,
         }
@@ -530,6 +564,22 @@ pub fn plan_pq_source<K: Clone>(
     policy: &str,
     rate: i64,
     cap: i64,
+) -> Result<PqSourcePlan<K>, PlanError> {
+    plan_pq_source_sharing(coins, source, recipients, fee, policy, rate, cap, false)
+}
+
+/// [`plan_pq_source`]; with `share`, priced for one signature per address
+/// ([`crate::pq_shared`]) instead of one per input. The caller must then sign so.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_pq_source_sharing<K: Clone>(
+    coins: &[PqCoin<K>],
+    source: &[u8],
+    recipients: &[PlanRecipient],
+    fee: Option<i64>,
+    policy: &str,
+    rate: i64,
+    cap: i64,
+    share: bool,
 ) -> Result<PqSourcePlan<K>, PlanError> {
     if let Some(f) = fee {
         // EnsurePQFeeWithinCap (ycash-dd 8e67b2a35, audit H1): never build what the commit refuses
@@ -618,7 +668,14 @@ pub fn plan_pq_source<K: Clone>(
         if selected.len() > MAX_PQ_INPUTS_PER_TX {
             return Err(PlanError::TooManyInputs(selected.len()));
         }
-        let sigops = selected.len() * PQ_SIGOP_COST
+        let scripts: Vec<&[u8]> = selected.iter().map(|c| c.script.as_slice()).collect();
+        // one check per signature: a group has one
+        let checks = if share {
+            scripts.iter().collect::<HashSet<_>>().len()
+        } else {
+            scripts.len()
+        };
+        let sigops = checks * PQ_SIGOP_COST
             + outs
                 .iter()
                 .filter(|o| crate::script::p2pkh_hash(&o.0).is_some())
@@ -626,12 +683,11 @@ pub fn plan_pq_source<K: Clone>(
         if sigops > MAX_STANDARD_TX_SIGOPS {
             return Err(PlanError::TooManySigops(sigops));
         }
-        let (b, conventional) = shape_size(
-            selected.iter().map(|c| c.script.as_slice()),
-            &outs,
-            0,
-            z_outs,
-        );
+        let (b, conventional) = if share {
+            shared_shape_size(&scripts, &outs, z_outs)?
+        } else {
+            shape_size(scripts.iter().copied(), &outs, 0, z_outs)
+        };
         bytes = b;
         let needed = pq_builder_fee(base, bytes, conventional, rate, cap);
         if needed <= cur_fee {
@@ -790,6 +846,12 @@ mod tests {
         .unwrap()
     }
 
+    fn multisig_script() -> Vec<u8> {
+        let mut s = pq_script(2, 7);
+        s[34] = crate::script::op::OP_CHECKPQMULTISIG;
+        s
+    }
+
     fn coin(v: i64, n: u32, script: &[u8]) -> PqCoin<()> {
         PqCoin {
             outpoint: OutPoint { txid: [7; 32], n },
@@ -848,6 +910,45 @@ mod tests {
         // ycash6 `PQSchemeOfScript`: OP_1 and OP_2 only, the rest of the total is ECC
         s.add(&pq_script(3, 3), 1_000);
         assert_eq!((s.transparent, s.ecc(), s.pq), (1_579, 1_500, [0, 70, 9]));
+        // multisig is post-quantum, not ECC
+        s.add(&multisig_script(), 20_000);
+        assert_eq!(
+            (s.transparent, s.ecc(), s.pq_total()),
+            (21_579, 1_500, 20_079)
+        );
+        assert_eq!((s.scheme(3), s.multisig), (0, 20_000));
+        assert_eq!((s.scheme(1), s.scheme(2)), (70, 9));
+    }
+
+    /// The shared shape: one signature check and one full input per address. The plan everyone else
+    /// calls prices one signature per input.
+    #[test]
+    fn a_shared_plan_counts_one_signature() {
+        let src = pq_script(2, 5);
+        let coins: Vec<_> = (0..10).map(|n| coin(1_000_000, n, &src)).collect();
+        let plan = |outputs: usize, share| {
+            let r: Vec<_> = (0..outputs)
+                .map(|_| PlanRecipient {
+                    script: Some(crate::script::p2pkh_script(&[1; 20])),
+                    amount: 9_050_000 / outputs as i64,
+                })
+                .collect();
+            let (policy, rate, cap) = ("NoPrivacy", 100, 10_000_000);
+            plan_pq_source_sharing(&coins, &src, &r, None, policy, rate, cap, share)
+        };
+        let (alone, shared) = (plan(1, false).unwrap(), plan(1, true).unwrap());
+        assert_eq!((alone.selected.len(), shared.selected.len()), (10, 10));
+        assert_eq!(
+            alone.estimated_bytes - shared.estimated_bytes,
+            9 * (pq_input_size(2) - 41)
+        );
+        assert!(shared.fee < alone.fee);
+        // 3,801 outputs: 200 + 3,801 checks are over the limit, 20 + 3,801 are not
+        assert_eq!(plan(3_801, false), Err(PlanError::TooManySigops(4_001)));
+        assert!(!matches!(
+            plan(3_801, true),
+            Err(PlanError::TooManySigops(_))
+        ));
     }
 
     #[test]

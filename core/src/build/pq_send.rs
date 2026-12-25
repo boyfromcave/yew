@@ -8,7 +8,11 @@
 //! planned by [`super::any_to_any::plan_pq_source`], the planner yewd's `z_sendmany` uses (the
 //! fee priced on the size, change back to the source address, ycash6's error texts), and signed
 //! with the wallet's post-quantum key through the existing [`Transaction::sign_pqpkh_input`], one
-//! input at a time (no new signing code). The transaction carries no Sapling part.
+//! input at a time. The transaction carries no Sapling part.
+//!
+//! From the network's first-use height on, two or more coins share one signature
+//! ([`crate::pq_shared`]); no other builder does this. When the server refuses such a send
+//! ([`shared_refused`]), [`rebuild_alone`] makes a new preview with one signature per input.
 //!
 //! Burn safety (the gate's [`gate::Path::PqSpend`]): only `PQ_OWNED` rows are candidates, so never
 //! a token (the sync's `GetAddressTokens` answers mark every listed PQ outpoint `HELD`, and so is
@@ -32,9 +36,10 @@ use crate::coins::{self, Utxo, UtxoClass};
 use crate::gate::{self, Validator};
 use crate::keys::{self, YecDestination};
 use crate::net::{CompactClient, Validation};
-use crate::params::{self, TOKEN_VALUE, TX_EXPIRY_DELTA};
+use crate::params::{self, PqFeature, TOKEN_VALUE, TX_EXPIRY_DELTA};
+use crate::pq_shared;
 use crate::store::HistoryRow;
-use crate::tx::{txid_hex, Transaction, TxIn, TxOut};
+use crate::tx::{txid_hex, Transaction, TxError, TxIn, TxOut};
 use crate::wallet::{Wallet, WalletError};
 
 use super::mint;
@@ -82,6 +87,8 @@ pub struct PqSendPreview {
     /// The gate path both layers check: [`gate::Path::PqSpend`], or
     /// [`gate::Path::PqToSapling`] for a Sapling recipient.
     pub path: gate::Path,
+    /// The inputs share one signature ([`crate::pq_shared`]).
+    pub shared: bool,
 }
 
 /// The Sapling side of a post-quantum -> Sapling send (beta2 item 5): the account's spending key
@@ -137,7 +144,10 @@ pub fn build_pq_send(
     tip: u64,
     branch_id: u32,
 ) -> Result<PqSendPreview, WalletError> {
-    build(wallet, None, from, to, amount, tip, branch_id, false)
+    let share_from = share_from(wallet);
+    build(
+        wallet, None, from, to, amount, tip, branch_id, false, share_from,
+    )
 }
 
 /// [`build_pq_send`] to a Sapling address `to` of this network (beta2 item 5): the plan's
@@ -152,7 +162,10 @@ pub fn build_pq_to_sapling(
     tip: u64,
     branch_id: u32,
 ) -> Result<PqSendPreview, WalletError> {
-    build(wallet, Some(side), from, to, amount, tip, branch_id, false)
+    let (side, share_from) = (Some(side), share_from(wallet));
+    build(
+        wallet, side, from, to, amount, tip, branch_id, false, share_from,
+    )
 }
 
 /// beta4, "move mining reward to Sapling": every mature mining reward (class
@@ -178,7 +191,55 @@ pub fn build_pq_reward_move(
             "a mining reward is moved only to a private (ys1…) address",
         ));
     }
-    build(wallet, Some(side), from, to, 0, tip, branch_id, true)
+    let (side, share_from) = (Some(side), share_from(wallet));
+    build(wallet, side, from, to, 0, tip, branch_id, true, share_from)
+}
+
+/// The first height whose block may hold a shared signature of this wallet; `None`: never share.
+fn share_from(wallet: &Wallet) -> Option<u64> {
+    wallet
+        .network
+        .pq_first_use_height(PqFeature::SharedSignatures)
+}
+
+/// Whether `e`, [`broadcast`]'s error for `p`, is the server refusing a transaction that shares a
+/// signature: its node's verdict on the send or on the dry run. Then [`rebuild_alone`].
+pub fn shared_refused(p: &PqSendPreview, e: &WalletError) -> bool {
+    use crate::net::NetError;
+    p.shared
+        && matches!(
+            e,
+            WalletError::Net(NetError::SendRejected { .. })
+                | WalletError::Gate(gate::GateError::Refused { .. })
+        )
+}
+
+/// The refused send `p` ([`shared_refused`]) built again with one signature per input: a new
+/// preview with its own fee, to be confirmed like any other. Once only: the new preview shares
+/// nothing. `sapling` as for the refused one.
+pub fn rebuild_alone(
+    wallet: &Wallet,
+    sapling: Option<&SaplingSide>,
+    p: &PqSendPreview,
+    tip: u64,
+    branch_id: u32,
+) -> Result<PqSendPreview, WalletError> {
+    if !p.shared {
+        return Err(other("this send already has one signature per input"));
+    }
+    let reward = p.inputs.iter().any(|u| u.class.is_coinbase());
+    let mut q = build(
+        wallet, sapling, &p.from, &p.to, p.amount, tip, branch_id, reward, None,
+    )?;
+    q.amount_bumped = p.amount_bumped;
+    // A server that kept the refused one must not be able to have both mined.
+    let spent = |u: &Utxo| p.inputs.iter().any(|v| v.outpoint == u.outpoint);
+    if !q.inputs.iter().any(spent) {
+        return Err(other(
+            "the wallet's coins changed since the refused send; start the send again",
+        ));
+    }
+    Ok(q)
 }
 
 /// The exact amount of a reward move: the plan over `coins` (all coinbase) whose one Sapling
@@ -189,6 +250,7 @@ pub(crate) fn plan_reward_move(
     source: &[u8],
     rate: i64,
     cap: i64,
+    share: bool,
 ) -> Result<plan::PqSourcePlan<Utxo>, WalletError> {
     let total: i64 = coins.iter().map(|c| c.value).sum();
     let mut amount = total - plan::NODE_FEE_ZAT;
@@ -200,7 +262,7 @@ pub(crate) fn plan_reward_move(
             script: None,
             amount,
         }];
-        match plan::plan_pq_source(coins, source, &r, None, APP_POLICY, rate, cap) {
+        match plan::plan_pq_source_sharing(coins, source, &r, None, APP_POLICY, rate, cap, share) {
             Ok(p) if p.change == 0 && p.transparent_outputs.is_empty() => return Ok(p),
             Ok(_) => break,
             Err(plan::PlanError::CoinbaseChange { selected, fee, .. }) => amount = selected - fee,
@@ -228,6 +290,7 @@ fn build(
     tip: u64,
     branch_id: u32,
     reward: bool,
+    share_from: Option<u64>,
 ) -> Result<PqSendPreview, WalletError> {
     if amount <= 0 && !reward {
         return Err(other("amount must be positive"));
@@ -315,6 +378,8 @@ fn build(
         })
         .collect();
     let (rate, cap) = (terms.fee_rate_zat_per_kb, terms.max_fee_zat);
+    // the node's IsPQFeatureUsable at the next block (PQREADY is checked above)
+    let share = share_from.is_some_and(|h| tip + 1 >= h);
     let mut p = if reward {
         if coins.is_empty() {
             return Err(other(
@@ -323,16 +388,27 @@ fn build(
         }
         coins.sort_by(|a, b| b.value.cmp(&a.value));
         coins.truncate(plan::MAX_PQ_INPUTS_PER_TX);
-        plan_reward_move(&coins, &source, rate, cap)?
+        plan_reward_move(&coins, &source, rate, cap, share)?
     } else {
         let recipients = [PlanRecipient {
             script: dest_script,
             amount,
         }];
-        plan::plan_pq_source(&coins, &source, &recipients, None, APP_POLICY, rate, cap)
-            .map_err(|e| other(e.to_string()))?
+        plan::plan_pq_source_sharing(
+            &coins,
+            &source,
+            &recipients,
+            None,
+            APP_POLICY,
+            rate,
+            cap,
+            share,
+        )
+        .map_err(|e| other(e.to_string()))?
     };
     let amount = if reward { p.send } else { amount };
+    // a coin alone is signed as ever
+    let shared = share && p.selected.len() > 1;
     // never a change output of exactly TOKEN_VALUE: one zat more to the fee
     if p.change == TOKEN_VALUE {
         p.change -= 1;
@@ -373,10 +449,16 @@ fn build(
             (from, to),
             (amount, amount_bumped),
             (tip, branch_id),
+            shared,
             started,
         );
     }
-    for (i, c) in p.selected.iter().enumerate() {
+    let spent = spent_outs(&p.selected);
+    if shared {
+        pq_shared::sign_group(&mut tx, &spent, &key, branch_id)?;
+        pq_shared::verify(&tx, &spent, branch_id)?;
+    }
+    for (i, c) in p.selected.iter().enumerate().filter(|_| !shared) {
         let digest = tx.sign_pqpkh_input(i, &key, &c.script, c.value, branch_id)?;
         // the signature is checked before it leaves (as `release::pq_move`)
         let ok =
@@ -391,7 +473,7 @@ fn build(
     let sign_millis = Some(started.elapsed().as_millis() as u64);
     #[cfg(target_arch = "wasm32")]
     let sign_millis = None;
-    tx.check_script_sig_sizes()?;
+    tx.check_shared_script_sig_sizes(if shared { &spent } else { &[] })?;
     let raw = tx.serialize()?;
     // the signed transaction re-priced: the estimate must cover it
     let sizes: Vec<usize> = tx.vin.iter().map(|i| i.script_sig.len()).collect();
@@ -434,6 +516,7 @@ fn build(
         fee_note,
         fee_guard,
         path: gate::Path::PqSpend,
+        shared,
     })
 }
 
@@ -454,6 +537,7 @@ fn finish_to_sapling(
     (from, to): (&str, &str),
     (amount, amount_bumped): (i64, bool),
     (tip, branch_id): (u64, u32),
+    shared: bool,
     started: Started,
 ) -> Result<PqSendPreview, WalletError> {
     use crate::build::hybrid;
@@ -491,21 +575,31 @@ fn finish_to_sapling(
         prepare_from_dir(side, wallet.network, &part, &tx, branch_id)
     }
     .map_err(refused)?;
-    let inputs: Vec<hybrid::HybridInput<'_>> = p
-        .selected
-        .iter()
-        .map(|c| hybrid::HybridInput {
-            script: &c.script,
-            amount: c.value,
-            key: hybrid::HybridKey::Pq(key),
-        })
-        .collect();
-    let (digests, raw) =
-        hybrid::sign_hybrid(h, tx, &inputs, branch_id, rand_core::OsRng).map_err(refused)?;
+    let spent = spent_outs(&p.selected);
+    let (digests, raw) = if shared {
+        hybrid::sign_hybrid_shared(h, tx, &spent, key, branch_id, rand_core::OsRng)
+            .map(|raw| (Vec::new(), raw))
+    } else {
+        let inputs: Vec<hybrid::HybridInput<'_>> = p
+            .selected
+            .iter()
+            .map(|c| hybrid::HybridInput {
+                script: &c.script,
+                amount: c.value,
+                key: hybrid::HybridKey::Pq(key),
+            })
+            .collect();
+        hybrid::sign_hybrid(h, tx, &inputs, branch_id, rand_core::OsRng)
+    }
+    .map_err(refused)?;
     let sign_millis = millis_since(started);
     // the final bytes, parsed: every signature checked against the digest it signed (as the
     // transparent send and `release::pq_move`)
     let (signed, txid) = Transaction::parse(&raw)?;
+    if shared {
+        // over the Sapling part of the bytes themselves, not of the prepared bundle
+        pq_shared::verify(&signed, &spent, branch_id)?;
+    }
     for (i, d) in digests.iter().enumerate() {
         let ok = crate::pq::parse_pqpkh_script_sig(&signed.vin[i].script_sig)
             .is_some_and(|(sig, pk)| crate::pq::verify(id.scheme, &pk, &sig[..sig.len() - 1], d));
@@ -513,7 +607,7 @@ fn finish_to_sapling(
             return Err(other("the post-quantum signature does not verify"));
         }
     }
-    signed.check_script_sig_sizes()?;
+    signed.check_shared_script_sig_sizes(if shared { &spent } else { &[] })?;
     let sizes: Vec<usize> = signed.vin.iter().map(|i| i.script_sig.len()).collect();
     let conventional = signed.zip317_conventional_fee(&sizes)?;
     plan::check_signed_fee(p.fee, raw.len(), conventional, rate, cap)
@@ -561,6 +655,7 @@ fn finish_to_sapling(
         fee_note,
         fee_guard,
         path,
+        shared,
     })
 }
 
@@ -634,9 +729,21 @@ fn fee_limit_refusal(fee: i64, limit: i64, rate: i64, size: usize) -> String {
     )
 }
 
+/// The selected coins as the outputs they are, in input order.
+fn spent_outs(selected: &[PqCoin<Utxo>]) -> Vec<TxOut> {
+    selected
+        .iter()
+        .map(|c| TxOut {
+            value: c.value,
+            script_pubkey: c.script.clone(),
+        })
+        .collect()
+}
+
 /// Review YEW-REVIEW-3 L6, before a signed send leaves the builder: the inputs are exactly the
 /// selected coins, in order, and their total less the outputs is the fee the preview shows; each
-/// input's public key hashes to its coin's `TX_PQPKH` key hash. The node's dry run checks both
+/// input's public key hashes to its coin's `TX_PQPKH` key hash (a member of a shared signature has
+/// no key: its owner is the coin's script, the same as its leader's). The node's dry run checks both
 /// again; this does not rest on it.
 fn check_signed_locally(
     tx: &Transaction,
@@ -649,6 +756,7 @@ fn check_signed_locally(
             "the signed transaction's inputs are not the selected coins",
         ));
     }
+    let shared = pq_shared::compute(tx, &spent_outs(selected)).map_err(TxError::from)?;
     let mut total_in: i64 = 0;
     for (i, c) in selected.iter().enumerate() {
         if tx.vin[i].prevout != c.outpoint {
@@ -658,12 +766,14 @@ fn check_signed_locally(
         }
         let id = crate::pq::pqpkh_of(&c.script)
             .ok_or_else(|| other("a selected coin is not a post-quantum (TX_PQPKH) output"))?;
-        let (_, pk) = crate::pq::parse_pqpkh_script_sig(&tx.vin[i].script_sig)
-            .ok_or_else(|| other("a post-quantum input carries no signature"))?;
-        if crate::pq::PqKeyId::of(id.scheme, &pk) != id {
-            return Err(other(
-                "a post-quantum input's public key does not hash to its coin's key hash",
-            ));
+        if !shared.as_ref().is_some_and(|s| s.is_member(i)) {
+            let (_, pk) = crate::pq::parse_pqpkh_script_sig(&tx.vin[i].script_sig)
+                .ok_or_else(|| other("a post-quantum input carries no signature"))?;
+            if crate::pq::PqKeyId::of(id.scheme, &pk) != id {
+                return Err(other(
+                    "a post-quantum input's public key does not hash to its coin's key hash",
+                ));
+            }
         }
         total_in = total_in
             .checked_add(c.value)
@@ -1397,5 +1507,332 @@ mod tests {
         .unwrap();
         let e = check_signed_locally(&tx, &foreign, p.fee, 0).unwrap_err();
         assert!(e.to_string().contains("does not hash"), "{e}");
+    }
+
+    /// The first own address of `scheme` with a coin of each value, class `class`.
+    fn coins_of(
+        scheme: u8,
+        values: &[i64],
+        class: UtxoClass,
+    ) -> (Wallet, String, crate::pq::PqKeyId) {
+        let (mut w, _, _) = wallet_with(&[]);
+        let id = if scheme == crate::pq::SCHEME_FN_DSA_512 {
+            *w.own_falcon_holders().unwrap().keys().min().unwrap()
+        } else {
+            *w.own_pq_owners().unwrap().keys().min().unwrap()
+        };
+        let from = keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+        let utxos: Vec<Utxo> = (1u8..)
+            .zip(values)
+            .map(|(i, v)| Utxo {
+                outpoint: OutPoint {
+                    txid: [i; 32],
+                    n: 0,
+                },
+                address: from.clone(),
+                script: crate::pq::pqpkh_script(&id).unwrap(),
+                value: *v,
+                height: 10,
+                class,
+                cents: 0,
+            })
+            .collect();
+        w.store.replace_utxos(&utxos).unwrap();
+        (w, from, id)
+    }
+
+    const SCHEMES: [u8; 2] = [
+        crate::pq::SCHEME_SLH_DSA_SHA2_128S,
+        crate::pq::SCHEME_FN_DSA_512,
+    ];
+
+    /// A send at tip 100 with the given first-use height.
+    fn send(w: &Wallet, from: &str, amount: i64, share_from: Option<u64>) -> PqSendPreview {
+        let (to, branch) = (ecc_to(), VAULT_BRANCH_ID);
+        build(w, None, from, &to, amount, 100, branch, false, share_from).unwrap()
+    }
+
+    fn sapling_side() -> (SaplingSide, String) {
+        let acct =
+            crate::shielded_keys::SaplingAccount::from_mnemonic(PHRASE, "", Network::Regtest)
+                .unwrap();
+        let side = SaplingSide {
+            extsk: acct.extended_spending_key(),
+            params_dir: test_params_dir(),
+            loaded: false,
+        };
+        (side, acct.default_address().1)
+    }
+
+    fn parsed(p: &PqSendPreview) -> Transaction {
+        Transaction::parse(&p.raw).unwrap().0
+    }
+
+    /// What the bytes themselves pay: the coins less the outputs and the Sapling part.
+    fn paid_fee(p: &PqSendPreview) -> i64 {
+        let tx = parsed(p);
+        let coins: i64 = p.inputs.iter().map(|u| u.value).sum();
+        coins - tx.output_total() + tx.shielded.value_balance
+    }
+
+    fn coin_outs(p: &PqSendPreview) -> Vec<TxOut> {
+        p.inputs
+            .iter()
+            .map(|u| TxOut {
+                value: u.value,
+                script_pubkey: u.script.clone(),
+            })
+            .collect()
+    }
+
+    /// One coin: the bytes of the build before shared signatures (SLH-DSA signs the same bytes
+    /// every time; the txid was taken at commit 2f287fe), whatever the first-use height.
+    #[test]
+    fn one_coin_is_signed_as_before() {
+        let (w, from, _) = coins_of(SCHEMES[0], &[3_000_000, 2_000], UtxoClass::PqOwned);
+        for share_from in [None, Some(0)] {
+            let p = send(&w, &from, 1_000_000, share_from);
+            assert_eq!((p.inputs.len(), p.shared), (1, false));
+            assert_eq!(
+                txid_hex(&p.txid),
+                "f58db718d858219bd35ce6fdff7fd7b91ce7d21ad659e95ce83861e9a7a6afc2",
+                "{share_from:?}"
+            );
+        }
+    }
+
+    /// Ten coins of one address: the first input whole, 41 bytes for each other one, and the
+    /// outputs; the fee of the preview is the bytes' own, priced on that size.
+    #[test]
+    fn ten_coins_share_one_signature() {
+        for scheme in SCHEMES {
+            let (w, from, _) = coins_of(scheme, &[1_000_000; 10], UtxoClass::PqOwned);
+            for rate in [100, 40_000] {
+                let mut t = w.pq_terms();
+                t.fee_rate_zat_per_kb = rate;
+                w.set_pq_terms_for_test(t);
+                let p = send(&w, &from, 9_100_000, Some(101));
+                assert_eq!((p.inputs.len(), p.shared), (10, true));
+                let first = plan::pq_input_size(scheme);
+                let outputs = (8 + 1 + 25) + (8 + 1 + 35);
+                assert_eq!(
+                    p.raw.len(),
+                    29 + first + 9 * 41 + outputs,
+                    "scheme {scheme}"
+                );
+                let tx = parsed(&p);
+                assert_eq!(tx.vout.len(), 2);
+                assert!(!tx.vin[0].script_sig.is_empty());
+                assert!(tx.vin[1..].iter().all(|i| i.script_sig.is_empty()));
+                pq_shared::verify(&tx, &coin_outs(&p), VAULT_BRANCH_ID).unwrap();
+                assert_eq!(paid_fee(&p), p.fee);
+                let in_bytes = first + 9 * 41;
+                let conventional = params::zip317_conventional_fee(in_bytes, outputs, 0);
+                let size_fee = rate * p.raw.len() as i64 / 1000;
+                assert_eq!(p.fee, size_fee.max(conventional), "rate {rate}");
+            }
+        }
+    }
+
+    /// Below the first-use height, and without one, every input has its own signature; the public
+    /// builders ask the network's table, which has none yet.
+    #[test]
+    fn shares_only_from_the_first_use_height() {
+        let (w, from, id) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
+        for (share_from, shared) in [(None, false), (Some(102), false), (Some(101), true)] {
+            let p = send(&w, &from, 2_500_000, share_from);
+            assert_eq!((p.inputs.len(), p.shared), (3, shared), "{share_from:?}");
+            let alone = parsed(&p).vin.iter().all(|i| {
+                crate::pq::parse_pqpkh_script_sig(&i.script_sig)
+                    .is_some_and(|(sig, pk)| sig[666] == 1 && crate::pq::PqKeyId::of(2, &pk) == id)
+            });
+            assert_eq!(alone, !shared, "{share_from:?}");
+            assert_eq!(paid_fee(&p), p.fee);
+        }
+        let p = build_pq_send(&w, &from, &ecc_to(), 2_500_000, 100, VAULT_BRANCH_ID).unwrap();
+        assert!(!p.shared && parsed(&p).check_script_sig_sizes().is_ok());
+    }
+
+    /// The same with a Sapling part: the signature of a send to Sapling and of a reward move holds
+    /// over the hashes of the final bytes, and the size is the estimate's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sapling_sends_and_reward_moves_share() {
+        let (side, to) = sapling_side();
+        for (scheme, class, reward) in [
+            (SCHEMES[1], UtxoClass::PqOwned, false),
+            (SCHEMES[1], UtxoClass::PqCoinbase, true),
+        ] {
+            let (w, from, id) = coins_of(scheme, &[1_000_000; 4], class);
+            let amount = if reward { 0 } else { 3_500_000 };
+            let make = |share_from| {
+                let (s, b) = (Some(&side), VAULT_BRANCH_ID);
+                build(&w, s, &from, &to, amount, 110, b, reward, share_from).unwrap()
+            };
+            let p = make(Some(111));
+            assert_eq!((p.inputs.len(), p.shared), (4, true));
+            assert_eq!(p.path, gate::Path::PqToSapling(id));
+            let tx = parsed(&p);
+            assert_eq!(tx.shielded.value_balance, -p.amount);
+            assert_eq!(paid_fee(&p), p.fee);
+            let outs = if reward { 0 } else { 8 + 1 + 35 };
+            let first = plan::pq_input_size(scheme);
+            assert_eq!(p.raw.len(), 29 + first + 3 * 41 + outs + 2 * 948 + 64);
+            let mut spent = coin_outs(&p);
+            pq_shared::verify(&tx, &spent, VAULT_BRANCH_ID).unwrap();
+            let mut moved = tx.clone();
+            moved.shielded.value_balance += 1;
+            assert!(pq_shared::verify(&moved, &spent, VAULT_BRANCH_ID).is_err());
+            spent[3].value += 1;
+            assert!(pq_shared::verify(&tx, &spent, VAULT_BRANCH_ID).is_err());
+            let alone = make(Some(112));
+            assert!(!alone.shared && parsed(&alone).check_script_sig_sizes().is_ok());
+            assert!(alone.fee > p.fee);
+        }
+    }
+
+    /// A shared send the node refuses is undone, then rebuilt once with one signature per input:
+    /// another preview, with its own txid and higher fee, over the same coins.
+    #[tokio::test]
+    async fn a_refused_shared_send_is_rebuilt_alone() {
+        use crate::net::NetError;
+        let (w, from, _) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
+        let p = send(&w, &from, 2_500_000, Some(101));
+        let e = mint::send_recorded(
+            &w,
+            &p.txid,
+            &p.raw,
+            p.expiry_height,
+            &p.inputs,
+            || Ok(()),
+            || Ok(()),
+            async {
+                Err(WalletError::Net(NetError::SendRejected {
+                    code: -26,
+                    message: "pq-shared-signature-not-yet".into(),
+                }))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(shared_refused(&p, &e));
+        let dry_run = WalletError::Gate(gate::GateError::Refused {
+            valid: false,
+            verdict: "not-ok".into(),
+            burned: 0,
+            would_be_rejected: true,
+            unconfirmed_inputs: 0,
+        });
+        assert!(shared_refused(&p, &dry_run));
+        // an unknown outcome is not a refusal: the send may be on its way
+        assert!(!shared_refused(&p, &other("server replied x for txid y")));
+        let q = rebuild_alone(&w, None, &p, 100, VAULT_BRANCH_ID).unwrap();
+        assert_eq!((q.amount, q.inputs.len(), q.shared), (p.amount, 3, false));
+        assert!(q.txid != p.txid && q.fee > p.fee);
+        assert_eq!(paid_fee(&q), q.fee);
+        parsed(&q).check_script_sig_sizes().unwrap();
+        // once
+        assert!(!shared_refused(&q, &e));
+        assert!(rebuild_alone(&w, None, &q, 100, VAULT_BRANCH_ID).is_err());
+        // never over other coins alone: both could then be mined
+        let mut elsewhere = p.clone();
+        for u in &mut elsewhere.inputs {
+            u.outpoint.n = 9;
+        }
+        let e = rebuild_alone(&w, None, &elsewhere, 100, VAULT_BRANCH_ID).unwrap_err();
+        assert!(e.to_string().contains("coins changed"), "{e}");
+    }
+
+    /// Two YED tokens of one Falcon holder are signed one by one, and a mint funded from three
+    /// coins of one address is priced for three signatures.
+    #[test]
+    fn yed_and_mint_sign_every_input() {
+        let (mut w, from, id) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
+        let script = crate::pq::pqpkh_script(&id).unwrap();
+        let mut stage = crate::script::p2pkh_script(&[5; 20]);
+        let f = mint::plan_pq_funding(&w, &id, &[0; 23], 2_000_000, &stage, 100).unwrap();
+        assert_eq!(f.plan.selected.len(), 3);
+        let outs: usize = f
+            .plan
+            .transparent_outputs
+            .iter()
+            .map(|o| 9 + o.0.len())
+            .sum();
+        assert_eq!(f.plan.estimated_bytes, 29 + 3 * 1_620 + outs);
+
+        let own = w.addresses().unwrap()[0].clone();
+        stage = crate::script::p2pkh_script(&own.hash160);
+        let mut utxos: Vec<Utxo> = w.store.utxos().unwrap();
+        for u in &mut utxos[..2] {
+            (u.value, u.class, u.cents) = (TOKEN_VALUE, UtxoClass::Token, 10_000);
+        }
+        utxos[2].class = UtxoClass::Yec;
+        utxos[2].address = own.address_s;
+        utxos[2].script = stage;
+        w.store.replace_utxos(&utxos).unwrap();
+        let to = keys::encode_pq_yellowback(Network::Regtest, &id).unwrap();
+        let p = crate::build::yed_transfer::build_yed_transfer(
+            &w,
+            &[(to, 15_000)],
+            100,
+            VAULT_BRANCH_ID,
+        )
+        .unwrap();
+        let (tx, _) = Transaction::parse(&p.raw).unwrap();
+        tx.check_script_sig_sizes().unwrap();
+        for (i, vin) in tx.vin[..2].iter().enumerate() {
+            let (sig, pk) = crate::pq::parse_pqpkh_script_sig(&vin.script_sig).unwrap();
+            let all = params::SIGHASH_ALL;
+            let digest = tx
+                .sighash(i, &script, TOKEN_VALUE, all, VAULT_BRANCH_ID)
+                .unwrap();
+            assert!(crate::pq::verify(2, &pk, &sig[..666], &digest), "{from}");
+        }
+    }
+
+    /// Only this builder shares: no other one names the signer, the shared plan or the size check
+    /// that lets an empty scriptSig pass, so their inputs all carry a signature.
+    #[test]
+    fn no_other_path_shares() {
+        let others = [
+            ("attestor.rs", include_str!("attestor.rs")),
+            ("claim.rs", include_str!("claim.rs")),
+            ("mint.rs", include_str!("mint.rs")),
+            ("mint_sapling.rs", include_str!("mint_sapling.rs")),
+            ("multisig_send.rs", include_str!("multisig_send.rs")),
+            ("redeem.rs", include_str!("redeem.rs")),
+            ("release.rs", include_str!("release.rs")),
+            ("sapling_pq.rs", include_str!("sapling_pq.rs")),
+            ("terms.rs", include_str!("terms.rs")),
+            ("yec_move.rs", include_str!("yec_move.rs")),
+            ("yec_private.rs", include_str!("yec_private.rs")),
+            ("yec_send.rs", include_str!("yec_send.rs")),
+            ("yed_transfer.rs", include_str!("yed_transfer.rs")),
+            ("../cosign.rs", include_str!("../cosign.rs")),
+            ("../shielded.rs", include_str!("../shielded.rs")),
+            ("../vault.rs", include_str!("../vault.rs")),
+            ("../wallet.rs", include_str!("../wallet.rs")),
+        ];
+        // every builder is in the list, but the three that share
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/build");
+        for f in std::fs::read_dir(dir).unwrap() {
+            let f = f.unwrap().file_name().into_string().unwrap();
+            assert!(
+                ["mod.rs", "any_to_any.rs", "hybrid.rs", "pq_send.rs"].contains(&f.as_str())
+                    || others.iter().any(|(n, _)| *n == f),
+                "{f}"
+            );
+        }
+        let names = [
+            "pq_shared::",
+            "sign_hybrid_shared",
+            "plan_pq_source_sharing",
+            "check_shared_script_sig_sizes",
+        ];
+        for (file, text) in others {
+            for n in names {
+                assert!(!text.contains(n), "{file} names `{n}`");
+            }
+        }
     }
 }

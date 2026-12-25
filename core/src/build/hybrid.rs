@@ -22,6 +22,9 @@ use crate::params::{Network, SIGHASH_ALL};
 use crate::pq::PqKey;
 use crate::refuse::{self, no, Refused};
 use crate::sapling_part::SaplingOut;
+use crate::tx::{
+    blake2b_256, ShieldedHashes, ShieldedSummary, TxOut, OUTPUTS_HASH_PERSON, SPENDS_HASH_PERSON,
+};
 use rand_core::{CryptoRng, RngCore};
 use sapling_crypto::value::NoteValue;
 use sapling_crypto::zip32::ExtendedSpendingKey;
@@ -151,6 +154,48 @@ impl Hybrid {
             &zcash_primitives::transaction::sighash::SignableInput::Transparent(input),
         );
         Ok(h.as_bytes().try_into().expect("32 bytes"))
+    }
+
+    /// The proven Sapling part as [`yew_core::tx::Transaction::parse`] reports a transaction's: what
+    /// a shared signature commits to of it. The hashes are those of [`Hybrid::digest`].
+    fn shielded_summary(&self) -> Result<ShieldedSummary, Refused> {
+        let bundle = self
+            .data
+            .sapling_bundle()
+            .ok_or_else(|| (refuse::FAILED, "no Sapling part".to_string()))?;
+        let mut spends = Vec::new();
+        for s in bundle.shielded_spends() {
+            spends.extend_from_slice(&s.cv().to_bytes());
+            spends.extend_from_slice(&s.anchor().to_bytes());
+            spends.extend_from_slice(&s.nullifier().0);
+            spends.extend_from_slice(&<[u8; 32]>::from(*s.rk()));
+            spends.extend_from_slice(s.zkproof());
+        }
+        let mut outputs = Vec::new();
+        for o in bundle.shielded_outputs() {
+            outputs.extend_from_slice(&o.cv().to_bytes());
+            outputs.extend_from_slice(&o.cmu().to_bytes());
+            outputs.extend_from_slice(&o.ephemeral_key().0);
+            outputs.extend_from_slice(o.enc_ciphertext());
+            outputs.extend_from_slice(o.out_ciphertext());
+            outputs.extend_from_slice(o.zkproof());
+        }
+        // zero for a part that is not there, as the node has it
+        let hash = |person: &[u8; 16], b: &[u8]| match b.is_empty() {
+            true => [0; 32],
+            false => blake2b_256(person, b),
+        };
+        Ok(ShieldedSummary {
+            spends: bundle.shielded_spends().len(),
+            outputs: bundle.shielded_outputs().len(),
+            value_balance: i64::from(*bundle.value_balance()),
+            hashes: ShieldedHashes {
+                spends: hash(SPENDS_HASH_PERSON, &spends),
+                outputs: hash(OUTPUTS_HASH_PERSON, &outputs),
+                ..ShieldedHashes::default()
+            },
+            ..ShieldedSummary::default()
+        })
     }
 
     /// The finished transaction: `signed` (the transparent part with its scriptSigs) and the
@@ -530,6 +575,39 @@ pub struct HybridInput<'a> {
     pub key: HybridKey<'a>,
 }
 
+/// Review YEW-REVIEW-7 L3: the digests are taken under the branch the part was prepared under.
+fn check_branch(hybrid: &Hybrid, branch_id: u32) -> Result<(), Refused> {
+    if u32::from(hybrid.data.consensus_branch_id()) != branch_id {
+        return no(
+            refuse::MALFORMED,
+            format!("branch id {branch_id:08x}: the Sapling part was prepared under another"),
+        );
+    }
+    Ok(())
+}
+
+/// Sign the transparent inputs of `tx` (`spent[i]` is the coin of `vin[i]`), all of `key`'s
+/// address, with one shared signature over the proven Sapling part ([`crate::pq_shared`]), then
+/// [`finish_signed`]. Only `build::pq_send` calls it. Not an app API: as [`sign_hybrid`].
+pub(crate) fn sign_hybrid_shared(
+    hybrid: Hybrid,
+    mut tx: yew_core::tx::Transaction,
+    spent: &[TxOut],
+    key: &PqKey,
+    branch_id: u32,
+    rng: impl RngCore + CryptoRng,
+) -> Result<Vec<u8>, Refused> {
+    check_branch(&hybrid, branch_id)?;
+    // the message covers the Sapling part, which `tx` itself never has while it is built
+    let mut whole = tx.clone();
+    whole.shielded = hybrid.shielded_summary()?;
+    crate::pq_shared::sign_group(&mut whole, spent, key, branch_id)
+        .and_then(|()| crate::pq_shared::verify(&whole, spent, branch_id))
+        .map_err(|e| (refuse::FAILED, e.to_string()))?;
+    tx.vin = whole.vin;
+    finish_signed(Some(hybrid), &tx, rng)
+}
+
 /// Sign every transparent input of `tx` (`inputs[i]` is `vin[i]`) over the proven Sapling part
 /// with [`sign_p2pkh_input`] / [`sign_pq_input`], then [`finish_signed`]. Returns each input's
 /// digest and the final bytes. A key that does not own its prevout script is refused before
@@ -541,13 +619,7 @@ pub fn sign_hybrid(
     branch_id: u32,
     rng: impl RngCore + CryptoRng,
 ) -> Result<(Vec<[u8; 32]>, Vec<u8>), Refused> {
-    // review YEW-REVIEW-7 L3: the digests are taken under the branch the part was prepared under
-    if u32::from(hybrid.data.consensus_branch_id()) != branch_id {
-        return no(
-            refuse::MALFORMED,
-            format!("branch id {branch_id:08x}: the Sapling part was prepared under another"),
-        );
-    }
+    check_branch(&hybrid, branch_id)?;
     if inputs.len() != tx.vin.len() {
         return no(
             refuse::MALFORMED,
