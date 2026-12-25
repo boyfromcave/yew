@@ -60,7 +60,7 @@ export class Browser {
     const end = Date.now() + ms; let last = "";
     for (;;) {
       try { const v = await f(); if (v) return v; } catch (e) { last = String(e); }
-      if (Date.now() > end) throw new Error(`timeout: ${what} ${last}; page:\n${await this.text()}`);
+      if (Date.now() > end) throw new Error(`timeout: ${what} ${last}; page ${await this.req("GET", "/url")}:\n${await this.text()}`);
       await new Promise((r) => setTimeout(r, 50));
     }
   }
