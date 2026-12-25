@@ -306,13 +306,19 @@ fn print_pq_preview(p: &yew_core::build::pq_send::PqSendPreview) {
     );
 }
 
+/// The text of a file of at most `limit` bytes. The limit holds while it is read, so also for a
+/// pipe or a device, which state no size.
+fn read_within(path: &str, limit: usize) -> String {
+    let file = fail(std::fs::File::open(path));
+    match fail(yew_core::multisig::read_text_within(file, limit)) {
+        Some(text) => text,
+        None => fail(Err(format!("{path} is too large, or is not text"))),
+    }
+}
+
 /// A container file, read for this network. A file longer than any container is not read.
 fn read_draft(network: Network, path: &str) -> MultisigDraft {
-    let size = fail(std::fs::metadata(path)).len();
-    if size > ms::MAX_CONTAINER_TEXT as u64 + 2 {
-        fail::<()>(Err(format!("{path} is too large")));
-    }
-    let text = fail(std::fs::read_to_string(path));
+    let text = read_within(path, ms::MAX_CONTAINER_TEXT + 2);
     fail(MultisigDraft::from_text(network, text.trim_end()))
 }
 
@@ -1338,7 +1344,8 @@ async fn main() {
         }
         "multisig-import" => {
             let path = o.rest.get(1).unwrap_or_else(|| usage());
-            let record = fail(std::fs::read_to_string(path));
+            // bounded while it is read; `from_record` bounds its nesting before it is parsed
+            let record = read_within(path, yew_core::multisig::MAX_RECORD_SIZE);
             let options = ms::ImportOptions {
                 label: option_after(&o, "--label").unwrap_or_default().to_string(),
                 birthday: o.birthday,

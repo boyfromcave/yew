@@ -26,6 +26,54 @@ pub const SIGNER_PUSHES_SIZE: usize = 672 + 903;
 /// The longest account record read. The longest one written is about 1,100 bytes.
 pub const MAX_RECORD_SIZE: usize = 8_192;
 
+/// The deepest nesting of an account record: the record, and its list of keys.
+pub const MAX_RECORD_DEPTH: usize = 2;
+
+/// How deep the lists and objects of a JSON text are nested, outside its strings. Counted over the
+/// bytes: nothing is parsed or allocated.
+#[cfg(feature = "wallet")]
+fn nesting(text: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for b in text.bytes() {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// The text of `source` when it is at most `limit` bytes of UTF-8, else `None`. One byte past the
+/// limit is read to see that there is more, never the rest: a pipe or a device has no size to ask
+/// for first. For an account file ([`MAX_RECORD_SIZE`]) or the text of a payment.
+pub fn read_text_within(
+    source: impl std::io::Read,
+    limit: usize,
+) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    source.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
+
 /// The first byte of a Falcon-512 public key.
 const FALCON_KEY_HEADER: u8 = 0x09;
 /// A Falcon-512 public key in hex.
@@ -319,6 +367,9 @@ impl MultisigPolicy {
         if !record.trim_start().starts_with('{') {
             return Err(bad("not an account file"));
         }
+        if nesting(record) > MAX_RECORD_DEPTH {
+            return Err(bad("it is nested too deep"));
+        }
         let r: Record = serde_json::from_str(record).map_err(|_| bad("not an account file"))?;
         if r.r#type != "ycash-pqmultisig" || r.version != 1 || r.scheme != 2 {
             return Err(bad("another type, version or scheme"));
@@ -516,6 +567,62 @@ mod tests {
         ] {
             assert_eq!(read(bad), "pqmultisig-record-mismatch", "{bad:.80}");
         }
+    }
+
+    /// The limits a shell applies before an account file is parsed: its size while it is read, and
+    /// its nesting.
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn a_record_is_bounded_before_it_is_parsed() {
+        /// Bytes without end; reading far past a limit is an error.
+        struct Endless(usize);
+        impl std::io::Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += buf.len();
+                if self.0 > 4 * MAX_RECORD_SIZE {
+                    return Err(std::io::Error::other("read past the limit"));
+                }
+                buf.fill(b' ');
+                Ok(buf.len())
+            }
+        }
+        assert_eq!(read_text_within(Endless(0), MAX_RECORD_SIZE).unwrap(), None);
+        let exact = vec![b' '; MAX_RECORD_SIZE];
+        let read = |b: &[u8]| read_text_within(b, MAX_RECORD_SIZE).unwrap();
+        assert_eq!(read(&exact).map(|t| t.len()), Some(MAX_RECORD_SIZE));
+        assert_eq!(read(&[&exact[..], b" "].concat()), None);
+        assert_eq!(read(&[0xff, 0xfe]), None);
+        assert_eq!(read(b"{}").as_deref(), Some("{}"));
+
+        let v = vectors();
+        let good = v["records"][0]["record"].to_string();
+        assert_eq!(nesting(&good), MAX_RECORD_DEPTH);
+        let read = |t: &str| MultisigPolicy::from_record(Network::Mainnet, t);
+        assert!(read(&good).is_ok());
+        let deep = Err(MultisigError::RecordMismatch("it is nested too deep"));
+        let other = Err(MultisigError::RecordMismatch("not an account file"));
+        // in a known field, in an unknown one, in the keys
+        assert_eq!(read(&good.replacen("\"k\":2", "\"k\":[[2]]", 1)), deep);
+        assert_eq!(
+            read(&good.replacen("\"k\":2", "\"k\":2,\"x\":{\"y\":{}}", 1)),
+            deep
+        );
+        assert_eq!(read(&good.replacen("\"keys\":[", "\"keys\":[[],", 1)), deep);
+        assert_eq!(
+            read(&format!(
+                "{{\"a\":{}1{}}}",
+                "[".repeat(4_000),
+                "]".repeat(4_000)
+            )),
+            deep
+        );
+        // a bracket inside a string is no nesting; what is wrong there is found by the parser
+        assert_eq!(
+            read(&good.replacen("\"main\"", "\"[[[{{{\\\"[[\"", 1)).map(|_| ()),
+            Err(MultisigError::RecordMismatch("it is for another network"))
+        );
+        assert_eq!(read(&good.replacen("\"k\":2", "\"k\":[2]", 1)), other);
+        assert_eq!(nesting("\"[\\\\\"[[["), 3);
     }
 
     #[test]
