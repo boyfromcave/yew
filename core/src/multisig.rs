@@ -267,7 +267,7 @@ impl MultisigPolicy {
 
     /// The scriptSig of a spend: `(sig ‖ hashtype, public key)` of the k signers, ascending by
     /// their place in the policy.
-    pub(crate) fn script_sig(&self, signers: &[(&[u8], &[u8])]) -> Vec<u8> {
+    pub fn script_sig(&self, signers: &[(&[u8], &[u8])]) -> Vec<u8> {
         let mut s = Vec::with_capacity(self.script_sig_size());
         for (sig, pk) in signers {
             for part in [sig, pk] {
