@@ -13,7 +13,7 @@ import { cwd } from "node:process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MOCK_SEED, MockCore } from "../src/mock";
 import { type Core, CoreClient, type ParamsProgress, serialized } from "../src/core";
-import { MIRROR_FORM, MIRROR_NEEDS, downloadSource, mirrorBase, withoutLabel } from "../src/plain";
+import { MIRROR_FORM, MIRROR_MAX, MIRROR_NEEDS, downloadSource, mirrorBase, withoutLabel } from "../src/plain";
 import type { WalletMeta } from "../src/keystore";
 import { HomeVm } from "../src/vm/home";
 import { SendVm } from "../src/vm/send";
@@ -23,6 +23,7 @@ import { renderHome } from "../src/screens/home";
 import { renderMove, renderSend } from "../src/screens/send";
 import { renderSettings } from "../src/screens/settings";
 import { renderClaimable } from "../src/screens/yellowback";
+import { h } from "../src/dom";
 import { errorCard, progressBar, unusualFeeCard } from "../src/widgets";
 import * as wasm from "./worker-core";
 import mainSource from "../src/main.ts?raw";
@@ -30,6 +31,8 @@ import bindingSource from "../core-wasm/src/lib.rs?raw";
 import index from "../index.html?raw";
 import readme from "../README.md?raw";
 
+/** This site, as the cards name it. */
+const HERE = `this site (${location.origin})`;
 const read = (path: string) => readFileSync(join(cwd(), path), "utf8");
 const MIRROR = "https://mirror.example/p/";
 const PQ = "rqfMockMiner000000000000000000000000000000000000000000";
@@ -88,16 +91,46 @@ describe("the mirror set in Settings", () => {
     const made = [...mainSource.matchAll(/new (?:HomeVm|SendVm)\(([^)]*)\)/g)].map((m) => m[1]);
     expect(made).toEqual(["core, sources", 'core, "yed", undefined, sources', 'core, "yec", undefined, sources']);
     expect(mainSource).toContain("const sources = () => settings.paramsSources();");
-    expect(mainSource).toContain("await settings.restoreMirror(meta?.paramsMirror);");
+    expect(mainSource).toContain("settings.restoreMirror(meta?.paramsMirror);");
   });
   it("only an https address, http on this computer, or a path of this site; never a password", () => {
     for (const [typed, base] of [["", ""], ["  ", ""], [" https://mirror.example/p ", MIRROR], [MIRROR, MIRROR], ["https://m.example:8443", "https://m.example:8443/"],
-      ["http://localhost:8766/params/", "http://localhost:8766/params/"], ["http://127.0.0.1:8766/params", "http://127.0.0.1:8766/params/"], ["/files", "/files/"]]) expect(mirrorBase(typed)).toBe(base);
-    for (const bad of ["mirror.example/p", "p/", "http://mirror.example/p", "http://localhost.example/", "//mirror.example/p", "/\\mirror.example/p", "ftp://m.example/", "javascript:alert(1)", "data:,x", "https://",
-      "https://alice:s3cretpw@m.example/p/", "https://alice@m.example/", "http://alice:s3cretpw@localhost/", "https://m.example/p?key=s3cretpw", "https://m.example/#x"]) {
+      ["http://localhost:8766/params/", "http://localhost:8766/params/"], ["http://127.0.0.1:8766/params", "http://127.0.0.1:8766/params/"], ["/files", "/files/"],
+      ["HTTPS://Mirror.Example/p", MIRROR], ["https://mirror.example:443/p/", MIRROR], ["https://xn--80ak6aa92e.example/", "https://xn--80ak6aa92e.example/"], ["https://[::1]:8/", "https://[::1]:8/"], ["https://m.example/a%20b", "https://m.example/a%20b/"]]) {
+      expect(mirrorBase(typed)).toBe(base); expect(mirrorBase(mirrorBase(typed)), typed).toBe(base);
+    }
+    for (const bad of ["mirror.example/p", "p/", "http://mirror.example/p", "http://localhost.example/", "http://evil.localhost/", "http://127.0.0.1.evil.example/", "//mirror.example/p", "/\\mirror.example/p", "ftp://m.example/", "javascript:alert(1)", "data:,x", "https://",
+      "https://alice:s3cretpw@m.example/p/", "https://alice@m.example/", "http://alice:s3cretpw@localhost/", "https://m.example/p?key=s3cretpw", "https://m.example/#x",
+      "https://:s3cretpw@m.example/", "https://@m.example/", "https://m.example/?", "https://m.example/#"]) {
       let said = ""; try { mirrorBase(bad); } catch (e) { said = (e as Error).message; }
       expect(said, bad).toBe(MIRROR_FORM);
     }
+  });
+  it("one the browser would resolve to anything but what is written is refused: another host, dot segments, backslashes, encoded slashes", () => {
+    for (const bad of ["/.//evil.example/p", "/a/..//evil.example/p", "/%2e//evil.example/p", "/./\\evil.example/p", "//evil.example//evil.example/p", "///evil.example/p", "/\t/evil.example/p", "/\n/evil.example/p", "\\\\evil.example/p",
+      "/files/../p", "/files/./p", "/files/%2E%2e/p", "/files\\p", "/%2fevil.example/p", "/files/%2F/p", "/%5cevil.example/p", "/a b", "/<img src=x>",
+      "https:///evil.example/p", "https:evil.example/p", "https:/evil.example/p", "https://\\evil.example/p", "https://m.example\\@evil.example/p", "https://m.example/a/../p", "https://m.example/%2e%2e/p", "https://m.example/a%2fb", "https://m.example/a%5Cb", "https://m.ex\tample/p",
+      "https://m%2eexample/", "https://m\u3002example/", "https://\u0430pple.example/", "https://127.1/", "http://127.1/", "http://0x7f.1/", "http://\u24db\u24de\u24d2\u24d0\u24db\u24d7\u24de\u24e2\u24e3/"]) expect(() => mirrorBase(bad), JSON.stringify(bad)).toThrow(MIRROR_FORM);
+  });
+  it("whatever is taken is asked at the host written, and the card names it", () => {
+    const page = "https://wallet.example/#/settings", parts = ["", "/", "//", "\\", ".", "..", "%2e", "%2f", "\t", "@", ":", "?", "#", "a", "evil.example", "https://", "http://", "localhost", "m.example"];
+    let taken = 0;
+    for (const a of parts) for (const b of parts) for (const c of parts) for (const d of parts) {
+      const typed = (a + b + c + d).trim(); let base: string;
+      try { base = mirrorBase(typed); } catch { continue; }
+      if (!base) continue;
+      taken++; const asked = new URL(`${base}sapling-spend.params`, page), own = typed.startsWith("/");
+      expect(asked.host, typed).toBe(own ? "wallet.example" : typed.split("/")[2]);
+      expect(mirrorBase(base)).toBe(base); expect(downloadSource(() => [base], page)).toContain(asked.href.replace("sapling-spend.params", ""));
+    }
+    expect(taken).toBeGreaterThan(100);
+    // the card names the real address whatever it is given
+    expect(downloadSource(() => ["//evil.example/p/"], page)).toBe("https://evil.example/p/");
+    expect(downloadSource(() => [], page)).toBe("this site (https://wallet.example)"); expect(downloadSource(() => ["/files/"], page)).toBe("this site (https://wallet.example/files/)");
+  });
+  it("an address longer than the bound is refused", () => {
+    const long = (n: number) => `https://m.example/${"p".repeat(n - 19)}/`;
+    expect(mirrorBase(long(MIRROR_MAX))).toHaveLength(MIRROR_MAX); expect(() => mirrorBase(long(MIRROR_MAX + 1))).toThrow(MIRROR_FORM);
   });
   it("one that cannot be used is refused in Settings and on the cards; the default is not asked instead", async () => {
     const core = await openWallet(), fetched = vi.spyOn(core, "fetch_params"), kept: Partial<WalletMeta>[] = [];
@@ -117,33 +150,43 @@ describe("the mirror set in Settings", () => {
   it("is kept with the wallet for the next visit; a hosted build keeps, takes and uses none", async () => {
     let meta: Partial<WalletMeta> = {};
     const keystore = { ...noKeystore, updateMeta: async (p: Partial<WalletMeta>) => { meta = { ...meta, ...p }; } }, core = await openWallet();
-    const visit = async (query = "", hosted = false) => { const vm = new SettingsVm(core, keystore, query, "regtest", hosted); await vm.restoreMirror(meta.paramsMirror); return vm; };
+    const visit = async (query = "", hosted = false) => { const vm = new SettingsVm(core, keystore, query, "regtest", hosted); vm.restoreMirror(meta.paramsMirror); return vm; };
     const first = await visit(); expect(first.paramsSources()).toEqual([]);
     first.state.paramsSource = "https://mirror.example/p"; expect(await first.saveMirror()).toBe("");
     expect((await visit()).paramsSources()).toEqual([MIRROR]);
     expect((await visit("https://other.example/")).paramsSources()).toEqual(["https://other.example/"]);
-    expect((await visit()).paramsSources()).toEqual(["https://other.example/"]); // ?params= is kept too
+    expect((await visit()).paramsSources()).toEqual([MIRROR]); // a link's is for its visit only
+    const linked = await visit("https://other.example/"); await linked.fetchParams(); expect(meta.paramsMirror).toBe(MIRROR); // nor does a download keep it
+    linked.restoreMirror(meta.paramsMirror); expect(linked.paramsSources()).toEqual(["https://other.example/"]); // the second unlock of a visit
+    linked.state.paramsSource = "https://third.example"; expect(await linked.saveMirror()).toBe(""); expect((await visit()).paramsSources()).toEqual(["https://third.example/"]); // edited: the user's own
     const hosted = await visit(MIRROR, true); hosted.state.paramsSource = MIRROR;
-    expect(hosted.paramsSources()).toEqual([]); expect(await hosted.saveMirror()).toBe(""); expect(meta.paramsMirror).toBe("https://other.example/");
+    expect(hosted.paramsSources()).toEqual([]); expect(await hosted.saveMirror()).toBe(""); expect(meta.paramsMirror).toBe("https://third.example/");
     const last = await visit(); last.state.paramsSource = ""; await last.saveMirror(); expect((await visit()).paramsSources()).toEqual([]);
+  });
+  it("a kept one that is no text (a damaged record) counts as none, at every unlock", async () => {
+    const vm = new SettingsVm(await openWallet(), noKeystore);
+    for (const kept of [5, null, {}, undefined]) { vm.restoreMirror(kept); vm.restoreMirror(kept); expect(vm.state.paramsSource).toBe(""); expect(vm.paramsSources()).toEqual([]); }
   });
   it("the address a download uses is on every card", async () => {
     const core = await openWallet(), sources = () => [MIRROR];
     await privateReview(core, sources); expect(text(root, '[data-params="from"]')).toBe(`Source: ${MIRROR}`);
-    root.replaceChildren(); await privateReview(core); expect(text(root, '[data-params="from"]')).toBe("Source: this site");
+    root.replaceChildren(); await privateReview(core); expect(text(root, '[data-params="from"]')).toBe(`Source: ${HERE}`);
     root.replaceChildren(); renderHome(root, await rewardWaits(core, sources)); expect(text(root, '[data-params="from"]')).toBe(`Source: ${MIRROR}`);
     root.replaceChildren(); renderSettings(root, new SettingsVm(core, noKeystore, MIRROR), null, "0", () => {});
     await vi.waitFor(() => expect(root.textContent).toContain(`fetched once from ${MIRROR} and kept only if`)); expect(root.textContent).not.toContain("from this site");
     const field = root.querySelector<HTMLInputElement>("input[type=url]")!; field.value = ""; field.dispatchEvent(new Event("input")); field.dispatchEvent(new Event("change"));
-    expect(text(root, '[data-params="from"]')).toBe("this site");
-    expect(downloadSource(() => ["/files/"])).toBe("this site (/files/)");
+    expect(text(root, '[data-params="from"]')).toBe(HERE);
   });
-  it("the Source field says what a mirror needs, as the README and the policy do", async () => {
+  it("the Source field says what a mirror needs, as the README and the core do; none says that the page's own policy governs the download", async () => {
     renderSettings(root, new SettingsVm(await openWallet(), noKeystore), null, "0", () => {});
     await vi.waitFor(() => expect(root.querySelector("input[type=url]")?.getAttribute("aria-describedby")).toBe("mirror-needs"));
-    expect(text(root, "#mirror-needs")).toBe(MIRROR_NEEDS); expect(MIRROR_NEEDS).toContain("security policy (connect-src)");
+    expect(text(root, "#mirror-needs")).toBe(MIRROR_NEEDS); expect(MIRROR_NEEDS).toContain("a security policy with the wallet's worker script, its connect-src must allow the mirror"); expect(MIRROR_NEEDS).not.toContain("this site's security policy");
     expect(index).toContain("connect-src 'self' https://download.z.cash https://fastnet-lightwallet.ycash.team;"); // not widened
-    expect(readme.replace(/\s+/g, " ")).toContain("the site's security policy must allow it: `connect-src` in `index.html`, and in the response header where the server sends one, allows this site, `download.z.cash` and the fast testnet's server only");
+    const said = readme.replace(/\s+/g, " ");
+    expect(said).toContain("The policy in `index.html` (`<meta>`) does not govern this download: it runs in a worker, and a worker obeys only the `Content-Security-Policy` response header of its own script.");
+    expect(said).not.toContain("the site's security policy must allow it"); expect(read("../core/src/sapling_params.rs")).not.toMatch(/this site's security policy/);
+    root.replaceChildren(); renderSettings(root, new SettingsVm(await openWallet(), noKeystore, "", "regtest", true), null, "0", () => {}, "https://lw.example");
+    await vi.waitFor(() => expect(root.textContent).toContain("they come only from this site: it takes no mirror.")); expect(root.textContent).not.toContain("security policy");
   });
 });
 
@@ -166,6 +209,19 @@ describe("how a download ends", () => {
     expect(errorCard("store: x; status unknown, txid 00: check before sending again")!.getAttribute("role")).toBe("alert");
     expect(withoutLabel("this price: 5")).toBe("this price: 5");
   });
+  it("markup in an error or in a mirror is text, never elements", async () => {
+    const markup = "<img src=x onerror=alert(1)><b>bold</b>", core = await openWallet();
+    const card = errorCard(`params: ${markup}`)!; expect(card.firstChild?.textContent).toBe(markup); expect(card.querySelector("img, b")).toBeNull();
+    const send = await privateReview(core, () => [`https://m.example/${markup}/`]);
+    core.fetch_params = async () => { throw new Error(`params: ${markup}`); };
+    await send.downloadParams(); expect(text(root, ".card.error p")).toBe(markup); expect(text(root, '[data-params="from"]')).toContain("https://m.example/%3Cimg");
+    expect(root.querySelector("img, b")).toBeNull(); expect(h("p", null, markup).childNodes[0].nodeType).toBe(Node.TEXT_NODE);
+  });
+  it("the real-run walk finds a failed download by its card, which shows no label", () => {
+    const walk = read("../scripts/real-run/web/web_real_walk.py");
+    expect(errorCard("network: x")!.matches(".card.error")).toBe(true); expect(walk).toContain("document.querySelector('.card.error')");
+    expect(walk).toContain("('Fetch (52 MB)' in t and error_card())"); expect(walk).not.toMatch(/'(?:network|params):'/);
+  });
   it("the worker's binding labels an error with the core's own kind (web_kind), never one of its own", () => {
     expect(bindingSource).toContain("err(e.web_kind(), e)");
     expect(bindingSource.match(/sapling_params::(?:cached|fetch_with)\(/g)).toHaveLength(3);
@@ -185,11 +241,11 @@ describe("how a download ends", () => {
     await queue.cancel_params(); free(); await sync;
     await expect(waiting).rejects.toThrow(CANCELLED); expect(fetched).not.toHaveBeenCalled();
   });
-  it("Lock does not wait for a download", async () => {
-    const core = await openWallet(), h = held(core), queue = serialized(core), vm = new SettingsVm(queue, noKeystore);
-    core.cancel_params = async () => h.end(new Error(CANCELLED));
-    const download = vm.fetchParams(); await tick(); await vm.lock();
-    expect(await download).toBe("cancelled"); expect((await core.status()).server).toBeNull();
+  for (const [name, leave] of [["Lock", (vm: SettingsVm) => vm.lock()], ["Forget", (vm: SettingsVm) => vm.forget()]] as const) it(`${name} does not wait for a download`, async () => {
+    const core = await openWallet(), h = held(core), queue = serialized(core), forgot = vi.fn(async () => {}), vm = new SettingsVm(queue, { forget: forgot });
+    const cancel = vi.fn(async () => h.end(new Error(CANCELLED))); core.cancel_params = cancel;
+    const download = vm.fetchParams(); await tick(); const left = leave(vm); expect(cancel).toHaveBeenCalledTimes(1);
+    await left; expect(await download).toBe("cancelled"); expect((await core.status()).server).toBeNull(); expect(forgot).toHaveBeenCalledTimes(name === "Forget" ? 1 : 0);
   });
 });
 

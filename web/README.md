@@ -35,18 +35,23 @@ against the pinned SHA-256s): `download.z.cash`, the app's default, sends no COR
 web page can read it. Whatever the source, both files are kept only if their length and SHA-256
 equal the pins in `core/src/sapling_params.rs`; a wrong file (for example a server's HTML page)
 is refused with its size, and a missing one names the HTTP status. A server that sends nothing for
-30 seconds ends the download, and so does Cancel (or Lock). Where they are kept: the
+30 seconds ends the download, and so do an hour in all and Cancel (or Lock, or Forget). Where they are kept: the
 browser's Cache API, cache `yew-sapling-params-v1`, per origin (the browser's HTTP cache may hold
 a second copy; the image sends them `immutable` for a year). What a reload costs: no download;
 the worker reads both files from the cache and hashes them again (about a second on a laptop).
 They are fetched again only after the site's data is cleared, or if a cached copy stops matching
-its pin (it is then deleted). A mirror in Source (`?params=<base URL>` prefills it) is asked
-instead of the default, never before it, and is kept with the wallet for the next visit; the review card
+its pin (it is then deleted). A mirror typed in Source is asked
+instead of the default, never before it, and is kept with the wallet for the next visit. One from a link
+(`?params=<base URL>`) is used on that visit only and does not replace the kept one. The review card
 names the address in use. It is an `https://` URL (`http://` only on localhost or 127.0.0.1; a path that
-starts with one slash is on the page's own server) without a user name or password. A mirror must send
-CORS headers, and the site's security policy must allow it: `connect-src` in `index.html`, and in the
-response header where the server sends one, allows this site, `download.z.cash` and the fast testnet's
-server only, so whoever serves the wallet adds the mirror's origin there; the wallet cannot.
+starts with one slash is on the page's own server) of at most 2000 characters, written as the browser
+resolves it: a user name or password, a query, dot segments, backslashes, encoded slashes and a host in
+another form (`127.1`, letters that become punycode) are refused. A mirror must send CORS headers and the
+files themselves: a redirect is refused, so the address shown is the one that serves them. The policy in
+`index.html` (`<meta>`) does not govern this download: it runs in a worker, and a worker obeys only the
+`Content-Security-Policy` response header of its own script. A server that sends that header on the
+worker script (`assets/worker-*.js`) must name the mirror's origin in its `connect-src`. A server that sends none (`vite preview`, `python3 -m http.server`, a plain static
+host) lets the wallet use any mirror with CORS; the pins still decide what is kept.
 
 **The hosted fast-testnet wallet.** `https://fastnet-wallet.ycash.team` serves this bundle built
 with `VITE_NETWORK=testnet` and `VITE_DEFAULT_SERVER=https://fastnet-lightwallet.ycash.team`, by
@@ -58,7 +63,7 @@ testnet: coins here have no value" above every screen. The proving files are on 
 under `/sapling-params/`: the workflow takes them from the project's own copy (ycash-infra release
 `zcash-params-v1`) and uploads them only if they match the pins in `core/src/sapling_params.rs`
 (`scripts/sapling-params-pins.sh` reads them). Such a build cannot change its server or set a
-mirror (its policy allows neither): onboarding shows the one server read-only and Settings has no
+mirror (its screens and its core calls take neither): onboarding shows the one server read-only and Settings has no
 Source field, each with a sentence saying so (`src/plain.ts`). A second tab on the same wallet says
 "This wallet is open in another tab or window" (the first holds the browser storage), and a
 passkey request can be cancelled and times out after two minutes. The bucket, the CloudFront distribution and the
@@ -68,7 +73,7 @@ It is hosted for the testnet only, and that is a decision about trust, not about
 page is whatever its server sends on that visit: whoever can change the files behind that name (a
 push to `upgrade/vault`, the deploy workflow, the hosting account, the DNS zone) can serve code
 that reads the seed when it is unlocked, and a browser has nothing that pins a page to a reviewed
-build. The content security policy stops code and connections from anywhere else (an injected
+build. The content security policy (for the core's worker, the response header's) stops code and connections from anywhere else (an injected
 script, a request to another host); it does not stop a changed bundle served from the wallet's own
 origin. What can be done is to notice: the bundle is reproducible, `/BUNDLE-SHA256SUMS` is served
 beside it, and `RELEASE_BUNDLE_HASH=<the hash in the deploy run's summary> scripts/verify-bundle.sh
