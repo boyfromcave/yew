@@ -59,20 +59,21 @@ describe("the server", () => {
 });
 
 describe("the proving files on a hosted build", () => {
-  // the core's texts (core/src/sapling_params.rs fetch_refused_text, http_refused_text)
-  const refused = "/sapling-params/sapling-spend.params: this browser could not download it (Failed to fetch). The host is unreachable or does not let web pages download from it (no CORS header). Enter a mirror that does under Source, in Settings.";
-  const missing = "/sapling-params/sapling-spend.params: HTTP 404: this wallet's server does not provide this file. Private sending needs the two Sapling proving files (about 52 MB, fetched once). Ask the wallet's operator, or enter a mirror under Source, in Settings.";
+  // the core's texts for the page's own site (core/src/sapling_params.rs unreachable_text, http_refused_text;
+  // its test a_missing_or_wrong_file_reads_as_a_sentence has them whole)
+  const offline = "Could not reach this wallet's site. Check your connection and try again.";
+  const missing = "This wallet's server does not provide the private sending files (HTTP 404). A private payment needs these two files (52 MB, downloaded once). Ask the wallet's operator, or enter a mirror under Source, in Settings.";
   it("never sends the user to a mirror field the page does not have", () => {
-    expect(hostedParamsText(refused)).not.toContain("mirror"); expect(hostedParamsText(refused)).toContain("Check your connection, then try again.");
+    expect(hostedParamsText(offline)).toBe(offline); expect(offline).not.toMatch(/mirror|Settings/);
     expect(hostedParamsText(missing)).not.toContain("mirror"); expect(hostedParamsText(missing)).toMatch(/Ask the wallet's operator\.$/);
   });
   it("the settings view-model fetches from the page's own site only, and maps the error", async () => {
     const sources: string[][] = [];
-    const core = Object.assign(new MockCore(), { fetch_params: async (_f: unknown, s: string[] = []) => { sources.push(s); throw new Error(`params: ${refused}`); } });
+    const core = Object.assign(new MockCore(), { fetch_params: async (_f: unknown, s: string[] = []) => { sources.push(s); throw new Error(`params: ${missing}`); } });
     const vm = new SettingsVm(core, { forget: async () => {} }, "https://mirror.example/p/", "testnet", true);
     expect(vm.state.paramsSource).toBe("");
     await vm.fetchParams();
-    expect(sources).toEqual([[]]); expect(vm.state.error).not.toContain("mirror");
+    expect(sources).toEqual([[]]); expect(vm.state.error).toBe(hostedParamsText(missing));
     // a self-run build keeps the mirror and the core's advice
     const own = new SettingsVm(core, { forget: async () => {} }, "https://mirror.example/p/", "testnet");
     await own.fetchParams(); expect(sources[1]).toEqual(["https://mirror.example/p/"]); expect(own.state.error).toContain("mirror");

@@ -1,10 +1,11 @@
 import { mount } from "../dom";
-import { clear, go, h } from "../dom";
+import { clear, go, h, keepingFocus } from "../dom";
 import { formatPriceLine, formatYec, formatYed } from "../format";
 import { rewardFeeZat } from "../core";
 import type { PqSendRebuilt } from "../core";
 import { HomeVm } from "../vm/home";
-import { errorCard, progressBar } from "../widgets";
+import { withoutLabel } from "../plain";
+import { downloadControls, errorCard, progressBar, showDownload } from "../widgets";
 import { localize } from "../prefixes";
 
 /** WEB-REAL LOW-5: a balance that could not be computed is never shown as 0. */
@@ -36,7 +37,7 @@ function rewardsCard(vm: HomeVm): HTMLElement | null {
     by.set(r.address, g);
   }
   const p = s.rewardPreview;
-  return h("div", { class: "card", "data-card": "mining-rewards" }, h("h3", null, "Mining reward — shield first"),
+  return h("div", { class: "card wrap", "data-card": "mining-rewards" }, h("h3", { tabindex: -1, "data-focus": "params-done" }, "Mining reward — shield first"),
     h("p", { class: "small" }, "A mining reward is in no balance: it can only be moved into your private balance, at the exact amount, after 101 confirmations."),
     ...[...by.entries()].map(([addr, g]) => h("div", null,
       h("div", { class: "small" }, `${g.pq ? "Post-quantum" : "Public"} · ${addr}`),
@@ -47,9 +48,9 @@ function rewardsCard(vm: HomeVm): HTMLElement | null {
       "feeNote" in p && p.feeNote ? h("p", { class: "small pending", "data-reward": "fee-note" }, p.feeNote) : null,
       h("div", { class: "actions" }, h("button", { "data-reward": "confirm", on: { click: () => vm.confirmReward() } }, "Move"), h("button", { class: "secondary", on: { click: () => vm.cancelReward() } }, "Cancel"))) : null,
     s.rewardRebuilt ? rewardRebuilt(vm, s.rewardRebuilt) : null,
-    s.rewardNote ? h("p", { class: "small", "data-reward": "note" }, s.rewardNote) : null,
-    s.rewardParamsFor && !s.rewardFetching ? h("div", { class: "actions" }, h("button", { class: "secondary", "data-reward": "fetch-params", on: { click: () => vm.fetchParamsForReward() } }, "Download the proving parameters (52 MB, once) and continue")) : null,
-    s.rewardFetching ? h("p", { class: "small", "data-reward": "fetching" }, `Downloading ${s.rewardFetching.name}: ${Math.floor((s.rewardFetching.bytesDone * 100) / Math.max(1, s.rewardFetching.bytesTotal))} %`) : null);
+    s.rewardNote ? h("p", { class: "small", "data-reward": "note" }, withoutLabel(s.rewardNote)) : null,
+    s.rewardParamsFor ? [h("p", { class: "small", "data-params": "from" }, `Downloaded from ${vm.paramsFrom}.`),
+      downloadControls("Download the proving parameters (52 MB, once) and continue", s.rewardFetching, () => vm.fetchParamsForReward(), () => vm.cancelDownload(), () => vm.state.rewardNote, { class: "secondary", "data-reward": "fetch-params" })] : null);
 }
 
 /** "Synced 14:05 · block 512,017": when the last sync completed and the tip it reached. */
@@ -59,7 +60,7 @@ export function syncedLine(at: number, tip: number | null): string {
 }
 
 export function renderHome(root: HTMLElement, vm: HomeVm) {
-  const draw = () => {
+  const draw = () => keepingFocus(root, () => {
     clear(root);
     const s = vm.state; const b = s.balances;
     const p = s.progress;
@@ -86,13 +87,13 @@ export function renderHome(root: HTMLElement, vm: HomeVm) {
       s.behindNote ? h("p", { class: "small pending", "data-sync": "behind" }, s.behindNote)
         : s.lastSyncAt !== null ? h("p", { class: "small", "data-sync": "last" }, syncedLine(s.lastSyncAt, s.tip)) : null,
       s.historyNote ? h("p", { class: "small pending", "data-sync": "history" }, s.historyNote) : null,
-      p && s.syncing ? progressBar(p.pct, `${p.phase} · ${p.height} / ${p.tip}`) : null,
+      p && s.syncing ? progressBar(p.pct, `${p.phase} · ${p.height} / ${p.tip}`, "Sync") : null,
       errorCard(s.error),
       b?.termsRefused ? errorCard(termsRefusedText(b.termsRefused)) : null,
       h("div", { class: "actions" },
         h("button", { on: { click: () => go("receive") } }, "Receive"),
         h("button", { on: { click: () => go("send") } }, "Send"),
         h("button", { class: "secondary", disabled: s.syncing, on: { click: () => vm.sync() } }, s.syncing ? "Syncing…" : "Sync")));
-  };
-  draw(); return vm.subscribe(draw);
+  });
+  draw(); return vm.watch(draw, () => showDownload(root, vm.state.rewardFetching));
 }

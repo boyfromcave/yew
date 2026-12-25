@@ -120,6 +120,7 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
           await b.click("//button[text()='Preview']", 500); return false;
         });
         expect(await b.run("return document.querySelector('input.slide').disabled")).toBe(true);
+        expect(await b.run("return getComputedStyle(document.querySelector('input.slide')).borderTopStyle")).toBe("dashed"); // looks held
         await countSent(b); await watch(b); await slide(b, 1); await settle();
         expect((await seen(b)).max).toBe(0); expect(await sent(b)).toEqual(none);
         const text = await b.text(); expect(text).not.toContain("Copy txid"); expect(text).toContain("Download the private sending files (52 MB)");
@@ -152,6 +153,23 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
         const to = document.createRange(); to.selectNodeContents(rows[0]);
         return { broken, lines: new Set([...to.getClientRects()].map((c) => Math.round(c.top))).size, overflow: document.documentElement.scrollWidth > innerWidth };`);
       expect(r.broken).toEqual([]); expect(r.lines).toBeGreaterThan(1); expect(r.overflow).toBe(false);
+    } finally { await b.stop(); }
+  }, 60000);
+
+  it("a mirror set in Settings is kept over a reload, a wrong one is refused, and long texts fit a phone", async () => {
+    const b = await Browser.start(PHONE), source = "//input[@type='url']", mirror = `https://mirror.example/${"p".repeat(200)}`;
+    const settings = async () => { await b.click("//header//a[text()='Settings']"); await b.until("the Source field", () => b.run<boolean>("return !!document.querySelector('input[type=url]')")); };
+    const overflows = () => b.run<boolean>("return document.documentElement.scrollWidth > innerWidth");
+    try {
+      await onboard(b); await settings();
+      await b.type(source, "mirror.example/p"); await b.click("//h3[text()='Import private key']"); await b.see("must be a web address that starts with https://");
+      await b.type(source, mirror); await b.click("//h3[text()='Import private key']");
+      await b.see(`fetched once from ${mirror}/ and kept`); await b.until("the refusal gone", async () => !(await b.text()).includes("must be a web address")); expect(await overflows()).toBe(false);
+      await b.run("location.hash = ''"); await b.open(url); await b.type("//input[@type='password']", PASS); await b.click("//button[text()='Unlock']"); await b.see("$125.00");
+      await settings(); await b.see(`fetched once from ${mirror}/ and kept`);
+      expect(await b.run("return document.querySelector('input[type=url]').value")).toBe(`${mirror}/`);
+      await b.run("const { errorCard } = await import('/src/widgets.ts'); document.getElementById('app').append(errorCard('f'.repeat(128)));");
+      await b.see("f".repeat(128)); expect(await overflows()).toBe(false);
     } finally { await b.stop(); }
   }, 60000);
 });

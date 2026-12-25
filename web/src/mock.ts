@@ -137,8 +137,12 @@ export class MockCore implements Core {
   balances() { return this.step(() => { this.need(); return { ...this.bal }; }); }
   history(page: number) { return this.step(() => { this.need(); return page === 0 ? [...this.rows] : []; }); }
   params_status() { return this.step(() => ({ ...this.params })); }
+  private cancelled = false;
+  async cancel_params() { this.cancelled = true; }
   async fetch_params(fn: (p: ParamsProgress) => void, _sources: string[] = []) {
+    this.cancelled = false;
     return this.step(() => {
+      if (this.cancelled) throw new Error("params: The download was cancelled.");
       this.net();
       for (const [name, total] of [["sapling-spend.params", 47_958_396], ["sapling-output.params", 3_592_860]] as const) {
         fn({ bytesDone: 0, bytesTotal: total, name }); fn({ bytesDone: total, bytesTotal: total, name });
