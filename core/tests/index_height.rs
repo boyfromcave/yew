@@ -2449,6 +2449,48 @@ async fn a_bonsai_spend_counts_once_and_before_it_is_in_a_block() {
     assert_eq!(counted(&w), Some(2));
 }
 
+/// A coin is known for the check also from an earlier part of a long answer: the signature over it
+/// that fails is not counted, the one that holds is.
+#[tokio::test]
+async fn a_bonsai_signature_is_checked_against_a_coin_of_an_earlier_part() {
+    let (other, _dir) = unsynced();
+    let id = other.bonsai_key_id(0).unwrap();
+    other.start_bonsai_counter(&id, &[]).unwrap();
+    let coin = pay_bonsai(&other, 0, 5 * YEC);
+    // more bytes than one part of an answer holds
+    let mut long = pay_bonsai(&other, 0, YEC);
+    for i in 0..70_000u32 {
+        let mut h = [9; 20];
+        h[..4].copy_from_slice(&i.to_le_bytes());
+        long.vout.push(TxOut {
+            value: 1,
+            script_pubkey: script::p2pkh_script(&h),
+        });
+    }
+    let real = spend_bonsai(&other, &coin);
+    let mut forged = real.clone();
+    forged.vout[0].value -= 1;
+    for (spend, counts) in [(&forged, 0), (&real, 1)] {
+        let (mut w, dir) = unsynced();
+        let listed = vec![
+            Chain::raw(20, &coin),
+            Chain::raw(20, &long),
+            Chain::raw(22, spend),
+        ];
+        let chain: Shared = Arc::new(Mutex::new(Chain {
+            tip: 100,
+            index: 100,
+            states: true,
+            bulk: HashMap::from([(w.bonsai_address(0).unwrap(), listed)]),
+            _dir: dir,
+            ..Default::default()
+        }));
+        let mut c = serve(chain.clone()).await;
+        run(&mut w, &mut c).await;
+        assert_eq!(counted(&w), Some(counts));
+    }
+}
+
 /// The wallet of `chain`'s file, opened again as after a restart.
 fn reopened(w: Wallet, chain: &Shared) -> Wallet {
     drop(w);

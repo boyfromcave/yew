@@ -1128,18 +1128,15 @@ fn collect(
     own: &HashSet<[u8; 20]>,
     own_pq: &HashMap<crate::pq::PqKeyId, [u8; 20]>,
 ) -> Result<bool, WalletError> {
-    let mut parsed = Vec::with_capacity(txs.len());
-    for raw in &txs {
-        parsed.push(Transaction::parse(&raw.data)?);
-    }
     // First, and whatever becomes of this run: no signature of a Bonsai key is seen and forgotten.
-    note_bonsai_signatures(wallet, &parsed)?;
+    note_bonsai_signatures(wallet, &txs)?;
     wallet.store.in_run(run, || {
         let mut newly_used = false;
-        for (raw, (mut tx, txid)) in txs.into_iter().zip(parsed) {
+        for raw in txs {
             if raw.height > to && raw.height != u64::MAX {
                 continue;
             }
+            let (mut tx, txid) = Transaction::parse(&raw.data)?;
             if !of_pq {
                 wallet.store.insert_p2pkh_listed(&txid)?;
             }
@@ -1178,21 +1175,47 @@ fn collect(
 
 /// Count the Bonsai signatures of own keys in `txs`, whatever their height, the index's or the
 /// order they come in ([`Wallet::note_bonsai_signatures`]). A signature is checked when its coin is
-/// in a transaction of this answer or of this run; if not, it counts unchecked.
+/// in a transaction of this answer or of this run; if not, it counts unchecked. Only transactions
+/// that can hold such a signature are parsed here and kept, one at a time otherwise.
 fn note_bonsai_signatures(
     wallet: &Wallet,
-    txs: &[(Transaction, [u8; 32])],
+    txs: &[crate::net::compact::RawTx],
 ) -> Result<(), WalletError> {
-    let by_id: HashMap<[u8; 32], &Transaction> = txs.iter().map(|(t, id)| (*id, t)).collect();
+    let Some(least) = crate::pq::plain_sig_pushes_size(crate::pq::SCHEME_BONSAI) else {
+        return Ok(());
+    };
+    if wallet.network == params::Network::Mainnet {
+        return Ok(());
+    }
+    let signs = |i: &TxIn| i.script_sig.len() >= least;
+    let mut signed: Vec<(Transaction, [u8; 32])> = Vec::new();
+    for raw in txs.iter().filter(|r| r.data.len() > least) {
+        let (tx, txid) = Transaction::parse(&raw.data)?;
+        if tx.vin.iter().any(signs) {
+            signed.push((tx, txid));
+        }
+    }
+    if signed.is_empty() {
+        return Ok(());
+    }
+    // the coins these inputs spend, as far as this answer has their transactions
+    let spent = signed.iter().flat_map(|(t, _)| &t.vin).filter(|i| signs(i));
+    let mut values: HashMap<OutPoint, Option<i64>> = spent.map(|i| (i.prevout, None)).collect();
+    for raw in txs {
+        let (tx, txid) = Transaction::parse(&raw.data)?;
+        for (coin, value) in values.iter_mut().filter(|(c, _)| c.txid == txid) {
+            *value = tx.vout.get(coin.n as usize).map(|o| o.value);
+        }
+    }
     let amount_of = |coin: &OutPoint| -> Option<i64> {
-        let value = |t: &Transaction| t.vout.get(coin.n as usize).map(|o| o.value);
-        if let Some(t) = by_id.get(&coin.txid) {
-            return value(t);
+        if let Some(Some(value)) = values.get(coin) {
+            return Some(*value);
         }
         let kept = wallet.store.found_tx(&coin.txid).ok()??;
-        value(&Transaction::parse(&kept).ok()?.0)
+        let (tx, _) = Transaction::parse(&kept).ok()?;
+        tx.vout.get(coin.n as usize).map(|o| o.value)
     };
-    let refs: Vec<(&Transaction, [u8; 32])> = txs.iter().map(|(t, id)| (t, *id)).collect();
+    let refs: Vec<(&Transaction, [u8; 32])> = signed.iter().map(|(t, id)| (t, *id)).collect();
     wallet.note_bonsai_signatures(&refs, &amount_of)
 }
 
