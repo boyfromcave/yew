@@ -399,7 +399,7 @@ impl Session {
                 .map_err(shielded_err),
             None => Err(err(
                 "params",
-                "Private sending needs a one-time download of 52 MB (the Sapling proving parameters): call fetch_params first.",
+                "Private sending needs a one-time download of 52 MB (the Sapling proving parameters).",
             )),
         }
     }
