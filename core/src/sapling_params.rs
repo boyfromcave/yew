@@ -821,13 +821,16 @@ pub async fn fetch(sources: &[&str]) -> Result<(Vec<u8>, Vec<u8>), ParamsError> 
 /// [`fetch`] reporting progress (W1a): `progress(name, done, total)` before and after each
 /// file and with each further MiB of it, `done` counting the bytes of both files so far and
 /// `total` = [`TOTAL_BYTES`]. It ends with [`ParamsError::Interrupted`] when a server sends
-/// nothing for [`STALL_SECONDS`], and with [`ParamsError::Cancelled`] on [`cancel_fetch`].
+/// nothing for [`STALL_SECONDS`] or both files take longer than [`LIMIT_SECONDS`], and with
+/// [`ParamsError::Cancelled`] on [`cancel_fetch`].
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_with(
     sources: &[&str],
     progress: impl FnMut(&'static str, u64, u64),
 ) -> Result<(Vec<u8>, Vec<u8>), ParamsError> {
     web::reset();
+    let _limit = web::stop_after(LIMIT_SECONDS, browser::Failure::TooLong)
+        .map_err(|_| ParamsError::Interrupted)?;
     let files = browser::fetch_files(&web::open_cache().await?, &FILES, sources, progress).await;
     web::reset();
     files
@@ -856,6 +859,9 @@ pub async fn cached() -> Result<Option<(Vec<u8>, Vec<u8>)>, ParamsError> {
 
 /// A browser download ends when its server has sent nothing for this many seconds.
 pub const STALL_SECONDS: u32 = 30;
+/// And when both files are not here after this many seconds: a server that sends a byte now and
+/// then would hold the core, which answers one call at a time.
+pub const LIMIT_SECONDS: u32 = 3600;
 
 /// Whether `url` is on the page's own server (a path without a scheme, as
 /// [`WEB_DEFAULT_SOURCES`]) and not a mirror named in Settings.
@@ -896,13 +902,14 @@ fn other_source(url: &str) -> &'static str {
 
 /// What a browser says when its `fetch` of `url` gets no answer at all: most often the user is
 /// offline. The browser's own reason is not passed on. Only a mirror's text names Settings, and
-/// the two things that make a browser refuse a mirror that is up.
+/// the things that make a browser refuse a mirror that is up. The policy is the one sent with the
+/// worker's script: the page's `<meta>` policy does not govern a worker.
 pub fn unreachable_text(url: &str) -> String {
     if own_site(url) {
         return "Could not reach this wallet's site. Check your connection and try again.".into();
     }
     format!(
-        "Could not reach {}. Check your connection and try again. If it keeps failing, check the mirror under Source, in Settings: it must let web pages download from it (CORS), and this site's security policy must allow it.",
+        "Could not reach {}. Check your connection and try again. If it keeps failing, check the mirror under Source, in Settings: it must let web pages download from it (CORS) and send the files itself, not redirect to another address, and a security policy this wallet's server sends with its worker script must allow it.",
         shown_host(url)
     )
 }
@@ -959,6 +966,8 @@ mod browser {
         Broken,
         /// Nothing came for [`STALL_SECONDS`].
         Stalled,
+        /// The whole download took longer than [`LIMIT_SECONDS`].
+        TooLong,
         /// The user cancelled.
         Cancelled,
     }
@@ -1053,7 +1062,7 @@ mod browser {
     ) -> Result<Vec<u8>, ParamsError> {
         let (status, mut body) = b.get(url).await.map_err(|e| match e {
             Failure::Broken => ParamsError::Unreachable(unreachable_text(url)),
-            Failure::Stalled => ParamsError::Interrupted,
+            Failure::Stalled | Failure::TooLong => ParamsError::Interrupted,
             Failure::Cancelled => ParamsError::Cancelled,
         })?;
         if !(200..300).contains(&status) {
@@ -1061,7 +1070,7 @@ mod browser {
         }
         let mut data: Vec<u8> = Vec::new();
         while let Some(chunk) = b.chunk(&mut body).await.map_err(|e| match e {
-            Failure::Broken | Failure::Stalled => ParamsError::Interrupted,
+            Failure::Broken | Failure::Stalled | Failure::TooLong => ParamsError::Interrupted,
             Failure::Cancelled => ParamsError::Cancelled,
         })? {
             let (before, now) = (data.len() as u64, (data.len() + chunk.len()) as u64);
@@ -1139,17 +1148,31 @@ mod web {
         js_sys::global().unchecked_into()
     }
 
-    /// `pending`, given up when nothing came of it for [`STALL_SECONDS`].
-    async fn unless_stalled(pending: js_sys::Promise) -> Result<JsValue, Failure> {
-        let stalled = Closure::once(|| stop(Failure::Stalled));
-        let timer = scope()
+    /// A running time limit; it ends when this is dropped.
+    pub struct Timer(i32, #[allow(dead_code)] Closure<dyn FnMut()>);
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            scope().clear_timeout_with_handle(self.0);
+        }
+    }
+
+    /// [`stop`] the download after `seconds`.
+    pub fn stop_after(seconds: u32, why: Failure) -> Result<Timer, Failure> {
+        let f = Closure::once(move || stop(why));
+        let id = scope()
             .set_timeout_with_callback_and_timeout_and_arguments_0(
-                stalled.as_ref().unchecked_ref(),
-                STALL_SECONDS as i32 * 1000,
+                f.as_ref().unchecked_ref(),
+                seconds as i32 * 1000,
             )
             .map_err(|_| Failure::Broken)?;
+        Ok(Timer(id, f))
+    }
+
+    /// `pending`, given up when nothing came of it for [`STALL_SECONDS`].
+    async fn unless_stalled(pending: js_sys::Promise) -> Result<JsValue, Failure> {
+        let _limit = stop_after(STALL_SECONDS, Failure::Stalled)?;
         let r = JsFuture::from(pending).await;
-        scope().clear_timeout_with_handle(timer);
         r.map_err(|_| STOPPED.get().unwrap_or(Failure::Broken))
     }
 
@@ -1173,10 +1196,12 @@ mod web {
             let ctl = web_sys::AbortController::new().map_err(|_| Failure::Broken)?;
             let init = web_sys::RequestInit::new();
             init.set_signal(Some(&ctl.signal()));
+            // the address the user sees is the one that serves the file
+            init.set_redirect(web_sys::RequestRedirect::Error);
             hold(Some(ctl));
-            // cancelled between two requests; a source that stalled does not stop the next one
+            // stopped between two requests; a source that stalled does not stop the next one
             match STOPPED.get() {
-                Some(Failure::Cancelled) => return Err(Failure::Cancelled),
+                Some(why @ (Failure::Cancelled | Failure::TooLong)) => return Err(why),
                 _ => STOPPED.set(None),
             }
             let resp: web_sys::Response =
@@ -1258,7 +1283,11 @@ mod tests {
         assert!(t.starts_with(
             "Could not reach m.example:8443. Check your connection and try again. If it keeps failing, check the mirror under Source, in Settings"
         ));
-        assert!(t.contains("this site's security policy must allow it"));
+        assert!(t.contains("not redirect to another address"));
+        // the policy that counts is the worker script's, not the page's
+        assert!(t.ends_with(
+            "a security policy this wallet's server sends with its worker script must allow it."
+        ));
     }
 
     #[test]
@@ -1437,6 +1466,36 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_copy_that_no_longer_verifies_is_dropped_at_once() {
+        let (_, _, z) = small_files();
+        let b = FakeBrowser {
+            kept: Mutex::new(vec![("one".into(), b"altered".to_vec()), ("two".into(), z)]),
+            ..Default::default()
+        };
+        // no source answers: the bad copy is gone all the same, the good one stays
+        assert!(run(&b, &[M]).0.is_err());
+        let kept = b.kept.lock().unwrap();
+        assert_eq!(kept.iter().map(|k| &k.0).collect::<Vec<_>>(), ["two"]);
+    }
+
+    #[test]
+    fn the_whole_fingerprint_is_compared() {
+        let ([f, _], a, _) = small_files();
+        assert!(verify_bytes(&f, &a).is_ok());
+        for at in [0, 8, 32, 63] {
+            let mut pin = f.sha256.to_string();
+            let other = if &pin[at..=at] == "0" { "1" } else { "0" };
+            pin.replace_range(at..=at, other);
+            let pinned = ParamFile {
+                name: f.name,
+                bytes: f.bytes,
+                sha256: Box::leak(pin.into_boxed_str()),
+            };
+            assert!(verify_bytes(&pinned, &a).is_err(), "character {at}");
+        }
+    }
+
+    #[test]
     fn a_mirror_is_asked_alone_and_the_default_only_without_one() {
         let (_, a, z) = small_files();
         let own = |name| format!("{WEB_PARAMS_PATH}{name}");
@@ -1497,7 +1556,7 @@ mod tests {
 
     #[test]
     fn a_download_that_stops_says_how() {
-        use browser::Failure::{Broken, Cancelled, Stalled};
+        use browser::Failure::{Broken, Cancelled, Stalled, TooLong};
         let part = || vec![vec![b'a'; 10]];
         let interrupted = ParamsError::Interrupted.to_string();
         let cancelled = ParamsError::Cancelled.to_string();
@@ -1507,6 +1566,11 @@ mod tests {
                 unreachable_text("https://m.example/p/one"),
             ),
             (Answer::No(Stalled), interrupted.clone()),
+            (Answer::No(TooLong), interrupted.clone()),
+            (
+                Answer::Http(200, part(), Some(TooLong)),
+                interrupted.clone(),
+            ),
             (Answer::No(Cancelled), cancelled.clone()),
             (Answer::Http(200, part(), Some(Broken)), interrupted.clone()),
             (Answer::Http(200, part(), Some(Stalled)), interrupted),

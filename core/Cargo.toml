@@ -236,4 +236,4 @@ zcash_proofs = { version = "=0.28.0", git = "https://github.com/boyfromcave/libr
 # are the ones `tonic-web-wasm-client` / `wasm-bindgen-futures` already lock.
 wasm-bindgen = { version = "=0.2.128", optional = true }
 js-sys = { version = "=0.3.105", optional = true }
-web-sys = { version = "=0.3.105", features = ["WorkerGlobalScope", "Cache", "CacheStorage", "Response", "RequestInit", "AbortController", "AbortSignal", "ReadableStream", "ReadableStreamDefaultReader"], optional = true }
+web-sys = { version = "=0.3.105", features = ["WorkerGlobalScope", "Cache", "CacheStorage", "Response", "RequestInit", "RequestRedirect", "AbortController", "AbortSignal", "ReadableStream", "ReadableStreamDefaultReader"], optional = true }
