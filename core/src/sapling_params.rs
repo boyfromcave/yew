@@ -1468,7 +1468,9 @@ mod tests {
         assert_eq!(*b.asked.lock().unwrap(), [format!("{M}one")]);
         let (t, _) = refused(serves(200, b"<!doctype html>"));
         assert!(t.contains("(15 bytes instead of 3145728)"), "{t}");
-        let (t, _) = refused(serves(200, &[a.as_slice(), b"x"].concat()));
+        // one byte too many ends it: what comes after (here, a broken transfer) is not read
+        let long = Answer::Http(200, vec![a, vec![b'x']], Some(browser::Failure::Broken));
+        let (t, _) = refused(long);
         assert!(t.contains("(more than its 3145728 bytes)"), "{t}");
         let (t, _) = refused(Answer::Http(200, vec![], None));
         assert!(t.contains("(0 bytes instead of"), "{t}");
