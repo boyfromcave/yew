@@ -2405,7 +2405,7 @@ async fn a_sync_finds_bonsai_coins_and_counts_their_spends() {
 }
 
 /// A transaction that is listed twice is not a signature more. One that is in no block yet is: it
-/// was signed and handed out.
+/// was signed and handed out. One whose signature fails over its own digest is not.
 #[tokio::test]
 async fn a_bonsai_spend_counts_once_and_before_it_is_in_a_block() {
     let (other, _dir) = unsynced();
@@ -2414,6 +2414,9 @@ async fn a_bonsai_spend_counts_once_and_before_it_is_in_a_block() {
     let coin = pay_bonsai(&other, 0, 5 * YEC);
     let first = spend_bonsai(&other, &coin);
     let second = spend_bonsai(&other, &first);
+    // and one that only names the key, over a coin of this answer, is none
+    let mut forged = spend_bonsai(&other, &second);
+    forged.vout[0].value -= 1;
     let (mut w, dir) = unsynced();
     let listed = vec![
         Chain::raw(20, &coin),
@@ -2421,6 +2424,7 @@ async fn a_bonsai_spend_counts_once_and_before_it_is_in_a_block() {
         Chain::raw(21, &first),
         Chain::raw(0, &second),
         Chain::raw(u64::MAX, &second),
+        Chain::raw(22, &forged),
     ];
     let chain: Shared = Arc::new(Mutex::new(Chain {
         tip: 100,

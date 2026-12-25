@@ -14,7 +14,7 @@ use yew_core::keys::{self, unhex};
 use yew_core::params::{Network, PQREADY_BRANCH_ID};
 use yew_core::pq::{self, PqKeyId, PqSeedRoot, SCHEME_BONSAI};
 use yew_core::store::{PqSigCounter, Store, StoreError};
-use yew_core::tx::Transaction;
+use yew_core::tx::{OutPoint, Transaction, TxIn, TxOut};
 use yew_core::wallet::{Wallet, WalletError, BONSAI_RESTORE_MARGIN};
 
 const LIMIT: u64 = 1 << 21;
@@ -50,6 +50,16 @@ fn hd_seed() -> Vec<u8> {
 fn wallet_at(path: &Path) -> Wallet {
     let store = Store::open(path.to_str().unwrap()).unwrap();
     Wallet::from_parts(store, Network::Regtest, &hd_seed(), None).unwrap()
+}
+
+fn wallet_at_seed(seed: &[u8]) -> Wallet {
+    Wallet::from_parts(
+        Store::open_in_memory().unwrap(),
+        Network::Regtest,
+        seed,
+        None,
+    )
+    .unwrap()
 }
 
 fn wallet_on(network: Network) -> Wallet {
@@ -438,6 +448,95 @@ fn a_restore_counts_the_chain_and_adds_the_margin() {
     assert_eq!(w.start_bonsai_counter(&id, &chain).unwrap().used, number);
     // two stores that never meet stay within the key's limit together
     assert_eq!(2 * (LIMIT - BONSAI_RESTORE_MARGIN), LIMIT);
+}
+
+/// The count does not take a server's word for a signature. An input that names the key counts
+/// unless it is proven not to be its signature: by its length, or by the digest of its own
+/// transaction over a coin whose transaction was read. What cannot be checked counts, and a real
+/// signature counts once, however often and in whatever it is shown.
+#[test]
+fn only_what_may_be_a_signature_of_the_key_is_counted() {
+    let signer = wallet_on(Network::Regtest);
+    let id = signer.bonsai_key_id(0).unwrap();
+    signer.start_bonsai_counter(&id, &[]).unwrap();
+    let script = pq::pqpkh_script(&id).unwrap();
+    let pk = BonsaiKey::derive(&PqSeedRoot::from_seed(&hd_seed()), 0).public_key();
+    let mut funding = Transaction::new_v4();
+    funding.vin.push(TxIn::new(OutPoint {
+        txid: [9; 32],
+        n: 0,
+    }));
+    funding.vout.push(TxOut {
+        value: 1_000,
+        script_pubkey: script.clone(),
+    });
+    let coin = OutPoint {
+        txid: funding.txid().unwrap(),
+        n: 0,
+    };
+    let unsigned = |value: i64| {
+        let mut t = Transaction::new_v4();
+        t.vin.push(TxIn::new(coin));
+        t.vout.push(TxOut {
+            value,
+            script_pubkey: script.clone(),
+        });
+        t
+    };
+    let mut real = unsigned(900);
+    signer
+        .sign_bonsai_input(&mut real, 0, &script, 1_000, PQREADY_BRANCH_ID)
+        .unwrap();
+    let with = |value: i64, script_sig: Vec<u8>| {
+        let mut t = unsigned(value);
+        t.vin[0].script_sig = script_sig;
+        t
+    };
+    let forged = |value: i64, len: usize, hash_type: u8| {
+        let mut sig = vec![value as u8; len];
+        sig.push(hash_type);
+        with(value, pq::pqpkh_script_sig(&sig, &pk).unwrap())
+    };
+
+    let w = wallet_on(Network::Regtest);
+    w.start_bonsai_counter(&id, &[]).unwrap();
+    let counted = || used(&w, &id) - BONSAI_RESTORE_MARGIN;
+    let known = |c: &OutPoint| (*c == coin).then_some(1_000);
+    let unknown = |_: &OutPoint| None;
+    let show = |t: &Transaction, amount_of: &dyn Fn(&OutPoint) -> Option<i64>| {
+        w.note_bonsai_signatures(&[(t, t.txid().unwrap())], amount_of)
+            .unwrap();
+        counted()
+    };
+    // not the length of a signature: never, with the coin or without (2,000 inputs in one)
+    let mut many = forged(1, 1, 1);
+    many.vin = vec![many.vin[0].clone(); 2_000];
+    assert_eq!((show(&many, &known), show(&many, &unknown)), (0, 0));
+    assert_eq!(show(&forged(2, 7_811, 1), &unknown), 0);
+    assert_eq!(show(&forged(3, 7_813, 1), &unknown), 0);
+    // the right length, the coin known: checked, and refused
+    assert_eq!(show(&forged(4, 7_812, 1), &known), 0);
+    // a real signature under a transaction it was not made for
+    assert_eq!(show(&with(5, real.vin[0].script_sig.clone()), &known), 0);
+    // what cannot be checked counts: the coin is not known, or the digest is another kind
+    assert_eq!(show(&forged(6, 7_812, 1), &unknown), 1);
+    assert_eq!(show(&forged(7, 7_812, 0x11), &known), 2);
+    assert_eq!(show(&forged(7, 7_812, 3), &known), 3);
+    // the real one, once
+    assert_eq!(show(&real, &known), 4);
+    assert_eq!(show(&real, &unknown), 4);
+    assert_eq!(show(&with(5, real.vin[0].script_sig.clone()), &unknown), 4);
+    // and nothing of another wallet's key
+    let other = wallet_at_seed(&[7; 64]);
+    assert_eq!(other.own_bonsai_keys().unwrap().get(&id), None);
+    other
+        .note_bonsai_signatures(&[(&real, real.txid().unwrap())], &known)
+        .unwrap();
+    let theirs = other.bonsai_key_id(0).unwrap();
+    assert_eq!(
+        other.start_bonsai_counter(&theirs, &[]).unwrap().used,
+        BONSAI_RESTORE_MARGIN
+    );
 }
 
 /// An older copy of the file is put back: the next read of the chain lifts the counter past every

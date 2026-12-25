@@ -1705,6 +1705,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A counter starts and is lifted to the margin above what was seen, and never above the key's
+    /// limit, where it signs no more.
+    #[test]
+    fn the_counter_floor_is_capped_at_the_limit() {
+        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+        assert_eq!(Wallet::bonsai_floor(0), BONSAI_RESTORE_MARGIN);
+        assert_eq!(Wallet::bonsai_floor(3), BONSAI_RESTORE_MARGIN + 3);
+        assert_eq!(
+            Wallet::bonsai_floor(limit - BONSAI_RESTORE_MARGIN - 1),
+            limit - 1
+        );
+        for seen in [limit - BONSAI_RESTORE_MARGIN, limit, u64::MAX] {
+            assert_eq!(Wallet::bonsai_floor(seen), limit, "{seen}");
+        }
+    }
+
     /// A cached id that is not its key's signs nothing and uses no signature.
     #[test]
     fn a_wrong_cached_bonsai_id_does_not_sign() {
