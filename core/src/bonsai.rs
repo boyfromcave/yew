@@ -2,18 +2,28 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
-//! Bonsai, post-quantum signature scheme 3 (test networks only): a plain coin's key, never a vault
-//! owner or a YED holder. Signature 7,812 bytes, key 40 ([`crate::pq::sig_size`],
-//! [`crate::pq::pub_key_size`]), context `"YcashT"`. Rules: ycash6 `src/crypto/pq/bonsai.h`.
+//! Bonsai (ZPQ-B2SB-160), post-quantum signature scheme 3 (test networks only): a plain coin's key,
+//! never a vault owner or a YED holder. Signature 7,812 bytes, key 40 ([`crate::pq::sig_size`],
+//! [`crate::pq::pub_key_size`]), context `"YcashT"`. Rules: ycash6 `src/crypto/pq/bonsai.h` and
+//! `src/rust/src/bonsai.rs`, through the same crate at the same version.
 //!
-//! Not in this build: every function answers [`PqError::NotInBuild`].
+//! Signing is deterministic and keeps no state in the key, but a key may make only
+//! [`BonsaiMode::signature_limit`] signatures in its life, over all copies of its seed. Nothing here
+//! counts them or knows the network: a wallet signs with `Wallet::sign_bonsai_input` only.
 
-use crate::pq::{PqError, PqSeedRoot};
+use zpq_blake2_160::{KeyMode, SigningKey, PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
+
+use crate::keys::wipe;
+use crate::pq::{PqError, PqKeyId, PqSeedRoot, DERIVE_INFO, SCHEME_BONSAI};
 
 /// `pq::BONSAI_SEED_SIZE`: 40 bytes secret, 20 bytes public seed.
 pub const SEED_SIZE: usize = 60;
 /// The public key's length.
-pub const PUBLIC_KEY_SIZE: usize = 40;
+pub const PUBLIC_KEY_SIZE: usize = PUBLIC_KEY_BYTES;
+/// The signing context of every Ycash Bonsai signature (Zcash's is `ZcashT`).
+pub const CONTEXT: &[u8; 6] = b"YcashT";
+
+const SECRET_SIZE: usize = 40;
 
 /// `pq::BonsaiMode`. Part of the key: one seed gives another public key in each mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,61 +44,193 @@ impl BonsaiMode {
     }
 }
 
-const NOT_IN_BUILD: PqError = PqError::NotInBuild("Bonsai (post-quantum scheme 3)");
+/// Two runs of the signer disagreed, or its signature is not canonical. Nothing is released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("pqbonsai-signer-fault: the signature failed its check and was discarded")]
+pub struct SignerFault;
 
-/// The seed of the wallet's Bonsai key at `index` (`DerivePQSeed` with scheme 3 and 60 bytes).
-pub fn derive_seed(_root: &PqSeedRoot, _index: u32) -> Result<[u8; SEED_SIZE], PqError> {
-    Err(NOT_IN_BUILD)
+/// A key ready to sign. The seed is not kept; the crate wipes what it derives from it on drop.
+pub struct BonsaiKey(SigningKey);
+
+impl std::fmt::Debug for BonsaiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BonsaiKey({:?})", self.id())
+    }
+}
+
+impl BonsaiKey {
+    /// The key of `seed` in `mode`: 512 one-time keys to prepare (65,536 for custody).
+    pub fn from_seed(seed: &[u8; SEED_SIZE], mode: BonsaiMode) -> BonsaiKey {
+        let mode = match mode {
+            BonsaiMode::Regular => KeyMode::Regular,
+            BonsaiMode::Custody => KeyMode::Custody,
+        };
+        let mut secret = [0u8; SECRET_SIZE];
+        secret.copy_from_slice(&seed[..SECRET_SIZE]);
+        let mut pk_seed = [0u8; SEED_SIZE - SECRET_SIZE];
+        pk_seed.copy_from_slice(&seed[SECRET_SIZE..]);
+        // `from_seed` wipes `secret`, also when it unwinds
+        BonsaiKey(SigningKey::from_seed(mode, &mut secret, pk_seed))
+    }
+
+    /// The wallet's regular key at `index`.
+    pub fn derive(root: &PqSeedRoot, index: u32) -> BonsaiKey {
+        let mut seed: [u8; SEED_SIZE] = root.expand(DERIVE_INFO, SCHEME_BONSAI, index);
+        let key = BonsaiKey::from_seed(&seed, BonsaiMode::Regular);
+        wipe(&mut seed);
+        key
+    }
+
+    /// The public key.
+    pub fn public_key(&self) -> [u8; PUBLIC_KEY_SIZE] {
+        self.0.public_key()
+    }
+
+    /// `CPQKeyID`.
+    pub fn id(&self) -> PqKeyId {
+        PqKeyId::of(SCHEME_BONSAI, &self.public_key())
+    }
+
+    /// The signature (no hashtype) over a 32-byte sighash. The caller has counted it.
+    pub fn sign(&self, msg: &[u8; 32]) -> Result<Vec<u8>, SignerFault> {
+        self.sign_with(msg, |_, _| {})
+    }
+
+    /// Signs twice and applies [`release`]. `after_run` sees the signature of run 1 and of run 2
+    /// first: a test changes one there to stand in for a fault.
+    fn sign_with(
+        &self,
+        msg: &[u8; 32],
+        after_run: impl Fn(u8, &mut [u8; SIGNATURE_BYTES]),
+    ) -> Result<Vec<u8>, SignerFault> {
+        let run = |number| {
+            let mut sig = self.0.sign(msg, CONTEXT).map_err(|_| SignerFault)?;
+            after_run(number, &mut sig);
+            Ok(sig)
+        };
+        let (mut first, mut second) = (run(1)?, run(2)?);
+        let released = release(&self.public_key(), msg, &first, &second);
+        if released.is_err() {
+            // a faulty run may have put secrets in it
+            wipe(&mut first);
+            wipe(&mut second);
+        }
+        released
+    }
+}
+
+/// The rule for letting a signature out: both runs gave the same bytes, and they are canonical.
+fn release(pk: &[u8], msg: &[u8; 32], first: &[u8], second: &[u8]) -> Result<Vec<u8>, SignerFault> {
+    if first != second || !is_canonical(pk, first, msg) {
+        return Err(SignerFault);
+    }
+    Ok(first.to_vec())
+}
+
+/// The seed of the wallet's Bonsai key at `index` (`DerivePQSeed` with scheme 3 and 60 bytes). The
+/// caller wipes it.
+pub fn derive_seed(root: &PqSeedRoot, index: u32) -> Result<[u8; SEED_SIZE], PqError> {
+    Ok(root.expand(DERIVE_INFO, SCHEME_BONSAI, index))
 }
 
 /// `pq::BonsaiKeyGen`: the public key of `seed` in `mode`.
 pub fn public_key(
-    _seed: &[u8; SEED_SIZE],
-    _mode: BonsaiMode,
+    seed: &[u8; SEED_SIZE],
+    mode: BonsaiMode,
 ) -> Result<[u8; PUBLIC_KEY_SIZE], PqError> {
-    Err(NOT_IN_BUILD)
+    Ok(BonsaiKey::from_seed(seed, mode).public_key())
 }
 
 /// `pq::BonsaiSign`: the signature (no hashtype) over a 32-byte sighash. The caller counts the
 /// signature first (`Store::reserve_pq_signature`).
 pub fn sign(
-    _seed: &[u8; SEED_SIZE],
-    _mode: BonsaiMode,
-    _msg: &[u8; 32],
-) -> Result<Vec<u8>, PqError> {
-    Err(NOT_IN_BUILD)
+    seed: &[u8; SEED_SIZE],
+    mode: BonsaiMode,
+    msg: &[u8; 32],
+) -> Result<Vec<u8>, SignerFault> {
+    BonsaiKey::from_seed(seed, mode).sign(msg)
 }
 
-/// `pq::BonsaiVerify`: `Ok(false)` for a bad signature or a wrong length.
-pub fn verify(_pk: &[u8], _sig: &[u8], _msg: &[u8; 32]) -> Result<bool, PqError> {
-    Err(NOT_IN_BUILD)
+/// `pq::BonsaiVerify`: `Ok(false)` for a bad signature or a wrong length. Consensus's rule: a
+/// signature that is not canonical passes.
+pub fn verify(pk: &[u8], sig: &[u8], msg: &[u8; 32]) -> Result<bool, PqError> {
+    Ok(zpq_blake2_160::verify(pk, msg, CONTEXT, sig))
+}
+
+/// [`verify`], and every one-time signature in it has the smallest counter that qualifies. Only such
+/// a signature may leave a signer: a second counter under one one-time key brings a forgery within
+/// reach. `false` for a key or signature of another length.
+pub fn is_canonical(pk: &[u8], sig: &[u8], msg: &[u8; 32]) -> bool {
+    zpq_blake2_160::is_canonical(pk, msg, CONTEXT, sig)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn answers_not_in_this_build() {
-        let (seed, msg, mode) = ([0; SEED_SIZE], [0; 32], BonsaiMode::Regular);
-        assert_eq!(
-            derive_seed(&PqSeedRoot::from_seed(&[1; 64]), 0),
-            Err(NOT_IN_BUILD)
-        );
-        assert_eq!(public_key(&seed, mode), Err(NOT_IN_BUILD));
-        assert_eq!(sign(&seed, mode, &msg), Err(NOT_IN_BUILD));
-        assert_eq!(verify(&[0; 40], &[0; 7_812], &msg), Err(NOT_IN_BUILD));
-        assert_eq!(
-            NOT_IN_BUILD.to_string(),
-            "Bonsai (post-quantum scheme 3) is not in this build"
-        );
-    }
+    use crate::pq::{pub_key_size, sig_size};
 
     #[test]
     fn constants_match_the_node() {
-        use crate::pq::{pub_key_size, SCHEME_BONSAI};
         assert_eq!(pub_key_size(SCHEME_BONSAI), PUBLIC_KEY_SIZE);
+        assert_eq!(sig_size(SCHEME_BONSAI), SIGNATURE_BYTES);
         assert_eq!(BonsaiMode::Regular.signature_limit(), 2_097_152);
         assert_eq!(BonsaiMode::Custody.signature_limit(), 268_435_456);
+    }
+
+    /// A fault in either run releases nothing, even when the other run is right, and the same fault
+    /// in both is caught by the check of the signature itself.
+    #[test]
+    fn a_signer_fault_releases_nothing() {
+        let key = BonsaiKey::from_seed(&[7; SEED_SIZE], BonsaiMode::Regular);
+        let msg = [9; 32];
+        let good = key.sign(&msg).unwrap();
+        assert!(is_canonical(&key.public_key(), &good, &msg));
+        for spoiled in [1, 2] {
+            let r = key.sign_with(&msg, |run, sig| {
+                if run == spoiled {
+                    sig[SIGNATURE_BYTES / 2] ^= 1;
+                }
+            });
+            assert_eq!(r, Err(SignerFault), "run {spoiled}");
+        }
+        let both = key.sign_with(&msg, |_, sig| sig[SIGNATURE_BYTES / 2] ^= 1);
+        assert_eq!(both, Err(SignerFault), "both runs");
+    }
+
+    /// The release rule on what a skipping signer would make: valid for consensus, not canonical.
+    /// Also a key that is not 40 bytes.
+    #[test]
+    fn release_refuses_what_is_not_canonical() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/vectors/pq_bonsai_vectors.json"
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let bytes = |v: &serde_json::Value| crate::keys::unhex(v.as_str().unwrap()).unwrap();
+        let mut seen = 0;
+        for s in v["spends"].as_array().unwrap() {
+            let name = s["name"].as_str().unwrap();
+            if !name.starts_with("second-counter") && name != "all-regular" {
+                continue;
+            }
+            let (sig, pk) = crate::pq::parse_pqpkh_script_sig(&bytes(&s["scriptSig"])).unwrap();
+            let sig = &sig[..SIGNATURE_BYTES];
+            let msg: [u8; 32] = bytes(&s["digest"]).try_into().unwrap();
+            assert_eq!(verify(&pk, sig, &msg), Ok(true), "{name}");
+            let released = release(&pk, &msg, sig, sig);
+            assert_eq!(released.is_ok(), name == "all-regular", "{name}");
+            for bad in [&pk[..39], &[&pk[..], &[0]].concat()] {
+                assert_eq!(release(bad, &msg, sig, sig), Err(SignerFault), "{name}");
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 4);
+    }
+
+    #[test]
+    fn debug_shows_no_secret() {
+        let key = BonsaiKey::from_seed(&[7; SEED_SIZE], BonsaiMode::Regular);
+        assert_eq!(format!("{key:?}"), format!("BonsaiKey({:?})", key.id()));
     }
 }
