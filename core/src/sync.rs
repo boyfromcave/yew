@@ -430,7 +430,7 @@ pub async fn sync_with_progress(
                 continue;
             }
             report.pq_addresses += 1;
-            let (spends, answer) = loop {
+            let answer = loop {
                 let mut spends = BonsaiSpends::default();
                 let answer = client
                     .taddress_txs_each(&address, from, tip, |txs| {
@@ -446,14 +446,16 @@ pub async fn sync_with_progress(
                     from = birthday.max(1);
                     continue;
                 }
-                break (spends, answer);
+                break answer;
             };
             match answer {
                 Ok(read) => {
                     reach.note(read);
-                    // the whole history, as far as an index that is level has it, or no spend
+                    // Every signature read was counted as it came (`collect`), level or not. A
+                    // key starts to sign only after its whole history, as far as an index that is
+                    // level has it.
                     if is_bonsai(&id) && level(read, tip) {
-                        wallet.start_bonsai_counter(&id, &spends.txs)?;
+                        wallet.start_bonsai_counter(&id, &[])?;
                     }
                 }
                 Err(WalletError::Net(e)) if is_bonsai(&id) && pq_refused(&e) => {
@@ -1123,13 +1125,18 @@ fn collect(
     own: &HashSet<[u8; 20]>,
     own_pq: &HashMap<crate::pq::PqKeyId, [u8; 20]>,
 ) -> Result<bool, WalletError> {
+    let mut parsed = Vec::with_capacity(txs.len());
+    for raw in &txs {
+        parsed.push(Transaction::parse(&raw.data)?);
+    }
+    // First, and whatever becomes of this run: no signature of a Bonsai key is seen and forgotten.
+    note_bonsai_signatures(wallet, &parsed)?;
     wallet.store.in_run(run, || {
         let mut newly_used = false;
-        for raw in txs {
+        for (raw, (mut tx, txid)) in txs.into_iter().zip(parsed) {
             if raw.height > to && raw.height != u64::MAX {
                 continue;
             }
-            let (mut tx, txid) = Transaction::parse(&raw.data)?;
             if !of_pq {
                 wallet.store.insert_p2pkh_listed(&txid)?;
             }
@@ -1164,6 +1171,26 @@ fn collect(
         }
         Ok(newly_used)
     })
+}
+
+/// Count the Bonsai signatures of own keys in `txs`, whatever their height, the index's or the
+/// order they come in ([`Wallet::note_bonsai_signatures`]). A signature is checked when its coin is
+/// in a transaction of this answer or of this run; if not, it counts unchecked.
+fn note_bonsai_signatures(
+    wallet: &Wallet,
+    txs: &[(Transaction, [u8; 32])],
+) -> Result<(), WalletError> {
+    let by_id: HashMap<[u8; 32], &Transaction> = txs.iter().map(|(t, id)| (*id, t)).collect();
+    let amount_of = |coin: &OutPoint| -> Option<i64> {
+        let value = |t: &Transaction| t.vout.get(coin.n as usize).map(|o| o.value);
+        if let Some(t) = by_id.get(&coin.txid) {
+            return value(t);
+        }
+        let kept = wallet.store.found_tx(&coin.txid).ok()??;
+        value(&Transaction::parse(&kept).ok()?.0)
+    };
+    let refs: Vec<(&Transaction, [u8; 32])> = txs.iter().map(|(t, id)| (t, *id)).collect();
+    wallet.note_bonsai_signatures(&refs, &amount_of)
 }
 
 /// Run `f` on every transaction found, one in memory at a time.
@@ -1577,7 +1604,8 @@ fn level(read: Option<u64>, tip: u64) -> bool {
 }
 
 /// The confirmed transactions of one Bonsai address that carry a signature of its key, each once
-/// and with those inputs only: what [`Wallet::start_bonsai_counter`] counts.
+/// and with those inputs only: one in the blocks read again makes the sync read the key's whole
+/// history. (The count itself is [`Wallet::note_bonsai_signatures`]'s, in `collect`.)
 #[derive(Default)]
 struct BonsaiSpends {
     seen: HashSet<[u8; 32]>,

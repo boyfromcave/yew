@@ -2404,9 +2404,10 @@ async fn a_sync_finds_bonsai_coins_and_counts_their_spends() {
     assert_eq!(bonsai_coins(&w), [out(&third)]);
 }
 
-/// A transaction that is not in a block yet, or is listed twice, is not a signature more.
+/// A transaction that is listed twice is not a signature more. One that is in no block yet is: it
+/// was signed and handed out.
 #[tokio::test]
-async fn only_confirmed_bonsai_spends_count_and_each_once() {
+async fn a_bonsai_spend_counts_once_and_before_it_is_in_a_block() {
     let (other, _dir) = unsynced();
     let id = other.bonsai_key_id(0).unwrap();
     other.start_bonsai_counter(&id, &[]).unwrap();
@@ -2431,7 +2432,143 @@ async fn only_confirmed_bonsai_spends_count_and_each_once() {
     }));
     let mut c = serve(chain.clone()).await;
     run(&mut w, &mut c).await;
-    assert_eq!(counted(&w), Some(1));
+    assert_eq!(counted(&w), Some(2));
+    run(&mut w, &mut c).await;
+    assert_eq!(counted(&w), Some(2));
+}
+
+/// The wallet of `chain`'s file, opened again as after a restart.
+fn reopened(w: Wallet, chain: &Shared) -> Wallet {
+    drop(w);
+    let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+    Wallet::open(path.to_str().unwrap(), Network::Regtest, WORDS, "", Some(5)).unwrap()
+}
+
+/// Another copy of the phrase spends while this wallet is away, and the first server to show the
+/// spend has an index that is behind: the signature is counted then, and stays counted when the
+/// later syncs no longer read its block. Also across a restart.
+#[tokio::test]
+async fn a_bonsai_spend_read_from_an_index_that_is_behind_is_counted() {
+    let (other, _dir) = unsynced();
+    let id = other.bonsai_key_id(0).unwrap();
+    other.start_bonsai_counter(&id, &[]).unwrap();
+    let coin = pay_bonsai(&other, 0, 5 * YEC);
+    let spend = spend_bonsai(&other, &coin);
+    for restart in [false, true] {
+        let (mut w, dir) = unsynced();
+        let chain: Shared = Arc::new(Mutex::new(Chain {
+            tip: 100,
+            index: 100,
+            states: true,
+            txs: vec![(20, coin.clone())],
+            _dir: dir,
+            ..Default::default()
+        }));
+        let mut c = serve(chain.clone()).await;
+        run(&mut w, &mut c).await;
+        assert_eq!(counted(&w), Some(0));
+        chain.lock().unwrap().txs.push((105, spend.clone()));
+        at(&chain, 200, 150);
+        run(&mut w, &mut c).await;
+        assert_eq!(counted(&w), Some(1), "counted as it was read");
+        for tip in [200, 220, 300] {
+            if restart {
+                w = reopened(w, &chain);
+            }
+            at(&chain, tip, tip);
+            run(&mut w, &mut c).await;
+            assert_eq!(counted(&w), Some(1), "at {tip}, restart {restart}");
+        }
+    }
+}
+
+/// What a server shows of two spends of the key, by another copy of the phrase.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum View {
+    /// The first spend in a block, by an index that is behind the tip.
+    Behind,
+    /// Both spends, in no block.
+    Unconfirmed,
+    /// Neither: the block was replaced, or this server hides them.
+    Gone,
+    /// The first spend in a block, by an index at the tip.
+    Level,
+}
+
+/// A signature of a Bonsai key that the wallet was shown once is counted for good: in every order
+/// of an index that is behind, transactions in no block and a chain that lost them, with a restart
+/// before each sync or none, and whether the key's counter had started before or not. A key signs
+/// only once a level index gave its history, and then its counter has all that was ever shown.
+#[tokio::test]
+async fn bonsai_signatures_are_counted_in_every_order_of_arrival() {
+    use View::*;
+    let (other, _dir) = unsynced();
+    let id = other.bonsai_key_id(0).unwrap();
+    other.start_bonsai_counter(&id, &[]).unwrap();
+    let coin = pay_bonsai(&other, 0, 5 * YEC);
+    let first = spend_bonsai(&other, &coin);
+    let second = spend_bonsai(&other, &first);
+    let orders = [
+        [Behind, Unconfirmed, Gone],
+        [Behind, Gone, Unconfirmed],
+        [Unconfirmed, Behind, Gone],
+        [Unconfirmed, Gone, Behind],
+        [Gone, Behind, Unconfirmed],
+        [Gone, Unconfirmed, Behind],
+    ];
+    for (n, order) in orders.iter().enumerate() {
+        // each of the four pairs at least once
+        for (started, restart) in [(n % 2 == 0, n < 3)] {
+            let (mut w, dir) = unsynced();
+            let address = w.bonsai_address(0).unwrap();
+            let chain: Shared = Arc::new(Mutex::new(Chain {
+                tip: 100,
+                index: 100,
+                states: true,
+                txs: vec![(20, coin.clone())],
+                _dir: dir,
+                ..Default::default()
+            }));
+            let mut c = serve(chain.clone()).await;
+            if started {
+                run(&mut w, &mut c).await;
+                assert_eq!(counted(&w), Some(0));
+            }
+            let (mut tip, mut shown, mut signs) = (100, [false; 2], started);
+            for view in order.iter().chain([&Gone, &Level]) {
+                tip += 100;
+                {
+                    let mut c = chain.lock().unwrap();
+                    c.bulk.clear();
+                    c.txs = vec![(20, coin.clone())];
+                    (c.tip, c.index) = (tip, tip);
+                    match view {
+                        Behind | Level => c.txs.push((tip - 30, first.clone())),
+                        Unconfirmed => {
+                            let list = [(20, &coin), (u64::MAX, &first), (u64::MAX, &second)];
+                            let list = list.iter().map(|(h, t)| Chain::raw(*h, t)).collect();
+                            c.bulk.insert(address.clone(), list);
+                        }
+                        Gone => {}
+                    }
+                    if *view == Behind {
+                        c.index = tip - 20;
+                    }
+                }
+                shown[0] |= *view != Gone;
+                shown[1] |= *view == Unconfirmed;
+                signs |= *view != Behind;
+                if restart {
+                    w = reopened(w, &chain);
+                }
+                run(&mut w, &mut c).await;
+                let seen = shown.iter().filter(|s| **s).count() as u64;
+                let what = format!("{order:?} at {view:?}, started {started}, restart {restart}");
+                assert_eq!(counted(&w), signs.then_some(seen), "{what}");
+            }
+            assert_eq!(counted(&w), Some(2));
+        }
+    }
 }
 
 /// A server that refuses Bonsai addresses only: the other post-quantum coins are found, no Bonsai

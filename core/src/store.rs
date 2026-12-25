@@ -638,6 +638,9 @@ CREATE TABLE IF NOT EXISTS multisig_drafts (
 CREATE TABLE IF NOT EXISTS pq_sig_counters (
   scheme INTEGER NOT NULL, hash BLOB NOT NULL, used INTEGER NOT NULL, exact INTEGER NOT NULL,
   PRIMARY KEY (scheme, hash));
+CREATE TABLE IF NOT EXISTS pq_sig_seen (
+  scheme INTEGER NOT NULL, hash BLOB NOT NULL, mark BLOB NOT NULL,
+  PRIMARY KEY (scheme, hash, mark));
 ";
 
 /// Every coin. Those of class `PQ_MULTISIG` have their own table: a build from before the class
@@ -1089,6 +1092,15 @@ impl Store {
             )?
             .execute(params![txid.as_slice(), height as i64, shielded, tx])?;
         Ok(())
+    }
+
+    /// The found transaction `txid`, as it was kept.
+    pub fn found_tx(&self, txid: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT tx FROM found_txs WHERE txid = ?1")?
+            .query_row([txid.as_slice()], |r| r.get(0))
+            .optional()?)
     }
 
     /// Is `txid` among the found transactions?
@@ -2063,6 +2075,37 @@ impl Store {
             .optional()?)
     }
 
+    /// Remember signatures of `key` seen outside this store (`marks`: one value a signature), for
+    /// good and each once, and lift the key's counter, if it has one, to `floor(all seen)` in the
+    /// same commit. A counter is never lowered. Returns how many are known in all.
+    pub fn note_pq_signatures(
+        &self,
+        key: &crate::pq::PqKeyId,
+        marks: &[[u8; 32]],
+        floor: impl Fn(u64) -> u64,
+    ) -> Result<u64, StoreError> {
+        self.atomically(|| {
+            for mark in marks {
+                self.conn
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO pq_sig_seen (scheme, hash, mark) VALUES (?1, ?2, ?3)",
+                    )?
+                    .execute(params![key.scheme, key.hash.as_slice(), mark.as_slice()])?;
+            }
+            let seen: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM pq_sig_seen WHERE scheme = ?1 AND hash = ?2",
+                params![key.scheme, key.hash.as_slice()],
+                |r| r.get(0),
+            )?;
+            let seen = seen as u64;
+            self.conn.execute(
+                "UPDATE pq_sig_counters SET used = MAX(used, ?3) WHERE scheme = ?1 AND hash = ?2",
+                params![key.scheme, key.hash.as_slice(), floor(seen) as i64],
+            )?;
+            Ok(seen)
+        })
+    }
+
     /// Count one signature of `key` before it is made: the new count is on disk when this returns.
     /// Refused without a counter, or at `limit`. Not inside [`Store::atomically`], whose error
     /// would take the count back.
@@ -2924,11 +2967,12 @@ mod tests {
     /// at commit b484876) opens, keeps every row, and gains the four tables at the same version.
     #[test]
     fn a_file_from_before_beta7_keeps_its_rows() {
-        const TABLES: [&str; 4] = [
+        const TABLES: [&str; 5] = [
             "multisig_accounts",
             "multisig_drafts",
             "multisig_utxos",
             "pq_sig_counters",
+            "pq_sig_seen",
         ];
         let dir = std::env::temp_dir().join(format!("yew-store-beta7-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3296,6 +3340,50 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// Signatures seen outside the store: each once, kept without a counter and across a reopen,
+    /// and a counter is lifted to their floor in the same call, never lowered, never made.
+    #[test]
+    fn seen_signatures_are_kept_and_lift_the_counter() {
+        let dir = std::env::temp_dir().join(format!("yew-store-seen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.sqlite");
+        let key = crate::pq::PqKeyId {
+            scheme: 3,
+            hash: [1; 32],
+        };
+        let other = crate::pq::PqKeyId {
+            hash: [2; 32],
+            ..key
+        };
+        let floor = |seen: u64| seen + 10;
+        let used = |s: &Store| s.pq_sig_counter(&key).unwrap().map(|c| c.used);
+        {
+            let s = Store::open(path.to_str().unwrap()).unwrap();
+            let seen = s.note_pq_signatures(&key, &[[7; 32], [8; 32], [7; 32]], floor);
+            assert_eq!(seen.unwrap(), 2);
+            assert_eq!(s.note_pq_signatures(&other, &[[7; 32]], floor).unwrap(), 1);
+            assert_eq!(used(&s), None, "noting starts no counter");
+        }
+        let s = Store::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(s.note_pq_signatures(&key, &[[8; 32]], floor).unwrap(), 2);
+        let start = PqSigCounter {
+            used: 5,
+            exact: false,
+        };
+        s.start_pq_sig_counter(&key, start).unwrap();
+        assert_eq!(s.note_pq_signatures(&key, &[], floor).unwrap(), 2);
+        assert_eq!(used(&s), Some(12), "lifted to the floor of what was seen");
+        assert_eq!(s.note_pq_signatures(&key, &[[9; 32]], floor).unwrap(), 3);
+        assert_eq!(used(&s), Some(13));
+        for _ in 0..4 {
+            s.reserve_pq_signature(&key, 99).unwrap();
+        }
+        assert_eq!(s.note_pq_signatures(&key, &[[9; 32]], floor).unwrap(), 3);
+        assert_eq!(used(&s), Some(17), "never lowered");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What a transaction spends is looked up through an index, also in a file from before it.

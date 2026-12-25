@@ -632,42 +632,133 @@ impl Wallet {
             .collect()
     }
 
-    /// Start the signature counter of the own key `id`, or raise it. `confirmed` is every confirmed
-    /// transaction of the key's address: call this after each complete read of its history,
-    /// outside `Store::atomically`. Until the first call the key does not sign.
+    /// The counter a key with `seen` signatures outside this store is never below:
+    /// [`BONSAI_RESTORE_MARGIN`] above them, at most the key's limit.
+    fn bonsai_floor(seen: u64) -> u64 {
+        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+        seen.saturating_add(BONSAI_RESTORE_MARGIN).min(limit)
+    }
+
+    /// Whether input `index` of `tx` counts as a signature of the own Bonsai key `id`, whose public
+    /// key and signature (with its hash type) the input carries. `amount` is the spent coin's, from
+    /// a transaction whose id was computed here, or `None`.
     ///
-    /// The count is never below the key's signatures on chain plus [`BONSAI_RESTORE_MARGIN`]. A
-    /// phrase that is new looks like one restored, so every key starts this way and none is `exact`.
+    /// It counts unless it is proven not to be one: its length is not a signature's, or it does not
+    /// verify over the input's own digest. What cannot be checked counts (an unknown coin, a
+    /// shielded part, another hash type): a count too many wastes one signature of the key, a count
+    /// too few can lose money.
+    fn bonsai_signature_counts(
+        id: &crate::pq::PqKeyId,
+        tx: &crate::tx::Transaction,
+        index: usize,
+        (sig, pk): (&[u8], &[u8]),
+        amount: Option<i64>,
+    ) -> bool {
+        let Some((hash_type, sig)) = sig.split_last() else {
+            return false;
+        };
+        if sig.len() != crate::pq::sig_size(crate::pq::SCHEME_BONSAI) {
+            return false;
+        }
+        let plain = crate::tx::Transaction::new_v4();
+        let checkable = u32::from(*hash_type) == crate::params::SIGHASH_ALL
+            && (tx.header, tx.version_group_id) == (plain.header, plain.version_group_id);
+        let (Some(amount), true, Some(script)) = (amount, checkable, crate::pq::pqpkh_script(id))
+        else {
+            return true;
+        };
+        for branch in crate::params::UPGRADES_AFTER_CANOPY {
+            let hash_type = crate::params::SIGHASH_ALL;
+            let Ok(digest) = tx.sighash(index, &script, amount, hash_type, branch) else {
+                return true;
+            };
+            if crate::bonsai::verify(pk, sig, &digest) == Ok(true) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remember every signature of an own Bonsai key that `txs` carry (each with its id), and lift
+    /// the counters that exist. To be called with every transaction the wallet is shown, confirmed
+    /// or not, in any order and any number of times: a signature seen once is counted for good,
+    /// and once. `amount_of` is the value of a coin, known from a transaction whose id was computed
+    /// from its bytes (never a server's word), or `None`. Outside `Store::atomically`.
+    pub fn note_bonsai_signatures(
+        &self,
+        txs: &[(&crate::tx::Transaction, [u8; 32])],
+        amount_of: &dyn Fn(&crate::tx::OutPoint) -> Option<i64>,
+    ) -> Result<(), WalletError> {
+        if self.network == Network::Mainnet {
+            return Ok(());
+        }
+        let mut own: Option<HashMap<crate::pq::PqKeyId, u32>> = None;
+        let mut marks: HashMap<crate::pq::PqKeyId, Vec<[u8; 32]>> = HashMap::new();
+        for (tx, _) in txs {
+            for (index, input) in tx.vin.iter().enumerate() {
+                let Some((sig, pk)) = crate::pq::parse_pqpkh_script_sig(&input.script_sig) else {
+                    continue;
+                };
+                if pk.len() != crate::bonsai::PUBLIC_KEY_SIZE {
+                    continue;
+                }
+                let id = crate::pq::PqKeyId::of(crate::pq::SCHEME_BONSAI, &pk);
+                let own = match &own {
+                    Some(own) => own,
+                    None => own.insert(self.own_bonsai_keys()?),
+                };
+                if !own.contains_key(&id) {
+                    continue;
+                }
+                let amount = amount_of(&input.prevout);
+                if Wallet::bonsai_signature_counts(&id, tx, index, (&sig, &pk), amount) {
+                    let mark = crate::tx::blake2b_256(b"YEW_BonsaiSigSee", &sig);
+                    marks.entry(id).or_default().push(mark);
+                }
+            }
+        }
+        for (id, marks) in marks {
+            self.store
+                .note_pq_signatures(&id, &marks, Wallet::bonsai_floor)?;
+        }
+        Ok(())
+    }
+
+    /// Start the signature counter of the own key `id`, or raise it: call this after each complete
+    /// read of the key's history, outside `Store::atomically`. Until the first call the key does
+    /// not sign. `txs` are transactions to note first, as [`Wallet::note_bonsai_signatures`] does
+    /// with no coin known.
+    ///
+    /// The count is never below [`BONSAI_RESTORE_MARGIN`] above the key's signatures the wallet was
+    /// ever shown. A phrase that is new looks like one restored, so every key starts this way and
+    /// none is `exact`.
     pub fn start_bonsai_counter(
         &self,
         id: &crate::pq::PqKeyId,
-        confirmed: &[crate::tx::Transaction],
+        txs: &[crate::tx::Transaction],
     ) -> Result<PqSigCounter, WalletError> {
         self.bonsai_allowed()?;
         if !self.own_bonsai_keys()?.contains_key(id) {
             return Err(WalletError::Other("not a Bonsai key of this wallet".into()));
         }
-        let on_chain = confirmed
+        // a transaction without an id of its own (a shielded part was cut off) still has its signatures
+        let with_ids: Vec<(&crate::tx::Transaction, [u8; 32])> = txs
             .iter()
-            .flat_map(|tx| &tx.vin)
-            .filter_map(|i| crate::pq::parse_pqpkh_script_sig(&i.script_sig))
-            .filter(|(_, pk)| crate::pq::PqKeyId::of(crate::pq::SCHEME_BONSAI, pk) == *id)
-            .count() as u64;
-        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
-        let floor = (on_chain + BONSAI_RESTORE_MARGIN).min(limit);
+            .map(|tx| (tx, tx.txid().unwrap_or_default()))
+            .collect();
+        self.note_bonsai_signatures(&with_ids, &|_| None)?;
+        let seen = self
+            .store
+            .note_pq_signatures(id, &[], Wallet::bonsai_floor)?;
         let start = PqSigCounter {
-            used: floor,
+            used: Wallet::bonsai_floor(seen),
             exact: false,
         };
         self.store.start_pq_sig_counter(id, start)?;
-        loop {
-            let now = self.store.pq_sig_counter(id)?.unwrap_or(start);
-            if now.used >= floor {
-                return Ok(now);
-            }
-            // Another copy of the wallet signed, or this file is an older one: burn the difference.
-            self.store.reserve_pq_signature(id, limit)?;
-        }
+        // Another copy of the wallet signed, or this file is an older one: one statement lifts it.
+        self.store
+            .note_pq_signatures(id, &[], Wallet::bonsai_floor)?;
+        Ok(self.store.pq_sig_counter(id)?.unwrap_or(start))
     }
 
     /// Sign the 32-byte sighash `digest` with the own Bonsai key `id`: the signature (no hashtype),
