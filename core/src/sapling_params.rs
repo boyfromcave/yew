@@ -162,12 +162,31 @@ pub enum ParamsError {
     /// The files are not there.
     #[error("the Sapling proving parameters are not downloaded yet ({0})")]
     Missing(String),
+    /// A browser download got no answer ([`unreachable_text`]).
+    #[error("{0}")]
+    Unreachable(String),
     /// A browser download broke off after the source answered.
     #[error("The download was interrupted. Check your connection and try again.")]
     Interrupted,
+    /// The user stopped a browser download.
+    #[error("The download was cancelled.")]
+    Cancelled,
     /// The browser's cache would not open or read the files.
     #[error("This browser did not let the wallet keep the files. Allow site data for this page, then try again.")]
     Storage,
+}
+
+impl ParamsError {
+    /// The contract's kind of this error (`web/core-wasm`: the label in front of its text).
+    pub fn web_kind(&self) -> &'static str {
+        match self {
+            ParamsError::Transfer(..) | ParamsError::Unreachable(_) | ParamsError::Interrupted => {
+                "network"
+            }
+            ParamsError::Storage | ParamsError::Io(..) => "store",
+            _ => "params",
+        }
+    }
 }
 
 /// What [`status`] reports.
@@ -792,32 +811,32 @@ async fn http_get(target: &ParamsSource, sink: &mut Sink<'_>) -> Result<Fetched,
 
 /// The browser fetch (translated from `web/spike-prover`): both files as verified bytes, the
 /// Cache API copy when there is one, else the first of `sources` (base URLs ending in `/`;
-/// [`DEFAULT_SOURCES`] when empty) that serves bytes matching the pin, which is then cached.
-/// Runs in the worker the core lives in (the Cache API is available there).
+/// [`WEB_DEFAULT_SOURCES`] when empty, and only then) that serves bytes matching the pin, which
+/// is then cached. Runs in the worker the core lives in (the Cache API is available there).
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch(sources: &[&str]) -> Result<(Vec<u8>, Vec<u8>), ParamsError> {
     fetch_with(sources, |_, _, _| {}).await
 }
 
 /// [`fetch`] reporting progress (W1a): `progress(name, done, total)` before and after each
-/// file, `done` counting the bytes of the files complete so far and `total` = [`TOTAL_BYTES`]
-/// (the browser's `fetch` hands a file over whole, so there is no finer grain to report).
+/// file and with each further MiB of it, `done` counting the bytes of both files so far and
+/// `total` = [`TOTAL_BYTES`]. It ends with [`ParamsError::Interrupted`] when a server sends
+/// nothing for [`STALL_SECONDS`], and with [`ParamsError::Cancelled`] on [`cancel_fetch`].
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_with(
     sources: &[&str],
-    mut progress: impl FnMut(&'static str, u64, u64),
+    progress: impl FnMut(&'static str, u64, u64),
 ) -> Result<(Vec<u8>, Vec<u8>), ParamsError> {
-    let sources = if sources.is_empty() {
-        default_sources(true)
-    } else {
-        sources
-    };
-    progress(SPEND.name, 0, TOTAL_BYTES);
-    let spend = web::fetch_param(&SPEND, sources).await?;
-    progress(OUTPUT.name, SPEND.bytes, TOTAL_BYTES);
-    let output = web::fetch_param(&OUTPUT, sources).await?;
-    progress(OUTPUT.name, TOTAL_BYTES, TOTAL_BYTES);
-    Ok((spend, output))
+    web::reset();
+    let files = browser::fetch_files(&web::open_cache().await?, &FILES, sources, progress).await;
+    web::reset();
+    files
+}
+
+/// Stop the browser download in progress, if any.
+#[cfg(target_arch = "wasm32")]
+pub fn cancel_fetch() {
+    web::stop(browser::Failure::Cancelled);
 }
 
 /// The verified copies the Cache API holds, both files or `None` (no network; W1a's
@@ -826,89 +845,312 @@ pub async fn fetch_with(
 #[cfg(target_arch = "wasm32")]
 pub async fn cached() -> Result<Option<(Vec<u8>, Vec<u8>)>, ParamsError> {
     let cache = web::open_cache().await?;
-    let Some(spend) = web::cached_param(&cache, &SPEND).await? else {
+    let Some(spend) = browser::cached_file(&cache, &SPEND).await? else {
         return Ok(None);
     };
-    let Some(output) = web::cached_param(&cache, &OUTPUT).await? else {
+    let Some(output) = browser::cached_file(&cache, &OUTPUT).await? else {
         return Ok(None);
     };
     Ok(Some((spend, output)))
 }
 
-/// What a browser says when its `fetch` of `url` rejects (no answer at all: the host is down, or
-/// it sends no CORS header, as `download.z.cash` does not, so the browser withholds the bytes):
-/// the URL, the browser's own one-line reason, and what the user can do. Never the JS stack
-/// (real-stack run WEB-REAL: the raw `JsValue(TypeError …)` dump reached the Settings screen).
-pub fn fetch_refused_text(url: &str, detail: &str) -> String {
-    let detail = detail.lines().next().unwrap_or("").trim();
-    format!(
-        "{url}: this browser could not download it ({}). The host is unreachable or does not let web pages download from it (no CORS header). Enter a mirror that does under Source, in Settings.",
-        if detail.is_empty() { "no answer" } else { detail }
-    )
+/// A browser download ends when its server has sent nothing for this many seconds.
+pub const STALL_SECONDS: u32 = 30;
+
+/// Whether `url` is on the page's own server (a path without a scheme, as
+/// [`WEB_DEFAULT_SOURCES`]) and not a mirror named in Settings.
+fn own_site(url: &str) -> bool {
+    url.starts_with('/') && !url.starts_with("//")
 }
 
-/// Who serves `url`: the page's own server (a path without a scheme, as
-/// [`WEB_DEFAULT_SOURCES`]) or a mirror named in Settings.
-fn served_by(url: &str) -> &'static str {
-    if url.starts_with('/') && !url.starts_with("//") {
-        "this wallet's server"
+/// The host (and port) of a mirror's URL, the only part of it a message shows: never a user or
+/// password part, a path or a query.
+fn shown_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest
+        .trim_start_matches('/')
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or("");
+    authority.rsplit('@').next().unwrap_or("")
+}
+
+/// Who serves `url`, at the start of a sentence.
+fn served_by(url: &str) -> String {
+    if own_site(url) {
+        "This wallet's server".into()
     } else {
-        "that mirror"
+        format!("The mirror {}", shown_host(url))
     }
+}
+
+/// What to do about a file the source does not have or has wrong. A hosted build has no Source
+/// field: the web shell cuts `, or enter a mirror …` there (`hostedParamsText`, plain.ts).
+fn other_source(url: &str) -> &'static str {
+    if own_site(url) {
+        "Ask the wallet's operator, or enter a mirror under Source, in Settings."
+    } else {
+        "Check the mirror under Source, in Settings."
+    }
+}
+
+/// What a browser says when its `fetch` of `url` gets no answer at all: most often the user is
+/// offline. The browser's own reason is not passed on. Only a mirror's text names Settings, and
+/// the two things that make a browser refuse a mirror that is up.
+pub fn unreachable_text(url: &str) -> String {
+    if own_site(url) {
+        return "Could not reach this wallet's site. Check your connection and try again.".into();
+    }
+    format!(
+        "Could not reach {}. Check your connection and try again. If it keeps failing, check the mirror under Source, in Settings: it must let web pages download from it (CORS), and this site's security policy must allow it.",
+        shown_host(url)
+    )
 }
 
 /// What a browser says when a source answers with an HTTP error: a missing file on the page's
 /// own server (the operator has not deployed the files) reads differently from a mirror's.
 pub fn http_refused_text(url: &str, status: u16) -> String {
-    let who = served_by(url);
     let what = if status == 404 {
-        format!("{who} does not provide this file")
+        "does not provide the private sending files"
     } else {
-        format!("{who} answered with an error")
+        "answered with an error"
     };
     format!(
-        "{url}: HTTP {status}: {what}. Private sending needs the two Sapling proving files (about 52 MB, fetched once). Ask the wallet's operator, or enter a mirror under Source, in Settings."
+        "{} {what} (HTTP {status}). A private payment needs these two files (52 MB, downloaded once). {}",
+        served_by(url),
+        other_source(url)
     )
 }
 
 /// What a browser says when a source answers with bytes that are not the pinned file (a web
-/// server's fallback page, a truncated or altered copy): the size (and hash) it got against the
-/// pin. The bytes are never used.
+/// server's fallback page, a truncated or altered copy): the size, or the start of the
+/// fingerprint, it got against the pin. The bytes are never used.
 pub fn wrong_file_text(url: &str, f: &ParamFile, got_bytes: u64, got_sha256: &str) -> String {
-    let why = if got_bytes != f.bytes {
+    let why = if got_bytes > f.bytes {
+        format!("more than its {} bytes", f.bytes)
+    } else if got_bytes < f.bytes {
         format!("{got_bytes} bytes instead of {}", f.bytes)
     } else {
         format!(
-            "the right size, but SHA-256 {got_sha256} instead of {}",
-            f.sha256
+            "fingerprint {}… instead of {}…",
+            got_sha256.get(..8).unwrap_or(got_sha256),
+            &f.sha256[..8]
         )
     };
     format!(
-        "{url}: refused, not the Sapling proving file ({why}); {} sent the wrong file, nothing was kept. Ask the wallet's operator, or enter a mirror under Source, in Settings.",
-        served_by(url)
+        "{} sent a wrong file for {} ({why}). That file was not kept. {}",
+        served_by(url),
+        f.name,
+        other_source(url)
     )
 }
 
+/// The browser download's rules, apart from the browser itself ([`web`]) so that native tests
+/// run them: which source is asked, what an answer means, what is kept.
+#[cfg(any(test, target_arch = "wasm32"))]
+mod browser {
+    use super::*;
+
+    /// Why the browser gave no (more) bytes. It has no room for the browser's own error, so
+    /// none can reach a message.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Failure {
+        /// No answer to the request, or the transfer broke.
+        Broken,
+        /// Nothing came for [`STALL_SECONDS`].
+        Stalled,
+        /// The user cancelled.
+        Cancelled,
+    }
+
+    /// What the rules need of a browser.
+    pub trait Browser {
+        /// A response whose body is still to be read.
+        type Body;
+        /// `GET url`: the HTTP status and the body.
+        async fn get(&self, url: &str) -> Result<(u16, Self::Body), Failure>;
+        /// The next bytes of a body, `None` at its end.
+        async fn chunk(&self, body: &mut Self::Body) -> Result<Option<Vec<u8>>, Failure>;
+        /// The kept copy of the file `name`, unverified.
+        async fn kept(&self, name: &str) -> Result<Option<Vec<u8>>, ParamsError>;
+        /// Keep a verified file. A browser that refuses costs another download, not this one.
+        async fn keep(&self, name: &str, data: &[u8]);
+        /// Drop the kept copy of the file `name`.
+        async fn drop_kept(&self, name: &str);
+    }
+
+    /// Both `files` as verified bytes ([`fetch_with`]).
+    pub async fn fetch_files<B: Browser>(
+        b: &B,
+        files: &[ParamFile; 2],
+        sources: &[&str],
+        mut progress: impl FnMut(&'static str, u64, u64),
+    ) -> Result<(Vec<u8>, Vec<u8>), ParamsError> {
+        // a mirror is asked alone: the default is no fallback for it
+        let sources = if sources.is_empty() {
+            default_sources(true)
+        } else {
+            sources
+        };
+        let [first, second] = files;
+        let total = first.bytes + second.bytes;
+        progress(first.name, 0, total);
+        let a = fetch_file(b, first, sources, |n| progress(first.name, n, total)).await?;
+        progress(second.name, first.bytes, total);
+        let z = fetch_file(b, second, sources, |n| {
+            progress(second.name, first.bytes + n, total)
+        })
+        .await?;
+        progress(second.name, total, total);
+        Ok((a, z))
+    }
+
+    /// The kept copy of `f` when it verifies against the pin; one that no longer matches is
+    /// dropped, not used.
+    pub async fn cached_file<B: Browser>(
+        b: &B,
+        f: &ParamFile,
+    ) -> Result<Option<Vec<u8>>, ParamsError> {
+        let Some(data) = b.kept(f.name).await? else {
+            return Ok(None);
+        };
+        if verify_bytes(f, &data).is_ok() {
+            return Ok(Some(data));
+        }
+        b.drop_kept(f.name).await;
+        Ok(None)
+    }
+
+    async fn fetch_file<B: Browser>(
+        b: &B,
+        f: &ParamFile,
+        sources: &[&str],
+        mut progress: impl FnMut(u64),
+    ) -> Result<Vec<u8>, ParamsError> {
+        if let Some(data) = cached_file(b, f).await? {
+            return Ok(data);
+        }
+        let mut last = ParamsError::Transfer(f.name.into(), "no source".into());
+        for base in sources {
+            match from_source(b, f, &format!("{base}{}", f.name), &mut progress).await {
+                Ok(data) => {
+                    b.keep(f.name, &data).await;
+                    return Ok(data);
+                }
+                Err(ParamsError::Cancelled) => return Err(ParamsError::Cancelled),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// `f` from `url`: a 2xx answer whose bytes are the pinned file, or why not.
+    async fn from_source<B: Browser>(
+        b: &B,
+        f: &ParamFile,
+        url: &str,
+        progress: &mut impl FnMut(u64),
+    ) -> Result<Vec<u8>, ParamsError> {
+        let (status, mut body) = b.get(url).await.map_err(|e| match e {
+            Failure::Broken => ParamsError::Unreachable(unreachable_text(url)),
+            Failure::Stalled => ParamsError::Interrupted,
+            Failure::Cancelled => ParamsError::Cancelled,
+        })?;
+        if !(200..300).contains(&status) {
+            return Err(ParamsError::Refused(http_refused_text(url, status)));
+        }
+        let mut data: Vec<u8> = Vec::new();
+        while let Some(chunk) = b.chunk(&mut body).await.map_err(|e| match e {
+            Failure::Broken | Failure::Stalled => ParamsError::Interrupted,
+            Failure::Cancelled => ParamsError::Cancelled,
+        })? {
+            let (before, now) = (data.len() as u64, (data.len() + chunk.len()) as u64);
+            if now > f.bytes {
+                return Err(ParamsError::Refused(wrong_file_text(url, f, now, "")));
+            }
+            if data.is_empty() {
+                data.reserve_exact(f.bytes as usize);
+            }
+            data.extend_from_slice(&chunk);
+            if now >> 20 != before >> 20 {
+                progress(now);
+            }
+        }
+        match verify_bytes(f, &data) {
+            Ok(()) => Ok(data),
+            Err(ParamsError::Mismatch {
+                got_bytes,
+                got_sha256,
+                ..
+            }) => Err(ParamsError::Refused(wrong_file_text(
+                url,
+                f,
+                got_bytes,
+                &got_sha256,
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The browser behind [`browser::Browser`]: `fetch` and the Cache API of the core's worker. A
+/// browser error value is dropped here.
 #[cfg(target_arch = "wasm32")]
 mod web {
-    use super::{ParamFile, ParamsError, CACHE_NAME};
-    use wasm_bindgen::JsCast;
+    use super::browser::{Browser, Failure};
+    use super::{ParamsError, CACHE_NAME, STALL_SECONDS};
+    use std::cell::{Cell, RefCell};
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
+
+    thread_local! {
+        /// The request in progress, and why it was stopped (one download at a time: the core
+        /// answers one call at a time).
+        static REQUEST: RefCell<Option<web_sys::AbortController>> = const { RefCell::new(None) };
+        static STOPPED: Cell<Option<Failure>> = const { Cell::new(None) };
+    }
+
+    /// Before and after a download: no request runs on (a refused body is not read to its end),
+    /// and how the last one ended is forgotten.
+    pub fn reset() {
+        hold(None);
+        STOPPED.set(None);
+    }
+
+    /// `next` is the request in progress; the one before it ends.
+    fn hold(next: Option<web_sys::AbortController>) {
+        if let Some(ctl) = REQUEST.replace(next) {
+            ctl.abort();
+        }
+    }
+
+    /// End the request in progress; a further one does not start.
+    pub fn stop(why: Failure) {
+        STOPPED.set(Some(why));
+        REQUEST.with_borrow(|r| {
+            if let Some(ctl) = r {
+                ctl.abort();
+            }
+        });
+    }
 
     fn scope() -> web_sys::WorkerGlobalScope {
         js_sys::global().unchecked_into()
     }
 
-    // A browser error value never goes into a message: its debug form is a JS dump.
-    async fn response_bytes(
-        resp: &web_sys::Response,
-        failed: ParamsError,
-    ) -> Result<Vec<u8>, ParamsError> {
-        let Ok(pending) = resp.array_buffer() else {
-            return Err(failed);
-        };
-        let buf = JsFuture::from(pending).await.map_err(|_| failed)?;
-        Ok(js_sys::Uint8Array::new(&buf).to_vec())
+    /// `pending`, given up when nothing came of it for [`STALL_SECONDS`].
+    async fn unless_stalled(pending: js_sys::Promise) -> Result<JsValue, Failure> {
+        let stalled = Closure::once(|| stop(Failure::Stalled));
+        let timer = scope()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                stalled.as_ref().unchecked_ref(),
+                STALL_SECONDS as i32 * 1000,
+            )
+            .map_err(|_| Failure::Broken)?;
+        let r = JsFuture::from(pending).await;
+        scope().clear_timeout_with_handle(timer);
+        r.map_err(|_| STOPPED.get().unwrap_or(Failure::Broken))
     }
 
     /// The Cache API cache holding the verified files.
@@ -920,80 +1162,72 @@ mod web {
             .unchecked_into())
     }
 
-    /// The cache's copy of `f` when it verifies against the pin; an entry that no longer
-    /// matches is dropped, not used.
-    pub async fn cached_param(
-        cache: &web_sys::Cache,
-        f: &ParamFile,
-    ) -> Result<Option<Vec<u8>>, ParamsError> {
-        let name = f.name;
-        let key = format!("/{name}");
-        let hit = JsFuture::from(cache.match_with_str(&key))
-            .await
-            .map_err(|_| ParamsError::Storage)?;
-        if hit.is_undefined() {
-            return Ok(None);
-        }
-        let data = response_bytes(&hit.unchecked_into(), ParamsError::Storage).await?;
-        if super::verify_bytes(f, &data).is_ok() {
-            return Ok(Some(data));
-        }
-        let _ = JsFuture::from(cache.delete_with_str(&key)).await;
-        Ok(None)
+    fn key(name: &str) -> String {
+        format!("/{name}")
     }
 
-    pub async fn fetch_param(f: &ParamFile, sources: &[&str]) -> Result<Vec<u8>, ParamsError> {
-        let name = f.name;
-        let cache = open_cache().await?;
-        let key = format!("/{name}");
-        if let Some(data) = cached_param(&cache, f).await? {
-            return Ok(data);
-        }
-        let mut last = ParamsError::Transfer(name.into(), "no source".into());
-        for base in sources {
-            let url = format!("{base}{name}");
-            let resp: web_sys::Response = match JsFuture::from(scope().fetch_with_str(&url)).await {
-                Ok(r) => r.unchecked_into(),
-                Err(e) => {
-                    let detail = e
-                        .dyn_ref::<js_sys::Error>()
-                        .map(|e| String::from(e.message()))
-                        .unwrap_or_default();
-                    last = ParamsError::Transfer(
-                        name.into(),
-                        super::fetch_refused_text(&url, &detail),
-                    );
-                    continue;
-                }
+    impl Browser for web_sys::Cache {
+        type Body = Option<web_sys::ReadableStreamDefaultReader>;
+
+        async fn get(&self, url: &str) -> Result<(u16, Self::Body), Failure> {
+            let ctl = web_sys::AbortController::new().map_err(|_| Failure::Broken)?;
+            let init = web_sys::RequestInit::new();
+            init.set_signal(Some(&ctl.signal()));
+            hold(Some(ctl));
+            // cancelled between two requests; a source that stalled does not stop the next one
+            match STOPPED.get() {
+                Some(Failure::Cancelled) => return Err(Failure::Cancelled),
+                _ => STOPPED.set(None),
+            }
+            let resp: web_sys::Response =
+                unless_stalled(scope().fetch_with_str_and_init(url, &init))
+                    .await?
+                    .unchecked_into();
+            let body = match resp.body() {
+                Some(stream) => Some(
+                    web_sys::ReadableStreamDefaultReader::new(&stream)
+                        .map_err(|_| Failure::Broken)?,
+                ),
+                None => None,
             };
-            if !resp.ok() {
-                last = ParamsError::Refused(super::http_refused_text(&url, resp.status()));
-                continue;
-            }
-            let data = response_bytes(&resp, ParamsError::Interrupted).await?;
-            if let Err(e) = super::verify_bytes(f, &data) {
-                last = match e {
-                    ParamsError::Mismatch {
-                        got_bytes,
-                        got_sha256,
-                        ..
-                    } => ParamsError::Refused(super::wrong_file_text(
-                        &url,
-                        f,
-                        got_bytes,
-                        &got_sha256,
-                    )),
-                    e => e,
-                };
-                continue;
-            }
-            let body = js_sys::Uint8Array::from(data.as_slice());
-            if let Ok(cached) = web_sys::Response::new_with_opt_buffer_source(Some(&body)) {
-                let _ = JsFuture::from(cache.put_with_str(&key, &cached)).await;
-            }
-            return Ok(data);
+            Ok((resp.status(), body))
         }
-        Err(last)
+
+        async fn chunk(&self, body: &mut Self::Body) -> Result<Option<Vec<u8>>, Failure> {
+            let Some(reader) = body else { return Ok(None) };
+            let r = unless_stalled(reader.read()).await?;
+            let part = |k: &str| js_sys::Reflect::get(&r, &k.into()).map_err(|_| Failure::Broken);
+            if part("done")?.is_truthy() {
+                return Ok(None);
+            }
+            Ok(Some(js_sys::Uint8Array::new(&part("value")?).to_vec()))
+        }
+
+        async fn kept(&self, name: &str) -> Result<Option<Vec<u8>>, ParamsError> {
+            let storage = |_| ParamsError::Storage;
+            let hit = JsFuture::from(self.match_with_str(&key(name)))
+                .await
+                .map_err(storage)?;
+            if hit.is_undefined() {
+                return Ok(None);
+            }
+            let resp: web_sys::Response = hit.unchecked_into();
+            let buf = JsFuture::from(resp.array_buffer().map_err(storage)?)
+                .await
+                .map_err(storage)?;
+            Ok(Some(js_sys::Uint8Array::new(&buf).to_vec()))
+        }
+
+        async fn keep(&self, name: &str, data: &[u8]) {
+            let body = js_sys::Uint8Array::from(data);
+            if let Ok(copy) = web_sys::Response::new_with_opt_buffer_source(Some(&body)) {
+                let _ = JsFuture::from(self.put_with_str(&key(name), &copy)).await;
+            }
+        }
+
+        async fn drop_kept(&self, name: &str) {
+            let _ = JsFuture::from(self.delete_with_str(&key(name))).await;
+        }
     }
 }
 
@@ -1010,34 +1244,291 @@ mod tests {
         d
     }
 
+    const OWN: &str = "/sapling-params/sapling-spend.params";
+    const MIRROR: &str = "https://alice:s3cretpw@m.example:8443/p?t=k/sapling-spend.params";
+
     #[test]
-    fn a_refused_browser_fetch_reads_as_a_sentence() {
-        let t = fetch_refused_text(
-            "https://download.z.cash/downloads/sapling-spend.params",
-            "Failed to fetch\n    at __wbg_fetch (http://x/assets/a.js:1:8494)",
+    fn no_answer_reads_as_a_sentence() {
+        assert_eq!(
+            unreachable_text(OWN),
+            "Could not reach this wallet's site. Check your connection and try again."
         );
-        assert!(t.starts_with("https://download.z.cash/downloads/sapling-spend.params: this browser could not download it (Failed to fetch)."));
-        assert!(t.contains("no CORS header") && t.contains("Source, in Settings"));
-        assert!(!t.contains("__wbg") && !t.contains("JsValue"));
-        assert!(fetch_refused_text("http://127.0.0.1:1/x", "").contains("(no answer)"));
+        // only a mirror in use is a reason to name Settings and what a mirror needs
+        let t = unreachable_text(MIRROR);
+        assert!(t.starts_with(
+            "Could not reach m.example:8443. Check your connection and try again. If it keeps failing, check the mirror under Source, in Settings"
+        ));
+        assert!(t.contains("this site's security policy must allow it"));
     }
 
     #[test]
-    fn a_broken_browser_transfer_reads_as_a_sentence() {
+    fn no_text_shows_a_password_or_a_whole_fingerprint() {
+        for t in [
+            unreachable_text(MIRROR),
+            http_refused_text(MIRROR, 404),
+            http_refused_text(MIRROR, 500),
+            wrong_file_text(MIRROR, &SPEND, 5, "ab"),
+            wrong_file_text(MIRROR, &SPEND, SPEND.bytes, OUTPUT.sha256),
+            wrong_file_text(MIRROR, &SPEND, SPEND.bytes + 1, ""),
+        ] {
+            assert!(t.contains("m.example:8443"), "{t}");
+            for secret in ["alice", "s3cretpw", "t=k", SPEND.sha256, OUTPUT.sha256] {
+                assert!(!t.contains(secret), "{t}");
+            }
+        }
+        for (url, host) in [
+            ("http://a:b@c@host/", "host"),
+            ("https://host", "host"),
+            ("https://host?u=x@y", "host"),
+            ("//host/p/", "host"),
+        ] {
+            assert_eq!(shown_host(url), host, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_browser_download_reads_as_a_sentence() {
         assert_eq!(
             ParamsError::Interrupted.to_string(),
             "The download was interrupted. Check your connection and try again."
         );
+        assert_eq!(
+            ParamsError::Cancelled.to_string(),
+            "The download was cancelled."
+        );
         assert!(ParamsError::Storage
             .to_string()
             .ends_with("then try again."));
-        // the browser half formats no JS value into a message
-        let src = include_str!("sapling_params.rs");
-        let web = &src[src.find("mod web {").unwrap()..src.find("#[cfg(test)]").unwrap()];
-        assert!(
-            !web.contains(":?}"),
-            "a JS value's debug form in the browser code"
+    }
+
+    #[test]
+    fn the_contract_kinds_of_the_errors() {
+        assert_eq!(ParamsError::Storage.web_kind(), "store");
+        assert_eq!(ParamsError::Interrupted.web_kind(), "network");
+        assert_eq!(
+            ParamsError::Unreachable(String::new()).web_kind(),
+            "network"
         );
+        assert_eq!(ParamsError::Refused(String::new()).web_kind(), "params");
+        assert_eq!(ParamsError::Cancelled.web_kind(), "params");
+    }
+
+    /// A browser whose answers the test writes: it records what is asked and what is kept.
+    #[derive(Default)]
+    struct FakeBrowser {
+        answers: Vec<(String, Answer)>,
+        asked: Mutex<Vec<String>>,
+        kept: Mutex<Vec<(String, Vec<u8>)>>,
+        storage_fails: bool,
+    }
+    #[derive(Clone)]
+    enum Answer {
+        /// No answer at all.
+        No(browser::Failure),
+        /// A status, the chunks of the body, and how it ends.
+        Http(u16, Vec<Vec<u8>>, Option<browser::Failure>),
+    }
+
+    impl browser::Browser for FakeBrowser {
+        type Body = (std::vec::IntoIter<Vec<u8>>, Option<browser::Failure>);
+        async fn get(&self, url: &str) -> Result<(u16, Self::Body), browser::Failure> {
+            self.asked.lock().unwrap().push(url.into());
+            match self.answers.iter().find(|(u, _)| u == url) {
+                Some((_, Answer::Http(status, chunks, end))) => {
+                    Ok((*status, (chunks.clone().into_iter(), *end)))
+                }
+                Some((_, Answer::No(why))) => Err(*why),
+                None => Err(browser::Failure::Broken),
+            }
+        }
+        async fn chunk(&self, body: &mut Self::Body) -> Result<Option<Vec<u8>>, browser::Failure> {
+            match (body.0.next(), body.1) {
+                (None, Some(why)) => Err(why),
+                (next, _) => Ok(next),
+            }
+        }
+        async fn kept(&self, name: &str) -> Result<Option<Vec<u8>>, ParamsError> {
+            if self.storage_fails {
+                return Err(ParamsError::Storage);
+            }
+            let kept = self.kept.lock().unwrap();
+            Ok(kept.iter().find(|k| k.0 == name).map(|k| k.1.clone()))
+        }
+        async fn keep(&self, name: &str, data: &[u8]) {
+            self.kept.lock().unwrap().push((name.into(), data.into()));
+        }
+        async fn drop_kept(&self, name: &str) {
+            self.kept.lock().unwrap().retain(|k| k.0 != name);
+        }
+    }
+
+    const M: &str = "https://m.example/p/";
+    /// Two small files with pins of their own: 3 MiB of `a`, and `bcd`.
+    fn small_files() -> ([ParamFile; 2], Vec<u8>, Vec<u8>) {
+        let (a, z) = (vec![b'a'; 3 << 20], b"bcd".to_vec());
+        let pin = |name, data: &[u8]| ParamFile {
+            name,
+            bytes: data.len() as u64,
+            sha256: Box::leak(crate::keys::hex(&Sha256::digest(data)).into_boxed_str()),
+        };
+        ([pin("one", &a), pin("two", &z)], a, z)
+    }
+    fn serves(status: u16, body: &[u8]) -> Answer {
+        let chunks = body.chunks(1 << 19).map(<[u8]>::to_vec).collect();
+        Answer::Http(status, chunks, None)
+    }
+    type Got = Result<(Vec<u8>, Vec<u8>), ParamsError>;
+    /// The download of [`small_files`] from `sources`, with its progress.
+    fn run(b: &FakeBrowser, sources: &[&str]) -> (Got, Vec<(&'static str, u64, u64)>) {
+        let mut seen = Vec::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let r = rt.block_on(browser::fetch_files(
+            b,
+            &small_files().0,
+            sources,
+            |n, d, t| seen.push((n, d, t)),
+        ));
+        (r, seen)
+    }
+    /// The download from the mirror [`M`] whose first file answers `answer`: the error's text.
+    fn refused(answer: Answer) -> (String, FakeBrowser) {
+        let b = FakeBrowser {
+            answers: vec![(format!("{M}one"), answer)],
+            ..Default::default()
+        };
+        let e = run(&b, &[M]).0.unwrap_err().to_string();
+        assert!(b.kept.lock().unwrap().is_empty(), "kept after: {e}");
+        (e, b)
+    }
+
+    #[test]
+    fn the_browser_download_keeps_verified_files_and_reports_progress() {
+        let (_, a, z) = small_files();
+        let b = FakeBrowser {
+            answers: vec![
+                (format!("{M}one"), serves(200, &a)),
+                (format!("{M}two"), serves(200, &z)),
+            ],
+            ..Default::default()
+        };
+        let (r, seen) = run(&b, &[M]);
+        assert_eq!(r.unwrap(), (a.clone(), z.clone()));
+        let (mib, total) = (1 << 20, (3 << 20) + 3);
+        assert_eq!(
+            seen,
+            [
+                ("one", 0, total),
+                ("one", mib, total),
+                ("one", 2 * mib, total),
+                ("one", 3 * mib, total),
+                ("two", 3 * mib, total),
+                ("two", total, total)
+            ]
+        );
+        assert_eq!(b.asked.lock().unwrap().len(), 2);
+        // kept: the next download asks nobody; a kept copy that no longer verifies is fetched again
+        assert!(run(&b, &[M]).0.is_ok());
+        assert_eq!(b.asked.lock().unwrap().len(), 2);
+        b.kept.lock().unwrap()[1].1[0] ^= 1;
+        assert_eq!(run(&b, &[M]).0.unwrap(), (a, z));
+        assert_eq!(b.asked.lock().unwrap()[2..], [format!("{M}two")]);
+    }
+
+    #[test]
+    fn a_mirror_is_asked_alone_and_the_default_only_without_one() {
+        let (_, a, z) = small_files();
+        let own = |name| format!("{WEB_PARAMS_PATH}{name}");
+        let b = FakeBrowser {
+            answers: vec![
+                (own("one"), serves(200, &a)),
+                (own("two"), serves(200, &z)),
+                (format!("{M}one"), serves(200, &a)),
+            ],
+            ..Default::default()
+        };
+        // the mirror has the first file only: the second is not taken from the page's own site
+        assert!(matches!(run(&b, &[M]).0, Err(ParamsError::Unreachable(_))));
+        assert_eq!(
+            *b.asked.lock().unwrap(),
+            [format!("{M}one"), format!("{M}two")]
+        );
+        assert!(run(&b, &[]).0.is_ok());
+        assert_eq!(b.asked.lock().unwrap()[2..], [own("two")]);
+    }
+
+    #[test]
+    fn bytes_that_are_not_the_pinned_file_are_refused_and_not_kept() {
+        let (_, a, _) = small_files();
+        let mut altered = a.clone();
+        altered[7] ^= 1;
+        let (t, b) = refused(serves(200, &altered));
+        assert!(t.contains("sent a wrong file for one (fingerprint "), "{t}");
+        assert_eq!(*b.asked.lock().unwrap(), [format!("{M}one")]);
+        let (t, _) = refused(serves(200, b"<!doctype html>"));
+        assert!(t.contains("(15 bytes instead of 3145728)"), "{t}");
+        let (t, _) = refused(serves(200, &[a.as_slice(), b"x"].concat()));
+        assert!(t.contains("(more than its 3145728 bytes)"), "{t}");
+        let (t, _) = refused(Answer::Http(200, vec![], None));
+        assert!(t.contains("(0 bytes instead of"), "{t}");
+    }
+
+    #[test]
+    fn an_http_error_is_told_by_its_status_even_with_the_right_bytes() {
+        let (_, a, _) = small_files();
+        let (t, _) = refused(serves(404, &a));
+        assert!(
+            t.starts_with(
+                "The mirror m.example does not provide the private sending files (HTTP 404)."
+            ),
+            "{t}"
+        );
+        for status in [304, 403, 500, 503] {
+            let (t, _) = refused(serves(status, &a));
+            assert!(
+                t.contains(&format!("answered with an error (HTTP {status})")),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_download_that_stops_says_how() {
+        use browser::Failure::{Broken, Cancelled, Stalled};
+        let part = || vec![vec![b'a'; 10]];
+        let interrupted = ParamsError::Interrupted.to_string();
+        let cancelled = ParamsError::Cancelled.to_string();
+        for (answer, text) in [
+            (
+                Answer::No(Broken),
+                unreachable_text("https://m.example/p/one"),
+            ),
+            (Answer::No(Stalled), interrupted.clone()),
+            (Answer::No(Cancelled), cancelled.clone()),
+            (Answer::Http(200, part(), Some(Broken)), interrupted.clone()),
+            (Answer::Http(200, part(), Some(Stalled)), interrupted),
+            (Answer::Http(200, part(), Some(Cancelled)), cancelled),
+        ] {
+            assert_eq!(refused(answer).0, text);
+        }
+        let b = FakeBrowser {
+            storage_fails: true,
+            ..Default::default()
+        };
+        assert!(matches!(run(&b, &[M]).0, Err(ParamsError::Storage)));
+        assert!(b.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_cancel_asks_no_further_source() {
+        let b = FakeBrowser {
+            answers: vec![(format!("{M}one"), Answer::No(browser::Failure::Cancelled))],
+            ..Default::default()
+        };
+        let r = run(&b, &[M, "https://n.example/"]).0;
+        assert!(matches!(r, Err(ParamsError::Cancelled)));
+        assert_eq!(b.asked.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -1062,26 +1553,24 @@ mod tests {
 
     #[test]
     fn a_missing_or_wrong_file_reads_as_a_sentence() {
-        let own = format!("{WEB_PARAMS_PATH}{}", SPEND.name);
-        let t = http_refused_text(&own, 404);
-        assert!(t.starts_with("/sapling-params/sapling-spend.params: HTTP 404: this wallet's server does not provide this file."), "{t}");
-        assert!(t.contains("about 52 MB") && t.contains("Source, in Settings"));
-        let t = http_refused_text("https://m.example/p/sapling-spend.params", 503);
-        assert!(
-            t.contains("HTTP 503: that mirror answered with an error"),
-            "{t}"
+        assert_eq!(
+            http_refused_text(OWN, 404),
+            "This wallet's server does not provide the private sending files (HTTP 404). A private payment needs these two files (52 MB, downloaded once). Ask the wallet's operator, or enter a mirror under Source, in Settings."
         );
-        // A server's HTML fallback page instead of the file: the size says so.
-        let t = wrong_file_text(&own, &SPEND, 833, "ab");
+        assert!(http_refused_text(OWN, 503)
+            .starts_with("This wallet's server answered with an error (HTTP 503)."));
         assert!(
-            t.contains("833 bytes instead of 47958396")
-                && t.contains("this wallet's server sent the wrong file"),
-            "{t}"
+            http_refused_text(MIRROR, 503).ends_with("Check the mirror under Source, in Settings.")
         );
-        let t = wrong_file_text("https://m.example/p/x", &OUTPUT, OUTPUT.bytes, "00ff");
+        // A server's HTML fallback page instead of the file: the size says so. Only this file was
+        // not kept: the other one may be, verified.
+        assert_eq!(
+            wrong_file_text(OWN, &SPEND, 833, "ab"),
+            "This wallet's server sent a wrong file for sapling-spend.params (833 bytes instead of 47958396). That file was not kept. Ask the wallet's operator, or enter a mirror under Source, in Settings."
+        );
+        let t = wrong_file_text(MIRROR, &OUTPUT, OUTPUT.bytes, SPEND.sha256);
         assert!(
-            t.contains("the right size, but SHA-256 00ff instead of 2f0e")
-                && t.contains("that mirror"),
+            t.contains("(fingerprint 8e48ffd2… instead of 2f0ebbcb…)"),
             "{t}"
         );
         // verify_bytes still refuses both: the hash check is mandatory whatever the source.
