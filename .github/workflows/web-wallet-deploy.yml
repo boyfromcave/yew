@@ -26,7 +26,8 @@
 # The build is scripts/build-release.sh, the reproducible release build ci.yml's `web` job proves
 # on every push (CLEAN=0 here: one compile, the bundle still built twice and compared). It writes
 # dist/BUNDLE-SHA256SUMS, which is published with the bundle, and the run's summary gives the bundle
-# hash: anyone can rebuild the commit with the two VITE_ values below and compare what the name
+# hash: anyone can rebuild the commit with the three VITE_ values below (VITE_NETWORK,
+# VITE_DEFAULT_SERVER, and VITE_BUILD_COMMIT, the commit's full hash) and compare what the name
 # serves (web/scripts/verify-bundle.sh).
 #
 # AWS access is OIDC only, no stored keys. `deploy` runs in the GitHub environment
@@ -107,6 +108,7 @@ jobs:
           CC_wasm32_unknown_unknown: clang-18
           AR_wasm32_unknown_unknown: llvm-ar-18
           CLEAN: "0"
+          VITE_BUILD_COMMIT: ${{ github.sha }}
         run: scripts/build-release.sh
       # What makes this the hosted fast-testnet build, read back from the files that will be served:
       # the <meta> policy names the one server and no other; the main chunk carries the network and

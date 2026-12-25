@@ -52,8 +52,9 @@ export class SendVm extends Vm<SendState> {
   /** Bumped by every change that makes an answer in flight stale (reset: the asset, the source, the
    *  direction, "Change"): a preview asked for before it is dropped, never shown (beta3). */
   private gen = 0;
-  /** `hosted`: a hosted build, whose download errors must not name the mirror field it does not show. */
-  constructor(private core: Core, asset: Asset = "yed", private hosted = !!import.meta.env.VITE_DEFAULT_SERVER) {
+  /** `hosted`: a hosted build, whose download errors must not name the mirror field it does not show.
+   *  `paramsSources`: where the download fetches from (Settings' Source; none = the core's). */
+  constructor(private core: Core, asset: Asset = "yed", private hosted = !!import.meta.env.VITE_DEFAULT_SERVER, private paramsSources: () => string[] = () => []) {
     super({ asset, to: "", amount: "", memo: "", toKind: "", busy: false, error: "", errorKind: "", yec: null, yed: null, move: null, txid: "", feeAccepted: false, from: "", sources: [], unavailable: [], pq: null, rebuilt: null, moveDirection: null, yecToPrivate: false, paramsReady: false, downloading: false, fetching: null });
   }
   /** `g`: the generation a preview was asked for in; its error is dropped, like its answer, once the
@@ -148,7 +149,7 @@ export class SendVm extends Vm<SendState> {
     this.set({ downloading: true, fetching: null, error: "", errorKind: "" });
     let error = "", paramsReady = false;
     try {
-      await this.core.fetch_params((fetching) => update({ fetching }));
+      await this.core.fetch_params((fetching) => update({ fetching }), this.paramsSources());
       paramsReady = (await this.core.params_status()).present;
     } catch (e) { error = this.hosted ? hostedParamsText(messageOf(e)) : messageOf(e); }
     update({ downloading: false, fetching: null, paramsReady, ...(this.provesAtConfirm ? { error, errorKind: "" } : {}) });

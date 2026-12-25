@@ -175,7 +175,7 @@ export class MockCore implements Core {
       const total = rows.reduce((a, r) => a + BigInt(r.valueZat), 0n);
       if (rows[0].postQuantum) {
         // signed and proved at preview with the cached parameters (one Sapling output proof)
-        if (!this.params.present) throw new Error("params: Private sending needs a one-time download of 52 MB (the Sapling proving parameters): call fetch_params first.");
+        if (!this.params.present) throw new Error("params: Private sending needs a one-time download of 52 MB (the Sapling proving parameters).");
         const slh = from.startsWith("rqs"); const fee = slh ? 84000n : 20000n;
         const ack = this.unusualPqFee ? `accept-unusual-fee:${fee}:mock` : null;
         return this.pqPreview({ previewId: "", from, schemeName: slh ? "SLH-DSA-SHA2-128s" : "FN-DSA-512", to: SHIELDED, amountZat: (total - fee).toString(),

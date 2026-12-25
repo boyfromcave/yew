@@ -12,6 +12,7 @@ declare module "node:child_process" {
 declare module "node:fs" {
   export function mkdtempSync(prefix: string): string;
   export function rmSync(path: string, options: { recursive: boolean; force: boolean }): void;
+  export function readFileSync(path: string, encoding: "utf8"): string;
 }
 declare module "node:net" {
   export function createServer(): { listen(port: number, host: string, fn: () => void): void; address(): { port: number }; close(fn: () => void): void };
@@ -21,4 +22,5 @@ declare module "node:path" { export function join(...parts: string[]): string }
 declare module "node:process" {
   export const env: Record<string, string | undefined>;
   export const getuid: (() => number) | undefined;
+  export function cwd(): string;
 }

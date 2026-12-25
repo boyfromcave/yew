@@ -5,13 +5,16 @@
 # The second copies become web/src/wasm and web/dist, and dist/BUNDLE-SHA256SUMS lists the
 # SHA-256 of every file in dist/ (sorted, relative paths; the file a release publishes and
 # scripts/verify-bundle.sh checks against a served origin). Inputs: rust-toolchain.toml,
-# core-wasm/Cargo.lock, package-lock.json (`npm ci`), the sources. Tool versions are printed so a
+# core-wasm/Cargo.lock, package-lock.json (`npm ci`), the sources, the VITE_ variables
+# (VITE_BUILD_COMMIT defaults to git's HEAD; a rebuild names the same). Tool versions are printed so a
 # second machine can match them; wasm-pack 0.15 is the one this was proved with.
 #   WASM=0  reuse src/wasm as it is (the bundle alone is built twice)
 #   CLEAN=0 let the second wasm build reuse the cargo cache (fast; the default compiles afresh)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WEB=$PWD
+VITE_BUILD_COMMIT=${VITE_BUILD_COMMIT:-$(git rev-parse HEAD 2>/dev/null || true)}
+export VITE_BUILD_COMMIT
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/yew-web-release.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
@@ -26,6 +29,7 @@ same() {  # same <dir1> <dir2> <what>
 }
 
 echo "build-release: node $(node --version), npm $(npm --version), rustc $(rustc --version | cut -d' ' -f2), wasm-pack $(wasm-pack --version | cut -d' ' -f2)"
+echo "build-release: VITE_BUILD_COMMIT=${VITE_BUILD_COMMIT:-unset (unknown)}"
 [ -d node_modules ] || npm ci
 
 if [ "${WASM:-1}" = 1 ]; then

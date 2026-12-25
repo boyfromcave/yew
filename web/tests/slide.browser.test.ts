@@ -51,6 +51,16 @@ const watch = (b: Browser) => b.run(`const s = document.querySelector('input.sli
   s.addEventListener('input', (e) => { seen.max = Math.max(seen.max, Number(s.value)); seen.trusted &&= e.isTrusted; }, { signal });
   s.addEventListener('pointerdown', (e) => seen.types.push(e.pointerType), { signal });`);
 const seen = (b: Browser) => b.run<{ max: number; trusted: boolean; types: string[] }>("return window.seen");
+/** Counts from here the confirms the page asks of its mock core and the payments it sends (the dev
+ *  server gives the page and this import one module, so its prototype is the core's). */
+async function countSent(b: Browser) {
+  await b.run(`window.sent = { calls: 0, txids: [] }; if (!window.hooked) import('/src/mock.ts').then(({ MockCore }) => { const confirm = MockCore.prototype.confirm;
+    MockCore.prototype.confirm = function (...a) { sent.calls++; return confirm.apply(this, a).then((r) => { sent.txids.push(r.txid); return r; }); }; window.hooked = true; });`);
+  await b.until("the send counter", () => b.run<boolean>("return window.hooked === true"));
+}
+const sent = (b: Browser) => b.run<{ calls: number; txids: string[] }>("return window.sent");
+const none = { calls: 0, txids: [] };
+const settle = () => new Promise((r) => setTimeout(r, 500)); // ten times the mock core's answer
 
 describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", () => {
   beforeAll(async () => {
@@ -83,6 +93,38 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
           expect(text).not.toContain("Copy txid"); expect(text).toContain("Node verdict");
           expect(await b.run("const s = document.querySelector('input.slide'); return [s.value, s.disabled]")).toEqual(["0", false]);
         }
+      }, 60000);
+      it("a drag past 90 % released short of the end does not confirm", async () => {
+        await review(b); await countSent(b);
+        for (const share of [0.95, 0.98]) {
+          await watch(b); await slide(b, share);
+          const s = await seen(b); expect(s.types).toEqual([pointer]); expect(s.max).toBeGreaterThan(90); expect(s.max).toBeLessThan(100);
+          await settle();
+          expect(await b.text()).not.toContain("Copy txid"); expect(await sent(b)).toEqual(none);
+          expect(await b.run("const s = document.querySelector('input.slide'); return [s.value, s.disabled]")).toEqual(["0", false]);
+        }
+      }, 60000);
+      it("one full drag sends exactly once", async () => {
+        await review(b); await countSent(b); await watch(b); await slide(b, 1);
+        await b.see("Copy txid"); await settle();
+        const n = await sent(b); expect((await seen(b)).max).toBe(100); expect(n.calls).toBe(1); expect(n.txids).toHaveLength(1);
+        await b.click("//button[text()='Done']");
+      }, 60000);
+      it("a held slider does not confirm under a full drag", async () => {
+        await sendForm(b);
+        // tried again as a whole: the From choices' answer may redraw the form under the typing
+        await b.until("the private preview", async () => {
+          if ((await b.text()).includes("Download the private sending files (52 MB)")) return true;
+          if (await b.run<boolean>("return document.querySelector('input[type=text]').disabled")) return false; // answer pending
+          await b.type("//input[@type='text']", "ys1qprivaterecipient00000000000000000000"); await b.type("//input[@inputmode='decimal']", "0.1");
+          await b.click("//button[text()='Preview']", 500); return false;
+        });
+        expect(await b.run("return document.querySelector('input.slide').disabled")).toBe(true);
+        await countSent(b); await watch(b); await slide(b, 1); await settle();
+        expect((await seen(b)).max).toBe(0); expect(await sent(b)).toEqual(none);
+        const text = await b.text(); expect(text).not.toContain("Copy txid"); expect(text).toContain("Download the private sending files (52 MB)");
+        expect(await b.run("const s = document.querySelector('input.slide'); return [s.value, s.disabled]")).toEqual(["0", true]);
+        await b.click("//button[text()='Change']");
       }, 60000);
       it("a full drag confirms", async () => {
         await review(b); await watch(b); await slide(b, 1);

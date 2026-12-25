@@ -22,7 +22,8 @@ listener (`http://localhost:9067` on kind). `?params=<base URL>` prefills a mirr
 proving files (Settings); `VITE_NETWORK` picks the network of a build (default `regtest`);
 `VITE_DEFAULT_SERVER` (an https origin) names the light-client server of a build that is served
 apart from it, as the default of the server field and as the one entry besides `'self'` in the
-page's `connect-src` (`hosted-csp.ts`).
+page's `connect-src` (`hosted-csp.ts`); `VITE_BUILD_COMMIT` is the yew commit Settings, About shows
+(`scripts/build-release.sh` sets it to git's HEAD; a build without it shows "unknown").
 
 **The Sapling proving files.** A private send or a shield proves with `sapling-spend.params`
 (47,958,396 bytes) and `sapling-output.params` (3,592,860 bytes), 51.6 MB together. With
@@ -64,7 +65,8 @@ script, a request to another host); it does not stop a changed bundle served fro
 origin. What can be done is to notice: the bundle is reproducible, `/BUNDLE-SHA256SUMS` is served
 beside it, and `RELEASE_BUNDLE_HASH=<the hash in the deploy run's summary> scripts/verify-bundle.sh
 https://fastnet-wallet.ycash.team` compares what the name serves with a build of the commit (set
-the two `VITE_` values when rebuilding). Money belongs in the apps, whose builds are signed and do
+the three `VITE_` values when rebuilding: `VITE_NETWORK`, `VITE_DEFAULT_SERVER`, and
+`VITE_BUILD_COMMIT`, the commit's full hash). Money belongs in the apps, whose builds are signed and do
 not change between two visits.
 
 Rules (as `app/lib`): the TypeScript never constructs transaction bytes, keys or scripts, and
