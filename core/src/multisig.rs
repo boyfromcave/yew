@@ -354,7 +354,7 @@ impl MultisigPolicy {
             version: i64,
             network: String,
             scheme: i64,
-            k: i64,
+            k: serde_json::Number,
             n: i64,
             keys: Vec<String>,
             address: String,
@@ -371,6 +371,10 @@ impl MultisigPolicy {
             return Err(bad("it is nested too deep"));
         }
         let r: Record = serde_json::from_str(record).map_err(|_| bad("not an account file"))?;
+        // a whole number above the 64-bit signed range is a k out of range, as for the node; a
+        // number that is not whole is no k at all
+        let above = || r.k.as_u64().map(|_| i64::MAX);
+        let k = (r.k.as_i64().or_else(above)).ok_or(bad("not an account file"))?;
         if r.r#type != "ycash-pqmultisig" || r.version != 1 || r.scheme != 2 {
             return Err(bad("another type, version or scheme"));
         }
@@ -380,7 +384,7 @@ impl MultisigPolicy {
         if usize::try_from(r.n) != Ok(r.keys.len()) {
             return Err(bad("n is not the number of keys"));
         }
-        let policy = MultisigPolicy::create(network, r.k, &r.keys)?;
+        let policy = MultisigPolicy::create(network, k, &r.keys)?;
         if (0..policy.n()).any(|i| policy.key_address(network, i) != r.keys[i]) {
             return Err(bad("the keys are not in order"));
         }
@@ -552,6 +556,17 @@ mod tests {
         let list = r#"["ycash-pqmultisig",1,"main",2,2,3,["a","b","c"],"d"]"#;
         let deep = "[".repeat(5_000);
         let long = format!("{good}{}", " ".repeat(MAX_RECORD_SIZE));
+        // k above the signed 64-bit range: the same answer as for the largest signed number
+        for k in [
+            "9223372036854775807",
+            "9223372036854775808",
+            "18446744073709551615",
+        ] {
+            let big = good.replacen("\"k\":2", &format!("\"k\":{k}"), 1);
+            assert_eq!(read(&big), "pqmultisig-k-out-of-range", "{k}");
+        }
+        let exp = good.replacen("\"k\":2", "\"k\":2e0", 1);
+        assert_eq!(read(&exp), "pqmultisig-record-mismatch");
         for bad in [
             "",
             "{}",

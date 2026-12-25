@@ -45,6 +45,8 @@ struct Chain {
     lies: HashMap<[u8; 32], Vec<u8>>,
     /// The coins of this transaction are named as mining rewards.
     coinbase: Option<[u8; 32]>,
+    /// The script every listed coin is said to have, instead of its own.
+    listed_script: Option<Vec<u8>>,
     /// The code `SendTransaction` refuses with (0: it accepts).
     send_error: i32,
     sent: Vec<Transaction>,
@@ -154,7 +156,7 @@ impl Chain {
                                     address: address.clone(),
                                     txid: txid.to_vec(),
                                     index: n as i32,
-                                    script: s.clone(),
+                                    script: self.listed_script.clone().unwrap_or(s.clone()),
                                     value_zat: o.value,
                                     height: *h,
                                     coinbase: self.coinbase == Some(txid),
@@ -768,6 +770,27 @@ async fn the_gate_checks_a_finished_spend() {
         &|tx| tx.vin[0].script_sig = sig.clone(),
         "policy and signatures",
     );
+    // the relay limit of a scriptSig: 5 signers of 16 keys are below it, 6 are above
+    let wide = |k: u8| {
+        let mut bytes = vec![k, 16];
+        bytes.extend((1..=16u8).flat_map(|i| [i; 32]));
+        let policy = MultisigPolicy::parse(&bytes).unwrap();
+        let signer = (&[1u8; 667][..], &[2u8; 897][..]);
+        let mut tx = good.clone();
+        tx.vin[0].script_sig = policy.script_sig(&vec![signer; usize::from(k)]);
+        let size = tx.vin[0].script_sig.len();
+        let checked = gate::check_with_scripts(
+            gate::Path::PqMultisigSpend(policy.hash()),
+            &tx.serialize().unwrap(),
+            |_| Some(UtxoClass::PqMultisig),
+            |_| Some(policy.script()),
+        );
+        (size, checked.map(|_| ()).map_err(|e| e.to_string()))
+    };
+    assert_eq!(wide(5), (8_392, Ok(())));
+    let (size, refused) = wide(6);
+    assert_eq!(size, 9_967);
+    assert!(refused.unwrap_err().contains("policy and signatures"));
     // a coin of another followed account, or one whose script is not known
     for script in [Some(other.script()), None] {
         let check = gate::check_with_scripts(
@@ -1138,4 +1161,123 @@ async fn coins_at_a_cosigner_key() {
     let mut stranger = falcon_wallet(4);
     sync::sync(&mut stranger, &mut client, None).await.unwrap();
     assert!(ms::cosigner_key_balances(&stranger).unwrap().is_empty());
+}
+
+/// The order of the refusals (specification 4.3): a coin that differs is named before a
+/// transaction the server does not give, and before missing signatures. Nothing is signed or sent.
+#[tokio::test]
+async fn a_coin_that_differs_is_named_first() {
+    let mut t = Three::new().await;
+    let (first, second) = (t.funding(9, &[2 * YEC]), t.funding(8, &[YEC]));
+    t.mine(&first);
+    t.mine(&second);
+    t.sync(0).await;
+    let d = t.pay(0, 2 * YEC + YEC / 2);
+    let inputs = d.view().inputs;
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs[0].0.txid, first.txid().unwrap());
+    // the first coin's transaction is not given, the second coin's amount is wrong
+    let hidden = first.txid().unwrap();
+    t.chain.lock().unwrap().lies.insert(hidden, Vec::new());
+    let mut bad = read(&rebuilt(&d, 2, |_, a| a[1] += 1));
+    let before = bad.clone();
+    let e = t.sign(1, &mut bad).await.unwrap_err();
+    assert!(e.starts_with("pqmultisig-amount-mismatch"), "{e}");
+    assert_eq!(bad, before);
+    // both were asked for: the answer does not depend on which comes first
+    let asked = t.chain.lock().unwrap().asked.clone();
+    assert!(asked.contains(&hidden) && asked.contains(&second.txid().unwrap()));
+    // with the right amounts it is the transaction that is missing
+    let mut own = d.clone();
+    let e = t.sign(1, &mut own).await.unwrap_err();
+    assert!(e.starts_with("pqmultisig-amounts-unknown"), "{e}");
+    assert_eq!(own, d);
+    t.chain.lock().unwrap().lies.clear();
+
+    // send: an unsigned payment with a wrong amount, with the right ones, and one past its expiry
+    let e = t.send(0, &before).await.unwrap_err();
+    assert!(e.starts_with("pqmultisig-amount-mismatch"), "{e}");
+    let e = t.send(0, &d).await.unwrap_err();
+    assert!(e.starts_with("pqmultisig-incomplete"), "{e}");
+    t.chain.lock().unwrap().asked.clear();
+    let late = NextBlock {
+        height: u64::from(d.view().expiry_height) + 1,
+        ..t.next()
+    };
+    let yb = YellowbackClient::from_channel(t.client.channel());
+    let (mut v, _) = Validator::detect(yb).await.unwrap();
+    let sent = ms::send(&t.w[0], &mut t.client, &mut v, &before, &late, None).await;
+    assert!(error(sent).starts_with("pqmultisig-expired"));
+    assert!(t.chain.lock().unwrap().asked.is_empty());
+    assert!(t.chain.lock().unwrap().sent.is_empty());
+}
+
+/// A wallet restored from its phrase signs before the account file is imported: its key is among
+/// the watched ones. It signs what it was shown and checked, as any co-signer; a wallet of another
+/// phrase is told what to do.
+#[tokio::test]
+async fn a_restored_wallet_signs() {
+    let mut t = Three::new().await;
+    let funding = t.funding(9, &[YEC]);
+    t.mine(&funding);
+    t.sync(0).await;
+    let d = t.pay(0, YEC / 2);
+    let mut restored = wallet(2);
+    sync::sync(&mut restored, &mut t.client, None)
+        .await
+        .unwrap();
+    assert!(ms::accounts(&restored).unwrap().is_empty());
+    let next = t.next();
+    // a wrong amount is refused by it too, and a server that gives no transaction
+    let mut bad = read(&rebuilt(&d, 2, |_, a| a[0] += 1));
+    let e = error(ms::sign(&restored, &t.client, &mut bad, &next, None).await);
+    assert!(e.starts_with("pqmultisig-amount-mismatch"), "{e}");
+    let txid = funding.txid().unwrap();
+    t.chain.lock().unwrap().lies.insert(txid, Vec::new());
+    let mut unknown = d.clone();
+    let e = error(ms::sign(&restored, &t.client, &mut unknown, &next, None).await);
+    assert!(e.starts_with("pqmultisig-amounts-unknown"), "{e}");
+    assert_eq!(unknown, d);
+    t.chain.lock().unwrap().lies.clear();
+    let mut signed = d.clone();
+    let added = ms::sign(&restored, &t.client, &mut signed, &next, None).await;
+    assert_eq!(added.unwrap(), 1);
+    // the record is the one wallet 2 itself makes for this payment: same key, same place
+    let mut by_owner = d.clone();
+    assert_eq!(t.sign(1, &mut by_owner).await, Ok(1));
+    assert_eq!(signed.view().signers, by_owner.view().signers);
+    assert_eq!(signed.id(), d.id());
+    assert!(signed.view().invalid_signers.is_empty());
+    // signing handed out nothing
+    assert_eq!(ms::new_cosigner_key(&restored).unwrap().0.index(), 0);
+    let mut stranger = wallet(9);
+    sync::sync(&mut stranger, &mut t.client, None)
+        .await
+        .unwrap();
+    let mut none = d.clone();
+    let e = error(ms::sign(&stranger, &t.client, &mut none, &next, None).await);
+    assert!(e.starts_with("pqmultisig-no-key: "), "{e}");
+    assert!(e.contains("import the account file first"), "{e}");
+    assert_eq!(none, d);
+}
+
+/// A coin a server lists for a shared address with another script is not a coin of it.
+#[tokio::test]
+async fn a_listed_coin_with_another_script() {
+    let mut t = Three::new().await;
+    t.mine(&t.funding(9, &[YEC]));
+    let other = script::pq_multisig_script(&[1; 32]);
+    for wrong in [other, script::p2pkh_script(&[2; 20]), Vec::new()] {
+        t.chain.lock().unwrap().listed_script = Some(wrong);
+        t.sync(0).await;
+        let rows = t.w[0].store.utxos().unwrap();
+        let shared: Vec<_> = (rows.iter())
+            .filter(|u| u.class == UtxoClass::PqMultisig)
+            .collect();
+        assert!(shared.is_empty(), "{shared:?}");
+        assert_eq!(t.balance(0), 0);
+    }
+    t.chain.lock().unwrap().listed_script = None;
+    t.sync(0).await;
+    assert_eq!(t.balance(0), YEC);
 }
