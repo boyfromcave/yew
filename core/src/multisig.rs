@@ -386,7 +386,9 @@ mod tests {
             v["constants"]["policytag"].as_str().unwrap().as_bytes(),
             POLICY_TAG
         );
+        let (mut replayed, mut refused) = (0, 0);
         for p in v["policies"].as_array().unwrap() {
+            replayed += 1;
             let name = &p["name"];
             let policy = MultisigPolicy::parse(&b(&p["policy"])).unwrap();
             assert_eq!(policy.k() as u64, p["k"].as_u64().unwrap(), "{name}");
@@ -421,6 +423,7 @@ mod tests {
             }
         }
         for p in v["invalid_policies"].as_array().unwrap() {
+            refused += 1;
             assert_eq!(
                 code(MultisigPolicy::parse(&b(&p["policy"]))),
                 p["error"],
@@ -428,6 +431,7 @@ mod tests {
                 p["reason"]
             );
         }
+        assert_eq!((replayed, refused), (13, 16));
     }
 
     /// Every size of the specification's table 3.4, on a scriptSig that is built.
@@ -449,7 +453,9 @@ mod tests {
 
     #[test]
     fn creates() {
+        let mut replayed = 0;
         for c in vectors()["creates"].as_array().unwrap() {
+            replayed += 1;
             let entries: Vec<&str> = (c["entries"].as_array().unwrap().iter())
                 .map(|e| e.as_str().unwrap())
                 .collect();
@@ -459,6 +465,7 @@ mod tests {
                 assert_eq!(p.address(network(c)), c["address"], "{}", c["name"]);
             }
         }
+        assert_eq!(replayed, 26);
         // text that is no address at all: refused, never a panic
         let long = "1".repeat(100_000);
         let wide = "é".repeat(KEY_HEX_LEN / 2);
@@ -476,7 +483,9 @@ mod tests {
     #[test]
     fn records() {
         let v = vectors();
+        let mut replayed = 0;
         for r in v["records"].as_array().unwrap() {
+            replayed += 1;
             let text = r["record"].to_string();
             let p = MultisigPolicy::from_record(network(r), &text);
             assert_eq!(code(p.clone()), r["error"], "{}", r["name"]);
@@ -485,6 +494,7 @@ mod tests {
                 assert_eq!(back, Ok(p));
             }
         }
+        assert_eq!(replayed, 18);
         let good = v["records"][0]["record"].to_string();
         let read = |t: &str| code(MultisigPolicy::from_record(Network::Mainnet, t));
         assert_eq!(read(&format!(" {good}\n")), "");

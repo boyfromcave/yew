@@ -1060,14 +1060,48 @@ fn input_limit(policy: &MultisigPolicy, p2pkh_outputs: usize) -> usize {
     (sigops / (plan::PQ_SIGOP_COST * policy.k())).min(plan::MAX_PQ_INPUTS_PER_TX)
 }
 
-/// The smallest output relayed: a multisig one is priced as a 5-of-16 spend, since it does not show
-/// its k and n.
+/// The smallest multisig output relayed at `rate` zat per 1000 bytes (the node's `dust` vectors): it
+/// is priced as a 5-of-16 spend, since it does not show its k and n.
+fn multisig_dust(rate: i64) -> i64 {
+    const LARGEST_INPUT: i64 = 8_435;
+    3 * (rate * (44 + LARGEST_INPUT) / 1000)
+}
+
+/// The smallest output relayed.
 fn dust_threshold(script: &[u8]) -> i64 {
     if script::pq_multisig_hash(script).is_none() {
         return plan::dust_threshold(script);
     }
-    const LARGEST_INPUT: i64 = 8_435;
-    3 * (params::RELAY_FLOOR_ZAT_PER_KB * (44 + LARGEST_INPUT) / 1000)
+    multisig_dust(params::RELAY_FLOOR_ZAT_PER_KB)
+}
+
+/// The post-quantum signature operations the node counts for an input with `script_sig` that
+/// spends `script_pubkey` (the `sigops` vectors): [`plan::PQ_SIGOP_COST`] for each single-key
+/// opcode; for each multisig opcode that of the most keys, unless the script is the plain output
+/// and the scriptSig is pushes that end in a policy, then of its k. In a P2SH coin the redeem
+/// script is counted. [`input_limit`] counts a spend of this wallet the same way. A script that
+/// cannot be read counts nothing here; the vectors have none.
+pub fn input_sigops(script_sig: &[u8], script_pubkey: &[u8]) -> usize {
+    let most = plan::PQ_SIGOP_COST * crate::multisig::MAX_KEYS;
+    let pushes = script::pushes(script_sig);
+    let last = pushes.as_ref().and_then(|p| p.last());
+    let count = |s: &[u8], multisig: usize| -> usize {
+        (script::ops(s).unwrap_or_default().iter())
+            .map(|o| match o.opcode {
+                pq::OP_CHECKPQSIG => plan::PQ_SIGOP_COST,
+                script::op::OP_CHECKPQMULTISIG => multisig,
+                _ => 0,
+            })
+            .sum()
+    };
+    let spent = if script::p2sh_hash(script_pubkey).is_some() {
+        last.map_or(0, |redeem| count(redeem, most))
+    } else {
+        let of_policy = || Some(plan::PQ_SIGOP_COST * MultisigPolicy::parse(last?).ok()?.k());
+        let known = script::pq_multisig_hash(script_pubkey).and_then(|_| of_policy());
+        count(script_pubkey, known.unwrap_or(most))
+    };
+    count(script_sig, most) + spent
 }
 
 /// The output of a recipient, checked: an address the next block may pay, an amount that is not
@@ -1571,12 +1605,13 @@ mod tests {
         assert_eq!(c["mincontainer"], MIN_CONTAINER);
         assert_eq!(c["maxcontainer"], MAX_CONTAINER);
         assert_eq!(c["maxcontainertext"], MAX_CONTAINER_TEXT);
-        let mut read = 0;
+        let (mut read, mut replayed) = (0, 0);
         for r in rows(&v, "containers") {
             let name = &r["name"];
             let text = r["container"].as_str().unwrap();
             let d = MultisigDraft::from_text(network(r), text);
             assert_eq!(code(&d), r["error"], "{name}");
+            replayed += 1;
             let Ok(d) = d else { continue };
             read += 1;
             assert_eq!(d.to_text(), text, "{name}");
@@ -1612,7 +1647,7 @@ mod tests {
                 assert!(tx.vin.iter().all(|i| !i.script_sig.is_empty()));
             }
         }
-        assert_eq!((read, rows(&v, "containers").len()), (29, 103));
+        assert_eq!((read, replayed), (29, 103));
     }
 
     fn json<T: serde::de::DeserializeOwned>(v: &Value) -> T {
@@ -1624,6 +1659,7 @@ mod tests {
     #[test]
     fn large_containers() {
         let v = vectors();
+        let mut replayed = 0;
         for r in rows(&v, "large_containers") {
             let name = &r["name"];
             let (inputs, outputs) = (&r["inputs"], &r["outputs"]);
@@ -1654,7 +1690,9 @@ mod tests {
             assert_eq!(code(&d), r["error"], "{name}");
             let text = base64_encode(&c);
             assert_eq!(MultisigDraft::from_text(network(r), &text), d, "{name}");
+            replayed += 1;
         }
+        assert_eq!(replayed, 4);
         // too long as text: refused before it is decoded, whatever it holds
         let long = "!".repeat(MAX_CONTAINER_TEXT + 1);
         assert_eq!(
@@ -1666,6 +1704,7 @@ mod tests {
     #[test]
     fn combines() {
         let v = vectors();
+        let mut replayed = 0;
         for r in rows(&v, "combines") {
             let name = &r["name"];
             let mut drafts: Vec<MultisigDraft> = (rows(r, "containers").iter())
@@ -1686,13 +1725,16 @@ mod tests {
             if got.is_ok() {
                 assert_eq!(back, got, "{name}");
             }
+            replayed += 1;
         }
+        assert_eq!(replayed, 24);
     }
 
     /// `pqmultisig_sign`: who signs, whose record is replaced, and that the others stay.
     #[test]
     fn signs() {
         let v = vectors();
+        let mut replayed = 0;
         for r in rows(&v, "signs") {
             let name = &r["name"];
             let known = test_keys(&v, r["network"].as_str().unwrap());
@@ -1705,6 +1747,7 @@ mod tests {
             let checked = CheckedAmounts(d.id());
             let added = d.sign_with(&wallet, &checked, &next_of(&d));
             assert_eq!(code(&added), r["error"], "{name}");
+            replayed += 1;
             let Ok(added) = added else {
                 assert_eq!(d, before, "{name}");
                 continue;
@@ -1722,6 +1765,7 @@ mod tests {
                 }
             }
         }
+        assert_eq!(replayed, 9);
     }
 
     /// The order of the refusals of `sign` and `finalize`, and that a proof for one payment is worth
@@ -1860,32 +1904,54 @@ mod tests {
         }
     }
 
-    /// `pq_multisig_spends.json` is ycash6's `src/test/data/` file at commit
-    /// 0a72f5302143536b55912543aa009cd7d757b79d (`vectors/PIN`). Its spends of the plain multisig
-    /// output get the same verdict here, or a stricter one where relay refuses an extra push.
+    /// `pq_multisig_spends.json` is the node's `src/test/data/` file; `scripts/check-node-vectors.sh`
+    /// does not compare it. Every row is replayed. A spend of the plain multisig output under the
+    /// post-quantum rules gets the node's verdict, or a stricter one where relay refuses an extra
+    /// push. A script that is not that output is no coin of a shared address here, and the checker
+    /// refuses it. With a rule off the node refuses, and the wallet does not sign.
     #[test]
     fn node_spends() {
         let text = include_str!("../../tests/vectors/pq_multisig_spends.json");
         let v: Value = serde_json::from_str(text).unwrap();
         assert_eq!(v["format"], "ycash-pq-multisig-spends-1");
-        let (mut good, mut bad) = (0, 0);
+        let unsigned = container(&vectors(), "2-of-3, no signer");
+        let (mut good, mut bad, mut replayed) = (0, 0, 0);
+        let (mut other_script, mut rules_off) = (Vec::new(), Vec::new());
         for r in rows(&v, "spends") {
+            replayed += 1;
+            let name = r["name"].as_str().unwrap();
+            let result = r["result"].as_str().unwrap();
             let spk = b(&r["scriptPubKey"]);
             let flag = |f: &str| rows(r, "flags").iter().any(|x| x == f);
-            if script::pq_multisig_hash(&spk).is_none() || !flag("PQ") || !flag("PQ_FALCON") {
-                continue;
-            }
             let (mut tx, _) = Transaction::parse(&b(&r["tx"])).unwrap();
             let n: usize = json(&r["nIn"]);
             tx.vin[n].script_sig = b(&r["scriptSig"]);
             let branch = u32::from_str_radix(r["branchId"].as_str().unwrap(), 16).unwrap();
             let got = verify_input(&tx, n, &spk, json(&r["amount"]), branch);
-            let name = r["name"].as_str().unwrap();
+            if script::pq_multisig_hash(&spk).is_none() {
+                let class = crate::coins::classify_pq_multisig(&spk, |_| true);
+                assert_eq!(class, None, "{name}");
+                assert_eq!(got, Err("PQ_SCHEME"), "{name}");
+                other_script.push((name, result));
+                continue;
+            }
+            let next = NextBlock {
+                multisig: flag("PQ") && flag("PQ_FALCON"),
+                ..next_of(&unsigned)
+            };
+            if !next.multisig {
+                assert_ne!(result, "OK", "{name}");
+                let mut d = unsigned.clone();
+                let signed = d.sign_with(&[], &CheckedAmounts(d.id()), &next);
+                assert_eq!(code(&signed), "pqmultisig-not-active", "{name}");
+                rules_off.push((name, result));
+                continue;
+            }
             let want = match name {
                 "extra push below, block" => Err("CLEANSTACK"),
                 "0xc2 in scriptSig, then 0xc3" => Err("SIG_PUSHONLY"),
-                _ if r["result"] == "OK" => Ok(()),
-                _ => Err(r["result"].as_str().unwrap()),
+                _ if result == "OK" => Ok(()),
+                _ => Err(result),
             };
             assert_eq!(got, want, "{name}");
             if got.is_ok() {
@@ -1894,7 +1960,172 @@ mod tests {
                 bad += 1;
             }
         }
-        assert_eq!((good, bad), (11, 65));
+        // no row is left out: the count is the file's, and each row without a verdict is named
+        assert_eq!((replayed, good, bad), (104, 11, 65));
+        assert_eq!(
+            other_script,
+            [
+                ("the single-key spend itself", "OK"),
+                ("a multisig signature on the single-key coin", "EVAL_FALSE"),
+                ("scheme 1", "PQ_SCHEME"),
+                ("scheme 3", "PQ_SCHEME"),
+                ("scheme as two bytes", "PQ_SCHEME"),
+                ("scheme as an empty item", "PQ_SCHEME"),
+                ("policy hash of 31 bytes", "PQ_SIZE"),
+                ("policy hash of 33 bytes", "PQ_SIZE"),
+                ("0xc3 twice", "PQ_COUNT"),
+                ("0xc3 and then 0xc2", "PQ_COUNT"),
+                ("0xc2 and then 0xc3", "PQ_COUNT"),
+                ("0xc3 not executed", "OK"),
+                ("0xc3 not executed, post-quantum rules off", "OK"),
+                ("a longer script", "OK"),
+                (
+                    "a longer script, signatures of the plain output",
+                    "PQ_MULTISIG_SIG"
+                ),
+                ("inside a P2SH coin", "OK"),
+                ("0xc3 twice, post-quantum rules off", "BAD_OPCODE"),
+                ("0xc3 again, on an empty stack", "PQ_COUNT"),
+                ("empty stack and scheme 1", "INVALID_STACK_OPERATION"),
+                ("policy only and scheme 1", "PQ_SCHEME"),
+                ("scheme 1 and a policy hash of 31 bytes", "PQ_SCHEME"),
+                ("policy hash of 31 bytes and bad policy", "PQ_SIZE"),
+                ("the pushed value is 01", "OK"),
+                ("the pushed value is not 02", "EVAL_FALSE"),
+            ]
+        );
+        assert_eq!(
+            rules_off,
+            [
+                ("Falcon off", "PQ_SCHEME"),
+                ("post-quantum rules off", "BAD_OPCODE"),
+                ("post-quantum rules off, Falcon on", "BAD_OPCODE"),
+                ("empty stack and Falcon off", "INVALID_STACK_OPERATION"),
+            ]
+        );
+    }
+
+    /// The sections of the static file and their rows. Each is replayed whole by the test named; a
+    /// new section or row fails here until its test replays it.
+    #[test]
+    fn the_static_file_is_replayed_whole() {
+        let v = vectors();
+        let mut sections: Vec<(&str, usize)> = (v.as_object().unwrap().iter())
+            .filter_map(|(name, rows)| Some((name.as_str(), rows.as_array()?.len())))
+            .collect();
+        sections.sort_unstable();
+        assert_eq!(
+            sections,
+            [
+                ("combines", 24),          // `combines`
+                ("containers", 103),       // `containers`
+                ("creates", 26),           // `multisig::tests::creates`
+                ("derivations", 6),        // tests/vectors.rs
+                ("dust", 3),               // `dust_and_sigops`
+                ("invalid_addresses", 18), // tests/vectors.rs
+                ("invalid_policies", 16),  // `multisig::tests::policies`
+                ("keys", 16),              // `static_keys`
+                ("large_containers", 4),   // `large_containers`
+                ("policies", 13),          // `multisig::tests::policies`, tests/vectors.rs
+                ("records", 18),           // `multisig::tests::records`
+                ("signs", 9),              // `signs`
+                ("sigops", 14),            // `dust_and_sigops`
+            ]
+        );
+        let others: Vec<&str> = (v.as_object().unwrap().iter())
+            .filter(|(_, rows)| !rows.is_array())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(others, ["comment", "constants", "format"]);
+    }
+
+    /// Both vector files are the bytes that were compared with the node's `src/test/data/`. A
+    /// change of a file fails here; a new copy is compared with the node again, then pinned.
+    #[test]
+    fn the_vector_files_are_pinned() {
+        let sum = |bytes: &[u8]| keys::hex(&sha2::Sha256::digest(bytes));
+        assert_eq!(
+            sum(include_bytes!(
+                "../../tests/vectors/pq_multisig_spends.json"
+            )),
+            "e6e8ed1b8019c0cc0e19c0cfbe73e9d4fb85d69c8828d441df28f1cb0c1d2594"
+        );
+        assert_eq!(
+            sum(include_bytes!(
+                "../../tests/vectors/pq_multisig_static.json"
+            )),
+            "d027bf3c0f30b51b6911ba32a015c3419e153c2e0157e626e580c9cb59b211d7"
+        );
+    }
+
+    /// The `keys` rows: the key of each seed, its hash and its addresses.
+    #[test]
+    fn static_keys() {
+        let v = vectors();
+        let mut replayed = 0;
+        for k in rows(&v, "keys") {
+            let key = PqKey::from_seed(SCHEME_FN_DSA_512, &b(&k["seed"])).unwrap();
+            assert_eq!(key.public_key(), b(&k["pk"]));
+            assert_eq!(key.id().hash[..], b(&k["hash"]));
+            for (name, network) in [
+                ("main", Network::Mainnet),
+                ("test", Network::Testnet),
+                ("regtest", Network::Regtest),
+            ] {
+                let address = keys::encode_pq_yec(network, &key.id());
+                assert_eq!(address.as_deref(), k["addresses"][name].as_str());
+            }
+            replayed += 1;
+        }
+        assert_eq!(replayed, 16);
+    }
+
+    /// The `dust` and `sigops` rows, and what the builder takes from them: the dust limit at the
+    /// relay floor, and the cost of an input that [`input_limit`] counts with.
+    #[test]
+    fn dust_and_sigops() {
+        let v = vectors();
+        let mut replayed = 0;
+        for r in rows(&v, "dust") {
+            assert_eq!(multisig_dust(json(&r["rate"])), r["zatoshi"]);
+            replayed += 1;
+        }
+        assert_eq!(replayed, 3);
+        let own = script::pq_multisig_script(&[1; 32]);
+        assert_eq!(dust_threshold(&own), v["dust"][0]["zatoshi"]);
+        assert_eq!(v["dust"][0]["rate"], params::RELAY_FLOOR_ZAT_PER_KB);
+        replayed = 0;
+        for r in rows(&v, "sigops") {
+            let got = input_sigops(&b(&r["scriptSig"]), &b(&r["scriptPubKey"]));
+            assert_eq!(got, r["sigops"], "{}", r["name"]);
+            replayed += 1;
+        }
+        assert_eq!(replayed, 14);
+        let mut policies = 0;
+        for p in rows(&v, "policies") {
+            let policy = MultisigPolicy::parse(&b(&p["policy"])).unwrap();
+            let signer = (&[1u8; SIG_SIZE][..], &[2u8; KEY_SIZE][..]);
+            let script_sig = policy.script_sig(&vec![signer; policy.k()]);
+            let cost = input_sigops(&script_sig, &policy.script());
+            assert_eq!(cost, p["sigops"], "{}", p["name"]);
+            assert_eq!(cost, plan::PQ_SIGOP_COST * policy.k(), "{}", p["name"]);
+            let standard =
+                script_sig.len() <= json::<usize>(&v["constants"]["maxstandardscriptsig"]);
+            assert_eq!(standard, p["standard"], "{}", p["name"]);
+            assert_eq!(standard, policy.k() <= crate::multisig::MAX_STANDARD_K);
+            if standard {
+                let limit = input_limit(&policy, 0);
+                assert!(
+                    limit * cost <= plan::MAX_STANDARD_TX_SIGOPS,
+                    "{}",
+                    p["name"]
+                );
+                let full = limit == plan::MAX_PQ_INPUTS_PER_TX;
+                assert!(full || (limit + 1) * cost > plan::MAX_STANDARD_TX_SIGOPS);
+            }
+            policies += 1;
+        }
+        assert_eq!(policies, 13);
     }
 
     /// `finalize` checks what it made by the opcode's rules, not by how it made it: signers in the
