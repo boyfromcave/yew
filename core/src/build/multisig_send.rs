@@ -58,6 +58,9 @@ pub const EXPIRY_DELTA_RANGE: std::ops::RangeInclusive<u32> = 4..=34_560;
 pub const DEFAULT_KEY_SEARCH: u32 = 100;
 /// The most an import may be asked to look.
 pub const MAX_KEY_SEARCH: u32 = 10_000;
+/// How many co-signer keys past the ones handed out are watched for coins at their own addresses
+/// (specification 4.1: keys `0 … next + 19`).
+pub const COSIGNER_LOOKAHEAD: u32 = 20;
 
 /// The start of the lock reason of a coin that a draft of this wallet spends; the draft's id
 /// follows.
@@ -927,6 +930,97 @@ fn own_keys(
         }
     }
     Ok(own)
+}
+
+/// The co-signer keys whose own `sqf…` addresses the wallet watches (specification 4.1): every key
+/// handed out and the [`COSIGNER_LOOKAHEAD`] after them, so a wallet restored from its phrase
+/// finds what was paid to them. Coins there are a plain post-quantum balance.
+pub fn watched_cosigner_keys(
+    wallet: &Wallet,
+) -> Result<Vec<(CosignerKeyRef, PqKeyId)>, WalletError> {
+    let watched = next_cosigner(wallet)?.saturating_add(COSIGNER_LOOKAHEAD);
+    (0..watched)
+        .map(|index| {
+            let id = PqKeyId {
+                scheme: SCHEME_FN_DSA_512,
+                hash: cosigner_hash(wallet, index)?,
+            };
+            Ok((CosignerKeyRef::new(index), id))
+        })
+        .collect()
+}
+
+/// The watched co-signer key with this id, to spend a coin at its own address: derived again and
+/// compared with the id. `None`: it is none of them.
+pub fn cosigner_key_for(wallet: &Wallet, id: &PqKeyId) -> Result<Option<PqKey>, WalletError> {
+    let watched = watched_cosigner_keys(wallet)?;
+    let Some((key, _)) = watched.into_iter().find(|(_, watched)| watched == id) else {
+        return Ok(None);
+    };
+    let derived = wallet.cosigner_key(key);
+    if derived.id() != *id {
+        return Err(other(format!(
+            "the kept hash of co-signer key {} is not the one of its key; delete the wallet cache and resync",
+            key.index()
+        )));
+    }
+    Ok(Some(derived))
+}
+
+/// A watched co-signer key that was paid at its own address counts as handed out, so the keys
+/// after it are watched too. `paid` says whether the wallet has seen a payment to a key id.
+pub(crate) fn note_cosigner_use(
+    wallet: &Wallet,
+    paid: impl Fn(&PqKeyId) -> Result<bool, WalletError>,
+) -> Result<(), WalletError> {
+    let next = next_cosigner(wallet)?;
+    let mut used = next;
+    for (key, id) in watched_cosigner_keys(wallet)? {
+        if key.index() >= used && paid(&id)? {
+            used = key.index() + 1;
+        }
+    }
+    if used > next {
+        wallet.store.set_meta(NEXT_KEY, &used.to_string())?;
+    }
+    Ok(())
+}
+
+/// What a co-signer key holds at its own address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CosignerKeyBalance {
+    /// The key.
+    pub key: CosignerKeyRef,
+    /// Its `sqf…` address, the `from` of a plain post-quantum send.
+    pub address: String,
+    /// Its confirmed coins, zat: part of the wallet's plain post-quantum balance.
+    pub balance: i64,
+    /// The number of its coins.
+    pub coins: usize,
+}
+
+/// The watched co-signer keys that hold coins at their own addresses, to show that part of the
+/// plain post-quantum balance marked as a co-signer key's.
+pub fn cosigner_key_balances(wallet: &Wallet) -> Result<Vec<CosignerKeyBalance>, WalletError> {
+    let utxos = wallet.store.utxos()?;
+    let mut held = Vec::new();
+    for (key, id) in watched_cosigner_keys(wallet)? {
+        let script = pq::pqpkh_script(&id);
+        let coins: Vec<&Utxo> = (utxos.iter())
+            .filter(|u| matches!(u.class, UtxoClass::PqOwned | UtxoClass::PqCoinbase))
+            .filter(|u| Some(&u.script) == script.as_ref())
+            .collect();
+        if coins.is_empty() {
+            continue;
+        }
+        held.push(CosignerKeyBalance {
+            key,
+            address: keys::encode_pq_yec(wallet.network, &id).unwrap_or_default(),
+            balance: coins.iter().fold(0i64, |a, u| a.saturating_add(u.value)),
+            coins: coins.len(),
+        });
+    }
+    Ok(held)
 }
 
 /// Hand out a co-signer key never handed out before: its reference and its `sqf…` address, which

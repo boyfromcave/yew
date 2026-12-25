@@ -981,3 +981,161 @@ async fn an_account_followed_later() {
     let e = ms::sign(&late, &t.client, &mut d, &t.next(), None).await;
     assert!(error(e).starts_with("pqmultisig-no-key"));
 }
+
+/// A wallet as [`wallet`], with Falcon in force as a server's terms say it: only then are the own
+/// addresses of the co-signer keys asked for.
+fn falcon_wallet(n: u8) -> Wallet {
+    let store = Store::open_in_memory().unwrap();
+    for index in 0..60u8 {
+        let mut hash = [n; 32];
+        hash[0] = index;
+        let id = PqKeyId { scheme: 1, hash };
+        store.set_pq_owner(index.into(), &id).unwrap();
+    }
+    store.set_meta("pq_terms", "100 0 1").unwrap();
+    Wallet::from_parts(store, NET, &[n; 64], None).unwrap()
+}
+
+/// Specification 4.1: what is paid to the own address of a co-signer key is found, is a plain
+/// post-quantum balance marked as that key's, and is spent by that key alone as a plain
+/// post-quantum send. The shared address's coins are no part of it. A wallet restored from the
+/// phrase finds the coins again without the account file.
+#[tokio::test]
+async fn coins_at_a_cosigner_key() {
+    use yew_core::build::pq_send;
+    let mut w = falcon_wallet(1);
+    let (key, key_address) = ms::new_cosigner_key(&w).unwrap();
+    let others: Vec<String> = [wallet(2), wallet(3)]
+        .iter()
+        .map(|w| ms::new_cosigner_key(w).unwrap().1)
+        .collect();
+    let all = [key_address.clone(), others[0].clone(), others[1].clone()];
+    let policy = MultisigPolicy::create(NET, 2, &all).unwrap();
+    ms::import_account(&w, &policy.to_record(NET), &ImportOptions::default()).unwrap();
+    let chain: Shared = Arc::new(Mutex::new(Chain {
+        tip: 100,
+        index: 100,
+        ..Default::default()
+    }));
+    let mut client = CompactClient::connect(&listen(chain.clone()))
+        .await
+        .unwrap();
+    let key_script = script_of(&key_address).unwrap();
+    // one transaction pays the shared address, this wallet's key and another co-signer's key
+    let mut paid = Transaction::new_v4();
+    paid.vin.push(TxIn::new(OutPoint {
+        txid: [1; 32],
+        n: 0,
+    }));
+    for (value, script_pubkey) in [
+        (5 * YEC, policy.script()),
+        (YEC, key_script.clone()),
+        (3 * YEC, script_of(&others[0]).unwrap()),
+    ] {
+        paid.vout.push(TxOut {
+            value,
+            script_pubkey,
+        });
+    }
+    let paid_id = paid.txid().unwrap();
+    chain.lock().unwrap().mine(paid.clone());
+    sync::sync(&mut w, &mut client, None).await.unwrap();
+
+    let coin = OutPoint {
+        txid: paid_id,
+        n: 1,
+    };
+    let held = ms::cosigner_key_balances(&w).unwrap();
+    assert_eq!(
+        held,
+        [ms::CosignerKeyBalance {
+            key,
+            address: key_address.clone(),
+            balance: YEC,
+            coins: 1,
+        }]
+    );
+    let utxos = w.store.utxos().unwrap();
+    assert_eq!(yew_core::coins::pq_yec_balance(&utxos), YEC);
+    let found = utxos.iter().find(|u| u.outpoint == coin).unwrap();
+    assert_eq!(
+        (found.class, &found.address),
+        (UtxoClass::PqOwned, &key_address)
+    );
+    // the other co-signer's key is not this wallet's; the shared coin is in no balance of it
+    assert_eq!(utxos.len(), 2);
+    assert_eq!(ms::account(&w, &policy.hash()).unwrap().balance, 5 * YEC);
+    assert_eq!(
+        w.store.history_row(&paid_id).unwrap().unwrap().yec_delta,
+        YEC
+    );
+
+    // spent as a plain post-quantum send: that coin only, signed by that key
+    let to = keys::encode_p2pkh(NET, &[0x42; 20]);
+    let p = pq_send::build_pq_send(&w, &key_address, &to, YEC / 2, 101, PQREADY_BRANCH_ID).unwrap();
+    assert_eq!(p.inputs.len(), 1);
+    assert_eq!(
+        (p.inputs[0].outpoint, p.inputs[0].class),
+        (coin, UtxoClass::PqOwned)
+    );
+    let (tx, _) = Transaction::parse(&p.raw).unwrap();
+    assert_eq!(tx.vin.len(), 1);
+    assert_eq!(tx.vin[0].prevout, coin);
+    let (sig, pk) = yew_core::pq::parse_pqpkh_script_sig(&tx.vin[0].script_sig).unwrap();
+    assert_eq!(PqKeyId::of(2, &pk), w.cosigner_key(key).id());
+    let digest = tx
+        .sighash(0, &key_script, YEC, 1, PQREADY_BRANCH_ID)
+        .unwrap();
+    assert!(yew_core::pq::verify(2, &pk, &sig[..sig.len() - 1], &digest));
+    // the same signature is none for the shared address: its digest names another script
+    let shared = tx
+        .sighash(0, &policy.script(), YEC, 1, PQREADY_BRANCH_ID)
+        .unwrap();
+    assert!(!yew_core::pq::verify(
+        2,
+        &pk,
+        &sig[..sig.len() - 1],
+        &shared
+    ));
+    // a key that is not watched, and the address of another co-signer, are refused
+    for from in [&others[0], &policy.address(NET)] {
+        let r = pq_send::build_pq_send(&w, from, &to, YEC / 2, 101, PQREADY_BRANCH_ID);
+        assert!(r.is_err(), "{from}");
+    }
+    let yb = YellowbackClient::from_channel(client.channel());
+    let (mut v, _) = Validator::detect(yb).await.unwrap();
+    pq_send::broadcast(&w, &mut client, &mut v, &p, None)
+        .await
+        .unwrap();
+    let sent = chain.lock().unwrap().sent.pop().unwrap();
+    assert_eq!(sent.txid().unwrap(), p.txid);
+    chain.lock().unwrap().mine(sent);
+    sync::sync(&mut w, &mut client, None).await.unwrap();
+    let held = ms::cosigner_key_balances(&w).unwrap();
+    assert_eq!((held.len(), held[0].balance), (1, p.change));
+    assert!(p.change > 0);
+    assert_eq!(ms::account(&w, &policy.hash()).unwrap().balance, 5 * YEC);
+
+    // the phrase alone: no key handed out, no account file
+    let mut restored = falcon_wallet(1);
+    sync::sync(&mut restored, &mut client, None).await.unwrap();
+    let again = ms::cosigner_key_balances(&restored).unwrap();
+    assert_eq!(again, held);
+    assert!(ms::accounts(&restored).unwrap().is_empty());
+    // its history is that of the key's address: the payment in, and the send
+    let delta = |txid: &[u8; 32]| {
+        restored
+            .store
+            .history_row(txid)
+            .unwrap()
+            .map(|r| r.yec_delta)
+    };
+    assert_eq!(delta(&paid_id), Some(YEC));
+    assert_eq!(delta(&p.txid), Some(p.change - YEC));
+    // the key that was paid counts as handed out: the next one is new
+    assert_eq!(ms::new_cosigner_key(&restored).unwrap().0.index(), 1);
+    // another phrase finds nothing there
+    let mut stranger = falcon_wallet(4);
+    sync::sync(&mut stranger, &mut client, None).await.unwrap();
+    assert!(ms::cosigner_key_balances(&stranger).unwrap().is_empty());
+}

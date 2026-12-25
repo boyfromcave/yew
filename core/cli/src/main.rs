@@ -1551,6 +1551,16 @@ async fn main() {
                 );
                 println!("{}", a.policy.to_record(w.network));
             }
+            // coins paid to a co-signer key itself: a plain post-quantum balance (pq-send)
+            for k in fail(ms::cosigner_key_balances(&w)) {
+                println!(
+                    "co-signer key {} {} {} in {} coins, a plain post-quantum balance",
+                    k.key.index(),
+                    k.address,
+                    yec(k.balance),
+                    k.coins
+                );
+            }
         }
         "multisig-new" => {
             let (from, to, zat, path) =
