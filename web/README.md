@@ -7,7 +7,8 @@ WebAssembly, a small TypeScript PWA around it. Plan: `docs/plans/yew-web-plan.md
 scripts/build-core-wasm.sh     # wasm-pack build core-wasm → src/wasm/ (needs rustup target wasm32-unknown-unknown, wasm-pack)
 npm install && npm run dev     # Vite on http://localhost:5173 with COOP/COEP headers
 npm run check                  # the import rule + tsc + vitest (the view-models against MockCore)
-npm run build                  # dist/ for the ycash-infra web image (needs src/wasm/ built)
+npm run build                  # dist/ for a local look (needs src/wasm/ built); About then names no commit
+scripts/build-release.sh       # dist/ for the ycash-infra web image: the wasm module and the bundle, the commit in About
 scripts/test-web-smoke.sh      # headless Chrome walks the built bundle with ?mock=1
 scripts/test-web-smoke.sh --kind                     # … on the real core against the kind cluster (vite preview + http://localhost:9067)
 scripts/test-web-smoke.sh --kind https://localhost/  # … the bundle the gateway serves (ycash-infra K4), API on the same origin
@@ -23,7 +24,8 @@ proving files (Settings); `VITE_NETWORK` picks the network of a build (default `
 `VITE_DEFAULT_SERVER` (an https origin) names the light-client server of a build that is served
 apart from it, as the default of the server field and as the one entry besides `'self'` in the
 page's `connect-src` (`hosted-csp.ts`); `VITE_BUILD_COMMIT` is the yew commit Settings, About shows
-(`scripts/build-release.sh` sets it to git's HEAD; a build without it shows "unknown").
+(`scripts/build-release.sh` sets it to git's HEAD and checks that it is in the bundle; a build without
+it, as `npm run build` makes, shows "unknown").
 
 **The Sapling proving files.** A private send or a shield proves with `sapling-spend.params`
 (47,958,396 bytes) and `sapling-output.params` (3,592,860 bytes), 51.6 MB together. With
@@ -32,13 +34,19 @@ Source empty in Settings the browser fetches them from the page's own server, at
 against the pinned SHA-256s): `download.z.cash`, the app's default, sends no CORS header, so no
 web page can read it. Whatever the source, both files are kept only if their length and SHA-256
 equal the pins in `core/src/sapling_params.rs`; a wrong file (for example a server's HTML page)
-is refused with its size, and a missing one names the HTTP status. Where they are kept: the
+is refused with its size, and a missing one names the HTTP status. A server that sends nothing for
+30 seconds ends the download, and so does Cancel (or Lock). Where they are kept: the
 browser's Cache API, cache `yew-sapling-params-v1`, per origin (the browser's HTTP cache may hold
 a second copy; the image sends them `immutable` for a year). What a reload costs: no download;
 the worker reads both files from the cache and hashes them again (about a second on a laptop).
 They are fetched again only after the site's data is cleared, or if a cached copy stops matching
-its pin (it is then deleted). A mirror in Source (`?params=<base URL>` prefills it) overrides
-the default; it must send CORS headers and be allowed by the page's `connect-src`.
+its pin (it is then deleted). A mirror in Source (`?params=<base URL>` prefills it) is asked
+instead of the default, never before it, and is kept with the wallet for the next visit; the review card
+names the address in use. It is an `https://` URL (`http://` only on localhost or 127.0.0.1; a path that
+starts with one slash is on the page's own server) without a user name or password. A mirror must send
+CORS headers, and the site's security policy must allow it: `connect-src` in `index.html`, and in the
+response header where the server sends one, allows this site, `download.z.cash` and the fast testnet's
+server only, so whoever serves the wallet adds the mirror's origin there; the wallet cannot.
 
 **The hosted fast-testnet wallet.** `https://fastnet-wallet.ycash.team` serves this bundle built
 with `VITE_NETWORK=testnet` and `VITE_DEFAULT_SERVER=https://fastnet-lightwallet.ycash.team`, by
@@ -71,7 +79,7 @@ not change between two visits.
 
 Rules (as `app/lib`): the TypeScript never constructs transaction bytes, keys or scripts, and
 never imports a crypto, SQLite or socket package (`scripts/check-web-imports.sh`). Its only
-network destinations are its own origin (the gateway) and, in a build made with
-`VITE_DEFAULT_SERVER`, that light-client server. `src/core.ts` is the whole surface the
+network destinations are its own origin (the gateway), a mirror set in Settings and, in a build made
+with `VITE_DEFAULT_SERVER`, that light-client server. `src/core.ts` is the whole surface the
 screens see (the W1a contract); `src/keystore.ts` keeps the seed encrypted at rest (WebAuthn
 PRF or PBKDF2 → AES-GCM, in IndexedDB).

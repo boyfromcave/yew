@@ -69,6 +69,10 @@ for i in 1 2; do
   node scripts/sri.mjs "$TMP/dist$i" >/dev/null
 done
 same "$TMP/dist1" "$TMP/dist2" "the bundle"
+if [ -n "$VITE_BUILD_COMMIT" ] && ! grep -qF "$VITE_BUILD_COMMIT" "$TMP"/dist2/assets/index-*.js; then
+  echo "build-release: the bundle does not name the commit $VITE_BUILD_COMMIT (Settings, About)" >&2
+  exit 1
+fi
 rm -rf dist && mkdir dist && cp -R "$TMP/dist2"/. dist/
 sums dist > dist/BUNDLE-SHA256SUMS
 echo "build-release: dist/BUNDLE-SHA256SUMS:"

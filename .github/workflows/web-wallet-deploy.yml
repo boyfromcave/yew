@@ -113,7 +113,7 @@ jobs:
       # What makes this the hosted fast-testnet build, read back from the files that will be served:
       # the <meta> policy names the one server and no other; the main chunk carries the network and
       # the default server as its two build constants (main.ts declares them one after the other,
-      # and a build without VITE_NETWORK would carry "regtest" there); the mock core is not in the
+      # and a build without VITE_NETWORK would carry "regtest" there) and the commit About names; the mock core is not in the
       # bundle (no chunk, and not its public seed in any file); and nothing in the bundle needs more
       # than the response header's policy allows (no eval, no Function constructor, no blob: URL),
       # so a dependency that starts to is caught here and not in a visitor's console. The tab icon is
@@ -130,6 +130,8 @@ jobs:
           constants="=\"$VITE_NETWORK\",[A-Za-z_\$][A-Za-z0-9_\$]*=\"$VITE_DEFAULT_SERVER\""
           grep -lE "$constants" dist/assets/index-*.js || {
             echo "the main chunk is not the $VITE_NETWORK build with $VITE_DEFAULT_SERVER as its server" >&2; exit 1; }
+          grep -lF "$GITHUB_SHA" dist/assets/index-*.js || {
+            echo "the main chunk does not name the commit $GITHUB_SHA (Settings, About)" >&2; exit 1; }
           if ls dist/assets/mock-*.js 2>/dev/null || grep -lE 'abandon abandon|MockCore' dist/assets/*.js; then
             echo "the mock core is in the bundle (the files above)" >&2; exit 1
           fi
