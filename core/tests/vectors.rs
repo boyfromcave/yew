@@ -1059,9 +1059,9 @@ fn hash_field(v: &Value, k: &str) -> [u8; 32] {
     hex_field(v, k).try_into().expect("32 bytes")
 }
 
-/// `address` is `dest` on `network` in both directions, and nothing on another network; this build
-/// shows it but pays neither YEC nor YED to it.
-fn check_unpayable_address(network: Network, address: &str, dest: keys::YecDestination) {
+/// `address` is `dest` on `network` in both directions, and nothing on another network. This build
+/// pays and spends the Bonsai ones of the test networks (`payable`), and sends YED to none.
+fn check_plain_address(network: Network, address: &str, dest: keys::YecDestination, payable: bool) {
     use keys::KeyError::{BonsaiAddress, PqMultisigAddress};
     assert_eq!(address.len(), 53);
     for (_, n) in NETWORKS {
@@ -1071,11 +1071,23 @@ fn check_unpayable_address(network: Network, address: &str, dest: keys::YecDesti
             (n == network).then_some(dest),
             "{address} on {n:?}"
         );
+        let paid = keys::parse_yec_destination(n, address);
+        let source = keys::parse_pq_yec_address(n, address).ok();
+        let payable = payable && n == network;
+        assert_eq!(paid.as_ref().ok(), payable.then_some(&dest), "{address}");
+        assert_eq!(
+            source.map(keys::YecDestination::Pq),
+            payable.then_some(dest),
+            "{address}"
+        );
         for refused in [
-            keys::parse_yec_destination(n, address).map(|_| ()),
+            paid.map(|_| ()),
             keys::parse_yed_destination(n, address).map(|_| ()),
             keys::parse_address(n, address).map(|_| ()),
-        ] {
+        ]
+        .into_iter()
+        .skip(usize::from(payable))
+        {
             let e = refused.expect_err(address);
             let typed = match dest {
                 keys::YecDestination::PqMultisig(_) => matches!(e, PqMultisigAddress(_)),
@@ -1083,7 +1095,6 @@ fn check_unpayable_address(network: Network, address: &str, dest: keys::YecDesti
             };
             assert_eq!(typed, n == network, "{address} on {n:?}: {e}");
         }
-        assert!(keys::parse_pq_yec_address(n, address).is_err());
         assert!(keys::parse_pq_address(n, address).is_err());
     }
 }
@@ -1127,7 +1138,7 @@ fn bonsai_address_vectors() {
             assert_eq!(keys::encode_pq_yellowback(network, &id), None);
             let dest = keys::YecDestination::Pq(id);
             assert_eq!(dest.script(), script);
-            check_unpayable_address(network, a, dest);
+            check_plain_address(network, a, dest, network != Network::Mainnet);
         }
     }
     let mut yed = 0;
@@ -1138,12 +1149,14 @@ fn bonsai_address_vectors() {
         );
         let network = network_of(i);
         if reason == "no-bonsai-height" {
-            // a good address on a chain without the height: read, never paid
+            // a good address on a chain without the height: read, and on mainnet never paid (the
+            // wallet does not know the height of a test chain)
             assert!(keys::decode_yec_destination(network, a).is_ok(), "{a}");
-            assert!(matches!(
+            let refused = matches!(
                 keys::parse_yec_destination(network, a),
                 Err(keys::KeyError::BonsaiAddress(_))
-            ));
+            );
+            assert_eq!(refused, network == Network::Mainnet, "{a}");
             continue;
         }
         check_refused_address(network, a, reason);
@@ -1269,7 +1282,7 @@ fn multisig_address_and_cosigner_vectors() {
             assert_eq!(keys::parse_pq_multisig_address(network, a).unwrap(), hash);
             let dest = keys::YecDestination::PqMultisig(hash);
             assert_eq!(dest.script(), spk);
-            check_unpayable_address(network, a, dest);
+            check_plain_address(network, a, dest, false);
         }
     }
     assert_eq!(rows(&v, "invalid_addresses").len(), 18);

@@ -57,9 +57,10 @@ pub enum KeyError {
     /// decodes only that one (`sendtoaddress` refuses the YED form), so YEW refuses it too.
     #[error("{0} is a post-quantum YED address (yb…); to send YEC to the same wallet, ask for its sq… address")]
     PqYedAddress(String),
-    /// A Bonsai address (`sqb…`/`tqb…`/`rqb…`, scheme 3) where one to pay was expected.
+    /// A Bonsai address (`sqb…`/`tqb…`/`rqb…`, scheme 3) on mainnet, or where another kind was
+    /// expected.
     #[error(
-        "{0} is a Bonsai post-quantum address: this build cannot pay it, and it can never hold YED"
+        "{0} is a Bonsai post-quantum address: only plain YEC on the test networks can be sent to it"
     )]
     BonsaiAddress(String),
     /// A Falcon multisig address (`sqk…`/`tqk…`/`rqk…`) where one to pay was expected.
@@ -465,16 +466,21 @@ pub fn encode_pq_yec(network: Network, id: &crate::pq::PqKeyId) -> Option<String
 }
 
 /// Decode a post-quantum plain-YEC address of `network` (D-Q-20, D-9) that this build pays and
-/// spends: schemes 1 and 2. A Bonsai one is refused with [`KeyError::BonsaiAddress`];
-/// [`decode_yec_destination`] reads it.
+/// spends: schemes 1 and 2, and on the test networks Bonsai. A mainnet Bonsai one is refused with
+/// [`KeyError::BonsaiAddress`]; [`decode_yec_destination`] reads it.
 pub fn parse_pq_yec_address(network: Network, s: &str) -> Result<crate::pq::PqKeyId, KeyError> {
     let payload = base58check_decode(s)?;
     let id = decode_pq(&payload, network.pq_yec_versions())
         .ok_or_else(|| KeyError::WrongNetwork(network, s.to_string()))?;
-    if !id.is_known() {
+    if !payable(network, &id) {
         return Err(KeyError::BonsaiAddress(s.to_string()));
     }
     Ok(id)
+}
+
+/// Whether this build pays and spends `id`'s scheme on `network`: Bonsai on the test networks only.
+fn payable(network: Network, id: &crate::pq::PqKeyId) -> bool {
+    id.is_known() || network != Network::Mainnet
 }
 
 /// The Falcon multisig address of a policy hash: `sqk…` (test `tqk…`, regtest `rqk…`), 53
@@ -570,13 +576,15 @@ impl YecDestination {
     }
 }
 
-/// Parse a YEC destination this build pays: [`decode_yec_destination`] without the forms whose
-/// first-use height it does not know ([`Network::pq_first_use_height`]), Bonsai
+/// Parse a YEC destination this build pays: [`decode_yec_destination`] without mainnet Bonsai
 /// ([`KeyError::BonsaiAddress`]) and Falcon multisig ([`KeyError::PqMultisigAddress`]). A coin sent
-/// to one before its height could not be spent.
+/// to a Bonsai address of a test network before its first-use height
+/// ([`Network::pq_first_use_height`], unknown here) cannot be spent until then.
 pub fn parse_yec_destination(network: Network, s: &str) -> Result<YecDestination, KeyError> {
     match decode_yec_destination(network, s)? {
-        YecDestination::Pq(id) if !id.is_known() => Err(KeyError::BonsaiAddress(s.to_string())),
+        YecDestination::Pq(id) if !payable(network, &id) => {
+            Err(KeyError::BonsaiAddress(s.to_string()))
+        }
         YecDestination::PqMultisig(_) => Err(KeyError::PqMultisigAddress(s.to_string())),
         d => Ok(d),
     }
@@ -648,8 +656,9 @@ pub fn parse_address(network: Network, s: &str) -> Result<Address, KeyError> {
         if parse_pq_address(network, s).is_ok() {
             return Err(KeyError::PqOwnerAddress(s.to_string()));
         }
-        // Bonsai and any other network's form: `parse_pq_yec_address` has the reason
+        // any other network's form: `parse_pq_yec_address` has the reason
         return Err(match parse_pq_yec_address(network, s) {
+            Ok(id) if !id.is_known() => KeyError::BonsaiAddress(s.to_string()),
             Ok(_) => KeyError::PqYecAddress(s.to_string()),
             Err(_) if parse_pq_multisig_address(network, s).is_ok() => {
                 KeyError::PqMultisigAddress(s.to_string())

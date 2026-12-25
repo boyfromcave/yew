@@ -312,7 +312,8 @@ fn build_pq_sweep(
         coin,
         row.value,
         &row.recipient_script,
-        &key,
+        owner,
+        &CoinKey::Pq(key),
         tip,
         branch_id,
     )
@@ -328,6 +329,59 @@ pub(crate) fn own_pq_key(
         return wallet.pq_key_for_owner(id, &paired);
     }
     wallet.falcon_key_for_id(id)
+}
+
+/// What signs an own plain post-quantum coin. A Bonsai key signs only through the wallet, which
+/// counts its signatures.
+pub(crate) enum CoinKey {
+    Pq(crate::pq::PqKey),
+    Bonsai,
+}
+
+/// The signer of the own plain coins of `id`, `None` when they are not this wallet's.
+pub(crate) fn own_coin_key(wallet: &Wallet, id: &PqKeyId) -> Result<Option<CoinKey>, WalletError> {
+    if id.scheme == crate::pq::SCHEME_BONSAI {
+        let own = wallet.own_bonsai_keys()?.contains_key(id);
+        return Ok(own.then_some(CoinKey::Bonsai));
+    }
+    Ok(own_pq_key(wallet, id)?.map(CoinKey::Pq))
+}
+
+/// Sign input `index` of `tx`, a coin of `amount` zat at `id`'s `script_pubkey`, and check the
+/// signature before it leaves.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_own_coin(
+    wallet: &Wallet,
+    tx: &mut Transaction,
+    index: usize,
+    id: &PqKeyId,
+    key: &CoinKey,
+    script_pubkey: &[u8],
+    amount: i64,
+    branch_id: u32,
+) -> Result<(), WalletError> {
+    let digest = match key {
+        CoinKey::Pq(key) => tx.sign_pqpkh_input(index, key, script_pubkey, amount, branch_id)?,
+        CoinKey::Bonsai => {
+            wallet.sign_bonsai_input(tx, index, script_pubkey, amount, branch_id)?;
+            let hash_type = crate::params::SIGHASH_ALL;
+            tx.sighash(index, script_pubkey, amount, hash_type, branch_id)?
+        }
+    };
+    let ok =
+        crate::pq::parse_pqpkh_script_sig(&tx.vin[index].script_sig).is_some_and(|(sig, pk)| {
+            let sig = &sig[..sig.len() - 1];
+            match key {
+                CoinKey::Pq(_) => crate::pq::verify(id.scheme, &pk, sig, &digest),
+                CoinKey::Bonsai => crate::bonsai::verify(&pk, sig, &digest) == Ok(true),
+            }
+        });
+    if !ok {
+        return Err(WalletError::Other(
+            "the post-quantum signature does not verify".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The move of an own post-quantum coin the sync found (class `PQ_OWNED`: plain YEC at a vault
@@ -362,19 +416,19 @@ pub fn build_pq_coin_move(
             coin.display()
         ))
     })?;
-    let key = own_pq_key(wallet, &id)?.ok_or_else(|| {
+    let key = own_coin_key(wallet, &id)?.ok_or_else(|| {
         WalletError::Other(format!(
             "pq-coin-not-ours: no key of this wallet signs for {}",
             coin.display()
         ))
     })?;
     pq_move(
-        wallet, *coin, *coin, u.value, &u.script, &key, tip, branch_id,
+        wallet, *coin, *coin, u.value, &u.script, &id, &key, tip, branch_id,
     )
 }
 
 /// One post-quantum input `coin` (`value` zat, `script` its `TX_PQPKH`) to a fresh own P2PKH
-/// change key, signed by `key`; `intent` names what the result is recorded under.
+/// change key, signed by `key`, which is `owner`'s; `intent` names what the result is recorded under.
 #[allow(clippy::too_many_arguments)]
 fn pq_move(
     wallet: &Wallet,
@@ -382,12 +436,14 @@ fn pq_move(
     coin: OutPoint,
     value_in: i64,
     script_pubkey: &[u8],
-    key: &crate::pq::PqKey,
+    owner: &PqKeyId,
+    key: &CoinKey,
     tip: u64,
     branch_id: u32,
 ) -> Result<ReleaseBuild, WalletError> {
-    let owner = &key.id();
-    if crate::pq::pqpkh_of(script_pubkey) != Some(*owner) {
+    if matches!(key, CoinKey::Pq(k) if k.id() != *owner)
+        || crate::pq::pqpkh_of(script_pubkey) != Some(*owner)
+    {
         return Err(WalletError::Other(
             "the post-quantum key does not match the coin's script".into(),
         ));
@@ -400,7 +456,7 @@ fn pq_move(
         value: value_in,
         script_pubkey: script::p2pkh_script(&dest.hash160),
     });
-    let ss = crate::pq::pq_sig_pushes_size(owner.scheme)
+    let ss = crate::pq::plain_sig_pushes_size(owner.scheme)
         .ok_or_else(|| WalletError::Other("the key's scheme is not registered".into()))?;
     // At least the 6.20.0 line's ZIP-317 conventional fee (audit 04/N-1; as `CreateTransaction`
     // on both node lines, outside the cap).
@@ -417,15 +473,16 @@ fn pq_move(
         )));
     }
     tx.vout[0].value = value;
-    let digest = tx.sign_pqpkh_input(0, key, script_pubkey, value_in, branch_id)?;
-    let ok = crate::pq::parse_pqpkh_script_sig(&tx.vin[0].script_sig).is_some_and(|(sig, pk)| {
-        crate::pq::verify(owner.scheme, &pk, &sig[..sig.len() - 1], &digest)
-    });
-    if !ok {
-        return Err(WalletError::Other(
-            "the post-quantum signature does not verify".into(),
-        ));
-    }
+    sign_own_coin(
+        wallet,
+        &mut tx,
+        0,
+        owner,
+        key,
+        script_pubkey,
+        value_in,
+        branch_id,
+    )?;
     tx.check_script_sig_sizes()?;
     let raw = tx.serialize()?;
     let txid = tx.txid()?;
@@ -1021,5 +1078,53 @@ mod tests {
             .to_string()
             .starts_with("pq-coin-unknown"));
         assert_eq!(w.balances().unwrap().pq_coins, vec![op(1), op(3)]);
+    }
+
+    /// A Bonsai coin is moved like the others: 7,902 bytes of scriptSig, the fee of that size, one
+    /// counted signature; none before the key's history was read.
+    #[test]
+    fn a_bonsai_coin_is_moved() {
+        use crate::coins::{Utxo, UtxoClass};
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let seed = crate::keys::seed_from_mnemonic(phrase, "").unwrap();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let mut w =
+            Wallet::from_parts(store, crate::params::Network::Regtest, &seed, None).unwrap();
+        let id = w.bonsai_key_id(0).unwrap();
+        let coin = OutPoint {
+            txid: [0xc0; 32],
+            n: 0,
+        };
+        let row = Utxo {
+            outpoint: coin,
+            address: w.bonsai_address(0).unwrap(),
+            script: crate::pq::pqpkh_script(&id).unwrap(),
+            value: 4_000_000,
+            height: 300,
+            class: UtxoClass::PqOwned,
+            cents: 0,
+        };
+        w.store.replace_utxos(std::slice::from_ref(&row)).unwrap();
+        let split = w.balances().unwrap().yec_pq_by_scheme;
+        assert_eq!((split.scheme(3), split.ecc()), (4_000_000, 0));
+        let e = build_pq_coin_move(&w, &coin, 500, 0x6d5b_7a31).unwrap_err();
+        assert!(e.to_string().contains("no signature counter"), "{e}");
+        let start = w.start_bonsai_counter(&id, &[]).unwrap().used;
+        let m = build_pq_coin_move(&w, &coin, 500, 0x6d5b_7a31).unwrap();
+        assert_eq!(
+            w.store.pq_sig_counter(&id).unwrap().unwrap().used,
+            start + 1
+        );
+        let (tx, _) = Transaction::parse(&m.raw).unwrap();
+        assert_eq!(tx.vin[0].script_sig.len(), 7_902);
+        assert_eq!(m.value + m.fee, 4_000_000);
+        // 7,945 bytes of input: 53 ZIP-317 actions
+        let want = w.pq_terms().fee(m.raw.len()).max(53 * 500);
+        assert_eq!(m.fee, want);
+        let (sig, pk) = crate::pq::parse_pqpkh_script_sig(&tx.vin[0].script_sig).unwrap();
+        let digest = tx
+            .sighash(0, &row.script, row.value, 1, 0x6d5b_7a31)
+            .unwrap();
+        assert_eq!(crate::bonsai::verify(&pk, &sig[..7_812], &digest), Ok(true));
     }
 }

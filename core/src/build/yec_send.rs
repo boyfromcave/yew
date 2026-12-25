@@ -400,6 +400,30 @@ mod tests {
         .is_err());
     }
 
+    /// YEC to a Bonsai address of a test network pays its script; never before PQREADY, and on
+    /// mainnet never.
+    #[test]
+    fn pays_a_bonsai_address_on_the_test_networks() {
+        let w = wallet_with(&[(50_000, UtxoClass::Yec)]);
+        let id = crate::pq::PqKeyId {
+            scheme: crate::pq::SCHEME_BONSAI,
+            hash: [7; 32],
+        };
+        let to = keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+        let e = build_yec_send(&w, &to, 20_000, false, false, 100, 1).unwrap_err();
+        assert!(e.to_string().contains("PQREADY upgrade is active"), "{e}");
+        let p = build_yec_send(&w, &to, 20_000, false, false, 100, 0x5051_5231).unwrap();
+        let (tx, _) = Transaction::parse(&p.raw).unwrap();
+        let script = crate::pq::pqpkh_script(&id).unwrap();
+        assert_eq!(
+            (tx.vout[0].value, &tx.vout[0].script_pubkey),
+            (20_000, &script)
+        );
+        let main = keys::encode_pq_yec(Network::Mainnet, &id).unwrap();
+        let e = send_path(Network::Mainnet, &main).unwrap_err().to_string();
+        assert!(e.contains("test networks"), "{e}");
+    }
+
     /// D-Q-20: YEC to a post-quantum `sq…`/`rq…` pays a `TX_PQPKH` (the regtest pair from a
     /// q/attest node, lightwalletd-dd q/pqaddr `pqPlainVectors`); the inputs and fee are those of
     /// any YEC send. A 53-character `yr…` is refused (Falcon: its sq… form receives YEC; SLH-DSA:

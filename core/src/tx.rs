@@ -56,13 +56,12 @@ pub enum TxError {
 pub const MAX_P2PKH_SCRIPT_SIG: usize = 108;
 
 /// The scriptSig size a wallet input spending `script_pubkey` will have once signed, at most:
-/// exact for a `TX_PQPKH` ([`crate::pq::pq_sig_pushes_size`]: Falcon 1,577, SLH-DSA 7,938),
+/// exact for a `TX_PQPKH` ([`crate::pq::plain_sig_pushes_size`]: Falcon 1,577, SLH-DSA 7,938,
+/// Bonsai 7,902),
 /// [`MAX_P2PKH_SCRIPT_SIG`] for anything else the wallet signs (P2PKH).
-// A scheme 3 coin gets the P2PKH size: nothing here spends one. A Bonsai spend needs `pq_coin_of`
-// and `plain_sig_pushes_size` (7,902) here and in `any_to_any`.
 pub fn script_sig_size_bound(script_pubkey: &[u8]) -> usize {
-    crate::pq::pqpkh_of(script_pubkey)
-        .and_then(|id| crate::pq::pq_sig_pushes_size(id.scheme))
+    crate::pq::pq_coin_of(script_pubkey)
+        .and_then(|id| crate::pq::plain_sig_pushes_size(id.scheme))
         .unwrap_or(MAX_P2PKH_SCRIPT_SIG)
 }
 

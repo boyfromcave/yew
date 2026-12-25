@@ -95,6 +95,8 @@ struct Chain {
     stop: usize,
     /// Post-quantum addresses are refused, as by a server that does not index them.
     no_pq: bool,
+    /// Bonsai addresses alone are refused, as by a server from before them.
+    no_bonsai: bool,
     /// The tokens the Yellowback service lists.
     tokens: Vec<rpc::YedToken>,
     /// The vault the Yellowback service knows.
@@ -145,6 +147,7 @@ impl Chain {
         }
         self.methods.push(method.into());
         let pq = |a: &str| yew_core::keys::parse_pq_yec_address(Network::Regtest, a).is_ok();
+        let bonsai = |a: &str| a.starts_with("rqb");
         let script_of =
             |a: &str| match yew_core::keys::parse_address(Network::Regtest, a).map(|a| a.kind) {
                 Ok(yew_core::keys::AddressKind::P2pkh(h)) => Ok(script::p2pkh_script(&h)),
@@ -192,7 +195,7 @@ impl Chain {
                 if f.address == self.refused {
                     return Err(14);
                 }
-                if self.no_pq && pq(&f.address) {
+                if self.no_pq && pq(&f.address) || self.no_bonsai && bonsai(&f.address) {
                     return Err(3);
                 }
                 if let Some(messages) = self.bulk.get(&f.address) {
@@ -219,7 +222,9 @@ impl Chain {
             "GetAddressUtxos" => {
                 self.lists += 1;
                 let a = rpc::GetAddressUtxosArg::decode(body).unwrap();
-                if self.no_pq && a.addresses.iter().any(|a| pq(a)) {
+                if self.no_pq && a.addresses.iter().any(|a| pq(a))
+                    || self.no_bonsai && a.addresses.iter().any(|a| bonsai(a))
+                {
                     return Err(3);
                 }
                 let of_pq = a.addresses.iter().any(|a| pq(a));
@@ -2315,4 +2320,207 @@ async fn an_intent_the_node_has_not_read() {
     assert!(r.unwrap_err().to_string().contains("another sync"));
     assert_eq!(w.store.intents().unwrap(), [intent]);
     assert_eq!(row(&w, &labelled).unwrap(), unlabelled);
+}
+
+/// `value` to the Bonsai address of own key number `to`.
+fn pay_bonsai(w: &Wallet, to: u32, value: i64) -> Transaction {
+    let mut t = pay(w, to as usize, value, &[]);
+    let id = w.bonsai_key_id(to).unwrap();
+    t.vout[0].script_pubkey = yew_core::pq::pqpkh_script(&id).unwrap();
+    t
+}
+
+/// The spend of `coin` (output 0) by `signer`'s Bonsai key 0, back to that key.
+fn spend_bonsai(signer: &Wallet, coin: &Transaction) -> Transaction {
+    let (script, value) = (coin.vout[0].script_pubkey.clone(), coin.vout[0].value);
+    let mut t = pay(signer, 0, value - 30_000, &[out(coin)]);
+    t.vout[0].script_pubkey = script.clone();
+    let branch = yew_core::params::PQREADY_BRANCH_ID;
+    signer
+        .sign_bonsai_input(&mut t, 0, &script, value, branch)
+        .unwrap();
+    t
+}
+
+/// The signatures counted for the wallet's Bonsai key 0, above the margin.
+fn counted(w: &Wallet) -> Option<u64> {
+    let id = w.bonsai_key_id(0).unwrap();
+    let c = w.store.pq_sig_counter(&id).unwrap();
+    c.map(|c| c.used - yew_core::wallet::BONSAI_RESTORE_MARGIN)
+}
+
+fn bonsai_coins(w: &Wallet) -> Vec<OutPoint> {
+    let coins = w.store.utxos().unwrap();
+    let own = coins.iter().filter(|u| u.address.starts_with("rqb"));
+    own.map(|u| u.outpoint).collect()
+}
+
+/// A restore finds the Bonsai coins and their history, marks the address used, and counts the key's
+/// signatures on the chain. What another copy of the phrase signs later is counted too, also when
+/// its first block is long out of the window that is read again.
+#[tokio::test]
+async fn a_sync_finds_bonsai_coins_and_counts_their_spends() {
+    let (other, _dir) = unsynced();
+    let id = other.bonsai_key_id(0).unwrap();
+    other.start_bonsai_counter(&id, &[]).unwrap();
+    let coin = pay_bonsai(&other, 0, 5 * YEC);
+    let first = spend_bonsai(&other, &coin);
+    let second = spend_bonsai(&other, &first);
+    let third = spend_bonsai(&other, &second);
+
+    let (mut w, dir) = unsynced();
+    let chain: Shared = Arc::new(Mutex::new(Chain {
+        states: true,
+        txs: vec![(20, coin.clone()), (21, first.clone())],
+        _dir: dir,
+        ..Default::default()
+    }));
+    let mut c = serve(chain.clone()).await;
+    assert_eq!(counted(&w), None);
+    // an index that has not read the chain yet starts nothing
+    at(&chain, 100, 20);
+    run(&mut w, &mut c).await;
+    assert_eq!(counted(&w), None);
+    at(&chain, 100, 100);
+    let r = run(&mut w, &mut c).await;
+    assert!(!r.pq_unindexed && !r.bonsai_unindexed);
+    assert_eq!(counted(&w), Some(1));
+    assert_eq!(bonsai_coins(&w), [out(&first)]);
+    assert_eq!(row(&w, &coin).unwrap().yec_delta, 5 * YEC);
+    assert_eq!(row(&w, &first).unwrap().yec_delta, -30_000);
+    assert!(w.addresses().unwrap()[0].used);
+    let split = w.balances().unwrap().yec_pq_by_scheme;
+    assert_eq!(split.scheme(3), 5 * YEC - 30_000);
+
+    // the same history again counts nothing twice
+    at(&chain, 200, 200);
+    run(&mut w, &mut c).await;
+    assert_eq!(counted(&w), Some(1));
+    let more = [(201, second.clone()), (202, third.clone())];
+    chain.lock().unwrap().txs.extend(more);
+    at(&chain, 203, 203);
+    run(&mut w, &mut c).await;
+    assert_eq!(counted(&w), Some(3));
+    assert_eq!(bonsai_coins(&w), [out(&third)]);
+}
+
+/// A transaction that is not in a block yet, or is listed twice, is not a signature more.
+#[tokio::test]
+async fn only_confirmed_bonsai_spends_count_and_each_once() {
+    let (other, _dir) = unsynced();
+    let id = other.bonsai_key_id(0).unwrap();
+    other.start_bonsai_counter(&id, &[]).unwrap();
+    let coin = pay_bonsai(&other, 0, 5 * YEC);
+    let first = spend_bonsai(&other, &coin);
+    let second = spend_bonsai(&other, &first);
+    let (mut w, dir) = unsynced();
+    let listed = vec![
+        Chain::raw(20, &coin),
+        Chain::raw(21, &first),
+        Chain::raw(21, &first),
+        Chain::raw(0, &second),
+        Chain::raw(u64::MAX, &second),
+    ];
+    let chain: Shared = Arc::new(Mutex::new(Chain {
+        tip: 100,
+        index: 100,
+        states: true,
+        bulk: HashMap::from([(w.bonsai_address(0).unwrap(), listed)]),
+        _dir: dir,
+        ..Default::default()
+    }));
+    let mut c = serve(chain.clone()).await;
+    run(&mut w, &mut c).await;
+    assert_eq!(counted(&w), Some(1));
+}
+
+/// A server that refuses Bonsai addresses only: the other post-quantum coins are found, no Bonsai
+/// key may sign, and the Bonsai rows of an earlier server stay. Also in the re-read.
+#[tokio::test]
+async fn a_server_without_bonsai_serves_the_rest() {
+    for recheck in [false, true] {
+        let (mut w, dir) = unsynced();
+        let (slh, bonsai) = (pay_pq(&w, 1, 2 * YEC), pay_bonsai(&w, 0, 3 * YEC));
+        let chain: Shared = Arc::new(Mutex::new(Chain {
+            tip: 100,
+            index: 100,
+            states: true,
+            no_bonsai: true,
+            txs: vec![(95, slh.clone()), (96, bonsai.clone())],
+            _dir: dir,
+            ..Default::default()
+        }));
+        let mut c = serve(chain.clone()).await;
+        let r = run(&mut w, &mut c).await;
+        assert!(r.bonsai_unindexed && !r.pq_unindexed);
+        assert_eq!(state(&w, &slh).0, 95);
+        assert_eq!(w.balances().unwrap().yec_pq_zat, 2 * YEC);
+        assert_eq!(counted(&w), None);
+
+        chain.lock().unwrap().no_bonsai = false;
+        assert!(!run(&mut w, &mut c).await.bonsai_unindexed);
+        assert_eq!(counted(&w), Some(0));
+        assert_eq!(w.balances().unwrap().yec_pq_zat, 5 * YEC);
+
+        chain.lock().unwrap().no_bonsai = true;
+        if recheck {
+            w.store.set_meta("history_recheck", "").unwrap();
+        }
+        let r = run(&mut w, &mut c).await;
+        assert!(r.bonsai_unindexed && !r.history_unchecked);
+        assert_eq!(state(&w, &bonsai).0, 96, "its row stays confirmed");
+
+        // nor is a spend given up as expired that this server would not show
+        let mut spend = spend_bonsai(&w, &bonsai);
+        spend.expiry_height = 105;
+        broadcast(&w, &spend, &bonsai, -30_000);
+        at(&chain, 120, 120);
+        assert!(run(&mut w, &mut c).await.bonsai_unindexed);
+        assert!(state(&w, &spend).1 && state(&w, &spend).2 != "expired");
+        chain.lock().unwrap().no_bonsai = false;
+        for tip in [121, 122] {
+            at(&chain, tip, tip);
+            run(&mut w, &mut c).await;
+        }
+        assert_eq!(state(&w, &spend).2, "expired");
+
+        // what was paid while the server refused is made up for, however long ago
+        let late = pay_bonsai(&w, 2, 7 * YEC);
+        chain.lock().unwrap().txs.push((124, late.clone()));
+        chain.lock().unwrap().no_bonsai = true;
+        for tip in [130, 160] {
+            at(&chain, tip, tip);
+            run(&mut w, &mut c).await;
+            assert!(row(&w, &late).is_none());
+        }
+        chain.lock().unwrap().no_bonsai = false;
+        at(&chain, 161, 161);
+        run(&mut w, &mut c).await;
+        assert_eq!(state(&w, &late).0, 124);
+    }
+}
+
+/// A wallet file from a build that did not look up Bonsai addresses: their history is read from the
+/// birthday once, and not again without a spend.
+#[tokio::test]
+async fn an_older_file_reads_the_bonsai_history_once() {
+    let (other, _dir) = unsynced();
+    let id = other.bonsai_key_id(0).unwrap();
+    other.start_bonsai_counter(&id, &[]).unwrap();
+    let coin = pay_bonsai(&other, 0, 5 * YEC);
+    let spend = spend_bonsai(&other, &coin);
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+    let file = rusqlite::Connection::open(path).unwrap();
+    file.execute("DELETE FROM pq_sig_counters", []).unwrap();
+    drop(file);
+    chain.lock().unwrap().txs = vec![(20, coin), (21, spend.clone())];
+    at(&chain, 101, 101);
+    run(&mut w, &mut c).await;
+    assert_eq!(counted(&w), Some(1));
+    assert_eq!(state(&w, &spend).0, 21);
+    chain.lock().unwrap().ranges.clear();
+    run(&mut w, &mut c).await;
+    let asked = chain.lock().unwrap().ranges.clone();
+    assert!(asked.iter().all(|(from, _)| *from > 21), "{asked:?}");
 }
