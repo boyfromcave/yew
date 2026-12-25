@@ -36,10 +36,22 @@ const asset = (name: string) => `//div[@class='seg']/button[text()='${name}']`;
 async function sendForm(b: Browser) {
   await b.until("the From choices", async () => { await b.click("//nav/a[text()='Send']", 500); await b.click(asset("YEC"), 500); return b.run("return document.querySelector('select')?.options.length > 1"); });
 }
+const TO = "//input[@type='text']", AMOUNT = "//input[@inputmode='decimal']";
+/** Fills the form and asks for its preview until `shown` is on the page. An answer (the From choices, the
+ *  check of the address) may redraw the form under the typing: the fields are then filled again, and
+ *  Preview is pressed only while both hold their text. */
+async function preview(b: Browser, to: string, amount: string, shown: string) {
+  await b.until(`the preview ("${shown}")`, async () => {
+    if ((await b.text()).includes(shown)) return true;
+    if (await b.run<boolean>("return !!document.querySelector('input[type=text]')?.disabled")) return false; // answer pending
+    await b.type(TO, to); await b.type(AMOUNT, amount);
+    if (!await b.holds([[TO, to], [AMOUNT, amount]])) return false;
+    await b.click("//button[text()='Preview']", 500); return false;
+  });
+}
 async function review(b: Browser) {
   await sendForm(b); await b.click(asset("YED")); await b.see("Amount, $");
-  await b.type("//input[@type='text']", "yrfRecipient000000000000000000000000"); await b.type("//input[@inputmode='decimal']", "25.00");
-  await b.click("//button[text()='Preview']"); await b.see("Node verdict");
+  await preview(b, "yrfRecipient000000000000000000000000", "25.00", "Node verdict");
 }
 /** Drags the thumb from its rest to `share` of the track. */
 async function slide(b: Browser, share: number) {
@@ -117,13 +129,7 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
       }, 60000);
       it("a held slider does not confirm under a full drag", async () => {
         await sendForm(b);
-        // tried again as a whole: the From choices' answer may redraw the form under the typing
-        await b.until("the private preview", async () => {
-          if ((await b.text()).includes("Download the private sending files (52 MB)")) return true;
-          if (await b.run<boolean>("return document.querySelector('input[type=text]').disabled")) return false; // answer pending
-          await b.type("//input[@type='text']", "ys1qprivaterecipient00000000000000000000"); await b.type("//input[@inputmode='decimal']", "0.1");
-          await b.click("//button[text()='Preview']", 500); return false;
-        });
+        await preview(b, "ys1qprivaterecipient00000000000000000000", "0.1", "Download the private sending files (52 MB)");
         expect(await b.run("return document.querySelector('input.slide').disabled")).toBe(true);
         expect(await b.run("return getComputedStyle(document.querySelector('input.slide')).borderTopStyle")).toBe("dashed"); // looks held
         await countSent(b); await watch(b); await slide(b, 1); await settle();
@@ -147,13 +153,7 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
       await onboard(b);
       await sendForm(b);
       await b.run("const s = document.querySelector('select'); s.selectedIndex = 1; s.dispatchEvent(new Event('change'))");
-      // tried again as a whole: the check of the address may redraw the form under the typing
-      await b.until("the preview", async () => {
-        if ((await b.text()).includes("back to the same")) return true;
-        if (await b.run<boolean>("return document.querySelector('input[type=text]').disabled")) return false; // answer pending
-        await b.type("//input[@type='text']", "rqf1Recipient0000000000000000000000000000000000000000000000000000"); await b.type("//input[@inputmode='decimal']", "0.1");
-        await b.click("//button[text()='Preview']", 500); return false;
-      });
+      await preview(b, "rqf1Recipient0000000000000000000000000000000000000000000000000000", "0.1", "back to the same");
       // every run of characters without an allowed break must lie on one line
       const r = await b.run<{ broken: string[]; lines: number; overflow: boolean }>(`
         const broken = [], rows = [...document.querySelectorAll('.row .v')];

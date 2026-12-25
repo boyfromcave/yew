@@ -65,16 +65,39 @@ export class Browser {
     }
   }
   see(text: string) { return this.until(`"${text}"`, async () => (await this.text()).includes(text)); }
-  private async elements(xpath: string) { return (await this.req("POST", "/elements", { using: "xpath", value: xpath }) as Record<string, string>[]).map((e) => e[EL]); }
-  click(xpath: string, ms?: number) { return this.until(`click ${xpath}`, async () => { await this.req("POST", `/element/${(await this.elements(xpath))[0]}/click`, {}); return true; }, ms); }
+  /** The `i`th element at `xpath` once it can take input: there, shown, enabled and the topmost at its
+   *  centre (scrolled there); else an error that says which of these it is not. */
+  private async ready(xpath: string, i = 0): Promise<string> {
+    const found = await this.req("POST", "/elements", { using: "xpath", value: xpath }) as Record<string, string>[];
+    if (!found[i]) throw new Error(`no element ${xpath}${i ? ` #${i}` : ""} on the page`);
+    const why = await this.run<string>(`const e = arguments[0]; if (e.disabled) return "disabled";
+      e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect();
+      if (!r.width || !r.height) return "not shown";
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return top && (top === e || e.contains(top)) ? "" : \`covered by \${top?.outerHTML.slice(0, 60) ?? "nothing"}\`;`, found[i]);
+    if (why) throw new Error(`${xpath}${i ? ` #${i}` : ""} is ${why}`);
+    return found[i][EL];
+  }
+  click(xpath: string, ms?: number) { return this.until(`click ${xpath}`, async () => { await this.req("POST", `/element/${await this.ready(xpath)}/click`, {}); return true; }, ms); }
+  /** Types `text` into the `i`th field at `xpath` until the field on the page holds it: a redraw that
+   *  replaces the field under the typing is typed into again. */
   type(xpath: string, text: string, i = 0) {
-    return this.until(`type ${xpath}`, async () => {
-      const el = (await this.elements(xpath))[i];
-      await this.req("POST", `/element/${el}/clear`, {}); await this.req("POST", `/element/${el}/value`, { text }); return true;
+    return this.until(`type ${xpath}${i ? ` #${i}` : ""}`, async () => {
+      const value = (el: string) => this.req("GET", `/element/${el}/property/value`) as Promise<string>;
+      let el = await this.ready(xpath, i);
+      if (await value(el) === text) return true;
+      await this.req("POST", `/element/${el}/clear`, {}); await this.req("POST", `/element/${el}/value`, { text });
+      el = await this.ready(xpath, i);
+      if (await value(el) !== text) throw new Error(`${xpath}${i ? ` #${i}` : ""} holds "${await value(el)}", not the text typed`);
+      return true;
     });
   }
-  rect(css: string) {
-    return this.run<Rect>("const e = document.querySelector(arguments[0]); e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }", css);
+  /** Whether each field at its xpath holds its text now. */
+  holds(fields: [string, string][]) {
+    return this.run<boolean>("return arguments[0].every(([x, t]) => document.evaluate(x, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue?.value === t)", fields);
+  }
+  rect(css: string): Promise<Rect> {
+    return this.until<Rect | null>(`the element ${css}`, () => this.run<Rect | null>("const e = document.querySelector(arguments[0]); if (!e) return null; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }", css)) as Promise<Rect>;
   }
   /** Press at `from`, move to `to` in steps, release: the browser's own mouse or touch input. */
   async drag(from: Point, to: Point, steps = 10) {
