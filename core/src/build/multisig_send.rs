@@ -178,6 +178,8 @@ pub struct MultisigDraftView {
     pub signers: Vec<usize>,
     /// The places of the keys whose record does not verify.
     pub invalid_signers: Vec<usize>,
+    /// Why a node would not relay it, by the container's own figures ([`MultisigDraft::view`]).
+    pub relay_refusals: Vec<String>,
 }
 
 impl MultisigDraftView {
@@ -201,6 +203,18 @@ impl MultisigDraftView {
             n + 1,
             format_money(TOKEN_VALUE)
         ))
+    }
+
+    /// Why a node would not take it yet into its pool for the block `next_height`: it expires
+    /// within `TX_EXPIRING_SOON_THRESHOLD` blocks. A payment of this wallet has at least 4.
+    pub fn expiring_soon(&self, next_height: u64) -> Option<String> {
+        let expiry = u64::from(self.expiry_height);
+        let soon = u64::from(params::TX_EXPIRING_SOON_THRESHOLD);
+        (expiry != 0 && expiry < next_height.saturating_add(soon)).then(|| {
+            format!(
+                "it expires at block {expiry}, too soon for a node to relay it at block {next_height}"
+            )
+        })
     }
 
     /// The lines that show the payment to a co-signer. Until the coins were compared with the
@@ -243,6 +257,9 @@ impl MultisigDraftView {
             h => format!("expiry    block {h}"),
         });
         if let Some(why) = self.send_refusal() {
+            lines.push(format!("note      {why}"));
+        }
+        for why in &self.relay_refusals {
             lines.push(format!("note      {why}"));
         }
         lines
@@ -548,6 +565,44 @@ impl MultisigDraft {
         ))
     }
 
+    /// Why a node would not relay the finished payment, as far as the container shows: a fee below
+    /// the relay floor for its size, an output below the dust threshold, more signature operations
+    /// than a standard transaction has. The builder makes none of these; a file of another program
+    /// can. It is said to a co-signer, and signed as the node signs it.
+    fn relay_refusals(&self) -> Vec<String> {
+        let mut why = Vec::new();
+        let fee = self.fee();
+        if let Ok((size, _)) = self.finished_size() {
+            let floor = params::RELAY_FLOOR_ZAT_PER_KB * size as i64 / 1000;
+            if fee < floor {
+                why.push(format!(
+                    "the fee of {fee} zat is below the {floor} zat a node asks to relay {size} bytes"
+                ));
+            }
+        }
+        for (n, o) in self.tx.vout.iter().enumerate() {
+            let dust = dust_threshold(&o.script_pubkey);
+            if o.value < dust {
+                why.push(format!(
+                    "output {} of {} zat is below the {dust} zat a node relays",
+                    n + 1,
+                    o.value
+                ));
+            }
+        }
+        let script = self.policy.script();
+        let per_input = input_sigops(&self.policy.script_sig(&[]), &script);
+        let p2pkh = |o: &&TxOut| script::p2pkh_hash(&o.script_pubkey).is_some();
+        let sigops = self.tx.vin.len() * per_input + self.tx.vout.iter().filter(p2pkh).count();
+        if sigops > plan::MAX_STANDARD_TX_SIGOPS {
+            why.push(format!(
+                "it has {sigops} signature operations, a node relays at most {}",
+                plan::MAX_STANDARD_TX_SIGOPS
+            ));
+        }
+        why
+    }
+
     /// What it does and who has signed.
     pub fn view(&self) -> MultisigDraftView {
         let digests = self.digests();
@@ -565,6 +620,7 @@ impl MultisigDraft {
             branch_id: self.branch_id,
             signers: places(valid),
             invalid_signers: places(invalid),
+            relay_refusals: self.relay_refusals(),
         }
     }
 
@@ -582,7 +638,8 @@ impl MultisigDraft {
 
     /// Compare the coins made by the transaction `txid` with `raw`, what a server gave for it. The
     /// txid commits to every amount and script in it, so the server need not be believed. `false`:
-    /// this is not that transaction.
+    /// this is not that transaction. A coin that is a mining reward is refused, whatever a server
+    /// says of it: the transaction itself shows it.
     fn check_parent(&self, txid: &[u8; 32], raw: &[u8]) -> Result<bool, MultisigError> {
         let Some((parent, _)) = Transaction::parse(raw).ok().filter(|(_, id)| id == txid) else {
             return Ok(false);
@@ -596,6 +653,13 @@ impl MultisigDraft {
                     .is_some_and(same)
             {
                 return Err(MultisigError::AmountMismatch(i.prevout.display()));
+            }
+        }
+        // A coinbase output goes only into a transaction with no transparent output, and this
+        // spend always has one: the node would refuse it after everyone has signed.
+        if crate::sync::is_coinbase_tx(&parent) {
+            if let Some(i) = self.tx.vin.iter().find(|i| i.prevout.txid == *txid) {
+                return Err(MultisigError::MiningReward(i.prevout.display()));
             }
         }
         Ok(true)
@@ -680,6 +744,16 @@ impl MultisigDraft {
         }
     }
 
+    /// `checked` is the proof that the coins of this very payment were compared.
+    fn check_proof(&self, checked: &CheckedAmounts) -> Result<(), MultisigError> {
+        if checked.0 != self.id() {
+            return Err(MultisigError::AmountsUnknown(
+                "the amounts of another payment were checked".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Sign with each of `keys` that is in the policy and has no valid record yet: every input or
     /// none. Returns how many records were added or replaced. The records of others stay.
     pub fn sign_with(
@@ -692,11 +766,7 @@ impl MultisigDraft {
             return Err(MultisigError::NotActive);
         }
         self.check_next(next)?;
-        if checked.0 != self.id() {
-            return Err(MultisigError::AmountsUnknown(
-                "the amounts of another payment were checked".into(),
-            ));
-        }
+        self.check_proof(checked)?;
         let own: Vec<(usize, &PqKey)> = keys
             .iter()
             .filter_map(|k| Some((self.policy.position(&k.id())?, k)))
@@ -1273,7 +1343,8 @@ fn dust_threshold(script: &[u8]) -> i64 {
 /// opcode; for each multisig opcode that of the most keys, unless the script is the plain output
 /// and the scriptSig is pushes that end in a policy, then of its k. In a P2SH coin the redeem
 /// script is counted. [`input_limit`] counts a spend of this wallet the same way. A script that
-/// cannot be read counts nothing here; the vectors have none.
+/// cannot be read counts nothing here; the vectors have none. The wallet counts a payment it is
+/// shown with it ([`MultisigDraftView::relay_refusals`]).
 pub fn input_sigops(script_sig: &[u8], script_pubkey: &[u8]) -> usize {
     let most = plan::PQ_SIGOP_COST * crate::multisig::MAX_KEYS;
     let pushes = script::pushes(script_sig);
@@ -1625,6 +1696,27 @@ pub async fn sign(
     }
     draft.check_next(next)?;
     let checked = draft.check_amounts(client).await?;
+    sign_checked(wallet, draft, &checked, next, accept_unusual_fee)
+}
+
+/// [`sign`] for a caller that has compared the coins itself, to show the payment with checked
+/// amounts first: `checked` is the proof of that comparison for this very payment
+/// ([`MultisigDraft::check_amounts`]); the proof of another one is refused.
+pub fn sign_checked(
+    wallet: &Wallet,
+    draft: &mut MultisigDraft,
+    checked: &CheckedAmounts,
+    next: &NextBlock,
+    accept_unusual_fee: Option<&str>,
+) -> Result<usize, WalletError> {
+    if draft.network != wallet.network {
+        return Err(MultisigError::ContainerNetwork.into());
+    }
+    if !next.multisig {
+        return Err(MultisigError::NotActive.into());
+    }
+    draft.check_next(next)?;
+    draft.check_proof(checked)?;
     // also the keys watched past the ones handed out: a wallet restored from its phrase signs
     // before the account file is imported
     let search = next_cosigner(wallet)?.saturating_add(COSIGNER_LOOKAHEAD);
@@ -1637,7 +1729,7 @@ pub async fn sign(
     }
     terms::require_ack(&guard(wallet, draft)?, accept_unusual_fee)?;
     let keys: Vec<PqKey> = own.into_iter().map(|k| wallet.cosigner_key(k)).collect();
-    Ok(draft.sign_with(&keys, &checked, next)?)
+    Ok(draft.sign_with(&keys, checked, next)?)
 }
 
 /// Finish `draft` and send it: the amounts are checked again, then it is finished, then both gate layers
@@ -1649,7 +1741,7 @@ pub async fn send(
     validator: &mut Validator,
     draft: &MultisigDraft,
     next: &NextBlock,
-    accept_unusual_fee: Option<&str>,
+    ack: Option<&str>,
 ) -> Result<(String, Option<Validation>), WalletError> {
     if draft.network != wallet.network {
         return Err(MultisigError::ContainerNetwork.into());
@@ -1659,7 +1751,29 @@ pub async fn send(
     }
     // the order of specification 4.3: a coin that differs is named before missing signatures
     draft.check_next(next)?;
-    draft.check_amounts(client).await?;
+    let checked = draft.check_amounts(client).await?;
+    send_checked(wallet, client, validator, draft, &checked, next, ack).await
+}
+
+/// [`send`] for a caller that has compared the coins itself, to show the payment first: `checked`
+/// is the proof of that comparison for this very payment; the proof of another one is refused.
+pub async fn send_checked(
+    wallet: &Wallet,
+    client: &mut CompactClient,
+    validator: &mut Validator,
+    draft: &MultisigDraft,
+    checked: &CheckedAmounts,
+    next: &NextBlock,
+    accept_unusual_fee: Option<&str>,
+) -> Result<(String, Option<Validation>), WalletError> {
+    if draft.network != wallet.network {
+        return Err(MultisigError::ContainerNetwork.into());
+    }
+    if !next.multisig {
+        return Err(MultisigError::NotActive.into());
+    }
+    draft.check_next(next)?;
+    draft.check_proof(checked)?;
     let raw = draft.finalize(next)?;
     terms::require_ack(&guard(wallet, draft)?, accept_unusual_fee)?;
     let path = gate::Path::PqMultisigSpend(draft.policy.hash());
@@ -2109,6 +2223,66 @@ mod tests {
         assert_eq!(refused(&draft(&coins(limit)), &known), mismatch);
     }
 
+    /// A coin made by a coinbase transaction is refused from that transaction alone, after a coin
+    /// that differs. A reward beside the spent coins, and a null txid that is no coinbase, are not.
+    #[test]
+    fn a_mining_reward_is_refused() {
+        let policy = MultisigPolicy::new(2, &[[1; 32], [2; 32], [3; 32]]).unwrap();
+        let own = policy.script();
+        let parent = |txid: [u8; 32], n: u32| {
+            let mut t = Transaction::new_v4();
+            t.vin.push(TxIn::new(OutPoint { txid, n }));
+            for value in [5_000_000, 6_000_000] {
+                t.vout.push(TxOut {
+                    value,
+                    script_pubkey: own.clone(),
+                });
+            }
+            (t.txid().unwrap(), t.serialize().unwrap())
+        };
+        let (reward, reward_raw) = parent([0; 32], u32::MAX);
+        let (plain, plain_raw) = parent([0; 32], 0);
+        let known = HashMap::from([(reward, reward_raw), (plain, plain_raw)]);
+        let draft = |coins: &[([u8; 32], u32, i64)]| {
+            let inputs: Vec<Utxo> = (coins.iter())
+                .map(|(txid, n, value)| Utxo {
+                    outpoint: OutPoint { txid: *txid, n: *n },
+                    address: String::new(),
+                    script: own.clone(),
+                    value: *value,
+                    height: 1,
+                    class: UtxoClass::PqMultisig,
+                    cents: 0,
+                })
+                .collect();
+            let out = TxOut {
+                value: 1_000_000,
+                script_pubkey: script::p2pkh_script(&[5; 20]),
+            };
+            let branch = params::PQREADY_BRANCH_ID;
+            MultisigDraft::new(Network::Regtest, &policy, &inputs, vec![out], 9, branch).unwrap()
+        };
+        let good = draft(&[(plain, 0, 5_000_000), (plain, 1, 6_000_000)]);
+        assert_eq!(
+            good.check_amounts_with(&known),
+            Ok(CheckedAmounts(good.id()))
+        );
+        let second = OutPoint { txid: reward, n: 1 };
+        for coins in [
+            vec![(reward, 1, 6_000_000)],
+            vec![(plain, 0, 5_000_000), (reward, 1, 6_000_000)],
+        ] {
+            let e = draft(&coins).check_amounts_with(&known).unwrap_err();
+            assert_eq!(e, MultisigError::MiningReward(second.display()));
+            assert_eq!(e.code(), "pqmultisig-mining-reward");
+        }
+        let differs = draft(&[(reward, 1, 6_000_001)]);
+        assert_eq!(
+            code(&differs.check_amounts_with(&known)),
+            "pqmultisig-amount-mismatch"
+        );
+    }
+
     /// Specification 3.9: the limit of 16 records, and their size, hold before any key is hashed.
     #[test]
     fn the_record_limit_comes_before_any_hash() {
@@ -2172,8 +2346,22 @@ mod tests {
             let amount = format!(" {} YEC to ", format_money(o.value));
             assert!(checked.iter().any(|l| l.contains(&amount)), "{amount}");
         }
+        // each output's line names its own address, and no two are the same
+        let paying: Vec<&String> = (checked.iter())
+            .filter(|l| l.starts_with("pays") || l.starts_with("change"))
+            .collect();
+        let mut addresses = HashSet::new();
+        for (line, o) in paying.iter().zip(&view.outputs) {
+            let a = output_address(Network::Regtest, &o.script_pubkey);
+            assert!(line.ends_with(&format!(" YEC to {a}")), "{line}");
+            assert_eq!(line.starts_with("change"), view.is_change(o), "{line}");
+            addresses.insert(a);
+        }
+        assert_eq!(addresses.len(), view.outputs.len());
+        assert!(addresses.len() > 1);
         assert_eq!(view.send_refusal(), None);
-        assert!(checked.iter().all(|l| !l.starts_with("note")));
+        let notes: Vec<&String> = checked.iter().filter(|l| l.starts_with("note")).collect();
+        assert_eq!(notes.len(), view.relay_refusals.len());
 
         // an output of exactly TOKEN_VALUE: read and signed as the node does, but said
         let policy = MultisigPolicy::new(2, &[[1; 32], [2; 32], [3; 32]]).unwrap();
@@ -2206,6 +2394,81 @@ mod tests {
         for near in [TOKEN_VALUE - 1, TOKEN_VALUE + 1] {
             assert_eq!(draft(vec![out(near)]).view().send_refusal(), None);
         }
+    }
+
+    /// What a node would not relay is said to a co-signer: a fee below the floor, dust, too many
+    /// signature operations, an expiry in the next blocks. What the builder makes has no note.
+    #[test]
+    fn what_a_node_would_not_relay_is_said() {
+        let policy = MultisigPolicy::new(2, &[[1; 32], [2; 32], [3; 32]]).unwrap();
+        let coin = |n: u32| Utxo {
+            outpoint: OutPoint { txid: [7; 32], n },
+            address: String::new(),
+            script: policy.script(),
+            value: 5_000_000,
+            height: 1,
+            class: UtxoClass::PqMultisig,
+            cents: 0,
+        };
+        let out = |value| TxOut {
+            value,
+            script_pubkey: script::p2pkh_script(&[5; 20]),
+        };
+        let draft = |coins: u32, outs: Vec<TxOut>| {
+            let coins: Vec<Utxo> = (0..coins).map(coin).collect();
+            let branch = params::PQREADY_BRANCH_ID;
+            MultisigDraft::new(Network::Regtest, &policy, &coins, outs, 9, branch).unwrap()
+        };
+        let said = |d: &MultisigDraft| {
+            let v = d.view();
+            let lines = v.lines(Network::Regtest, true);
+            let notes = lines.iter().filter(|l| l.starts_with("note      "));
+            assert_eq!(notes.count(), v.relay_refusals.len());
+            v.relay_refusals
+        };
+        let (size, _) = draft(1, vec![out(1)]).finished_size().unwrap();
+        let floor = params::RELAY_FLOOR_ZAT_PER_KB * size as i64 / 1000;
+        assert!(floor > 100, "{floor}");
+        assert_eq!(said(&draft(1, vec![out(5_000_000 - floor)])), [""; 0]);
+        // the fee: none, and one zat below the floor
+        for fee in [0, floor - 1] {
+            let why = said(&draft(1, vec![out(5_000_000 - fee)]));
+            assert_eq!(why.len(), 1, "{why:?}");
+            assert!(why[0].starts_with(&format!("the fee of {fee} zat is below")));
+        }
+        // dust: 54 zat is the least a P2PKH output may have; the shared address's own is higher
+        let dust = plan::dust_threshold(&out(0).script_pubkey);
+        assert_eq!(dust, 54);
+        assert_eq!(said(&draft(1, vec![out(1_000_000), out(dust)])), [""; 0]);
+        for small in [1, dust - 1] {
+            let why = said(&draft(1, vec![out(1_000_000), out(small)]));
+            assert_eq!(why.len(), 1, "{why:?}");
+            assert!(why[0].starts_with(&format!("output 2 of {small} zat is below")));
+        }
+        let change = |value| TxOut {
+            value,
+            script_pubkey: policy.script(),
+        };
+        let own_dust = dust_threshold(&policy.script());
+        assert_eq!(said(&draft(1, vec![change(own_dust)])), [""; 0]);
+        let why = said(&draft(1, vec![change(own_dust - 1)]));
+        assert!(why[0].starts_with("output 1 of "), "{why:?}");
+        // signature operations: 100 coins of a 2-of-3 are 4,000, a P2PKH output is one more
+        assert_eq!(said(&draft(100, vec![change(1_000_000)])), [""; 0]);
+        assert_eq!(said(&draft(99, vec![out(1_000_000)])), [""; 0]);
+        let why = said(&draft(100, vec![out(1_000_000)]));
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(why[0].starts_with("it has 4001 signature operations"));
+        // the expiry, here block 9: a node wants 3 blocks
+        let view = draft(1, vec![out(1_000_000)]).view();
+        assert_eq!(view.expiring_soon(6), None);
+        for next in [7, 9, 10] {
+            let why = view.expiring_soon(next).unwrap();
+            assert!(why.starts_with("it expires at block 9"), "{why}");
+        }
+        let mut never = view.clone();
+        never.expiry_height = 0;
+        assert_eq!(never.expiring_soon(7), None);
     }
 
     /// The digests are those of `Transaction::sighash`.
