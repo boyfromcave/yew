@@ -12,7 +12,8 @@ import { kindOf, messageOf } from "../core";
 import { parseYecZat, parseYedCents } from "../format";
 import { Vm } from "./base";
 import { localize } from "../prefixes";
-import { hostedParamsText } from "../plain";
+import { downloadSource } from "../plain";
+import { type DownloadResult, STARTING, downloadParamsFiles } from "./params";
 
 export type Asset = "yed" | "yec";
 export interface SendState {
@@ -35,6 +36,8 @@ export interface SendState {
   paramsReady: boolean;
   /** Their download runs, and its last progress. */
   downloading: boolean; fetching: ParamsProgress | null;
+  /** They were downloaded for the preview shown. */
+  downloaded: boolean;
 }
 
 /** Why a valid address of `kind` is not a destination for `asset` (app/lib/screens/send.dart
@@ -52,7 +55,7 @@ export class SendVm extends Vm<SendState> {
   /** `hosted`: a hosted build, whose download errors must not name the mirror field it does not show.
    *  `paramsSources`: where the download fetches from (Settings' Source; none = the core's). */
   constructor(private core: Core, asset: Asset = "yed", private hosted = !!import.meta.env.VITE_DEFAULT_SERVER, private paramsSources: () => string[] = () => []) {
-    super({ asset, to: "", amount: "", memo: "", toKind: "", busy: false, error: "", errorKind: "", yec: null, yed: null, move: null, txid: "", feeAccepted: false, from: "", sources: [], unavailable: [], pq: null, moveDirection: null, yecToPrivate: false, paramsReady: false, downloading: false, fetching: null });
+    super({ asset, to: "", amount: "", memo: "", toKind: "", busy: false, error: "", errorKind: "", yec: null, yed: null, move: null, txid: "", feeAccepted: false, from: "", sources: [], unavailable: [], pq: null, moveDirection: null, yecToPrivate: false, paramsReady: false, downloading: false, fetching: null, downloaded: false });
   }
   /** `g`: the generation a preview was asked for in; its error is dropped, like its answer, once the
    *  user has left that selection (beta3 review). A confirm passes none: its error always shows. */
@@ -60,7 +63,7 @@ export class SendVm extends Vm<SendState> {
     this.set({ busy: true, error: "", errorKind: "" });
     try { await f(); } catch (e) { if (g === undefined || g === this.gen) this.set({ error: messageOf(e), errorKind: kindOf(e) }); } finally { this.set({ busy: false }); }
   }
-  reset() { this.gen++; this.set({ yec: null, yed: null, move: null, moveDirection: null, pq: null, error: "", errorKind: "", txid: "", feeAccepted: false }); }
+  reset() { this.gen++; this.set({ yec: null, yed: null, move: null, moveDirection: null, pq: null, error: "", errorKind: "", txid: "", feeAccepted: false, downloaded: false }); }
   setAsset(asset: Asset) { this.set({ asset }); this.reset(); }
   /** The From chooser's contents: the post-quantum sources and what this build cannot do. A source that
    *  dropped out of the list (spent, a refresh) falls back to Automatic (review YEW-REVIEW-3 L5). */
@@ -138,19 +141,20 @@ export class SendVm extends Vm<SendState> {
     const p = this.state.yec ?? this.state.move;
     if (p && this.paramsMissing && !this.state.downloading && await this.paramsReadyFor(p)) this.set({ paramsReady: true });
   }
+  /** The address a download would use. */
+  get paramsFrom(): string { return downloadSource(this.paramsSources); }
   /** Download the private sending files (52 MB, once; the core checks them against its pins). It goes on
    *  after "Change"; the form is then not redrawn under the user's typing, and an error is dropped. */
-  async downloadParams() {
-    if (this.state.downloading) return;
+  async downloadParams(): Promise<DownloadResult> {
+    if (this.state.downloading) return "failed";
     const update = (patch: Partial<SendState>) => { if (this.provesAtConfirm) this.set(patch); else Object.assign(this.state, patch); };
-    this.set({ downloading: true, fetching: null, error: "", errorKind: "" });
-    let error = "", paramsReady = false;
-    try {
-      await this.core.fetch_params((fetching) => update({ fetching }), this.paramsSources());
-      paramsReady = (await this.core.params_status()).present;
-    } catch (e) { error = this.hosted ? hostedParamsText(messageOf(e)) : messageOf(e); }
-    update({ downloading: false, fetching: null, paramsReady, ...(this.provesAtConfirm ? { error, errorKind: "" } : {}) });
+    this.set({ downloading: true, fetching: STARTING, error: "", errorKind: "" });
+    const { result, error } = await downloadParamsFiles(this.core, this.paramsSources, this.hosted, (fetching) => this.setProgress({ fetching }));
+    const ready = result === "ready";
+    update({ downloading: false, fetching: null, paramsReady: ready, downloaded: ready && this.provesAtConfirm, ...(this.provesAtConfirm ? { error, errorKind: "" } : {}) });
+    return result;
   }
+  cancelDownload() { void this.core.cancel_params().catch(() => {}); }
   /** Move YEC between the own private and public balances. */
   movePreview(direction: MoveDirection, amount: string) {
     const g = this.gen;
@@ -183,7 +187,7 @@ export class SendVm extends Vm<SendState> {
         throw e;
       });
       // a sent payment's form is done with: the next send starts empty (its message included)
-      this.set({ txid: r.txid, yec: null, yed: null, move: null, moveDirection: null, pq: null, feeAccepted: false, to: "", toKind: "", amount: "", memo: "" });
+      this.set({ txid: r.txid, yec: null, yed: null, move: null, moveDirection: null, pq: null, feeAccepted: false, downloaded: false, to: "", toKind: "", amount: "", memo: "" });
     });
   }
 }

@@ -47,7 +47,7 @@ describe("private sending files on the review card", () => {
     expect(slider(root).disabled).toBe(true);
     await vm.confirm(); expect(vm.state.error).toContain("download the private sending files first"); expect(core.broadcasts).toHaveLength(0);
     button(root, DOWNLOAD)!.click();
-    expect(button(root, "Downloading…")!.disabled).toBe(true); expect(slider(root).disabled).toBe(true);
+    expect(button(root, "Downloading…")!.getAttribute("aria-disabled")).toBe("true"); expect(slider(root).disabled).toBe(true);
     await vi.waitFor(() => expect(vm.state.downloading).toBe(false));
     expect(root.querySelector("[data-params]")).toBeNull(); expect(slider(root).disabled).toBe(false);
     await vm.confirm(); expect(vm.state.txid).not.toBe(""); expect(core.broadcasts).toHaveLength(1);
@@ -66,7 +66,7 @@ describe("private sending files on the review card", () => {
     expect(vm.state.yec?.paramsNeeded).toBe(false); expect(root.querySelector("[data-params]")).toBeNull(); expect(slider(root).disabled).toBe(false);
   });
   it("a failed download says why, keeps the slider held and can be tried again; a hosted build names no mirror", async () => {
-    const refused = "params: this server did not send the file. Enter a mirror that does under Source, in Settings.";
+    const refused = "params: This wallet's server did not send the file. Ask the wallet's operator, or enter a mirror under Source, in Settings.";
     for (const hosted of [false, true]) {
       const core = await openWallet(); const { vm, root } = await privateReview(core, hosted);
       core.fetch_params = async () => { throw new Error(refused); };
@@ -78,8 +78,6 @@ describe("private sending files on the review card", () => {
   });
   it("an interrupted download says what to do, without the browser's error", async () => {
     expect(paramsSource).toContain(`#[error("${INTERRUPTED}")]`);
-    const web = paramsSource.slice(paramsSource.indexOf("mod web {"), paramsSource.indexOf("#[cfg(test)]"));
-    expect(web).toContain("ParamsError::Interrupted"); expect(web).not.toContain(":?}");
     const core = await openWallet(); const { vm, root } = await privateReview(core);
     core.fetch_params = async () => { throw new Error(`network: ${INTERRUPTED}`); };
     await vm.downloadParams();

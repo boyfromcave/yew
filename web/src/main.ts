@@ -45,7 +45,8 @@ const defaultServer = !useMock && hostedServer ? hostedServer : defaultServerFor
 /** The hosted build's one server, or "": the server cannot be changed and the proving files come from
  *  this site only (the page's policy allows nothing else). */
 const fixedServer = !useMock && hostedServer ? hostedServer : "";
-/** `?params=<base URL>`: a mirror for the proving files (the test helper); the Settings field. */
+/** `?params=<base URL>`: a mirror for the proving files (the test helper); the Settings field, kept with
+ *  the wallet once it is open. A hosted build ignores it (SettingsVm). */
 const paramsSource = query.get("params") ?? "";
 
 async function makeCore(): Promise<Core> {
@@ -80,7 +81,7 @@ async function main() {
 
   // Receive's addresses are asked for here, before the first sync takes the core: the core answers one
   // call at a time, and behind a sync an address took up to 15 s (beta3, the hosted acceptance run)
-  const opened = async () => { open = true; meta = await keystore.walletMeta(); setNetwork(meta?.network || network); receive.clear(); void receive.prime(); method = await keystore.unlockMethod(); await home.attach(); await home.load(); home.sync(); home.autoSync(meta ? tipProbe(meta.serverUrl, meta.network || network) : undefined); go("home"); route(); };
+  const opened = async () => { open = true; meta = await keystore.walletMeta(); setNetwork(meta?.network || network); await settings.restoreMirror(meta?.paramsMirror); receive.clear(); void receive.prime(); method = await keystore.unlockMethod(); await home.attach(); await home.load(); home.sync(); home.autoSync(meta ? tipProbe(meta.serverUrl, meta.network || network) : undefined); go("home"); route(); };
   // a sync can use up the shown public / post-quantum / YED address (the core moves to the next unused one)
   home.onSynced(() => { yb.onSynced(); void receive.refreshRotating(); });
   const unlockScreen = async (method: "prf" | "passphrase") => {

@@ -10,14 +10,14 @@ nav { display: flex; justify-content: space-around; border-top: 1px solid var(--
 nav a.active { color: var(--yed); font-weight: 600; }
 h2 { font-size: 18px; margin: 16px 0 8px; } h3 { font-size: 16px; margin: 0 0 8px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin: 10px 0; }
-.card.error { border-color: var(--danger); } .card.result { text-align: center; }
+.card.error { border-color: var(--danger); } .card.error, .wrap { overflow-wrap: anywhere; } .card.result { text-align: center; }
 .big { font-size: 34px; font-weight: 700; } .yed { color: var(--yed); } .yec { color: var(--yec); }
 .small, .k { font-size: 13px; color: var(--muted); } .warn { color: var(--danger); font-weight: 600; }
 .row { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; } .row .v { text-align: right; word-break: break-all; }
 button { font: inherit; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--yed); background: var(--yed); color: #fff; cursor: pointer; }
 button.secondary { background: transparent; color: var(--fg); border-color: var(--line); }
 button.danger { background: var(--danger); border-color: var(--danger); }
-button:disabled { opacity: .5; cursor: default; }
+button:disabled, button[aria-disabled=true] { opacity: .5; cursor: default; }
 .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
 label { display: block; margin: 10px 0 4px; font-size: 14px; color: var(--muted); }
 input[type=text], input[type=number], input[type=password], input[type=url], textarea, select { width: 100%; font: inherit; padding: 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
@@ -30,11 +30,15 @@ textarea { min-height: 80px; }
 .slide { width: 100%; height: 48px; -webkit-appearance: none; appearance: none; background: var(--line); border-radius: 24px; outline: none; }
 .slide::-webkit-slider-thumb { -webkit-appearance: none; width: 44px; height: 44px; border-radius: 22px; background: var(--yed); cursor: grab; }
 .slide::-moz-range-thumb { width: 44px; height: 44px; border-radius: 22px; background: var(--yed); border: 0; }
+.slide:disabled { background: transparent; border: 2px dashed var(--line); }
+.slide:disabled::-webkit-slider-thumb { background: var(--muted); opacity: .5; cursor: not-allowed; }
+.slide:disabled::-moz-range-thumb { background: var(--muted); opacity: .5; cursor: not-allowed; }
 .slide-label { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; color: var(--muted); font-size: 14px; }
 .progress .bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; } .progress .fill { height: 100%; background: var(--yec); }
 .qr { max-width: 240px; margin: 12px auto; } .qr svg { width: 100%; height: auto; background: #fff; border-radius: 8px; }
 code.txid, code.addr { display: block; word-break: break-all; font-size: 13px; padding: 8px; background: var(--card); border-radius: 8px; }
 ul.list { list-style: none; padding: 0; margin: 0; } ul.list li { display: flex; justify-content: space-between; gap: 10px; padding: 10px 4px; border-bottom: 1px solid var(--line); cursor: pointer; }
 .pending { color: var(--muted); font-style: italic; }
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 p.trust { margin: 0 0 10px; }
 .netbanner { background: var(--danger); color: #fff; text-align: center; font-size: 14px; font-weight: 600; padding: 6px 12px; }

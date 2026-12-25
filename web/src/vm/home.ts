@@ -4,6 +4,8 @@
 import type { Balances, Core, MiningReward, ParamsProgress, ProgressEvent, RewardPreview } from "../core";
 import { kindOf, messageOf } from "../core";
 import { Vm } from "./base";
+import { downloadSource } from "../plain";
+import { type DownloadResult, STARTING, downloadParamsFiles } from "./params";
 
 export interface HomeState { balances: Balances | null; progress: ProgressEvent | null;
   /** A sync the user sees: one they asked for, the first after opening, or a background catch-up of
@@ -64,8 +66,9 @@ export class HomeVm extends Vm<HomeState> {
   private running: Promise<void> | null = null;
   /** The core's last progress event: shown only while a sync is visible. */
   private lastProgress: ProgressEvent | null = null;
-  /** `paramsSources`: where a reward move's proving files are fetched from (Settings' Source; none = the core's). */
-  constructor(private core: Core, private paramsSources: () => string[] = () => []) { super({ balances: null, progress: null, syncing: false, error: "", network: "", pqNote: "", historyNote: "", behindNote: "", lastSyncAt: null, tip: null, rewards: [], rewardPreview: null, rewardNote: "", rewardParamsFor: "", rewardFetching: null }); }
+  /** `paramsSources`: where a reward move's proving files are fetched from (Settings' Source; none = the core's).
+   *  `hosted`: as SendVm's. */
+  constructor(private core: Core, private paramsSources: () => string[] = () => [], private hosted = !!import.meta.env.VITE_DEFAULT_SERVER) { super({ balances: null, progress: null, syncing: false, error: "", network: "", pqNote: "", historyNote: "", behindNote: "", lastSyncAt: null, tip: null, rewards: [], rewardPreview: null, rewardNote: "", rewardParamsFor: "", rewardFetching: null }); }
   onSynced(f: () => void) { this.synced.push(f); return () => { this.synced = this.synced.filter((g) => g !== f); }; }
   /** The wallet syncs by itself while the page is visible, and checks at once when it becomes visible
    *  again. `probe` answers the server's tip cheaply (`Core.latest_height`); without it every check is
@@ -130,13 +133,17 @@ export class HomeVm extends Vm<HomeState> {
     }
   }
   /** Download the proving parameters (52 MB, once; verified against their pins) and preview the move again. */
-  async fetchParamsForReward() {
-    const address = this.state.rewardParamsFor; if (!address) return;
-    try { await this.core.fetch_params((p) => this.set({ rewardFetching: p }), this.paramsSources()); }
-    catch (e) { this.set({ rewardFetching: null, rewardNote: messageOf(e) }); return; }
-    this.set({ rewardFetching: null });
-    await this.previewReward(address);
+  async fetchParamsForReward(): Promise<DownloadResult> {
+    const address = this.state.rewardParamsFor; if (!address || this.state.rewardFetching) return "failed";
+    this.set({ rewardFetching: STARTING, rewardNote: "" });
+    const { result, error } = await downloadParamsFiles(this.core, this.paramsSources, this.hosted, (p) => this.setProgress({ rewardFetching: p }));
+    this.set({ rewardFetching: null, rewardNote: error });
+    if (result === "ready") await this.previewReward(address);
+    return result;
   }
+  cancelDownload() { void this.core.cancel_params().catch(() => {}); }
+  /** The address a download would use. */
+  get paramsFrom(): string { return downloadSource(this.paramsSources); }
   /** Confirm the previewed move. A flagged fee is shown on the card (its note), so pressing Move accepts it. */
   async confirmReward() {
     const p = this.state.rewardPreview; if (!p) return;

@@ -91,7 +91,7 @@ export function renderMint(root: HTMLElement, vm: YellowbackVm, balances: () => 
         h("div", { class: "actions" }, h("button", { disabled: s.busy || !e.affordable || (!!e.unusualCarrierFeeAck && !s.carrierFeeAccepted), on: { click: () => vm.mintStart() } }, s.busy ? "Preparing…" : "Start: fund the carrier"), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change the amount"))] : null,
       e && s.mint && s.mintId === null ? [reviewCard("Step 1 of 2: the carrier", [["Carrier funds", `${formatYec(e.collateralZat)} YEC + fees`], ["Then", "the MINT locks the vault"]], undefined, []),
         unusualFeeCard(e.feeNote, s.feeAccepted, () => vm.acceptFee()),
-        slideToConfirm("Slide to fund the carrier", () => vm.mintConfirm(), s.busy || (!!e.unusualFeeAck && !s.feeAccepted))] : null,
+        slideToConfirm("Slide to fund the carrier", () => vm.mintConfirm(), s.busy || (!!e.unusualFeeAck && !s.feeAccepted), !!e.unusualFeeAck && !s.feeAccepted && "fee-why")] : null,
       s.finishFee ? [unusualFeeCard(s.finishFee.note, s.feeAccepted, () => vm.acceptFee()),
         s.feeAccepted ? slideToConfirm("Slide to mint at this fee", () => vm.acceptFinishFee(), s.busy) : null] : null,
       s.mintId !== null && s.mintStatus?.inProgress ? [h("div", { class: "card" }, h("h3", null, "Step 2 of 2: the mint"), h("p", { class: "small" }, `carrier ${shorten(s.mintStatus.carrierTxid || s.txid)} · ${s.mintStatus.state}${s.mintStatus.note ? ` · ${s.mintStatus.note}` : ""}`),
@@ -164,7 +164,7 @@ export function renderClaimable(root: HTMLElement, vm: YellowbackVm) {
           h("span", null, h("div", null, `${formatYed(c.cents)} debt · ${formatYec(c.collateralZat)} YEC`), h("div", { class: "small pending" }, `not claimable: above ${usd(c.underwaterAtMicroUsd)} · ${shorten(c.ownerAddress, 8, 4)}`)))))] : null] : null,
       s.claim ? [reviewCard("Claim", [["YED burned (at most)", formatYed(s.claim.maxBurnCents)], ["You receive (at least)", `${formatYec(s.claim.minOutZat)} YEC`], ["Enforcement fee", feeLine(s.claim.item.feeZat)], ["Clause", s.claim.item.claimPath], ["Then", "the carrier is sent now; the claim itself once it is confirmed"]], undefined, []),
         unusualFeeCard(s.claim.feeNote, s.feeAccepted, () => vm.acceptFee()),
-        slideToConfirm("Slide to claim", () => vm.confirm(), s.busy || (!!s.claim.unusualFeeAck && !s.feeAccepted)), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Cancel")] : null);
+        slideToConfirm("Slide to claim", () => vm.confirm(), s.busy || (!!s.claim.unusualFeeAck && !s.feeAccepted), !!s.claim.unusualFeeAck && !s.feeAccepted && "fee-why"), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Cancel")] : null);
   };
   // load first (busy at once), so the first frame never reads "Nothing is claimable" before the node answered
   void vm.loadClaimable(); draw(); return vm.subscribe(draw);
