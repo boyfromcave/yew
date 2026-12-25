@@ -372,8 +372,17 @@ pub fn base58check_encode(payload: &[u8]) -> String {
     bs58::encode(v).into_string()
 }
 
-/// Decode and verify a Base58Check string, returning the payload without its checksum.
+/// The longest string [`base58check_decode`] reads: a Sprout payment address, the longest
+/// Base58Check form any caller takes. It has 2 bytes of version, 64 of address and 4 of checksum;
+/// 70 bytes that begin with `0x16` are always 95 characters. A post-quantum address has 53, a WIF 52.
+pub const MAX_BASE58CHECK: usize = 95;
+
+/// Decode and verify a Base58Check string, returning the payload without its checksum. One over
+/// [`MAX_BASE58CHECK`] is refused unread: the time to decode grows with the square of the length.
 pub fn base58check_decode(s: &str) -> Result<Vec<u8>, KeyError> {
+    if s.len() > MAX_BASE58CHECK {
+        return Err(KeyError::Base58("too long".into()));
+    }
     let v = bs58::decode(s)
         .into_vec()
         .map_err(|e| KeyError::Base58(e.to_string()))?;
@@ -750,10 +759,41 @@ mod tests {
     /// Decode a BIP32 `xprv` (78 bytes: version, depth, fingerprint, child, chain code,
     /// 0x00 ‖ key) into `(chain_code, key)`.
     fn xprv(s: &str) -> ([u8; 32], [u8; 32]) {
-        let p = base58check_decode(s).unwrap();
-        assert_eq!(p.len(), 78);
+        // 111 characters, over `MAX_BASE58CHECK`: no wallet call reads this form
+        let mut p = bs58::decode(s).into_vec().unwrap();
+        p.truncate(78);
+        assert_eq!(base58check_encode(&p), s);
         assert_eq!(p[45], 0);
         (p[13..45].try_into().unwrap(), p[46..78].try_into().unwrap())
+    }
+
+    /// The longest form is read, and nothing longer is decoded at all.
+    #[test]
+    fn base58check_has_a_length_limit() {
+        // the Sprout prefixes of mainnet, and of testnet and regtest (ycash6 `chainparams.cpp`)
+        for prefix in [[0x16, 0x36], [0x16, 0x52]] {
+            for fill in [0, 0xff] {
+                let payload = [&prefix[..], &[fill; 64]].concat();
+                let s = base58check_encode(&payload);
+                assert_eq!(s.len(), MAX_BASE58CHECK);
+                assert_eq!(base58check_decode(&s).unwrap(), payload);
+            }
+        }
+        let too_long = |s: &str| match base58check_decode(s) {
+            Err(KeyError::Base58(why)) => why == "too long",
+            other => panic!("not refused: {other:?}"),
+        };
+        assert!(!too_long(&"z".repeat(MAX_BASE58CHECK)));
+        assert!(too_long(&"z".repeat(MAX_BASE58CHECK + 1)));
+        // one with a right checksum too
+        assert!(too_long(&base58check_encode(&[0x16; 67])));
+        // ten million characters would take hours; every caller answers at once
+        let long = "z".repeat(10_000_000);
+        assert!(too_long(&long));
+        let n = Network::Mainnet;
+        assert!(parse_address(n, &long).is_err());
+        assert!(decode_yec_destination(n, &long).is_err());
+        assert!(decode_wif(n, &long).is_err());
     }
 
     #[test]
