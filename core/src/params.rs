@@ -312,38 +312,68 @@ impl Network {
     /// scheme, so the prefix names the scheme; the address is `Base58Check(version ‖ keyHash)`,
     /// 53 characters. Main FN-DSA-512 `56AEDE` `ybf…` / SLH-DSA-SHA2-128s `56B044` `ybs…`, test
     /// `5721C9` `ytf…` / `572330` `yts…`, regtest `571444` `yrf…` / `5715AA` `yrs…`
-    /// (`ycash6/src/yellowback/params.cpp` `pqAddressVersions`, ycash-dd#166). `None` for a
-    /// scheme outside the registry.
-    pub fn pq_yellowback_version(self, scheme: u8) -> Option<[u8; 3]> {
+    /// (`ycash6/src/yellowback/params.cpp` `pqAddressVersions`, ycash-dd#166). No entry for
+    /// Bonsai: it can never hold YED (the node's vectors reserve and refuse `ybb…`).
+    pub fn pq_yellowback_versions(self) -> &'static [(u8, [u8; 3])] {
         use crate::pq::{SCHEME_FN_DSA_512 as F, SCHEME_SLH_DSA_SHA2_128S as S};
-        Some(match (self, scheme) {
-            (Network::Mainnet, F) => [0x56, 0xAE, 0xDE],
-            (Network::Mainnet, S) => [0x56, 0xB0, 0x44],
-            (Network::Testnet, F) => [0x57, 0x21, 0xC9],
-            (Network::Testnet, S) => [0x57, 0x23, 0x30],
-            (Network::Regtest, F) => [0x57, 0x14, 0x44],
-            (Network::Regtest, S) => [0x57, 0x15, 0xAA],
-            _ => return None,
-        })
+        match self {
+            Network::Mainnet => &[(F, [0x56, 0xAE, 0xDE]), (S, [0x56, 0xB0, 0x44])],
+            Network::Testnet => &[(F, [0x57, 0x21, 0xC9]), (S, [0x57, 0x23, 0x30])],
+            Network::Regtest => &[(F, [0x57, 0x14, 0x44]), (S, [0x57, 0x15, 0xAA])],
+        }
     }
 
-    /// Post-quantum plain-YEC address versions (D-Q-20, D-9): the same `TX_PQPKH` script as the
-    /// post-quantum Yellowback form, one 3-byte version per scheme: main FN-DSA-512 `4DDD04`
-    /// `sqf…` / SLH-DSA-SHA2-128s `4DDE6A` `sqs…`, test `4F6519` `tqf…` / `4F667F` `tqs…`,
-    /// regtest `4C54EF` `rqf…` / `4C5655` `rqs…` (the node's `key_io` `PlainPQAddressVersions`).
+    /// The [`Network::pq_yellowback_versions`] entry of `scheme`.
+    pub fn pq_yellowback_version(self, scheme: u8) -> Option<[u8; 3]> {
+        version_of(self.pq_yellowback_versions(), scheme)
+    }
+
+    /// Post-quantum plain-YEC address versions (D-Q-20, D-9), the one table both directions read:
+    /// the same `TX_PQPKH` script as the post-quantum Yellowback form, one 3-byte version per
+    /// scheme: main FN-DSA-512 `4DDD04` `sqf…` / SLH-DSA-SHA2-128s `4DDE6A` `sqs…`, test `4F6519`
+    /// `tqf…` / `4F667F` `tqs…`, regtest `4C54EF` `rqf…` / `4C5655` `rqs…` (the node's `key_io`
+    /// `PlainPQAddressVersions`).
+    /// Bonsai `4DDC8C` `sqb…`, test `4F64A1` `tqb…`, regtest `4C5477` `rqb…` (the node's
+    /// `pq_bonsai_vectors.json`).
     /// YEW sends YEC to it (`keys::parse_yec_destination`) and syncs its own keys' forms through
     /// lightwalletd's taddr methods, which index `TX_PQPKH` under it.
+    pub fn pq_yec_versions(self) -> &'static [(u8, [u8; 3])] {
+        use crate::pq::{
+            SCHEME_BONSAI as B, SCHEME_FN_DSA_512 as F, SCHEME_SLH_DSA_SHA2_128S as S,
+        };
+        match self {
+            Network::Mainnet => &[
+                (F, [0x4D, 0xDD, 0x04]),
+                (S, [0x4D, 0xDE, 0x6A]),
+                (B, [0x4D, 0xDC, 0x8C]),
+            ],
+            Network::Testnet => &[
+                (F, [0x4F, 0x65, 0x19]),
+                (S, [0x4F, 0x66, 0x7F]),
+                (B, [0x4F, 0x64, 0xA1]),
+            ],
+            Network::Regtest => &[
+                (F, [0x4C, 0x54, 0xEF]),
+                (S, [0x4C, 0x56, 0x55]),
+                (B, [0x4C, 0x54, 0x77]),
+            ],
+        }
+    }
+
+    /// The [`Network::pq_yec_versions`] entry of `scheme`.
     pub fn pq_yec_version(self, scheme: u8) -> Option<[u8; 3]> {
-        use crate::pq::{SCHEME_FN_DSA_512 as F, SCHEME_SLH_DSA_SHA2_128S as S};
-        Some(match (self, scheme) {
-            (Network::Mainnet, F) => [0x4D, 0xDD, 0x04],
-            (Network::Mainnet, S) => [0x4D, 0xDE, 0x6A],
-            (Network::Testnet, F) => [0x4F, 0x65, 0x19],
-            (Network::Testnet, S) => [0x4F, 0x66, 0x7F],
-            (Network::Regtest, F) => [0x4C, 0x54, 0xEF],
-            (Network::Regtest, S) => [0x4C, 0x56, 0x55],
-            _ => return None,
-        })
+        version_of(self.pq_yec_versions(), scheme)
+    }
+
+    /// Falcon multisig address version: `Base58Check(version ‖ policyHash)`, 53 characters, main
+    /// `4DDD99` `sqk…`, test `4F65AE` `tqk…`, regtest `4C5584` `rqk…` (the node's
+    /// `pq_multisig_static.json`). There is no YED form.
+    pub fn pq_multisig_version(self) -> [u8; 3] {
+        match self {
+            Network::Mainnet => [0x4D, 0xDD, 0x99],
+            Network::Testnet => [0x4F, 0x65, 0xAE],
+            Network::Regtest => [0x4C, 0x55, 0x84],
+        }
     }
 
     /// The pre-D-9 2-byte versions (`version ‖ scheme ‖ keyHash`), `(yed, plain)`: never produced
@@ -653,12 +683,61 @@ impl Network {
         }
     }
 
+    /// The first-use height of `feature` (the node's `nPQFeaturesUseHeight`) for a server that has
+    /// no `getblockchaininfo.pqfeatures`. `None`: this build knows of none, so the feature is not
+    /// used. No network has one yet.
+    pub fn pq_first_use_height(self, feature: PqFeature) -> Option<u64> {
+        let [shared, multisig, bonsai] = match self {
+            Network::Mainnet => [None, None, None],
+            Network::Testnet => [None, None, None],
+            Network::Regtest => [None, None, None],
+        };
+        match feature {
+            PqFeature::SharedSignatures => shared,
+            PqFeature::Multisig => multisig,
+            PqFeature::Bonsai => bonsai,
+        }
+    }
+
     /// The network's YED attestor set (U-22, `Params::attestorSetId`): unset on mainnet and
     /// testnet (YED is off there until a release sets it); regtest's comes from the server
     /// (`-yellowbackattestorset`).
     pub fn attestor_set_id(self) -> Option<[u8; 32]> {
         None
     }
+}
+
+/// The post-quantum features of node 6.25.0-beta7 (`PQFeature`, ycash6 `src/main.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PqFeature {
+    /// One signature for all inputs of one post-quantum address ([`crate::pq_shared`]).
+    SharedSignatures,
+    /// Falcon k-of-n multisig ([`crate::multisig`]).
+    Multisig,
+    /// Signature scheme 3 ([`crate::bonsai`]).
+    Bonsai,
+}
+
+impl PqFeature {
+    /// Every feature, in the node's order.
+    pub const ALL: [PqFeature; 3] = [
+        PqFeature::SharedSignatures,
+        PqFeature::Multisig,
+        PqFeature::Bonsai,
+    ];
+
+    /// Its key in `getblockchaininfo.pqfeatures`.
+    pub fn rpc_name(self) -> &'static str {
+        match self {
+            PqFeature::SharedSignatures => "sharedsignatures",
+            PqFeature::Multisig => "multisig",
+            PqFeature::Bonsai => "bonsai",
+        }
+    }
+}
+
+fn version_of(table: &[(u8, [u8; 3])], scheme: u8) -> Option<[u8; 3]> {
+    table.iter().find(|(s, _)| *s == scheme).map(|(_, v)| *v)
 }
 
 /// The consensus branch id of the vault upgrade, `UPGRADE_VAULT` (upgrade plan §15.1, U-9;
@@ -1612,6 +1691,16 @@ mod tests {
             signing_branch_id(Network::Mainnet, VAULT_BRANCH_ID, 3_500_000, Some(10), None),
             Err(BranchError::UnscheduledVault("main"))
         ));
+    }
+
+    /// No network has a first-use height for a beta7 feature yet (ycash6 doc/pqready.md).
+    #[test]
+    fn no_first_use_height_is_known() {
+        for n in [Network::Mainnet, Network::Testnet, Network::Regtest] {
+            for f in PqFeature::ALL {
+                assert_eq!(n.pq_first_use_height(f), None, "{n:?} {f:?}");
+            }
+        }
     }
 
     /// PQREADY (ycash6 doc/pqready.md) before Vault: alone, a transaction for a block between the

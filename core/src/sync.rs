@@ -1026,6 +1026,7 @@ fn unread_coins(
                 | UtxoClass::Vault
                 | UtxoClass::Carrier
                 | UtxoClass::UnknownP2sh
+                | UtxoClass::PqMultisig
                 | UtxoClass::Foreign
         );
         let Some(height) = confirmed_height(wallet, &u.outpoint.txid)?.filter(|h| *h > read) else {
@@ -1086,7 +1087,8 @@ fn collect(
             for o in &mut tx.vout {
                 // Another address may turn out to be an own one.
                 let address = script::p2pkh_hash(&o.script_pubkey).is_some()
-                    || crate::pq::pqpkh_of(&o.script_pubkey).is_some();
+                    || crate::pq::pqpkh_of(&o.script_pubkey).is_some()
+                    || script::pq_multisig_hash(&o.script_pubkey).is_some();
                 if !address {
                     o.script_pubkey
                         .truncate(usize::from(script::is_op_return(&o.script_pubkey)));
@@ -2696,6 +2698,139 @@ mod tests {
                 .filter(|u| u.class == UtxoClass::PqOwned)
                 .all(|u| !poisoned.contains(&u.outpoint)));
         }
+    }
+
+    /// A found transaction keeps the scripts an account or address added during the sync may own: a
+    /// multisig one like a P2PKH or a `TX_PQPKH` one. Any other is cut, an `OP_RETURN` to its first
+    /// byte.
+    #[test]
+    fn a_found_transaction_keeps_a_multisig_script() {
+        let w = Wallet::from_parts(
+            crate::store::Store::open_in_memory().unwrap(),
+            crate::params::Network::Regtest,
+            &[1; 64],
+            None,
+        )
+        .unwrap();
+        let key = |scheme| {
+            let hash = [8; 32];
+            crate::pq::pqpkh_script(&crate::pq::PqKeyId { scheme, hash }).unwrap()
+        };
+        let multisig = script::pq_multisig_script(&[8; 32]);
+        let mut cut = multisig.clone();
+        cut[33] = 0x53;
+        let scripts = [
+            (script::p2pkh_script(&[8; 20]), None),
+            (key(2), None),
+            (multisig, None),
+            (cut, Some(0)),
+            (script::p2sh_script(&[8; 20]), Some(0)),
+            (vec![0x6a, 0x01, 0x07], Some(1)),
+        ];
+        let mut tx = Transaction::new_v4();
+        tx.vin.push(crate::tx::TxIn::new(OutPoint {
+            txid: [1; 32],
+            n: 0,
+        }));
+        for (s, _) in &scripts {
+            tx.vout.push(TxOut {
+                value: 1_000,
+                script_pubkey: s.clone(),
+            });
+        }
+        let run = w.store.begin_found().unwrap();
+        let raw = crate::net::compact::RawTx {
+            data: tx.serialize().unwrap(),
+            height: 5,
+        };
+        collect(
+            &w,
+            &run,
+            true,
+            9,
+            vec![raw],
+            &HashSet::new(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let mut found = 0;
+        each_found(&w, |kept, _, _| {
+            found += 1;
+            for (o, (s, len)) in kept.vout.iter().zip(&scripts) {
+                assert_eq!(o.script_pubkey, s[..len.unwrap_or(s.len())], "{s:02x?}");
+            }
+            assert_eq!(kept.vout.len(), scripts.len());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(found, 1);
+    }
+
+    /// A list the server had not read far enough says nothing about the coins above: those are kept,
+    /// but for the classes no such list decides, a multisig coin among them.
+    #[test]
+    fn unread_coins_leaves_a_multisig_coin_out() {
+        let mut w = Wallet::from_parts(
+            crate::store::Store::open_in_memory().unwrap(),
+            crate::params::Network::Regtest,
+            &[1; 64],
+            None,
+        )
+        .unwrap();
+        let coin = |b: u8, class: UtxoClass, script: Vec<u8>| Utxo {
+            outpoint: OutPoint {
+                txid: [b; 32],
+                n: 0,
+            },
+            address: String::new(),
+            script,
+            value: 1_000,
+            height: 20,
+            class,
+            cents: 0,
+        };
+        let falcon = crate::pq::PqKeyId {
+            scheme: 2,
+            hash: [8; 32],
+        };
+        let coins = [
+            coin(1, UtxoClass::Yec, script::p2pkh_script(&[8; 20])),
+            coin(
+                2,
+                UtxoClass::PqMultisig,
+                script::pq_multisig_script(&[8; 32]),
+            ),
+            coin(
+                3,
+                UtxoClass::PqOwned,
+                crate::pq::pqpkh_script(&falcon).unwrap(),
+            ),
+        ];
+        w.store.replace_utxos(&coins).unwrap();
+        for u in &coins {
+            w.store
+                .upsert_history(&HistoryRow {
+                    txid: u.outpoint.txid,
+                    height: u.height,
+                    yec_delta: u.value,
+                    has_payload: false,
+                    pending: false,
+                    shielded: false,
+                    yed_delta: 0,
+                    kind: String::new(),
+                    verdict: String::new(),
+                    label: String::new(),
+                    labelled: false,
+                })
+                .unwrap();
+        }
+        let kept = |read: u64, pq: bool| -> Vec<[u8; 32]> {
+            let kept = unread_coins(&w, &[], read, pq).unwrap();
+            kept.into_iter().map(|u| u.txid).collect()
+        };
+        assert_eq!(kept(10, false), [[1; 32]]);
+        assert_eq!(kept(10, true), [[3; 32]]);
+        assert!(kept(20, false).is_empty());
     }
 
     /// beta4, step 2b': the server's flag makes a coin a mining reward (and is stored); a stored

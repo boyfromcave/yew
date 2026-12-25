@@ -55,6 +55,8 @@ use crate::script::{self, op, ScriptOp, MAX_SCRIPT_ELEMENT_SIZE};
 pub const SCHEME_SLH_DSA_SHA2_128S: u8 = 0x01;
 /// `pq::SCHEME_FN_DSA_512` (PQClean `falcon-padded-512`; gated by `pqFalconHeight` on the node).
 pub const SCHEME_FN_DSA_512: u8 = 0x02;
+/// `pq::SCHEME_BONSAI`: a plain coin only, never a vault owner or a YED holder ([`crate::bonsai`]).
+pub const SCHEME_BONSAI: u8 = 0x03;
 /// `pq::KEYHASH_SIZE`.
 pub const KEYHASH_SIZE: usize = 32;
 /// `pq::MAX_CHUNK` (= `MAX_SCRIPT_ELEMENT_SIZE`): every chunk of a signature or key but the
@@ -71,6 +73,9 @@ pub const MAX_STANDARD_PQ_SCRIPTSIG: usize = 9_000;
 pub const SEED_SIZE: usize = 48;
 /// The HKDF info prefix of `DerivePQSeed` (12 ASCII bytes).
 pub const DERIVE_INFO: &[u8; 12] = b"Ycash PQ key";
+/// The HKDF info prefix of a multisig co-signer key (`cosignerlabel` of the node's
+/// `pq_multisig_static.json`): another label than [`DERIVE_INFO`], so no seed is shared with it.
+pub const DERIVE_INFO_COSIGNER: &[u8; 21] = b"Ycash PQ multisig key";
 
 type Slh = slh_dsa::Sha2_128s;
 
@@ -166,27 +171,39 @@ pub enum PqError {
     /// More than 16 chunks (no `OP_n` for the count).
     #[error("post-quantum element of {0} bytes needs more than 16 chunks")]
     TooManyChunks(usize),
+    /// A beta7 feature whose code this build does not have.
+    #[error("{0} is not in this build")]
+    NotInBuild(&'static str),
 }
 
-/// `pq::IsKnownScheme`: `0x01` or `0x02` (whether scheme 2 is *active* is the caller's height).
+/// `pq::IsKnownScheme`: `0x01` or `0x02`, the schemes that may own a vault or hold YED (whether
+/// scheme 2 is *active* is the caller's height).
 pub fn is_known_scheme(scheme: u8) -> bool {
     scheme == SCHEME_SLH_DSA_SHA2_128S || scheme == SCHEME_FN_DSA_512
 }
 
-/// `pq::PubKeySize`: 32 | 897, 0 for an unknown scheme.
+/// `pq::IsPlainScheme`: `0x01`, `0x02` or `0x03`, the schemes that may lock a plain coin (whether
+/// one is *active* is the caller's height).
+pub fn is_plain_scheme(scheme: u8) -> bool {
+    is_known_scheme(scheme) || scheme == SCHEME_BONSAI
+}
+
+/// `pq::PubKeySize`: 32 | 897 | 40, 0 for an unknown scheme.
 pub fn pub_key_size(scheme: u8) -> usize {
     match scheme {
         SCHEME_SLH_DSA_SHA2_128S => 32,
         SCHEME_FN_DSA_512 => 897,
+        SCHEME_BONSAI => 40,
         _ => 0,
     }
 }
 
-/// `pq::SigSize` without the hashtype byte: 7,856 | 666, 0 for an unknown scheme.
+/// `pq::SigSize` without the hashtype byte: 7,856 | 666 | 7,812, 0 for an unknown scheme.
 pub fn sig_size(scheme: u8) -> usize {
     match scheme {
         SCHEME_SLH_DSA_SHA2_128S => 7_856,
         SCHEME_FN_DSA_512 => 666,
+        SCHEME_BONSAI => 7_812,
         _ => 0,
     }
 }
@@ -238,7 +255,7 @@ impl PqKeyId {
         })
     }
 
-    /// The scheme is registered.
+    /// The scheme may own a vault or hold YED ([`is_known_scheme`]).
     pub fn is_known(&self) -> bool {
         is_known_scheme(self.scheme)
     }
@@ -248,10 +265,10 @@ impl PqKeyId {
 // TX_PQPKH
 
 /// `GetScriptForDestination(CPQKeyID)`: `20 <hash> OP_scheme OP_CHECKPQSIG` (35 bytes; spec
-/// §2.1). The scheme is pushed as `OP_1`/`OP_2` (`CScript::EncodeOP_N`); `None` for a scheme
-/// outside the registry.
+/// §2.1). The scheme is pushed as `OP_1`..`OP_3` (`CScript::EncodeOP_N`); `None` for a scheme
+/// that locks no plain coin ([`is_plain_scheme`]).
 pub fn pqpkh_script(id: &PqKeyId) -> Option<Vec<u8>> {
-    if !id.is_known() {
+    if !is_plain_scheme(id.scheme) {
         return None;
     }
     let mut s = Vec::with_capacity(PQPKH_SCRIPT_SIZE);
@@ -261,12 +278,22 @@ pub fn pqpkh_script(id: &PqKeyId) -> Option<Vec<u8>> {
     Some(s)
 }
 
-/// The `Solver` match for `TX_PQPKH` (spec §2.1, exact): `size == 35 && s[0] == 0x20 &&
-/// s[33] ∈ {OP_1, OP_2} && s[34] == OP_CHECKPQSIG`. Any other scheme byte is non-standard.
+/// The `Solver` match for `TX_PQPKH` (spec §2.1; ycash6 `src/script/standard.cpp`, exact): `size ==
+/// 35 && s[0] == 0x20 && s[33] ∈ {OP_1, OP_2} && s[34] == OP_CHECKPQSIG`. Any other scheme byte is
+/// non-standard to the node: no address, no post-quantum dust threshold, in no post-quantum balance.
+/// [`pq_coin_of`] also takes scheme 3.
 pub fn pqpkh_of(spk: &[u8]) -> Option<PqKeyId> {
+    pq_coin_of(spk).filter(PqKeyId::is_known)
+}
+
+/// The script of any plain post-quantum coin, scheme 3 included (`IsPQCoin`, ycash6
+/// `src/script/pqshared.cpp`, exact): what a shared signature may group, and what the gate takes for
+/// a post-quantum output. For what the node names or prices, [`pqpkh_of`].
+pub fn pq_coin_of(spk: &[u8]) -> Option<PqKeyId> {
     if spk.len() == PQPKH_SCRIPT_SIZE
         && spk[0] == 0x20
-        && (spk[33] == op::OP_1 || spk[33] == op::OP_1 + 1)
+        && spk[33] >= op::OP_1
+        && is_plain_scheme(spk[33] - op::OP_1 + 1)
         && spk[34] == OP_CHECKPQSIG
     {
         Some(PqKeyId {
@@ -317,9 +344,15 @@ pub fn pqpkh_script_sig(sig_with_hashtype: &[u8], pk: &[u8]) -> Result<Vec<u8>, 
 }
 
 /// The size of [`pq_sig_pushes`] for a scheme, without building it: SLH-DSA 7,938, Falcon 1,577.
-/// `None` for an unknown scheme.
+/// `None` for a scheme that may not own a vault: a redeem asks this for its owner's scheme.
 pub fn pq_sig_pushes_size(scheme: u8) -> Option<usize> {
-    if !is_known_scheme(scheme) {
+    plain_sig_pushes_size(scheme).filter(|_| is_known_scheme(scheme))
+}
+
+/// [`pq_sig_pushes_size`] for the input of any plain coin: also Bonsai, 7,902. `None` for an
+/// unknown scheme.
+pub fn plain_sig_pushes_size(scheme: u8) -> Option<usize> {
+    if !is_plain_scheme(scheme) {
         return None;
     }
     let push_len = |n: usize| -> usize {
@@ -451,11 +484,14 @@ impl PqSeedRoot {
 
     /// `DerivePQSeed(seed, scheme, index)`: the 48-byte key seed of (`scheme`, `index`).
     pub fn derive(&self, scheme: u8, index: u32) -> [u8; SEED_SIZE] {
-        let mut info = [0u8; 17];
-        info[..12].copy_from_slice(DERIVE_INFO);
-        info[12] = scheme;
-        info[13..].copy_from_slice(&index.to_be_bytes());
-        let mut out = [0u8; SEED_SIZE];
+        self.expand(DERIVE_INFO, scheme, index)
+    }
+
+    /// The seed of (`scheme`, `index`) under `label`: info = label ‖ scheme u8 ‖ index u32
+    /// big-endian. `N` is the scheme's seed size (Bonsai's is [`crate::bonsai::SEED_SIZE`]).
+    pub(crate) fn expand<const N: usize>(&self, label: &[u8], scheme: u8, index: u32) -> [u8; N] {
+        let info = [label, &[scheme], &index.to_be_bytes()].concat();
+        let mut out = [0u8; N];
         hkdf_expand(&self.0, &info, &mut out);
         out
     }
@@ -473,6 +509,15 @@ impl PqSeedRoot {
     /// `Wallet::falcon_holder_key`).
     pub fn falcon_key(&self, index: u32) -> PqKey {
         let mut seed = self.derive(SCHEME_FN_DSA_512, index);
+        let k = PqKey::from_seed(SCHEME_FN_DSA_512, &seed).expect("scheme 2, 48 bytes");
+        wipe(&mut seed);
+        k
+    }
+
+    /// The Falcon multisig co-signer key at `index`, under [`DERIVE_INFO_COSIGNER`]
+    /// (`Wallet::cosigner_key`).
+    pub fn cosigner_key(&self, index: u32) -> PqKey {
+        let mut seed: [u8; SEED_SIZE] = self.expand(DERIVE_INFO_COSIGNER, SCHEME_FN_DSA_512, index);
         let k = PqKey::from_seed(SCHEME_FN_DSA_512, &seed).expect("scheme 2, 48 bytes");
         wipe(&mut seed);
         k
@@ -591,9 +636,9 @@ impl PqKey {
     }
 }
 
-/// `pq::Verify`; `false` for an unknown scheme, a wrong size (Falcon: exactly 666 bytes, the
-/// padded form only), or a bad signature. A wallet-side self-check, never a verdict (the node
-/// judges).
+/// `pq::Verify` for schemes 1 and 2 (Bonsai: [`crate::bonsai::verify`]); `false` for another
+/// scheme, a wrong size (Falcon: exactly 666 bytes, the padded form only), or a bad signature. A
+/// wallet-side self-check, never a verdict (the node judges).
 pub fn verify(scheme: u8, pk: &[u8], sig: &[u8], msg: &[u8; 32]) -> bool {
     if !is_known_scheme(scheme) || pk.len() != pub_key_size(scheme) || sig.len() != sig_size(scheme)
     {
@@ -640,12 +685,19 @@ mod tests {
     fn registry_matches_the_node() {
         assert_eq!((pub_key_size(1), sig_size(1)), (32, 7_856));
         assert_eq!((pub_key_size(2), sig_size(2)), (897, 666));
-        assert_eq!((pub_key_size(3), sig_size(0)), (0, 0));
+        assert_eq!((pub_key_size(3), sig_size(3)), (40, 7_812));
+        assert_eq!((pub_key_size(4), sig_size(0)), (0, 0));
         assert!(is_known_scheme(1) && is_known_scheme(2));
         assert!(!is_known_scheme(0) && !is_known_scheme(3));
+        assert!((1..=3).all(is_plain_scheme));
+        assert!(!is_plain_scheme(0) && !is_plain_scheme(4));
         assert_eq!(pq_sig_pushes_size(1), Some(7_938));
         assert_eq!(pq_sig_pushes_size(2), Some(1_577));
         assert_eq!(pq_sig_pushes_size(3), None);
+        assert_eq!(plain_sig_pushes_size(1), Some(7_938));
+        assert_eq!(plain_sig_pushes_size(2), Some(1_577));
+        assert_eq!(plain_sig_pushes_size(3), Some(7_902));
+        assert_eq!(plain_sig_pushes_size(4), None);
     }
 
     /// Every entry of the node's golden vectors, both schemes: seed → pk, keyhash, and msg → sig
@@ -787,11 +839,13 @@ mod tests {
         }
     }
 
-    /// The Falcon-512 KATs the node checks (`tests/vectors/pq_falcon_kat.json`, a byte copy of
-    /// ycash-dd `src/test/data/pq_falcon_kat.json`), replayed through the NIST DRBG: the NIST
+    /// The Falcon-512 KATs of `tests/vectors/pq_falcon_kat.json`, replayed through the NIST DRBG: the NIST
     /// round-3 entries (counts 0–4: keys equal, the signature equals the round-3 compressed
     /// signature in the padded layout) and PQClean's padded KAT (count 0) — an independent check
-    /// of the vendored C against the Falcon reference and PQClean.
+    /// of the vendored C against the Falcon reference and PQClean. The file is an extract of the
+    /// node's `src/test/data/pq_falcon_kat.json`, not a byte copy: the same `r3` and `padded`
+    /// entries, without its `r3_all` list (100 entries), under a shorter comment.
+    /// `scripts/check-node-vectors.sh` does not compare it.
     #[test]
     fn falcon_reproduces_the_nist_kats() {
         let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -911,11 +965,29 @@ mod tests {
         assert_eq!((s[0], s[33], s[34]), (0x20, 0x51, 0xc2));
         let falcon = PqKeyId { scheme: 2, ..id };
         assert_eq!(pqpkh_script(&falcon).unwrap()[33], 0x52);
-        assert_eq!(pqpkh_script(&PqKeyId { scheme: 3, ..id }), None);
-        // scheme 3 as OP_3, scheme pushed as data, a trailing byte, a short hash: not PQPKH
-        let mut t = s.clone();
-        t[33] = 0x53;
-        assert_eq!(pqpkh_of(&t), None);
+        let bonsai = PqKeyId { scheme: 3, ..id };
+        let b = pqpkh_script(&bonsai).unwrap();
+        // scheme 3 is a coin of `IsPQCoin` and nothing to the `Solver`
+        assert_eq!((b[33], pq_coin_of(&b)), (0x53, Some(bonsai)));
+        assert_eq!(pqpkh_of(&b), None);
+        assert_eq!((pqpkh_of(&s), pq_coin_of(&s)), (Some(id), Some(id)));
+        assert!(!bonsai.is_known());
+        assert_eq!(pqpkh_script(&PqKeyId { scheme: 4, ..id }), None);
+        // scheme 4 as OP_4, scheme pushed as data, a trailing byte, a short hash: not PQPKH
+        for op_n in [0x00, 0x50, 0x54, 0x60, 0xff] {
+            let mut t = s.clone();
+            t[33] = op_n;
+            assert_eq!(pqpkh_of(&t), None, "{op_n:#x}");
+            assert_eq!(pq_coin_of(&t), None, "{op_n:#x}");
+        }
+        // the first byte pushes 32 bytes and no other number, whatever the scheme
+        for spk in [&s, &pqpkh_script(&falcon).unwrap(), &b] {
+            for first in (0..=0xff).filter(|f| *f != 0x20) {
+                let mut t = spk.clone();
+                t[0] = first;
+                assert_eq!((pqpkh_of(&t), pq_coin_of(&t)), (None, None), "{first:#x}");
+            }
+        }
         let mut d = s[..33].to_vec();
         d.extend_from_slice(&[0x01, 0x01, 0xc2]);
         assert_eq!(pqpkh_of(&d), None);

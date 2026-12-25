@@ -40,6 +40,21 @@ pub enum StoreError {
     /// A stored value did not parse (class name, number).
     #[error("corrupt store: {0}")]
     Corrupt(String),
+    /// A multisig row's field over its limit ([`Store::upsert_multisig_account`],
+    /// [`Store::upsert_multisig_draft`]).
+    #[error("a multisig {what} of {size} bytes: the most is {max}")]
+    TooLarge {
+        /// The field.
+        what: &'static str,
+        /// Its size.
+        size: usize,
+        /// The limit.
+        max: usize,
+    },
+    /// A key with a limited number of signatures has no counter, or none left
+    /// ([`Store::reserve_pq_signature`]).
+    #[error("this post-quantum key may not sign: {0}")]
+    SignatureLimit(&'static str),
     /// Another sync of the same file started ([`Store::begin_found`]).
     #[error("another sync of this wallet file started; this one stopped")]
     OtherSync,
@@ -50,6 +65,15 @@ pub const SCHEMA_VERSION: i64 = 5;
 
 /// The `chain` column value of an imported key (D-W-11): outside the HD tree.
 pub const CHAIN_IMPORTED: u32 = 2;
+
+/// The chain number of a multisig co-signer key (`wallet::CosignerKeyRef`). Never written to
+/// `addresses`: [`Store::insert_address`] refuses it.
+pub const CHAIN_COSIGNER: u32 = 3;
+
+/// The most bytes of a stored policy: `k ‖ n` and [`crate::multisig::MAX_KEYS`] hashes.
+pub const MAX_MULTISIG_POLICY: usize = 2 + 32 * crate::multisig::MAX_KEYS;
+/// The most bytes of an account's label.
+pub const MAX_MULTISIG_LABEL: usize = 256;
 
 /// One row of `addresses`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -485,6 +509,47 @@ impl VaultRow {
     }
 }
 
+/// One row of `multisig_accounts`: a Falcon multisig address the wallet follows. Public data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultisigAccountRow {
+    /// The policy hash, the address's payload.
+    pub policy_hash: [u8; 32],
+    /// The serialized policy, `k ‖ n ‖ keyHash_1 .. keyHash_n`.
+    pub policy: Vec<u8>,
+    /// The index of the wallet's own co-signer key in the policy; `None` to follow only.
+    pub cosigner_index: Option<u32>,
+    /// The user's name for it.
+    pub label: String,
+    /// The height to look for its coins from.
+    pub birthday: u64,
+}
+
+/// One row of `multisig_drafts`: a spend that waits for signatures, of an account the wallet
+/// follows.
+///
+/// Limits: the number of drafts and accounts is not bounded, and nothing removes a draft whose
+/// `expiry_height` has passed; whoever adds drafts removes them ([`Store::delete_multisig_draft`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultisigDraftRow {
+    /// Which spend: the same for every set of signatures on it.
+    pub id: [u8; 32],
+    /// The policy it spends from ([`MultisigAccountRow::policy_hash`]).
+    pub policy_hash: [u8; 32],
+    /// The container with the signatures so far, at most [`crate::multisig::MAX_CONTAINER`] bytes.
+    pub container: Vec<u8>,
+    /// `nExpiryHeight` (0: none).
+    pub expiry_height: u64,
+}
+
+/// One row of `pq_sig_counters`: the signatures a key with a limit has made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PqSigCounter {
+    /// Signatures made, or begun.
+    pub used: u64,
+    /// `false` when the key may have signed elsewhere (a restored seed): `used` is a lower bound.
+    pub exact: bool,
+}
+
 /// The open wallet database.
 pub struct Store {
     conn: Connection,
@@ -562,7 +627,30 @@ CREATE TABLE IF NOT EXISTS claim_intents (
   delay INTEGER NOT NULL, height INTEGER NOT NULL, state TEXT NOT NULL, spend_txid BLOB NOT NULL,
   note TEXT NOT NULL DEFAULT '', pq_spend_txid BLOB NOT NULL DEFAULT x'',
   refund_script BLOB NOT NULL DEFAULT x'', refund_cents INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (txid, n));
+CREATE TABLE IF NOT EXISTS multisig_utxos (
+  txid BLOB NOT NULL, n INTEGER NOT NULL, address TEXT NOT NULL, script BLOB NOT NULL,
+  value INTEGER NOT NULL, height INTEGER NOT NULL, PRIMARY KEY (txid, n));
+CREATE TABLE IF NOT EXISTS multisig_accounts (
+  policy_hash BLOB PRIMARY KEY, policy BLOB NOT NULL, cosigner_index INTEGER,
+  label TEXT NOT NULL, birthday INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS multisig_drafts (
+  id BLOB PRIMARY KEY, policy_hash BLOB NOT NULL, container BLOB NOT NULL, expiry_height INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pq_sig_counters (
+  scheme INTEGER NOT NULL, hash BLOB NOT NULL, used INTEGER NOT NULL, exact INTEGER NOT NULL,
+  PRIMARY KEY (scheme, hash));
 ";
+
+/// Every coin. Those of class `PQ_MULTISIG` have their own table: a build from before the class
+/// cannot read a `utxos` row that names it, and would fail on the whole table. An outpoint is in one
+/// of the two only ([`Store::put_utxo`]); where another build left it in both, it is the multisig one.
+const COINS: &str = "(SELECT txid, n, address, script, value, height, class, cents FROM utxos
+  WHERE NOT EXISTS (SELECT 1 FROM multisig_utxos m WHERE m.txid = utxos.txid AND m.n = utxos.n)
+  UNION ALL SELECT txid, n, address, script, value, height, 'PQ_MULTISIG', 0 FROM multisig_utxos)";
+
+/// The `utxos` rows whose outpoint is a multisig coin too: a build from before that table, or one
+/// that did not compare the two, wrote them.
+const IN_BOTH: &str = "FROM utxos
+  WHERE EXISTS (SELECT 1 FROM multisig_utxos m WHERE m.txid = utxos.txid AND m.n = utxos.n)";
 
 /// The additive v1 → v2 migration (W2).
 const MIGRATE_1_TO_2: &str = "
@@ -612,6 +700,13 @@ pub struct FoundRow {
     pub shielded: bool,
     /// The transparent part, as `sync::collect` reduced it.
     pub tx: Vec<u8>,
+}
+
+fn at_most(what: &'static str, size: usize, max: usize) -> Result<(), StoreError> {
+    if size > max {
+        return Err(StoreError::TooLarge { what, size, max });
+    }
+    Ok(())
 }
 
 /// The owner columns of a row: `(scheme, hash)`, `(0, x'')` for none.
@@ -744,6 +839,10 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE vaults ADD COLUMN {column} {decl};"))?;
             }
         }
+        // Asked first: a delete takes the write lock also when it finds nothing.
+        if conn.prepare(&format!("SELECT 1 {IN_BOTH}"))?.exists([])? {
+            conn.execute(&format!("DELETE {IN_BOTH}"), [])?;
+        }
         // v2 → v3 (W4) is the two new tables SCHEMA just created; v3 → v4 and v4 → v5 the
         // columns above; v5's `pq_owners` comes from SCHEMA.
         if matches!(
@@ -821,8 +920,12 @@ impl Store {
 
     // ---- addresses
 
-    /// Insert an address row (ignored if the hash is already present).
+    /// Insert an address row (ignored if the hash is already present). A row on
+    /// [`CHAIN_COSIGNER`] is refused: a co-signer key is no address of the wallet.
     pub fn insert_address(&self, row: &AddressRow) -> Result<(), StoreError> {
+        if row.chain == CHAIN_COSIGNER {
+            return Err(StoreError::Corrupt("a co-signer key as an address".into()));
+        }
         self.conn.execute(
             "INSERT OR IGNORE INTO addresses (chain, idx, address_s, address_ye, hash160, used) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![row.chain, row.index, row.address_s, row.address_ye, row.hash160.as_slice(), row.used as i64],
@@ -1028,11 +1131,15 @@ impl Store {
 
     /// Remove one UTXO row (its spend confirmed).
     pub fn remove_utxo(&self, op: &OutPoint) -> Result<(), StoreError> {
-        self.conn.execute(
-            "DELETE FROM utxos WHERE txid = ?1 AND n = ?2",
-            params![op.txid.as_slice(), op.n],
-        )?;
-        Ok(())
+        self.atomically(|| {
+            for table in ["utxos", "multisig_utxos"] {
+                self.conn.execute(
+                    &format!("DELETE FROM {table} WHERE txid = ?1 AND n = ?2"),
+                    params![op.txid.as_slice(), op.n],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Replace the whole UTXO table with `utxos` (the server's set, classified).
@@ -1042,49 +1149,66 @@ impl Store {
 
     /// [`Store::replace_utxos`] within a transaction ([`Store::atomically`]).
     pub(crate) fn put_utxos(&self, utxos: &[Utxo]) -> Result<(), StoreError> {
-        self.conn.execute("DELETE FROM utxos", [])?;
-        {
-            let mut st = self.conn.prepare(
-                "INSERT INTO utxos (txid, n, address, script, value, height, class, cents) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?;
-            for u in utxos {
-                st.execute(params![
-                    u.outpoint.txid.as_slice(),
-                    u.outpoint.n,
-                    u.address,
-                    u.script,
-                    u.value,
-                    u.height as i64,
-                    u.class.as_str(),
-                    u.cents as i64
-                ])?;
-            }
-        }
-        Ok(())
+        self.conn
+            .execute_batch("DELETE FROM utxos; DELETE FROM multisig_utxos;")?;
+        utxos.iter().try_for_each(|u| self.put_utxo(u))
     }
 
     /// Insert or replace one UTXO row (the builders add `PENDING_TOKEN` rows at broadcast;
     /// the next sync's `replace_utxos` re-derives them from the pending record).
     pub fn upsert_utxo(&self, u: &Utxo) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO utxos (txid, n, address, script, value, height, class, cents) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                u.outpoint.txid.as_slice(),
-                u.outpoint.n,
-                u.address,
-                u.script,
-                u.value,
-                u.height as i64,
-                u.class.as_str(),
-                u.cents as i64
-            ],
-        )?;
+        self.atomically(|| {
+            self.remove_utxo(&u.outpoint)?;
+            self.put_utxo(u)
+        })
+    }
+
+    /// Write one coin to the table of its class ([`COINS`]). Refused when the outpoint is in the
+    /// other table; the primary key refuses it in the same one.
+    fn put_utxo(&self, u: &Utxo) -> Result<(), StoreError> {
+        let (txid, height) = (u.outpoint.txid.as_slice(), u.height as i64);
+        let multisig = u.class == UtxoClass::PqMultisig;
+        let other = if multisig { "utxos" } else { "multisig_utxos" };
+        if self
+            .conn
+            .prepare_cached(&format!("SELECT 1 FROM {other} WHERE txid = ?1 AND n = ?2"))?
+            .exists(params![txid, u.outpoint.n])?
+        {
+            return Err(StoreError::Corrupt(format!(
+                "coin {} given twice, as a multisig coin and as another",
+                u.outpoint.display()
+            )));
+        }
+        if multisig {
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO multisig_utxos (txid, n, address, script, value, height) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![txid, u.outpoint.n, u.address, u.script, u.value, height])?;
+        } else {
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO utxos (txid, n, address, script, value, height, class, cents) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?
+                .execute(params![
+                    txid,
+                    u.outpoint.n,
+                    u.address,
+                    u.script,
+                    u.value,
+                    height,
+                    u.class.as_str(),
+                    u.cents as i64
+                ])?;
+        }
         Ok(())
     }
 
     /// Every UTXO.
     pub fn utxos(&self) -> Result<Vec<Utxo>, StoreError> {
-        let mut st = self.conn.prepare("SELECT txid, n, address, script, value, height, class, cents FROM utxos ORDER BY height, txid, n")?;
+        let mut st = self.conn.prepare(&format!(
+            "SELECT txid, n, address, script, value, height, class, cents FROM {COINS} ORDER BY height, txid, n"
+        ))?;
         let rows = st.query_map([], |r| {
             Ok((
                 r.get::<_, Vec<u8>>(0)?,
@@ -1125,7 +1249,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT value, script FROM utxos WHERE txid = ?1 AND n = ?2",
+                &format!("SELECT value, script FROM {COINS} WHERE txid = ?1 AND n = ?2"),
                 params![op.txid.as_slice(), op.n],
                 |r| {
                     Ok(crate::tx::TxOut {
@@ -1142,7 +1266,7 @@ impl Store {
         let c: Option<String> = self
             .conn
             .query_row(
-                "SELECT class FROM utxos WHERE txid = ?1 AND n = ?2",
+                &format!("SELECT class FROM {COINS} WHERE txid = ?1 AND n = ?2"),
                 params![op.txid.as_slice(), op.n],
                 |r| r.get(0),
             )
@@ -1527,6 +1651,7 @@ impl Store {
         tx.execute("DELETE FROM own_tokens WHERE txid = ?1", params![t])?;
         tx.execute("DELETE FROM spent_tokens WHERE spender = ?1", params![t])?;
         tx.execute("DELETE FROM utxos WHERE txid = ?1", params![t])?;
+        tx.execute("DELETE FROM multisig_utxos WHERE txid = ?1", params![t])?;
         tx.execute("DELETE FROM claim_intents WHERE txid = ?1", params![t])?;
         tx.commit()?;
         Ok(())
@@ -1778,6 +1903,184 @@ impl Store {
             params![idx, id.scheme as i64, id.hash.as_slice()],
         )?;
         Ok(())
+    }
+
+    // ---- Falcon multisig and signature counters (additive tables, no schema version change)
+
+    /// Add or replace a multisig account. Refused with [`StoreError::TooLarge`] when its policy or
+    /// label is over [`MAX_MULTISIG_POLICY`] or [`MAX_MULTISIG_LABEL`].
+    pub fn upsert_multisig_account(&self, a: &MultisigAccountRow) -> Result<(), StoreError> {
+        at_most("policy", a.policy.len(), MAX_MULTISIG_POLICY)?;
+        at_most("label", a.label.len(), MAX_MULTISIG_LABEL)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO multisig_accounts (policy_hash, policy, cosigner_index, label, birthday)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                a.policy_hash.as_slice(),
+                a.policy,
+                a.cosigner_index,
+                a.label,
+                a.birthday as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every multisig account, by policy hash.
+    pub fn multisig_accounts(&self) -> Result<Vec<MultisigAccountRow>, StoreError> {
+        let mut q = self.conn.prepare(
+            "SELECT policy_hash, policy, cosigner_index, label, birthday FROM multisig_accounts
+             ORDER BY policy_hash",
+        )?;
+        let mut rows = q.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(MultisigAccountRow {
+                policy_hash: arr32(&r.get::<_, Vec<u8>>(0)?)?,
+                policy: r.get(1)?,
+                cosigner_index: r.get(2)?,
+                label: r.get(3)?,
+                birthday: r.get::<_, i64>(4)? as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Stop following a multisig account, and forget its drafts.
+    pub fn delete_multisig_account(&self, policy_hash: &[u8; 32]) -> Result<(), StoreError> {
+        self.atomically(|| {
+            for table in ["multisig_drafts", "multisig_accounts"] {
+                self.conn.execute(
+                    &format!("DELETE FROM {table} WHERE policy_hash = ?1"),
+                    params![policy_hash.as_slice()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Add or replace a draft of a followed account. Refused without that account, when the draft
+    /// is another account's (its signatures would be lost), and with
+    /// [`StoreError::TooLarge`] when its container is over [`crate::multisig::MAX_CONTAINER`].
+    pub fn upsert_multisig_draft(&self, d: &MultisigDraftRow) -> Result<(), StoreError> {
+        at_most(
+            "container",
+            d.container.len(),
+            crate::multisig::MAX_CONTAINER,
+        )?;
+        let written = self.conn.execute(
+            "INSERT INTO multisig_drafts (id, policy_hash, container, expiry_height)
+             SELECT ?1, policy_hash, ?3, ?4 FROM multisig_accounts WHERE policy_hash = ?2
+             ON CONFLICT (id) DO UPDATE
+             SET container = excluded.container, expiry_height = excluded.expiry_height
+             WHERE policy_hash = excluded.policy_hash",
+            params![
+                d.id.as_slice(),
+                d.policy_hash.as_slice(),
+                d.container,
+                d.expiry_height as i64
+            ],
+        )?;
+        if written == 0 {
+            return Err(StoreError::Corrupt(
+                "a multisig draft of no followed account, or of another one".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every draft, by id.
+    pub fn multisig_drafts(&self) -> Result<Vec<MultisigDraftRow>, StoreError> {
+        let mut q = self.conn.prepare(
+            "SELECT id, policy_hash, container, expiry_height FROM multisig_drafts ORDER BY id",
+        )?;
+        let mut rows = q.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(MultisigDraftRow {
+                id: arr32(&r.get::<_, Vec<u8>>(0)?)?,
+                policy_hash: arr32(&r.get::<_, Vec<u8>>(1)?)?,
+                container: r.get(2)?,
+                expiry_height: r.get::<_, i64>(3)? as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Forget a draft.
+    pub fn delete_multisig_draft(&self, id: &[u8; 32]) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM multisig_drafts WHERE id = ?1",
+            params![id.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Start the signature counter of `key`. A counter that exists stays as it is.
+    pub fn start_pq_sig_counter(
+        &self,
+        key: &crate::pq::PqKeyId,
+        start: PqSigCounter,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO pq_sig_counters (scheme, hash, used, exact) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                key.scheme,
+                key.hash.as_slice(),
+                start.used as i64,
+                start.exact
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The signature counter of `key`.
+    pub fn pq_sig_counter(
+        &self,
+        key: &crate::pq::PqKeyId,
+    ) -> Result<Option<PqSigCounter>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT used, exact FROM pq_sig_counters WHERE scheme = ?1 AND hash = ?2",
+                params![key.scheme, key.hash.as_slice()],
+                |r| {
+                    Ok(PqSigCounter {
+                        used: r.get::<_, i64>(0)? as u64,
+                        exact: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Count one signature of `key` before it is made: the new count is on disk when this returns.
+    /// Refused without a counter, or at `limit`. Not inside [`Store::atomically`], whose error
+    /// would take the count back.
+    pub fn reserve_pq_signature(
+        &self,
+        key: &crate::pq::PqKeyId,
+        limit: u64,
+    ) -> Result<u64, StoreError> {
+        if !self.conn.is_autocommit() {
+            return Err(StoreError::SignatureLimit(
+                "its counter would not be on disk before the signature",
+            ));
+        }
+        self.atomically(|| {
+            let used = self
+                .pq_sig_counter(key)?
+                .ok_or(StoreError::SignatureLimit("it has no signature counter"))?
+                .used;
+            if used >= limit {
+                return Err(StoreError::SignatureLimit("it has no signatures left"));
+            }
+            self.conn.execute(
+                "UPDATE pq_sig_counters SET used = used + 1 WHERE scheme = ?1 AND hash = ?2",
+                params![key.scheme, key.hash.as_slice()],
+            )?;
+            Ok(used + 1)
+        })
     }
 
     // ---- layer-3 provenance verdicts (review YEW-REVIEW-4 M3; additive table)
@@ -2589,6 +2892,384 @@ mod tests {
         assert_eq!(s.provenance(&op, 3).unwrap(), None);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file the code before the beta7 tables wrote (`store_before_beta7.sql`, the dump of one made
+    /// at commit b484876) opens, keeps every row, and gains the four tables at the same version.
+    #[test]
+    fn a_file_from_before_beta7_keeps_its_rows() {
+        const TABLES: [&str; 4] = [
+            "multisig_accounts",
+            "multisig_drafts",
+            "multisig_utxos",
+            "pq_sig_counters",
+        ];
+        let dir = std::env::temp_dir().join(format!("yew-store-beta7-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.sqlite");
+        let p = path.to_str().unwrap();
+        // every row of every table the old file has, as text
+        let rows = |c: &Connection| -> Vec<String> {
+            let mut names = c
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .unwrap();
+            let names: Vec<String> = names
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let mut out = Vec::new();
+            for t in names.iter().filter(|t| !TABLES.contains(&t.as_str())) {
+                let mut q = c.prepare(&format!("SELECT * FROM {t}")).unwrap();
+                let n = q.column_count();
+                let mut found = q.query([]).unwrap();
+                while let Some(r) = found.next().unwrap() {
+                    let cols: Vec<rusqlite::types::Value> =
+                        (0..n).map(|i| r.get(i).unwrap()).collect();
+                    out.push(format!("{t} {cols:?}"));
+                }
+            }
+            out
+        };
+        let old = {
+            let c = Connection::open(p).unwrap();
+            c.execute_batch(include_str!("../tests/vectors/store_before_beta7.sql"))
+                .unwrap();
+            for t in TABLES {
+                assert!(!c.table_exists(None, t).unwrap(), "{t} in the old file");
+            }
+            rows(&c)
+        };
+        for t in [
+            "meta",
+            "addresses",
+            "utxos",
+            "history",
+            "locks",
+            "pq_holders",
+        ] {
+            assert!(old.iter().any(|r| r.starts_with(&format!("{t} "))), "{t}");
+        }
+        for _ in 0..2 {
+            let s = Store::open(p).unwrap();
+            assert_eq!(rows(&s.conn), old);
+            assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("5"));
+            assert_eq!(s.utxos().unwrap().len(), 2);
+            assert_eq!(s.addresses().unwrap().len(), 1);
+            assert!(s.multisig_accounts().unwrap().is_empty());
+            assert!(s.multisig_drafts().unwrap().is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multisig_rows_round_trip() {
+        let s = Store::open_in_memory().unwrap();
+        let account = |n: u8, cosigner_index| MultisigAccountRow {
+            policy_hash: [n; 32],
+            policy: vec![1, 1, n],
+            cosigner_index,
+            label: format!("account {n}"),
+            birthday: 7,
+        };
+        let draft = |id: u8, n: u8| MultisigDraftRow {
+            id: [id; 32],
+            policy_hash: [n; 32],
+            container: vec![id],
+            expiry_height: 40,
+        };
+        let (a, b) = (account(1, Some(u32::MAX)), account(2, None));
+        s.upsert_multisig_account(&b).unwrap();
+        s.upsert_multisig_account(&account(1, None)).unwrap();
+        s.upsert_multisig_account(&a).unwrap();
+        assert_eq!(s.multisig_accounts().unwrap(), [a, b.clone()]);
+        for d in [draft(1, 1), draft(2, 2), draft(3, 2)] {
+            s.upsert_multisig_draft(&d).unwrap();
+        }
+        let signed = MultisigDraftRow {
+            container: vec![9; 5],
+            expiry_height: 41,
+            ..draft(2, 2)
+        };
+        s.upsert_multisig_draft(&signed).unwrap();
+        // the same id for the other account does not take the draft over
+        let taken = s.upsert_multisig_draft(&draft(2, 1));
+        assert!(matches!(taken, Err(StoreError::Corrupt(_))), "{taken:?}");
+        s.delete_multisig_draft(&[3; 32]).unwrap();
+        assert_eq!(s.multisig_drafts().unwrap(), [draft(1, 1), signed.clone()]);
+        // an account goes with its own drafts only
+        s.delete_multisig_account(&[1; 32]).unwrap();
+        assert_eq!(s.multisig_accounts().unwrap(), [b]);
+        assert_eq!(s.multisig_drafts().unwrap(), [signed]);
+    }
+
+    /// A row over a limit, or a draft of no followed account, is refused and leaves the store as it
+    /// was.
+    #[test]
+    fn multisig_rows_are_bounded() {
+        let s = Store::open_in_memory().unwrap();
+        let account = |policy: usize, label: usize| MultisigAccountRow {
+            policy_hash: [1; 32],
+            policy: vec![1; policy],
+            cosigner_index: None,
+            label: "x".repeat(label),
+            birthday: 0,
+        };
+        let draft = |container: usize| MultisigDraftRow {
+            id: [2; 32],
+            policy_hash: [1; 32],
+            container: vec![0; container],
+            expiry_height: 0,
+        };
+        let max = crate::multisig::MAX_CONTAINER;
+        let orphan = s.upsert_multisig_draft(&draft(1));
+        assert!(matches!(orphan, Err(StoreError::Corrupt(_))), "{orphan:?}");
+        assert!(s.multisig_drafts().unwrap().is_empty());
+
+        let largest = account(514, 256);
+        s.upsert_multisig_account(&largest).unwrap();
+        s.upsert_multisig_draft(&draft(max)).unwrap();
+        for (what, refused) in [
+            ("policy", s.upsert_multisig_account(&account(515, 0))),
+            ("label", s.upsert_multisig_account(&account(0, 257))),
+            ("container", s.upsert_multisig_draft(&draft(max + 1))),
+            ("container", s.upsert_multisig_draft(&draft(3_000_000))),
+        ] {
+            assert!(
+                matches!(refused, Err(StoreError::TooLarge { what: w, .. }) if w == what),
+                "{what}: refused as {}",
+                refused
+                    .as_ref()
+                    .map_or_else(|e| e.to_string(), |()| "Ok".into())
+            );
+        }
+        assert_eq!(s.multisig_accounts().unwrap(), [largest]);
+        assert_eq!(s.multisig_drafts().unwrap(), [draft(max)]);
+
+        // the label's limit is in bytes: 128 times a two-byte character is the longest
+        let two_byte = |n: usize| MultisigAccountRow {
+            label: "\u{e9}".repeat(n),
+            ..account(1, 0)
+        };
+        for n in [129, 256] {
+            let refused = s.upsert_multisig_account(&two_byte(n));
+            assert!(
+                matches!(refused, Err(StoreError::TooLarge { what: "label", size, max: 256 }) if size == 2 * n),
+                "label of {n}: refused as {}",
+                refused
+                    .as_ref()
+                    .map_or_else(|e| e.to_string(), |()| "Ok".into())
+            );
+        }
+        s.upsert_multisig_account(&two_byte(128)).unwrap();
+        assert_eq!(s.multisig_accounts().unwrap(), [two_byte(128)]);
+    }
+
+    /// A multisig coin reads back like any other, and is never in `utxos`: a build from before the
+    /// class fails on a row that names it.
+    #[test]
+    fn a_multisig_coin_stays_out_of_the_utxos_table() {
+        // `UtxoClass::parse` at commit b484876
+        const OLD_CLASSES: [&str; 12] = [
+            "YEC",
+            "FEE_RESERVE",
+            "TOKEN",
+            "PENDING_TOKEN",
+            "VAULT",
+            "CARRIER",
+            "UNKNOWN_P2SH",
+            "HELD",
+            "PQ_OWNED",
+            "COINBASE",
+            "PQ_COINBASE",
+            "FOREIGN",
+        ];
+        let mut s = Store::open_in_memory().unwrap();
+        let coin = |b: u8, class: UtxoClass| Utxo {
+            outpoint: OutPoint {
+                txid: [b; 32],
+                n: 1,
+            },
+            address: format!("a{b}"),
+            script: vec![b; 35],
+            value: 1_000 + i64::from(b),
+            height: u64::from(b),
+            class,
+            cents: 0,
+        };
+        let old_rows = |s: &Store| -> Vec<String> {
+            let mut q = s.conn.prepare("SELECT class FROM utxos").unwrap();
+            let rows = q.query_map([], |r| r.get(0)).unwrap();
+            let rows: Vec<String> = rows.collect::<Result<_, _>>().unwrap();
+            for class in &rows {
+                assert!(OLD_CLASSES.contains(&class.as_str()), "{class}");
+            }
+            rows
+        };
+        let multisig = coin(2, UtxoClass::PqMultisig);
+        let all = [
+            coin(1, UtxoClass::Yec),
+            multisig.clone(),
+            coin(3, UtxoClass::Held),
+        ];
+        for _ in 0..2 {
+            s.replace_utxos(&all).unwrap();
+            assert_eq!(s.utxos().unwrap(), all);
+            assert_eq!(old_rows(&s).len(), 2);
+        }
+        let op = multisig.outpoint;
+        assert_eq!(s.utxo_class(&op).unwrap(), Some(UtxoClass::PqMultisig));
+        let out = s.utxo_txout(&op).unwrap().unwrap();
+        assert_eq!((out.value, out.script_pubkey), (1_002, vec![2; 35]));
+
+        // one row per outpoint, also when its class changes
+        for class in [UtxoClass::Held, UtxoClass::PqMultisig] {
+            s.upsert_utxo(&coin(2, class)).unwrap();
+            assert_eq!(s.utxos().unwrap().len(), 3);
+            assert_eq!(s.utxo_class(&op).unwrap(), Some(class));
+            old_rows(&s);
+        }
+        s.remove_utxo(&op).unwrap();
+        assert_eq!(s.utxo_class(&op).unwrap(), None);
+        s.upsert_utxo(&multisig).unwrap();
+        s.forget_tx(&op.txid).unwrap();
+        assert_eq!(s.utxos().unwrap(), [all[0].clone(), all[2].clone()]);
+        s.replace_utxos(&all).unwrap();
+        s.replace_utxos(&[]).unwrap();
+        assert!(s.utxos().unwrap().is_empty());
+    }
+
+    /// An outpoint is in one coin table only: the second row is refused in either order and leaves
+    /// the store as it was. A file that has it in both is read as the multisig coin, and has it in
+    /// one again once opened.
+    #[test]
+    fn an_outpoint_is_in_one_coin_table() {
+        let coin = |b: u8, class: UtxoClass| Utxo {
+            outpoint: OutPoint {
+                txid: [b; 32],
+                n: 1,
+            },
+            address: format!("a{b}"),
+            script: vec![
+                if class == UtxoClass::PqMultisig {
+                    0xc3
+                } else {
+                    b
+                };
+                35
+            ],
+            value: 1_000 + i64::from(b),
+            height: u64::from(b),
+            class,
+            cents: 0,
+        };
+        let (multisig, yec) = (coin(2, UtxoClass::PqMultisig), coin(2, UtxoClass::Yec));
+        let foreign = coin(2, UtxoClass::Foreign);
+        let rest = [coin(1, UtxoClass::Yec), coin(3, UtxoClass::PqMultisig)];
+        let dir = std::env::temp_dir().join(format!("yew-store-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.sqlite");
+        let p = path.to_str().unwrap();
+        let mut s = Store::open(p).unwrap();
+        s.replace_utxos(&rest).unwrap();
+        for (a, b) in [
+            (&multisig, &yec),
+            (&yec, &multisig),
+            (&multisig, &foreign),
+            (&foreign, &multisig),
+            (&yec, &yec),
+            (&multisig, &multisig),
+        ] {
+            let refused = s.replace_utxos(&[a.clone(), b.clone()]);
+            assert!(refused.is_err(), "{:?} then {:?}", a.class, b.class);
+            assert_eq!(s.utxos().unwrap(), rest);
+            // one at a time the last one stands
+            s.upsert_utxo(a).unwrap();
+            s.upsert_utxo(b).unwrap();
+            assert_eq!(s.utxo_class(&b.outpoint).unwrap(), Some(b.class));
+            assert_eq!(s.utxos().unwrap().len(), 3);
+            s.remove_utxo(&b.outpoint).unwrap();
+        }
+
+        let both = |s: &Store| -> i64 {
+            s.conn
+                .query_row(&format!("SELECT COUNT(*) {IN_BOTH}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let all = [rest[0].clone(), multisig.clone(), rest[1].clone()];
+        for class in ["YEC", "FOREIGN"] {
+            s.replace_utxos(&all).unwrap();
+            // the row the build before this check wrote, or the one from before the table
+            s.conn
+                .execute(
+                    "INSERT INTO utxos (txid, n, address, script, value, height, class, cents)
+                     VALUES (?1, 1, 'a2', x'76', 1002, 2, ?2, 0)",
+                    params![[2u8; 32].as_slice(), class],
+                )
+                .unwrap();
+            assert_eq!(both(&s), 1);
+            for opened in [false, true] {
+                if opened {
+                    s = Store::open(p).unwrap();
+                    assert_eq!(both(&s), 0, "{class}");
+                }
+                assert_eq!(s.utxos().unwrap(), all, "{class} {opened}");
+                let op = &multisig.outpoint;
+                assert_eq!(s.utxo_class(op).unwrap(), Some(UtxoClass::PqMultisig));
+                assert_eq!(
+                    s.utxo_txout(op).unwrap().unwrap().script_pubkey,
+                    multisig.script
+                );
+            }
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A signature is counted before it is made: never without a counter, never past the limit,
+    /// never inside a transaction that could take the count back.
+    #[test]
+    fn signature_counter_fails_closed() {
+        let s = Store::open_in_memory().unwrap();
+        let key = crate::pq::PqKeyId {
+            scheme: 3,
+            hash: [1; 32],
+        };
+        let refused = |r: Result<u64, StoreError>| match r {
+            Err(StoreError::SignatureLimit(why)) => why,
+            other => panic!("not refused: {other:?}"),
+        };
+        assert_eq!(
+            refused(s.reserve_pq_signature(&key, 9)),
+            "it has no signature counter"
+        );
+        assert_eq!(s.pq_sig_counter(&key).unwrap(), None);
+        let start = PqSigCounter {
+            used: 1,
+            exact: false,
+        };
+        s.start_pq_sig_counter(&key, start).unwrap();
+        assert_eq!(s.reserve_pq_signature(&key, 3).unwrap(), 2);
+        // starting again never lowers it
+        s.start_pq_sig_counter(&key, start).unwrap();
+        assert_eq!(s.reserve_pq_signature(&key, 3).unwrap(), 3);
+        assert_eq!(
+            refused(s.reserve_pq_signature(&key, 3)),
+            "it has no signatures left"
+        );
+        let nested = s.atomically(|| s.reserve_pq_signature(&key, 9));
+        assert_eq!(
+            refused(nested),
+            "its counter would not be on disk before the signature"
+        );
+        let now = s.pq_sig_counter(&key).unwrap().unwrap();
+        assert_eq!((now.used, now.exact), (3, false));
+        // the same hash under another scheme is another key
+        assert_eq!(
+            s.pq_sig_counter(&crate::pq::PqKeyId { scheme: 2, ..key })
+                .unwrap(),
+            None
+        );
     }
 
     /// What a transaction spends is looked up through an index, also in a file from before it.

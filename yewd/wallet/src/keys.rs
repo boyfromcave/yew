@@ -241,6 +241,20 @@ mod tests {
     use super::*;
     use yew_core::keys::{Chain, KeyRing};
 
+    /// ycashd prints an address for `TX_PQPKH` of schemes 1 and 2, none for scheme 3.
+    #[test]
+    fn a_scheme_3_script_has_no_address() {
+        for (op_n, prefix) in [(0x51, Some("rqs")), (0x52, Some("rqf")), (0x53, None)] {
+            let spk = [&[0x20][..], &[7; 32], &[op_n, 0xc2]].concat();
+            let a = script_address(Network::Regtest, &spk);
+            assert_eq!(a.as_deref().map(|a| &a[..3]), prefix);
+            assert_eq!(
+                yed_address(Network::Regtest, &spk).is_some(),
+                prefix.is_some()
+            );
+        }
+    }
+
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
 
     /// CKDpub over the signer's xpub gives exactly the keys yew-core's `KeyRing` derives privately.

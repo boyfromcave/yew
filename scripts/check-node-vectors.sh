@@ -5,7 +5,8 @@
 #
 # Verifies that YEW's copies of the node's golden vectors (core/tests/vectors/) are the node's
 # files at the commits core/tests/vectors/PIN records, on BOTH node lines (ycash-dd v4.5.0 and
-# ycash6 6.20.0, whose files are byte-identical by workspace rule). The vectors are declared once,
+# ycash6 6.20.0, whose files are byte-identical by workspace rule); the files of FILES_6, which
+# ycash-dd does not have, on ycash6 alone. The vectors are declared once,
 # in the node; YEW only replays them (vault.rs, pq.rs).
 #
 # Fails, never skips: a file that differs, a file missing at the pin, a fetch that fails, a PIN
@@ -17,7 +18,8 @@
 # moved on: re-run scripts/resync-node-vectors.sh); that is not a failure.
 #
 #   scripts/check-node-vectors.sh            # check
-#   scripts/check-node-vectors.sh --files    # print the node paths this script compares
+#   scripts/check-node-vectors.sh --files    # print the node paths this script compares on both lines
+#   scripts/check-node-vectors.sh --files-ycash6    # print the ones it compares with ycash6 alone
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 pin_file="$here/core/tests/vectors/PIN"
@@ -28,10 +30,18 @@ FILES=(
   src/test/data/pq_vectors.json
   src/test/data/pq_wallet_vectors.json
 )
-if [[ "${1:-}" == "--files" ]]; then
-  printf '%s\n' "${FILES[@]}"
-  exit
-fi
+# The ones only ycash6 has (the beta7 post-quantum forms), compared with that line alone.
+FILES_6=(
+  src/test/data/pq_bonsai_kat.json
+  src/test/data/pq_bonsai_vectors.json
+  src/test/data/pq_combined_vectors.json
+  src/test/data/pq_multisig_static.json
+  src/test/data/pq_shared_vectors.json
+)
+case "${1:-}" in
+  --files) printf '%s\n' "${FILES[@]}"; exit ;;
+  --files-ycash6) printf '%s\n' "${FILES_6[@]}"; exit ;;
+esac
 
 # PIN: "<line> <full commit> <branch> <date>" per node line. (No associative arrays: macOS bash 3.2.)
 pin_of() { awk -v l="$1" '$1 == l { print $2 }' "$pin_file"; }
@@ -75,15 +85,18 @@ fetch() {
 }
 
 rc=0
-for path in "${FILES[@]}"; do
+# check_copy <path> <line>...: the copy equals the pinned file on each node line, or rc=1.
+check_copy() {
+  local path="$1" name copy line got from sib
+  shift
   name="$(basename "$path")"
   copy="$here/core/tests/vectors/$name"
   if [[ ! -f "$copy" ]]; then
     echo "check-node-vectors: core/tests/vectors/$name missing (scripts/resync-node-vectors.sh copies it)" >&2
     rc=1
-    continue
+    return 0
   fi
-  for line in ycash-dd ycash6; do
+  for line in "$@"; do
     got="$tmp/$line-$name"
     if ! from="$(fetch "$line" "$path" "$got")"; then
       rc=1
@@ -101,9 +114,11 @@ for path in "${FILES[@]}"; do
         "re-run scripts/resync-node-vectors.sh when the node change has landed" >&2
     fi
   done
-done
+}
+for path in "${FILES[@]}"; do check_copy "$path" ycash-dd ycash6; done
+for path in "${FILES_6[@]}"; do check_copy "$path" ycash6; done
 if [[ $rc -ne 0 ]]; then
   echo "check-node-vectors: FAILED (pins: ycash-dd $PIN_DD, ycash6 $PIN_6)" >&2
   exit 1
 fi
-echo "check-node-vectors: ok (${#FILES[@]} files x 2 node lines; ycash-dd $PIN_DD, ycash6 $PIN_6)"
+echo "check-node-vectors: ok (${#FILES[@]} files x 2 node lines, ${#FILES_6[@]} of ycash6 alone; ycash-dd $PIN_DD, ycash6 $PIN_6)"

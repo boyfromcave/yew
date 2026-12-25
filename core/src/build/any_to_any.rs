@@ -178,7 +178,9 @@ pub fn checked_total(amounts: impl Iterator<Item = i64>) -> Result<i64, PlanErro
 }
 
 /// One post-quantum input's serialized size (`PQSpendInputSize`): the outpoint and sequence (40),
-/// the scriptSig's compact size and the chunked pushes.
+/// the scriptSig's compact size and the chunked pushes. The node counts nothing for scheme 3.
+// A Bonsai spend needs `plain_sig_pushes_size` here (41 becomes 7,945), and `pq_coin_of` with it in
+// `script_sig_size`. `dust_threshold` stays the node's.
 pub fn pq_input_size(scheme: u8) -> usize {
     let ss = pq::pq_sig_pushes_size(scheme).unwrap_or(0);
     40 + if ss > 252 { 3 } else { 1 } + ss
@@ -186,7 +188,8 @@ pub fn pq_input_size(scheme: u8) -> usize {
 
 /// `GetPQDustThreshold` at `ONE_THIRD_DUST_THRESHOLD_RATE` (100 zat/kB): 3 × the fee of the output
 /// plus the input that spends it, the input a post-quantum spend for `TX_PQPKH`, 148 bytes otherwise
-/// (`CTxOut::GetDustThreshold`: 54 zat for P2PKH).
+/// (`CTxOut::GetDustThreshold`: 54 zat for P2PKH, 57 for a scheme 3 output, which the node's
+/// `Solver` does not know).
 pub fn dust_threshold(script: &[u8]) -> i64 {
     let out = 8 + if script.len() > 252 { 3 } else { 1 } + script.len();
     let input = match pq::pqpkh_of(script) {
@@ -278,7 +281,8 @@ pub struct TypeSplit {
 }
 
 impl TypeSplit {
-    /// Count a coin of `value` zat paying `script`.
+    /// Count a coin of `value` zat paying `script`. As the node's `PQSchemeOfScript`, a script of
+    /// scheme 3 is not post-quantum here: only a watched one can reach this, and it counts as ECC.
     pub fn add(&mut self, script: &[u8], value: i64) {
         self.transparent += value;
         if let Some(id) = pq::pqpkh_of(script) {
@@ -809,6 +813,21 @@ mod tests {
         assert_eq!(dust_threshold(&p2pkh), CHANGE_DUST_THRESHOLD);
         assert_eq!(dust_threshold(&pq_script(1, 0)), 2406);
         assert_eq!(dust_threshold(&pq_script(2, 0)), 498);
+        // ycash6 `GetPQDustThreshold`: `CTxOut::GetDustThreshold` for what the `Solver` does not know
+        assert_eq!(dust_threshold(&pq_script(3, 0)), 57);
+        let multisig = crate::script::pq_multisig_script(&[0; 32]);
+        assert_eq!(dust_threshold(&multisig), 57);
+        // nothing here spends either, so both get the P2PKH size
+        for (spk, size) in [
+            (p2pkh.clone(), 108),
+            (pq_script(1, 0), 7_938),
+            (pq_script(2, 0), 1_577),
+            (pq_script(3, 0), 108),
+            (multisig, 108),
+        ] {
+            assert_eq!(script_sig_size(&spk), size, "{spk:02x?}");
+            assert_eq!(crate::tx::script_sig_size_bound(&spk), size, "{spk:02x?}");
+        }
         assert_eq!(pq_input_size(1), crate::params::pq_spend_input_size(1));
         assert_eq!(checked_total([MAX_MONEY].into_iter()), Ok(MAX_MONEY));
         assert_eq!(
@@ -826,6 +845,9 @@ mod tests {
         s.add(&pq_script(2, 2), 9);
         assert_eq!((s.transparent, s.ecc(), s.pq_total()), (579, 500, 79));
         assert_eq!((s.scheme(1), s.scheme(2), s.scheme(9)), (70, 9, 0));
+        // ycash6 `PQSchemeOfScript`: OP_1 and OP_2 only, the rest of the total is ECC
+        s.add(&pq_script(3, 3), 1_000);
+        assert_eq!((s.transparent, s.ecc(), s.pq), (1_579, 1_500, [0, 70, 9]));
     }
 
     #[test]

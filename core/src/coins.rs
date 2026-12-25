@@ -68,6 +68,10 @@ pub enum UtxoClass {
     /// [`UtxoClass::Coinbase`] rule for a `TX_PQPKH` reward, moved only by
     /// [`Path::PqToSapling`](crate::gate::Path::PqToSapling) at the exact amount.
     PqCoinbase,
+    /// A Falcon multisig output (`20 <policyHash> OP_2 OP_CHECKPQMULTISIG`) of a policy the wallet
+    /// follows. k co-signers move it, so it is in no balance of this wallet, pays no fee, and no
+    /// other path selects it; whatever its value, it holds no YED.
+    PqMultisig,
     /// Not to an own key.
     Foreign,
 }
@@ -117,6 +121,7 @@ impl UtxoClass {
             UtxoClass::PqOwned => "PQ_OWNED",
             UtxoClass::Coinbase => "COINBASE",
             UtxoClass::PqCoinbase => "PQ_COINBASE",
+            UtxoClass::PqMultisig => "PQ_MULTISIG",
             UtxoClass::Foreign => "FOREIGN",
         }
     }
@@ -135,6 +140,7 @@ impl UtxoClass {
             "PQ_OWNED" => UtxoClass::PqOwned,
             "COINBASE" => UtxoClass::Coinbase,
             "PQ_COINBASE" => UtxoClass::PqCoinbase,
+            "PQ_MULTISIG" => UtxoClass::PqMultisig,
             "FOREIGN" => UtxoClass::Foreign,
             _ => return None,
         })
@@ -312,6 +318,20 @@ pub fn classify_pq_listed(
         }
         _ => (UtxoClass::Foreign, 0),
     }
+}
+
+/// The class of a Falcon multisig output: [`UtxoClass::PqMultisig`] when `is_own_policy` claims
+/// its policy hash, else `Foreign`; `None` when `script` is not one.
+pub fn classify_pq_multisig(
+    script: &[u8],
+    is_own_policy: impl Fn(&[u8; 32]) -> bool,
+) -> Option<UtxoClass> {
+    let hash = script::pq_multisig_hash(script)?;
+    Some(if is_own_policy(&hash) {
+        UtxoClass::PqMultisig
+    } else {
+        UtxoClass::Foreign
+    })
 }
 
 /// The YEC held at the wallet's own post-quantum keys (class [`UtxoClass::PqOwned`]), zat: in
@@ -812,6 +832,77 @@ mod tests {
         assert!(!UtxoClass::PqOwned.counts_as_yec());
         assert!(!UtxoClass::PqOwned.transfer_spendable());
         assert!(!UtxoClass::PqOwned.mint_spendable());
+    }
+
+    /// A multisig coin is a class of its own: in no balance, spendable by no path, and never a fee
+    /// source, even when it is the only coin or the smallest one.
+    #[test]
+    fn multisig_coin_is_never_spendable() {
+        use UtxoClass::PqMultisig;
+        let script = script::pq_multisig_script(&[8; 32]);
+        assert_eq!(
+            classify_pq_multisig(&script, |h| *h == [8; 32]),
+            Some(PqMultisig)
+        );
+        assert_eq!(
+            classify_pq_multisig(&script, |_| false),
+            Some(UtxoClass::Foreign)
+        );
+        for other in [
+            script::p2pkh_script(&[8; 20]),
+            crate::pq::pqpkh_script(&crate::pq::PqKeyId {
+                scheme: 2,
+                hash: [8; 32],
+            })
+            .unwrap(),
+        ] {
+            assert_eq!(classify_pq_multisig(&other, |_| true), None);
+        }
+        // the other classifiers never take one for a coin of a single key
+        let none = HashMap::new();
+        let op = u(1, 0, PqMultisig).outpoint;
+        assert_eq!(classify_pqpkh(&script, |_| true), None);
+        for value in [TOKEN_VALUE, 1_000_000] {
+            assert_eq!(
+                classify(&op, &script, value, |_| true, &none).0,
+                UtxoClass::Foreign
+            );
+            assert_eq!(
+                classify_pq_listed(&op, &script, value, |_| true, &none).0,
+                UtxoClass::Foreign
+            );
+        }
+
+        assert_eq!(PqMultisig.as_str(), "PQ_MULTISIG");
+        assert_eq!(UtxoClass::parse("PQ_MULTISIG"), Some(PqMultisig));
+        assert_eq!(coinbase_class(PqMultisig), PqMultisig);
+        assert!(!PqMultisig.yec_spendable() && !PqMultisig.counts_as_yec());
+        assert!(!PqMultisig.transfer_spendable() && !PqMultisig.mint_spendable());
+        assert!(!PqMultisig.redeem_spendable() && !PqMultisig.claim_spendable());
+        assert!(!PqMultisig.is_coinbase());
+
+        let mut coins = vec![u(1, 5_000, PqMultisig), u(2, 90_000_000, PqMultisig)];
+        assert_eq!(yec_balances(&coins), (0, 0));
+        assert_eq!(yed_balances(&coins), (0, 0));
+        assert_eq!(pq_yec_balance(&coins), 0);
+        for reserve in [false, true] {
+            assert_eq!(
+                select_yec(&coins, 1_000, reserve),
+                Err(CoinError::Insufficient {
+                    need: 1_000,
+                    have: 0
+                })
+            );
+            assert!(select_yec_linking(&coins, 1_000, reserve, true).is_err());
+        }
+        coins.push(u(3, 6_000, UtxoClass::Yec));
+        apply_fee_reserve(&mut coins);
+        assert_eq!(coins[0].class, PqMultisig);
+        assert_eq!(coins[1].class, PqMultisig);
+        assert_eq!(coins[2].class, UtxoClass::FeeReserve);
+        let picked = select_yec(&coins, 1_000, true).unwrap();
+        assert_eq!(picked, [coins[2].clone()]);
+        assert!(select_yec(&coins, 7_000, true).is_err());
     }
 
     #[test]

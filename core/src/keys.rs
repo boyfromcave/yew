@@ -57,6 +57,14 @@ pub enum KeyError {
     /// decodes only that one (`sendtoaddress` refuses the YED form), so YEW refuses it too.
     #[error("{0} is a post-quantum YED address (yb…); to send YEC to the same wallet, ask for its sq… address")]
     PqYedAddress(String),
+    /// A Bonsai address (`sqb…`/`tqb…`/`rqb…`, scheme 3) where one to pay was expected.
+    #[error(
+        "{0} is a Bonsai post-quantum address: this build cannot pay it, and it can never hold YED"
+    )]
+    BonsaiAddress(String),
+    /// A Falcon multisig address (`sqk…`/`tqk…`/`rqk…`) where one to pay was expected.
+    #[error("{0} is a post-quantum multisig address: this build cannot pay it, and it can never hold YED")]
+    PqMultisigAddress(String),
 }
 
 type HmacSha512 = Hmac<Sha512>;
@@ -364,8 +372,17 @@ pub fn base58check_encode(payload: &[u8]) -> String {
     bs58::encode(v).into_string()
 }
 
-/// Decode and verify a Base58Check string, returning the payload without its checksum.
+/// The longest string [`base58check_decode`] reads: a Sprout payment address, the longest
+/// Base58Check form any caller takes. It has 2 bytes of version, 64 of address and 4 of checksum;
+/// 70 bytes that begin with `0x16` are always 95 characters. A post-quantum address has 53, a WIF 52.
+pub const MAX_BASE58CHECK: usize = 95;
+
+/// Decode and verify a Base58Check string, returning the payload without its checksum. One over
+/// [`MAX_BASE58CHECK`] is refused unread: the time to decode grows with the square of the length.
 pub fn base58check_decode(s: &str) -> Result<Vec<u8>, KeyError> {
+    if s.len() > MAX_BASE58CHECK {
+        return Err(KeyError::Base58("too long".into()));
+    }
     let v = bs58::decode(s)
         .into_vec()
         .map_err(|e| KeyError::Base58(e.to_string()))?;
@@ -402,71 +419,76 @@ pub fn encode_yellowback(network: Network, hash: &[u8; 20]) -> String {
     encode_prefixed(network.yellowback_prefix(), hash)
 }
 
-/// `Base58Check(version ‖ keyHash)` under `version(scheme)` (D-9: the 3-byte version names the
-/// network, the coin and the scheme). `None` for a scheme outside the registry.
-fn encode_pq(id: &crate::pq::PqKeyId, version: impl Fn(u8) -> Option<[u8; 3]>) -> Option<String> {
-    if !id.is_known() {
-        return None;
-    }
-    let mut payload = Vec::with_capacity(35);
-    payload.extend_from_slice(&version(id.scheme)?);
-    payload.extend_from_slice(&id.hash);
-    Some(base58check_encode(&payload))
+/// `Base58Check(version ‖ hash)` (D-9: the 3-byte version names the network, the coin and the
+/// scheme).
+fn encode_pq(version: [u8; 3], hash: &[u8; 32]) -> String {
+    base58check_encode(&[&version[..], hash].concat())
 }
 
-/// The inverse of [`encode_pq`]: 35 payload bytes whose first three are `version(s)` for a
-/// registered scheme `s` (one table for both directions). Any other version, length or scheme
-/// is refused, the pre-D-9 form (`version2 ‖ scheme ‖ keyHash`) among them.
-fn decode_pq(
-    payload: &[u8],
-    version: impl Fn(u8) -> Option<[u8; 3]>,
-) -> Option<crate::pq::PqKeyId> {
-    if payload.len() != 35 {
-        return None;
-    }
-    for scheme in [
-        crate::pq::SCHEME_SLH_DSA_SHA2_128S,
-        crate::pq::SCHEME_FN_DSA_512,
-    ] {
-        if version(scheme).is_some_and(|v| payload[..3] == v) {
-            let id = crate::pq::PqKeyId {
-                scheme,
-                hash: payload[3..].try_into().ok()?,
-            };
-            return id.is_known().then_some(id);
-        }
-    }
-    None
+/// The inverse of [`encode_pq`]: 35 payload bytes whose first three are a version of `table` (the
+/// table the encoder reads). Any other version or length is refused, the pre-D-9 form
+/// (`version2 ‖ scheme ‖ keyHash`) among them.
+fn decode_pq(payload: &[u8], table: &[(u8, [u8; 3])]) -> Option<crate::pq::PqKeyId> {
+    let (version, hash) = payload.split_first_chunk::<3>()?;
+    let hash = hash.try_into().ok()?;
+    let (scheme, _) = table.iter().find(|(_, v)| v == version)?;
+    Some(crate::pq::PqKeyId {
+        scheme: *scheme,
+        hash,
+    })
 }
 
 /// The post-quantum Yellowback address of a `CPQKeyID` (quantum spec §4, D-9):
 /// `Base58Check(version ‖ keyHash)`, `ybf…`/`ybs…` (test `ytf…`/`yts…`, regtest `yrf…`/`yrs…`),
-/// 53 characters (`yellowback::EncodeAddress(const CPQKeyID&)`). `None` for a scheme outside the
-/// registry (the node returns "").
+/// 53 characters (`yellowback::EncodeAddress(const CPQKeyID&)`). `None` for a scheme that cannot
+/// hold YED (the node returns "").
 pub fn encode_pq_yellowback(network: Network, id: &crate::pq::PqKeyId) -> Option<String> {
-    encode_pq(id, |s| network.pq_yellowback_version(s))
+    Some(encode_pq(
+        network.pq_yellowback_version(id.scheme)?,
+        &id.hash,
+    ))
 }
 
 /// Decode a post-quantum Yellowback address of `network` (`yellowback::DecodeAddress(…,
 /// CPQKeyID&)`): 35 payload bytes under one of the network's two PQ versions.
 pub fn parse_pq_address(network: Network, s: &str) -> Result<crate::pq::PqKeyId, KeyError> {
     let payload = base58check_decode(s)?;
-    decode_pq(&payload, |sc| network.pq_yellowback_version(sc))
+    decode_pq(&payload, network.pq_yellowback_versions())
         .ok_or_else(|| KeyError::WrongNetwork(network, s.to_string()))
 }
 
 /// The post-quantum plain-YEC address of a `CPQKeyID` (D-Q-20, D-9): `Base58Check(version ‖
-/// keyHash)`, `sqf…`/`sqs…` (test `tqf…`/`tqs…`, regtest `rqf…`/`rqs…`), 53 characters. `None`
-/// for an unregistered scheme.
+/// keyHash)`, `sqf…`/`sqs…`/`sqb…` (test `tqf…`/`tqs…`/`tqb…`, regtest `rqf…`/`rqs…`/`rqb…`), 53
+/// characters. `None` for a scheme without a version.
 pub fn encode_pq_yec(network: Network, id: &crate::pq::PqKeyId) -> Option<String> {
-    encode_pq(id, |s| network.pq_yec_version(s))
+    Some(encode_pq(network.pq_yec_version(id.scheme)?, &id.hash))
 }
 
-/// Decode a post-quantum plain-YEC address of `network` (D-Q-20, D-9): 35 payload bytes under one
-/// of the network's two plain PQ versions.
+/// Decode a post-quantum plain-YEC address of `network` (D-Q-20, D-9) that this build pays and
+/// spends: schemes 1 and 2. A Bonsai one is refused with [`KeyError::BonsaiAddress`];
+/// [`decode_yec_destination`] reads it.
 pub fn parse_pq_yec_address(network: Network, s: &str) -> Result<crate::pq::PqKeyId, KeyError> {
     let payload = base58check_decode(s)?;
-    decode_pq(&payload, |sc| network.pq_yec_version(sc))
+    let id = decode_pq(&payload, network.pq_yec_versions())
+        .ok_or_else(|| KeyError::WrongNetwork(network, s.to_string()))?;
+    if !id.is_known() {
+        return Err(KeyError::BonsaiAddress(s.to_string()));
+    }
+    Ok(id)
+}
+
+/// The Falcon multisig address of a policy hash: `sqk…` (test `tqk…`, regtest `rqk…`), 53
+/// characters.
+pub fn encode_pq_multisig(network: Network, policy_hash: &[u8; 32]) -> String {
+    encode_pq(network.pq_multisig_version(), policy_hash)
+}
+
+/// The policy hash of a Falcon multisig address of `network`.
+pub fn parse_pq_multisig_address(network: Network, s: &str) -> Result<[u8; 32], KeyError> {
+    let payload = base58check_decode(s)?;
+    payload
+        .strip_prefix(&network.pq_multisig_version())
+        .and_then(|h| h.try_into().ok())
         .ok_or_else(|| KeyError::WrongNetwork(network, s.to_string()))
 }
 
@@ -484,12 +506,13 @@ pub fn parse_legacy_pq_address(network: Network, s: &str, yed: bool) -> Option<c
     crate::pq::PqKeyId::from_bytes(&payload[2..]).filter(|id| id.is_known())
 }
 
-/// The scheme's display name (`"SLH-DSA-SHA2-128s"`, `"FN-DSA-512"`), the names the node's
-/// balance and listing calls use (beta2 D-9 / W1.5). `None` outside the registry.
+/// The scheme's display name (`"SLH-DSA-SHA2-128s"`, `"FN-DSA-512"`, `"Bonsai"`), the names the
+/// node's balance and listing calls use (beta2 D-9 / W1.5). `None` outside the registry.
 pub fn pq_scheme_name(scheme: u8) -> Option<&'static str> {
     match scheme {
         crate::pq::SCHEME_SLH_DSA_SHA2_128S => Some("SLH-DSA-SHA2-128s"),
         crate::pq::SCHEME_FN_DSA_512 => Some("FN-DSA-512"),
+        crate::pq::SCHEME_BONSAI => Some("Bonsai"),
         _ => None,
     }
 }
@@ -506,7 +529,8 @@ pub enum YedDestination {
 
 /// Parse a YED destination of `network`: the 20-byte forms of [`parse_address`] (a P2SH address
 /// is refused: YED goes to a key) or a 53-character post-quantum Yellowback address. A
-/// post-quantum YEC address (`sq…`) is refused with [`KeyError::PqYecAddress`].
+/// post-quantum YEC address (`sq…`) is refused with [`KeyError::PqYecAddress`],
+/// [`KeyError::BonsaiAddress`] or [`KeyError::PqMultisigAddress`].
 pub fn parse_yed_destination(network: Network, s: &str) -> Result<YedDestination, KeyError> {
     if let Ok(id) = parse_pq_address(network, s) {
         return Ok(YedDestination::Pq(id));
@@ -528,6 +552,8 @@ pub enum YecDestination {
     P2sh([u8; 20]),
     /// `sq…`/`tq…`/`rq…`.
     Pq(crate::pq::PqKeyId),
+    /// `sqk…`/`tqk…`/`rqk…`: a Falcon multisig policy hash.
+    PqMultisig([u8; 32]),
 }
 
 impl YecDestination {
@@ -537,20 +563,38 @@ impl YecDestination {
             YecDestination::P2pkh(h) => crate::script::p2pkh_script(h),
             YecDestination::P2sh(h) => crate::script::p2sh_script(h),
             YecDestination::Pq(id) => {
-                crate::pq::pqpkh_script(id).expect("a parsed PQ address has a registered scheme")
+                crate::pq::pqpkh_script(id).expect("a parsed PQ address has a plain scheme")
             }
+            YecDestination::PqMultisig(h) => crate::script::pq_multisig_script(h),
         }
     }
 }
 
-/// Parse a YEC destination of `network` (D-Q-20/D-Q-21, `docs/plans/yellowback-quantum-clients.md`
-/// C-10): `s1…`, `s3…`, the 35-character `yb…` form, or a post-quantum `sq…`/`tq…`/`rq…`. A
-/// 53-character post-quantum `yb…`/`yt…`/`yr…` is refused: a Falcon one names a YED holder
-/// ([`KeyError::PqYedAddress`]; YEC goes to its `sq…` form), an SLH-DSA one a vault owner
-/// ([`KeyError::PqOwnerAddress`]), and the node's `sendtoaddress` refuses both.
+/// Parse a YEC destination this build pays: [`decode_yec_destination`] without the forms whose
+/// first-use height it does not know ([`Network::pq_first_use_height`]), Bonsai
+/// ([`KeyError::BonsaiAddress`]) and Falcon multisig ([`KeyError::PqMultisigAddress`]). A coin sent
+/// to one before its height could not be spent.
 pub fn parse_yec_destination(network: Network, s: &str) -> Result<YecDestination, KeyError> {
-    if let Ok(id) = parse_pq_yec_address(network, s) {
+    match decode_yec_destination(network, s)? {
+        YecDestination::Pq(id) if !id.is_known() => Err(KeyError::BonsaiAddress(s.to_string())),
+        YecDestination::PqMultisig(_) => Err(KeyError::PqMultisigAddress(s.to_string())),
+        d => Ok(d),
+    }
+}
+
+/// Decode any YEC destination of `network`, payable by this build or not: to show it, or to pay it
+/// once the caller has checked that the next block may hold its form (D-Q-20/D-Q-21,
+/// `docs/plans/yellowback-quantum-clients.md` C-10): `s1…`, `s3…`, the 35-character `yb…` form, or
+/// a post-quantum `sq…`/`tq…`/`rq…`. A 53-character post-quantum `yb…`/`yt…`/`yr…` is refused: a
+/// Falcon one names a YED holder ([`KeyError::PqYedAddress`]; YEC goes to its `sq…` form), an
+/// SLH-DSA one a vault owner ([`KeyError::PqOwnerAddress`]), and the node's `sendtoaddress` refuses
+/// both.
+pub fn decode_yec_destination(network: Network, s: &str) -> Result<YecDestination, KeyError> {
+    if let Some(id) = decode_pq(&base58check_decode(s)?, network.pq_yec_versions()) {
         return Ok(YecDestination::Pq(id));
+    }
+    if let Ok(h) = parse_pq_multisig_address(network, s) {
+        return Ok(YecDestination::PqMultisig(h));
     }
     if let Ok(id) = parse_pq_address(network, s) {
         return Err(if id.scheme == crate::pq::SCHEME_FN_DSA_512 {
@@ -596,17 +640,22 @@ impl Address {
 /// (the callers need a key or script hash: mint payees, change rows, YED holders). A
 /// post-quantum owner address ([`parse_pq_address`]) is refused with
 /// [`KeyError::PqOwnerAddress`]; a post-quantum YEC address ([`parse_pq_yec_address`]) with
-/// [`KeyError::PqYecAddress`]. A YEC send takes those through [`parse_yec_destination`].
+/// [`KeyError::PqYecAddress`], a Bonsai or multisig one with [`KeyError::BonsaiAddress`] or
+/// [`KeyError::PqMultisigAddress`]. A YEC send takes those through [`parse_yec_destination`].
 pub fn parse_address(network: Network, s: &str) -> Result<Address, KeyError> {
     let payload = base58check_decode(s)?;
     if payload.len() != 22 {
         if parse_pq_address(network, s).is_ok() {
             return Err(KeyError::PqOwnerAddress(s.to_string()));
         }
-        if parse_pq_yec_address(network, s).is_ok() {
-            return Err(KeyError::PqYecAddress(s.to_string()));
-        }
-        return Err(KeyError::WrongNetwork(network, s.to_string()));
+        // Bonsai and any other network's form: `parse_pq_yec_address` has the reason
+        return Err(match parse_pq_yec_address(network, s) {
+            Ok(_) => KeyError::PqYecAddress(s.to_string()),
+            Err(_) if parse_pq_multisig_address(network, s).is_ok() => {
+                KeyError::PqMultisigAddress(s.to_string())
+            }
+            Err(e) => e,
+        });
     }
     let prefix = [payload[0], payload[1]];
     let mut hash = [0u8; 20];
@@ -710,10 +759,41 @@ mod tests {
     /// Decode a BIP32 `xprv` (78 bytes: version, depth, fingerprint, child, chain code,
     /// 0x00 ‖ key) into `(chain_code, key)`.
     fn xprv(s: &str) -> ([u8; 32], [u8; 32]) {
-        let p = base58check_decode(s).unwrap();
-        assert_eq!(p.len(), 78);
+        // 111 characters, over `MAX_BASE58CHECK`: no wallet call reads this form
+        let mut p = bs58::decode(s).into_vec().unwrap();
+        p.truncate(78);
+        assert_eq!(base58check_encode(&p), s);
         assert_eq!(p[45], 0);
         (p[13..45].try_into().unwrap(), p[46..78].try_into().unwrap())
+    }
+
+    /// The longest form is read, and nothing longer is decoded at all.
+    #[test]
+    fn base58check_has_a_length_limit() {
+        // the Sprout prefixes of mainnet, and of testnet and regtest (ycash6 `chainparams.cpp`)
+        for prefix in [[0x16, 0x36], [0x16, 0x52]] {
+            for fill in [0, 0xff] {
+                let payload = [&prefix[..], &[fill; 64]].concat();
+                let s = base58check_encode(&payload);
+                assert_eq!(s.len(), MAX_BASE58CHECK);
+                assert_eq!(base58check_decode(&s).unwrap(), payload);
+            }
+        }
+        let too_long = |s: &str| match base58check_decode(s) {
+            Err(KeyError::Base58(why)) => why == "too long",
+            other => panic!("not refused: {other:?}"),
+        };
+        assert!(!too_long(&"z".repeat(MAX_BASE58CHECK)));
+        assert!(too_long(&"z".repeat(MAX_BASE58CHECK + 1)));
+        // one with a right checksum too
+        assert!(too_long(&base58check_encode(&[0x16; 67])));
+        // ten million characters would take hours; every caller answers at once
+        let long = "z".repeat(10_000_000);
+        assert!(too_long(&long));
+        let n = Network::Mainnet;
+        assert!(parse_address(n, &long).is_err());
+        assert!(decode_yec_destination(n, &long).is_err());
+        assert!(decode_wif(n, &long).is_err());
     }
 
     #[test]
@@ -1015,7 +1095,7 @@ mod tests {
             encode_pq_yec(
                 Network::Mainnet,
                 &PqKeyId {
-                    scheme: 3,
+                    scheme: 4,
                     hash: [0; 32]
                 }
             ),
@@ -1040,7 +1120,52 @@ mod tests {
         assert!(parse_address(Network::Mainnet, &base58check_encode(&old)).is_err());
         assert_eq!(pq_scheme_name(1), Some("SLH-DSA-SHA2-128s"));
         assert_eq!(pq_scheme_name(2), Some("FN-DSA-512"));
-        assert_eq!(pq_scheme_name(3), None);
+        assert_eq!(pq_scheme_name(3), Some("Bonsai"));
+        assert_eq!(pq_scheme_name(4), None);
+    }
+
+    /// Bonsai and Falcon multisig addresses are read and never paid: each parser of a payable
+    /// address refuses them with their own error.
+    #[test]
+    fn bonsai_and_multisig_addresses_are_refused_where_one_is_paid() {
+        let id = crate::pq::PqKeyId {
+            scheme: 3,
+            hash: [0x42; 32],
+        };
+        for net in [Network::Mainnet, Network::Testnet, Network::Regtest] {
+            let bonsai = encode_pq_yec(net, &id).unwrap();
+            let multisig = encode_pq_multisig(net, &[0x42; 32]);
+            for (a, dest) in [
+                (&bonsai, YecDestination::Pq(id)),
+                (&multisig, YecDestination::PqMultisig([0x42; 32])),
+            ] {
+                assert_eq!(decode_yec_destination(net, a).unwrap(), dest);
+                let own = |e: &KeyError| match dest {
+                    YecDestination::Pq(_) => matches!(e, KeyError::BonsaiAddress(s) if s == a),
+                    _ => matches!(e, KeyError::PqMultisigAddress(s) if s == a),
+                };
+                for (parser, refused) in [
+                    ("yec", parse_yec_destination(net, a).map(|_| ())),
+                    ("yed", parse_yed_destination(net, a).map(|_| ())),
+                    ("address", parse_address(net, a).map(|_| ())),
+                ] {
+                    assert!(
+                        refused.as_ref().is_err_and(own),
+                        "{parser} {a}: {refused:?}"
+                    );
+                }
+            }
+            let refused = parse_pq_yec_address(net, &bonsai);
+            assert!(
+                matches!(refused, Err(KeyError::BonsaiAddress(_))),
+                "{refused:?}"
+            );
+            let refused = parse_pq_yec_address(net, &multisig);
+            assert!(
+                matches!(refused, Err(KeyError::WrongNetwork(..))),
+                "{refused:?}"
+            );
+        }
     }
 
     /// YEC destinations (D-Q-20/D-Q-21/D-9, clients C-10): `sqf…`/`sqs…` (test `tq…`, regtest

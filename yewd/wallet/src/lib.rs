@@ -243,6 +243,10 @@ pub struct ChainFacts {
     /// node has no rule now). While `None`, every coinbase is treated as before step 1
     /// ([`Wallet::coinbase_waived`]).
     pub pq_coinbase_steps: Option<(Option<u32>, Option<u32>)>,
+    /// The height from which the node takes a scheme 3 script for a post-quantum coinbase
+    /// (`getblockchaininfo.pqfeatures.bonsai.height`, its activation height, not `useheight`).
+    /// `None` from a node without Bonsai ([`Wallet::coinbase_waived`]).
+    pub bonsai_activation: Option<u32>,
     /// The tip height at which the step heights were last asked for, whatever the answer: asked
     /// at most once per tip.
     pub pq_coinbase_tried_at: Option<u32>,
@@ -266,6 +270,23 @@ pub struct ChainFacts {
     /// advancing (no miner), whose tip is too old for the node's own synced test. `None` while
     /// it downloads, or while the node is synced.
     pub at_header_tip_since: Option<std::time::Instant>,
+}
+
+impl ChainFacts {
+    /// The post-quantum coinbase rule (ycash6 `IsCoinbaseShieldingWaived`, doc/pqready.md): a
+    /// coinbase output paying `script`, spent in block `next`, is under no shielding rule: from
+    /// step 2 every one, from step 1 one that pays a post-quantum key hash (`IsPQCoinbaseScript`:
+    /// TX_PQPKH, and scheme 3 from Bonsai's activation). The heights are the node's
+    /// ([`Self::pq_coinbase_steps`], [`Self::bonsai_activation`]); while unknown, none is waived.
+    pub(crate) fn coinbase_waived(&self, next: u32, script: &[u8]) -> bool {
+        let Some((step1, step2)) = self.pq_coinbase_steps else {
+            return false;
+        };
+        let from = |height: Option<u32>| height.is_some_and(|h| next >= h);
+        let post_quantum = yew_core::pq::pq_coin_of(script)
+            .is_some_and(|id| id.is_known() || from(self.bonsai_activation));
+        from(step2) || (from(step1) && post_quantum)
+    }
 }
 
 /// How long a node outside regtest that does not call itself synced must stay at its header
@@ -1394,6 +1415,9 @@ impl Wallet {
             [&format!("{:08x}", yew_core::params::PQREADY_BRANCH_ID)]["activationheight"]
             .as_u64()
             .map(|h| h as u32);
+        self.chain.bonsai_activation = info["pqfeatures"]["bonsai"]["height"]
+            .as_u64()
+            .and_then(|h| u32::try_from(h).ok());
         self.chain.upgrades = Some(upgrades_spec(&info["upgrades"]));
         self.refresh_pq_coinbase_steps(node, &info).await;
         self.chain.synced = node_synced(&info);
@@ -2330,5 +2354,46 @@ mod upgrades_spec_tests {
                 .with_upgrades(&spec)
                 .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod coinbase_rule {
+    use super::ChainFacts;
+
+    /// ycash6 `IsCoinbaseShieldingWaived` for every kind of script, at each side of each height:
+    /// step 1 at 10, Bonsai active at 20, step 2 at 30.
+    #[test]
+    fn a_scheme_3_coinbase_is_waived_from_bonsais_activation() {
+        let key = |scheme| {
+            let hash = [8; 32];
+            yew_core::pq::pqpkh_script(&yew_core::pq::PqKeyId { scheme, hash }).unwrap()
+        };
+        let p2pkh = yew_core::script::p2pkh_script(&[8; 20]);
+        let multisig = yew_core::script::pq_multisig_script(&[8; 32]);
+        let mut chain = ChainFacts {
+            pq_coinbase_steps: Some((Some(10), Some(30))),
+            bonsai_activation: Some(20),
+            ..ChainFacts::default()
+        };
+        for (script, from) in [
+            (key(1), 10),
+            (key(2), 10),
+            (key(3), 20),
+            (p2pkh, 30),
+            (multisig, 30),
+        ] {
+            assert!(!chain.coinbase_waived(from - 1, &script), "{script:02x?}");
+            assert!(chain.coinbase_waived(from, &script), "{script:02x?}");
+        }
+        // Bonsai is active before step 1: step 1 decides
+        chain.bonsai_activation = Some(5);
+        assert!(!chain.coinbase_waived(9, &key(3)));
+        assert!(chain.coinbase_waived(10, &key(3)));
+        // a node without Bonsai, and one that announced no steps
+        chain.bonsai_activation = None;
+        assert!(!chain.coinbase_waived(29, &key(3)));
+        chain.pq_coinbase_steps = None;
+        assert!(!chain.coinbase_waived(99, &key(1)));
     }
 }

@@ -129,9 +129,10 @@ pub enum GateError {
     /// lines' has-held-YED guard, beta2 item 32).
     #[error("This wallet has held YED, but Yellowback is not live on the connected server, so its YED outputs cannot be told apart from plain YEC. Connect to a server with Yellowback to send YEC from public addresses.")]
     HeldYedNotLive,
-    /// The plain YEC path pays a post-quantum key (beta2 item 3: that is [`Path::YecToPq`]'s, with
-    /// its mandatory dry run).
-    #[error("gate: output {0} pays a post-quantum key; a YEC send to a post-quantum address goes through its own path")]
+    /// The plain YEC path or [`Path::Shielded`] pays a post-quantum key (beta2 item 3: that is
+    /// [`Path::YecToPq`]'s, with its mandatory dry run) or a Falcon multisig policy, or another path
+    /// pays a form no send of this build may pay (`is_unpaid_pq_output`).
+    #[error("gate: output {0} pays a post-quantum address; a YEC send to a post-quantum address goes through its own path")]
     PqOutputOnYecPath(usize),
     /// The ECC → post-quantum path's output rule was broken.
     #[error("gate: a YEC send to a post-quantum address {0}")]
@@ -505,6 +506,16 @@ pub fn check_with_scripts(
         }
         Ok(())
     };
+    let no_unpaid_form = |tx: &Transaction| -> Result<(), GateError> {
+        match tx
+            .vout
+            .iter()
+            .position(|o| is_unpaid_pq_output(&o.script_pubkey))
+        {
+            Some(i) => Err(GateError::PqOutputOnYecPath(i)),
+            None => Ok(()),
+        }
+    };
     let one_carrier_last = |name: &'static str| -> Result<(), GateError> {
         if carriers.len() != 1 || carriers[0] != tx.vin.len() - 1 {
             return Err(GateError::CarrierShape(name));
@@ -514,11 +525,7 @@ pub fn check_with_scripts(
     match path {
         Path::Yec => {
             no_payload(&tx)?;
-            if let Some(i) = tx
-                .vout
-                .iter()
-                .position(|o| crate::pq::pqpkh_of(&o.script_pubkey).is_some())
-            {
+            if let Some(i) = tx.vout.iter().position(|o| is_pq_output(&o.script_pubkey)) {
                 return Err(GateError::PqOutputOnYecPath(i));
             }
         }
@@ -622,6 +629,7 @@ pub fn check_with_scripts(
         }
         Path::Release => {
             no_payload(&tx)?;
+            no_unpaid_form(&tx)?;
             if tx.vin.len() != 1 {
                 return Err(GateError::VaultShape(
                     "release",
@@ -629,9 +637,13 @@ pub fn check_with_scripts(
                 ));
             }
         }
-        Path::Sweep | Path::Shield | Path::IntentRelease(_) => no_payload(&tx)?,
+        Path::Sweep | Path::Shield | Path::IntentRelease(_) => {
+            no_payload(&tx)?;
+            no_unpaid_form(&tx)?;
+        }
         Path::PqSpend => {
             no_payload(&tx)?;
+            no_unpaid_form(&tx)?;
             if let Some(i) = tx
                 .vout
                 .iter()
@@ -642,6 +654,7 @@ pub fn check_with_scripts(
         }
         Path::PqSweep(named) => {
             no_payload(&tx)?;
+            no_unpaid_form(&tx)?;
             if tx.vin.len() != 1 {
                 return Err(GateError::VaultShape(path.name(), named.display()));
             }
@@ -707,6 +720,18 @@ pub fn check_with_scripts(
         }
     }
     Ok(tx)
+}
+
+/// A post-quantum output of any form: a key of any scheme, or a Falcon multisig policy.
+fn is_pq_output(script: &[u8]) -> bool {
+    crate::pq::pq_coin_of(script).is_some() || script::pq_multisig_hash(script).is_some()
+}
+
+/// A post-quantum output no send of this build may pay, scheme 3 or multisig: the gate's own refusal
+/// beside the address parser's (`keys::parse_yec_destination`), as a coin paid before its form's
+/// first-use height cannot be spent. A build that pays one of them opens it path by path.
+fn is_unpaid_pq_output(script: &[u8]) -> bool {
+    is_pq_output(script) && crate::pq::pqpkh_of(script).is_none()
 }
 
 /// The local layer of [`Path::SaplingToPq`] (beta2 D-2, D-8).
@@ -805,11 +830,7 @@ fn check_shielded(tx: Transaction) -> Result<Transaction, GateError> {
     }
     // beta2 item 5: paying a post-quantum key from Sapling is Path::SaplingToPq's, with its
     // mandatory dry run
-    if let Some(i) = tx
-        .vout
-        .iter()
-        .position(|o| crate::pq::pqpkh_of(&o.script_pubkey).is_some())
-    {
+    if let Some(i) = tx.vout.iter().position(|o| is_pq_output(&o.script_pubkey)) {
         return Err(GateError::PqOutputOnYecPath(i));
     }
     if tx
@@ -1145,7 +1166,7 @@ mod tests {
     use crate::tx::{TxIn, TxOut};
     use std::collections::HashMap;
 
-    const ALL: [UtxoClass; 12] = [
+    const ALL: [UtxoClass; 13] = [
         UtxoClass::Coinbase,
         UtxoClass::PqCoinbase,
         UtxoClass::Yec,
@@ -1157,6 +1178,7 @@ mod tests {
         UtxoClass::UnknownP2sh,
         UtxoClass::Held,
         UtxoClass::PqOwned,
+        UtxoClass::PqMultisig,
         UtxoClass::Foreign,
     ];
 
@@ -1284,6 +1306,245 @@ mod tests {
                 "YED {inputs:?} {:?}",
                 yed.err()
             );
+        }
+    }
+
+    /// Every path, the named ones naming `op`. `listed` is exhaustive: a new path does not
+    /// compile until it is listed.
+    fn every_path(op: OutPoint) -> Vec<Path> {
+        let id = pq_id(7);
+        let want = CarrierOutputs {
+            carrier_hash: [9; 20],
+            staged_key: [3; 20],
+        };
+        fn listed(p: Path) -> Path {
+            match p {
+                Path::Yec
+                | Path::YecToPq(_)
+                | Path::YedTransfer
+                | Path::Carrier(_)
+                | Path::Mint
+                | Path::Redeem
+                | Path::Release
+                | Path::Claim(_)
+                | Path::Sweep
+                | Path::IntentRelease(_)
+                | Path::PqSweep(_)
+                | Path::Shielded
+                | Path::Shield
+                | Path::PqSpend
+                | Path::SaplingToPq(_)
+                | Path::PqToSapling(_)
+                | Path::CarrierFromPq(..)
+                | Path::CarrierFromSapling(_) => p,
+            }
+        }
+        [
+            Path::Yec,
+            Path::YecToPq(id),
+            Path::YedTransfer,
+            ECC_CARRIER,
+            Path::Mint,
+            Path::Redeem,
+            Path::Release,
+            Path::Claim(op),
+            Path::Sweep,
+            Path::IntentRelease(op),
+            Path::PqSweep(op),
+            Path::Shielded,
+            Path::Shield,
+            Path::PqSpend,
+            Path::SaplingToPq(id),
+            Path::PqToSapling(id),
+            Path::CarrierFromPq(id, want),
+            Path::CarrierFromSapling(want),
+        ]
+        .map(listed)
+        .to_vec()
+    }
+
+    /// No path spends a multisig coin, whatever else the transaction is.
+    #[test]
+    fn no_path_spends_a_multisig_coin() {
+        let op = |b: u8| OutPoint {
+            txid: [b; 32],
+            n: 0,
+        };
+        let (named, coin) = (op(1), op(2));
+        let class = |o: &OutPoint| (*o == coin).then_some(UtxoClass::PqMultisig);
+        let paths = every_path(named);
+        assert_eq!(paths.len(), 18);
+        for path in paths {
+            assert!(!path.allows(UtxoClass::PqMultisig), "{path:?}");
+            // the named paths do not classify their first input, so the coin is the second there
+            let is_named = matches!(
+                path,
+                Path::Claim(_) | Path::IntentRelease(_) | Path::PqSweep(_)
+            );
+            let inputs = if is_named {
+                vec![named, coin]
+            } else {
+                vec![coin]
+            };
+            let raw = match path {
+                Path::Shield | Path::PqToSapling(_) => raw_sapling(&inputs, &[], 0, 2),
+                Path::Shielded | Path::SaplingToPq(_) | Path::CarrierFromSapling(_) => {
+                    raw_sapling(&inputs, &[], 1, 2)
+                }
+                _ => raw_spending(&inputs, false),
+            };
+            let e = check(path, &raw, class).expect_err(path.name());
+            match path {
+                // no transparent input at all
+                Path::Shielded => assert!(matches!(e, GateError::ShieldedShape(_)), "{e}"),
+                Path::SaplingToPq(_) => assert!(matches!(e, GateError::SaplingPqShape(_)), "{e}"),
+                Path::CarrierFromSapling(_) => {
+                    assert!(matches!(e, GateError::CarrierFundingShape(_)), "{e}")
+                }
+                _ => assert_eq!(
+                    e,
+                    GateError::ForbiddenInput {
+                        outpoint: coin.display(),
+                        class: "PQ_MULTISIG",
+                        path: path.name()
+                    }
+                ),
+            }
+        }
+    }
+
+    /// The plain YEC path and the shielded one pay no post-quantum output of any form.
+    #[test]
+    fn plain_paths_refuse_every_post_quantum_output() {
+        let yec = OutPoint {
+            txid: [7; 32],
+            n: 0,
+        };
+        let class = |o: &OutPoint| (*o == yec).then_some(UtxoClass::Yec);
+        let p2pkh = (40_000, script::p2pkh_script(&[5; 20]));
+        let key = |scheme| {
+            crate::pq::pqpkh_script(&crate::pq::PqKeyId {
+                scheme,
+                hash: [8; 32],
+            })
+            .unwrap()
+        };
+        for spk in [key(1), key(2), key(3), script::pq_multisig_script(&[8; 32])] {
+            let outs = [p2pkh.clone(), (50_000, spk)];
+            for (path, raw) in [
+                (Path::Yec, raw_paying(&[yec], &outs)),
+                (Path::Shielded, raw_sapling(&[], &outs, 1, 2)),
+            ] {
+                assert_eq!(
+                    check(path, &raw, class).map(|_| ()),
+                    Err(GateError::PqOutputOnYecPath(1)),
+                    "{path:?} {:02x?}",
+                    &outs[1].1[33..]
+                );
+            }
+        }
+        for (path, raw) in [
+            (Path::Yec, raw_paying(&[yec], std::slice::from_ref(&p2pkh))),
+            (Path::Shielded, raw_sapling(&[], &[p2pkh], 1, 2)),
+        ] {
+            assert!(check(path, &raw, class).is_ok(), "{path:?}");
+        }
+    }
+
+    /// The paths that may pay post-quantum keys pay schemes 1 and 2 only: a scheme 3 or multisig
+    /// output is refused, also where the path names a scheme 3 key.
+    #[test]
+    fn no_path_pays_a_form_this_build_must_not_pay() {
+        let op = |b: u8| OutPoint {
+            txid: [b; 32],
+            n: 0,
+        };
+        let key = |scheme| crate::pq::PqKeyId {
+            scheme,
+            hash: [8; 32],
+        };
+        let spk = |scheme| crate::pq::pqpkh_script(&key(scheme)).unwrap();
+        let multisig = script::pq_multisig_script(&[8; 32]);
+        let p2pkh = (40_000, script::p2pkh_script(&[5; 20]));
+        let run = |path: Path, vout: &[(i64, Vec<u8>)], stored: &[u8]| {
+            let (class, vin) = match path {
+                Path::SaplingToPq(_) => (UtxoClass::Yec, vec![]),
+                Path::YecToPq(_) | Path::Shield => (UtxoClass::Yec, vec![op(1)]),
+                Path::Release => (UtxoClass::Vault, vec![op(1)]),
+                Path::Sweep => (UtxoClass::Carrier, vec![op(1)]),
+                _ => (UtxoClass::PqOwned, vec![op(1)]),
+            };
+            let raw = match path {
+                Path::SaplingToPq(_) => raw_sapling(&vin, vout, 1, 2),
+                Path::PqToSapling(_) | Path::Shield => raw_sapling(&vin, vout, 0, 2),
+                _ => raw_paying(&vin, vout),
+            };
+            check_with_scripts(path, &raw, |_| Some(class), |_| Some(stored.to_vec())).map(|_| ())
+        };
+
+        // the paths without a named key
+        for path in [
+            Path::PqSpend,
+            Path::Shield,
+            Path::PqSweep(op(1)),
+            Path::IntentRelease(op(1)),
+            Path::Release,
+            Path::Sweep,
+        ] {
+            for bad in [spk(3), multisig.clone()] {
+                assert_eq!(
+                    run(path, &[p2pkh.clone(), (50_000, bad)], &[]),
+                    Err(GateError::PqOutputOnYecPath(1)),
+                    "{path:?}"
+                );
+            }
+            for scheme in [1, 2] {
+                let outs = [p2pkh.clone(), (50_000, spk(scheme))];
+                assert_eq!(run(path, &outs, &[]), Ok(()), "{path:?} {scheme}");
+            }
+        }
+
+        // the paths that name one: the recipient, or the source its change goes back to
+        let want = CarrierOutputs {
+            carrier_hash: [9; 20],
+            staged_key: [3; 20],
+        };
+        let carrier = [
+            (crate::params::CARRIER_VALUE, script::p2sh_script(&[9; 20])),
+            (60_000, script::p2pkh_script(&[3; 20])),
+        ];
+        let to_pq = Err(GateError::YecToPqShape(
+            "must pay only the recipient and P2PKH change",
+        ));
+        let from_sapling = Err(GateError::SaplingPqShape(
+            "from Sapling must pay the named post-quantum key",
+        ));
+        let to_sapling = Err(GateError::SaplingPqShape(
+            "from a post-quantum address pays its change only to the source address",
+        ));
+        let funding = Err(GateError::SaplingPqShape(
+            "a carrier funded from a post-quantum address pays the carrier, the staged mint funding (P2PKH) and at most the change to the source",
+        ));
+        for scheme in [1, 2, 3] {
+            let id = key(scheme);
+            for (path, before, refused) in [
+                (Path::YecToPq(id), &[][..], &to_pq),
+                (Path::SaplingToPq(id), &[], &from_sapling),
+                (Path::PqToSapling(id), &[], &to_sapling),
+                (Path::CarrierFromPq(id, want), &carrier, &funding),
+            ] {
+                let outs = |s: Vec<u8>| [before, &[(50_000, s)]].concat();
+                let paid = run(path, &outs(spk(scheme)), &spk(scheme));
+                let expected = if scheme == 3 { refused } else { &Ok(()) };
+                assert_eq!(&paid, expected, "{path:?}");
+                let paid = run(path, &outs(multisig.clone()), &spk(scheme));
+                assert_eq!(&paid, refused, "{path:?} multisig");
+            }
+        }
+        // beside the right recipient too
+        for bad in [spk(3), multisig] {
+            let outs = [(50_000, spk(2)), (40_000, bad)];
+            assert_eq!(run(Path::YecToPq(key(2)), &outs, &[]), to_pq);
         }
     }
 

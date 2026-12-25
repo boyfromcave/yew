@@ -1040,3 +1040,426 @@ fn sapling_key_vectors_ycash() {
     );
     assert_eq!(v["cases"].as_array().unwrap(), &computed);
 }
+
+// ---------------------------------------------------------------------------------------------
+// The beta7 post-quantum forms: Bonsai (scheme 3), Falcon multisig, shared signatures. The files
+// are ycash6's `src/test/data/` ones at `vectors/PIN`.
+
+const NETWORKS: [(&str, Network); 3] = [
+    ("main", Network::Mainnet),
+    ("test", Network::Testnet),
+    ("regtest", Network::Regtest),
+];
+
+fn rows<'a>(v: &'a Value, key: &str) -> &'a Vec<Value> {
+    v[key].as_array().unwrap_or_else(|| panic!("{key}"))
+}
+
+fn hash_field(v: &Value, k: &str) -> [u8; 32] {
+    hex_field(v, k).try_into().expect("32 bytes")
+}
+
+/// `address` is `dest` on `network` in both directions, and nothing on another network; this build
+/// shows it but pays neither YEC nor YED to it.
+fn check_unpayable_address(network: Network, address: &str, dest: keys::YecDestination) {
+    use keys::KeyError::{BonsaiAddress, PqMultisigAddress};
+    assert_eq!(address.len(), 53);
+    for (_, n) in NETWORKS {
+        let decoded = keys::decode_yec_destination(n, address).ok();
+        assert_eq!(
+            decoded,
+            (n == network).then_some(dest),
+            "{address} on {n:?}"
+        );
+        for refused in [
+            keys::parse_yec_destination(n, address).map(|_| ()),
+            keys::parse_yed_destination(n, address).map(|_| ()),
+            keys::parse_address(n, address).map(|_| ()),
+        ] {
+            let e = refused.expect_err(address);
+            let typed = match dest {
+                keys::YecDestination::PqMultisig(_) => matches!(e, PqMultisigAddress(_)),
+                _ => matches!(e, BonsaiAddress(_)),
+            };
+            assert_eq!(typed, n == network, "{address} on {n:?}: {e}");
+        }
+        assert!(keys::parse_pq_yec_address(n, address).is_err());
+        assert!(keys::parse_pq_address(n, address).is_err());
+    }
+}
+
+/// An address every decoder of `network` refuses.
+fn check_refused_address(network: Network, address: &str, reason: &str) {
+    assert!(
+        keys::decode_yec_destination(network, address).is_err(),
+        "{reason}: {address}"
+    );
+    assert!(
+        keys::parse_yec_destination(network, address).is_err(),
+        "{reason}: {address}"
+    );
+    assert!(
+        keys::parse_yed_destination(network, address).is_err(),
+        "{reason}: {address}"
+    );
+}
+
+/// `pq_bonsai_vectors.json`: every key's seed, key hash, script and three addresses, and the
+/// addresses a decoder refuses, the reserved YED forms (`ybb…`, `ytb…`, `yrb…`) among them.
+#[test]
+fn bonsai_address_vectors() {
+    use yew_core::pq::{self, PqKeyId, SCHEME_BONSAI};
+    let v = load("pq_bonsai_vectors.json");
+    assert_eq!(v["format"], "ycash-pq-bonsai-vectors-1");
+    assert_eq!(v["scheme"], SCHEME_BONSAI);
+    assert_eq!(rows(&v, "keys").len(), 6);
+    for k in rows(&v, "keys") {
+        assert_eq!(hex_field(k, "seed").len(), yew_core::bonsai::SEED_SIZE);
+        let id = PqKeyId::of(SCHEME_BONSAI, &hex_field(k, "pk"));
+        assert_eq!(id.hash, hash_field(k, "keyhash"));
+        let script = hex_field(k, "script");
+        assert_eq!(pq::pqpkh_script(&id).as_ref(), Some(&script));
+        assert_eq!(pq::pq_coin_of(&script), Some(id));
+        assert_eq!(pq::pqpkh_of(&script), None);
+        for (name, network) in NETWORKS {
+            let a = k["addresses"][name].as_str().unwrap();
+            assert_eq!(keys::encode_pq_yec(network, &id).as_deref(), Some(a));
+            assert_eq!(keys::encode_pq_yellowback(network, &id), None);
+            let dest = keys::YecDestination::Pq(id);
+            assert_eq!(dest.script(), script);
+            check_unpayable_address(network, a, dest);
+        }
+    }
+    let mut yed = 0;
+    for i in rows(&v, "invalid_addresses") {
+        let (a, reason) = (
+            i["address"].as_str().unwrap(),
+            i["reason"].as_str().unwrap(),
+        );
+        let network = network_of(i);
+        if reason == "no-bonsai-height" {
+            // a good address on a chain without the height: read, never paid
+            assert!(keys::decode_yec_destination(network, a).is_ok(), "{a}");
+            assert!(matches!(
+                keys::parse_yec_destination(network, a),
+                Err(keys::KeyError::BonsaiAddress(_))
+            ));
+            continue;
+        }
+        check_refused_address(network, a, reason);
+        if reason == "reserved-yed" {
+            yed += 1;
+            for (_, n) in NETWORKS {
+                assert!(keys::parse_pq_address(n, a).is_err(), "{a} on {n:?}");
+            }
+        }
+    }
+    assert_eq!((rows(&v, "invalid_addresses").len(), yed), (24, 3));
+}
+
+/// `pq_bonsai_vectors.json`: the scriptSig of every signer's spend, and the digest of every spend
+/// that has a whole signature and no shielded part. The signatures themselves wait for `yew_core::bonsai`.
+#[test]
+fn bonsai_spend_vectors() {
+    use yew_core::pq;
+    let v = load("pq_bonsai_vectors.json");
+    let mut signed = 0;
+    let mut digests = 0;
+    for s in rows(&v, "spends") {
+        let name = s["name"].as_str().unwrap();
+        let (tx, _) = Transaction::parse(&hex_field(s, "tx")).unwrap();
+        let n = s["nIn"].as_u64().unwrap() as usize;
+        assert_eq!(rows(s, "spent").len(), tx.vin.len(), "{name}");
+        let coin = &s["spent"][n];
+        let script_sig = hex_field(s, "scriptSig");
+        let parsed = pq::parse_pqpkh_script_sig(&script_sig);
+        // made by a signer: other accepted rows are encodings no signer makes
+        if s["result"] == "" && !s["signer"].is_null() {
+            let (sig, pk) = parsed.clone().unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(
+                Some(script_sig.len()),
+                pq::plain_sig_pushes_size(3),
+                "{name}: scriptSig"
+            );
+            assert_eq!(sig.len(), pq::sig_size(3) + 1, "{name}");
+            assert_eq!(pk.len(), pq::pub_key_size(3), "{name}");
+            assert_eq!(pq::pq_sig_pushes(&sig, &pk).unwrap(), script_sig, "{name}");
+            let msg = hash_field(s, "digest");
+            assert_eq!(
+                yew_core::bonsai::verify(&pk, &sig[..sig.len() - 1], &msg),
+                Err(pq::PqError::NotInBuild("Bonsai (post-quantum scheme 3)")),
+                "{name}: check the signature here once the scheme is in the build"
+            );
+            signed += 1;
+        }
+        if tx.shielded.any() || tx.version_group_id == yew_core::params::YUGEN_VERSION_GROUP_ID {
+            continue;
+        }
+        let hash_type = match &parsed {
+            Some((sig, _)) if sig.len() == pq::sig_size(3) + 1 => u32::from(*sig.last().unwrap()),
+            _ => continue,
+        };
+        let branch = u32::from_str_radix(s["branchId"].as_str().unwrap(), 16).unwrap();
+        let digest = tx
+            .sighash(
+                n,
+                &hex_field(coin, "script"),
+                coin["value"].as_i64().unwrap(),
+                hash_type,
+                branch,
+            )
+            .unwrap();
+        assert_eq!(digest, hash_field(s, "digest"), "{name}");
+        digests += 1;
+    }
+    assert_eq!((rows(&v, "spends").len(), signed, digests), (46, 10, 39));
+}
+
+/// `pq_bonsai_kat.json`, the library's own cases: the sizes the core has for the scheme.
+#[test]
+fn bonsai_kat_sizes() {
+    let v = load("pq_bonsai_kat.json");
+    assert_eq!(v["public_key_bytes"], yew_core::pq::pub_key_size(3));
+    assert_eq!(v["signature_bytes"], yew_core::pq::sig_size(3));
+    let mut valid = 0;
+    for c in rows(&v, "cases").iter().filter(|c| c["valid"] == true) {
+        assert_eq!(
+            hex_field(c, "public_key").len(),
+            yew_core::pq::pub_key_size(3)
+        );
+        assert_eq!(hex_field(c, "signature").len(), yew_core::pq::sig_size(3));
+        valid += 1;
+    }
+    assert!(valid > 0);
+}
+
+/// `pq_multisig_static.json`: the address and script of every policy hash on every network, the
+/// addresses a decoder refuses, and the co-signer key derivations.
+#[test]
+fn multisig_address_and_cosigner_vectors() {
+    use yew_core::{pq, script};
+    let v = load("pq_multisig_static.json");
+    assert_eq!(v["format"], "ycash-pq-multisig-static-1");
+    let c = &v["constants"];
+    assert_eq!(c["opcode"], script::op::OP_CHECKPQMULTISIG);
+    assert_eq!(c["scheme"], pq::SCHEME_FN_DSA_512);
+    assert_eq!(c["maxkeys"], yew_core::multisig::MAX_KEYS);
+    assert_eq!(c["maxstandardk"], yew_core::multisig::MAX_STANDARD_K);
+    assert_eq!(c["maxcontainer"], yew_core::multisig::MAX_CONTAINER);
+    assert_eq!(
+        c["cosignerlabel"].as_str().unwrap().as_bytes(),
+        pq::DERIVE_INFO_COSIGNER
+    );
+    for (name, network) in NETWORKS {
+        assert_eq!(
+            keys::hex(&network.pq_multisig_version()),
+            c["versions"][name]
+        );
+    }
+    assert_eq!(rows(&v, "policies").len(), 13);
+    for p in rows(&v, "policies") {
+        let hash = hash_field(p, "policyhash");
+        let spk = hex_field(p, "script");
+        assert_eq!(script::pq_multisig_script(&hash), spk);
+        assert_eq!(script::pq_multisig_hash(&spk), Some(hash));
+        assert_eq!(pq::pq_coin_of(&spk), None);
+        for (name, network) in NETWORKS {
+            let a = p["addresses"][name].as_str().unwrap();
+            assert_eq!(keys::encode_pq_multisig(network, &hash), a);
+            assert_eq!(keys::parse_pq_multisig_address(network, a).unwrap(), hash);
+            let dest = keys::YecDestination::PqMultisig(hash);
+            assert_eq!(dest.script(), spk);
+            check_unpayable_address(network, a, dest);
+        }
+    }
+    assert_eq!(rows(&v, "invalid_addresses").len(), 18);
+    for i in rows(&v, "invalid_addresses") {
+        check_refused_address(
+            network_of(i),
+            i["address"].as_str().unwrap(),
+            i["reason"].as_str().unwrap(),
+        );
+    }
+    assert_eq!(rows(&v, "derivations").len(), 6);
+    for d in rows(&v, "derivations") {
+        let index = d["index"].as_u64().unwrap() as u32;
+        let root = pq::PqSeedRoot::from_seed(&hex_field(d, "ikm"));
+        let key = root.cosigner_key(index);
+        let want = pq::PqKey::from_seed(2, &hex_field(d, "seed")).unwrap();
+        assert_eq!(key.public_key(), want.public_key(), "index {index}");
+        for (name, network) in NETWORKS {
+            assert_eq!(
+                keys::encode_pq_yec(network, &key.id()).as_deref(),
+                d["addresses"][name].as_str()
+            );
+        }
+    }
+}
+
+/// `pq_shared_vectors.json` and `pq_combined_vectors.json`: the core reads every transaction and
+/// recognises the coins of a group. The roles, digests and signatures wait for
+/// `yew_core::pq_shared`.
+#[test]
+fn shared_and_combined_vectors_are_read() {
+    use yew_core::{pq, pq_shared, script};
+    for (file, format, count) in [
+        ("pq_shared_vectors.json", "ycash-pq-shared-vectors-1", 207),
+        (
+            "pq_combined_vectors.json",
+            "ycash-pq-combined-vectors-1",
+            124,
+        ),
+    ] {
+        let v = load(file);
+        assert_eq!(v["format"], format);
+        assert_eq!(rows(&v, "cases").len(), count);
+        let (mut members, mut multisig, mut bonsai, mut leaders) = (0, 0, 0, 0);
+        for c in rows(&v, "cases") {
+            let name = c["name"].as_str().unwrap();
+            let (tx, _) = Transaction::parse(&hex_field(c, "tx")).unwrap();
+            let spent: Vec<yew_core::tx::TxOut> = rows(c, "spent")
+                .iter()
+                .map(|o| yew_core::tx::TxOut {
+                    value: o["value"].as_i64().unwrap(),
+                    script_pubkey: hex_field(o, "script"),
+                })
+                .collect();
+            assert_eq!(
+                pq_shared::compute(&tx, &spent),
+                Err(pq::PqError::NotInBuild("shared post-quantum signatures")),
+                "{name}: check the roles here once shared signatures are in the build"
+            );
+            for (i, role) in rows(c, "roles").iter().enumerate() {
+                let spk = &spent[i].script_pubkey;
+                multisig += usize::from(script::pq_multisig_hash(spk).is_some());
+                let coin = pq::pq_coin_of(spk);
+                bonsai += usize::from(coin.is_some_and(|id| id.scheme == pq::SCHEME_BONSAI));
+                if role != "NONE" {
+                    assert!(coin.is_some(), "{name}: input {i}");
+                    let member = role == "MEMBER";
+                    assert_eq!(tx.vin[i].script_sig.is_empty(), member, "{name}: input {i}");
+                    members += usize::from(member);
+                    // the byte after a leader's signature, but for scriptSigs no signer makes
+                    let pushed = pq::parse_pqpkh_script_sig(&tx.vin[i].script_sig);
+                    if let (true, Some((sig, _))) = (role == "LEADER" && c["valid"] == true, pushed)
+                    {
+                        assert_eq!(sig.last(), Some(&pq_shared::SIGHASH_PQ_SHARED), "{name}");
+                        leaders += 1;
+                    }
+                }
+            }
+        }
+        assert!(members > 0 && leaders > 0, "{file}");
+        assert_eq!(multisig > 0, file == "pq_combined_vectors.json", "{file}");
+        assert!(bonsai > 0, "{file}");
+    }
+}
+
+/// `text` as JSON, or the reason why not: `serde_json` keeps the last of two equal keys, here they
+/// are an error. The value must have as many keys as the text.
+fn json_without_duplicate_keys(text: &str) -> Result<Value, String> {
+    fn keys(v: &Value) -> usize {
+        match v {
+            Value::Object(o) => o.len() + o.values().map(keys).sum::<usize>(),
+            Value::Array(a) => a.iter().map(keys).sum(),
+            _ => 0,
+        }
+    }
+    let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    // a colon outside a string follows a key, in JSON that parsed
+    let (mut colons, mut in_string, mut chars) = (0, false, text.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_string = !in_string,
+            '\\' => drop(chars.next()),
+            ':' if !in_string => colons += 1,
+            _ => {}
+        }
+    }
+    if keys(&v) != colons {
+        return Err("a duplicate key".into());
+    }
+    Ok(v)
+}
+
+/// The fixture's reader refuses a second key of any object, equal or not.
+#[test]
+fn a_duplicate_key_is_refused() {
+    let read = json_without_duplicate_keys;
+    let entry = r#""bonsai": {"height": 5, "useheight": 9, "nextblock": false}"#;
+    assert!(read(&format!("{{{entry}}}")).is_ok());
+    assert!(read(r#"{"a": ": \": :", "b\\\":": [1.50, "x:y"]}"#).is_ok());
+    for text in [
+        format!("{{{entry}, {entry}}}"),
+        format!(r#"{{{entry}, "bonsai": {{}}}}"#),
+        r#"{"bonsai": {"height": 5, "height": 6}}"#.into(),
+        r#"[{"a": [{"b": 1, "b": 1}]}]"#.into(),
+    ] {
+        assert_eq!(read(&text), Err("a duplicate key".into()), "{text}");
+    }
+}
+
+/// `fixtures/beta7_blockchaininfo.json` keeps the shapes of the node's `getblockchaininfo`: no
+/// `pqfeatures` before rpcversion 15, and in each entry `nextblock` is the next block at or above
+/// `useheight`, itself never below `height`. An entry has the node's fields and no other. Bonsai is
+/// in the answers of a node built with it (`bonsaibuilt`) and in no other. No object has a key
+/// twice: the core has no parser of `pqfeatures` yet, and the one that comes has to decide on that.
+#[test]
+fn beta7_blockchaininfo_fixture() {
+    use yew_core::params::PqFeature;
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/beta7_blockchaininfo.json");
+    let v = json_without_duplicate_keys(&std::fs::read_to_string(path).unwrap()).unwrap();
+    // [first allowing tip seen, last tip before it seen] per feature
+    let mut seen = [[false; 2]; 3];
+    let mut beta6 = 0;
+    for answer in rows(&v, "answers") {
+        let (name, a, node) = (&answer["name"], &answer["answer"], &answer["node"]);
+        let tip = a["blocks"].as_u64().unwrap();
+        let next = u32::from_str_radix(a["consensus"]["nextblock"].as_str().unwrap(), 16).unwrap();
+        let network = Network::from_name(a["chain"].as_str().unwrap()).unwrap();
+        if let Some(want) = network.branch_id_at(tip + 1) {
+            assert_eq!(next, want, "{name}");
+        }
+        let Some(features) = a.get("pqfeatures") else {
+            assert_eq!(node, "6.25.0-beta6", "{name}");
+            assert!(a.get("saplingWithdrawOnly").is_some() && a.get("saplingNoDeposit").is_none());
+            beta6 += 1;
+            continue;
+        };
+        assert_eq!(node, "6.25.0-beta7", "{name}");
+        assert!(features["peerminimum"].is_u64());
+        let names = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+        for key in names(features) {
+            let known = PqFeature::ALL.iter().any(|f| f.rpc_name() == key);
+            assert!(known || key == "peerminimum", "{name}: {key}");
+        }
+        let bonsai_built = answer.get("bonsaibuilt").is_some_and(|b| b == true);
+        assert_eq!(features.get("bonsai").is_some(), bonsai_built, "{name}");
+        assert!(!bonsai_built || a["chain"] == "regtest", "{name}");
+        for (n, f) in PqFeature::ALL.into_iter().enumerate() {
+            let Some(e) = features.get(f.rpc_name()) else {
+                continue;
+            };
+            let use_height = e["useheight"].as_u64().unwrap();
+            assert!(use_height >= e["height"].as_u64().unwrap());
+            assert_eq!(e["nextblock"], tip + 1 >= use_height, "{name}");
+            let multisig = f == PqFeature::Multisig;
+            let mut want = vec!["height", "nextblock", "useheight"];
+            if multisig {
+                want.extend(["maxk", "maxn"]);
+            }
+            let mut fields = names(e);
+            fields.sort();
+            want.sort();
+            assert_eq!(fields, want, "{name}: {}", f.rpc_name());
+            if multisig {
+                assert_eq!(e["maxk"], yew_core::multisig::MAX_STANDARD_K);
+                assert_eq!(e["maxn"], yew_core::multisig::MAX_KEYS);
+            }
+            seen[n][0] |= tip + 1 == use_height;
+            seen[n][1] |= tip + 2 == use_height;
+        }
+    }
+    assert_eq!((beta6, seen), (1, [[true; 2]; 3]));
+}

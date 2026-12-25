@@ -75,6 +75,8 @@ pub struct Chain {
     pub vault_height: Option<u64>,
     /// PQREADY's activation height `getblockchaininfo` reports (`50515231`; none: not listed).
     pub pqready_height: Option<u64>,
+    /// Bonsai's activation height, listed in `pqfeatures` with a later first-use height.
+    pub bonsai_height: Option<u64>,
     /// The Sapling no-deposit height `getblockchaininfo.saplingNoDeposit` reports (none:
     /// the object is absent, as on a node without it).
     pub sapling_no_deposit: Option<u64>,
@@ -306,6 +308,10 @@ impl Node for MockNode {
                         {
                             v["consensus"]["nextblock"] = json!("50515231");
                         }
+                    }
+                    if let Some(h) = c.bonsai_height {
+                        v["pqfeatures"] = json!({"peerminimum": 0, "bonsai":
+                            {"height": h, "useheight": h + 50, "nextblock": false}});
                     }
                     if let Some(h) = c.sapling_no_deposit {
                         v["saplingNoDeposit"] =
