@@ -4,12 +4,14 @@ import { SettingsVm } from "../vm/settings";
 import { trustParagraphsFor, trustTitle } from "../trust";
 import { localize } from "../prefixes";
 import { hostedServerText } from "../plain";
+import { buildCommit } from "../format";
 import { errorCard, progressBar } from "../widgets";
 import type { WalletMeta } from "../keystore";
 
 /** `hosted`: the server of a hosted build (VITE_DEFAULT_SERVER), else "": such a build cannot change its
- *  server and takes the proving files from its own site only (the page's policy allows nothing else). */
-export function renderSettings(root: HTMLElement, vm: SettingsVm, meta: WalletMeta | null, version: string, onLocked: () => void, hosted = "") {
+ *  server and takes the proving files from its own site only (the page's policy allows nothing else).
+ *  `commit`: the yew commit of the build. */
+export function renderSettings(root: HTMLElement, vm: SettingsVm, meta: WalletMeta | null, version: string, onLocked: () => void, hosted = "", commit: string | undefined = import.meta.env.VITE_BUILD_COMMIT) {
   let showTrust = false;
   const draw = () => {
     clear(root);
@@ -20,6 +22,8 @@ export function renderSettings(root: HTMLElement, vm: SettingsVm, meta: WalletMe
     const wifBday = h("input", { type: "number", min: 0, value: "0" });
     const mb = (s.params?.bytes ?? 0) / 1e6;
     const src = h("input", { type: "url", value: s.paramsSource, placeholder: "this site (/sapling-params/)", spellcheck: false, on: { input: () => (vm.state.paramsSource = src.value) } });   // no re-render per keystroke: the field would be rebuilt and lose all but its first character
+    const build = h("p", { class: "small", "data-build": "commit" }, `yew commit ${buildCommit(commit)}`);
+    build.style.overflowWrap = "anywhere"; // 40 characters: wider than a narrow phone
     mount(root, h("h2", null, "Settings"),
       h("div", { class: "card" }, h("h3", null, "Server"), h("p", null, meta ? `${meta.serverUrl} · ${meta.network} · birthday ${meta.birthday}` : "—"), h("p", { class: "small" }, hosted ? hostedServerText(hosted) : "Set at onboarding; to change it, forget this wallet and restore with the phrase.")),
       h("div", { class: "card" }, h("h3", null, "Private sending files"),
@@ -36,7 +40,7 @@ export function renderSettings(root: HTMLElement, vm: SettingsVm, meta: WalletMe
       h("div", { class: "card" }, h("h3", null, "Import private key"), h("p", { class: "small" }, "A WIF from YecWallet, outside the seed: the phrase will not restore it."), wifIn, h("label", null, "Birthday height"), wifBday,
         h("div", { class: "actions" }, h("button", { class: "secondary", on: { click: () => vm.importWif(wifIn.value, Number(wifBday.value)) } }, "Import"))),
       s.status ? h("p", { class: "small" }, s.status) : null, errorCard(s.error),
-      h("div", { class: "card" }, h("h3", null, "About"), h("p", { class: "small" }, `yew-web-core ${version}`)),
+      h("div", { class: "card" }, h("h3", null, "About"), h("p", { class: "small" }, `yew-web-core ${version}`), build),
       h("div", { class: "actions" },
         h("button", { class: "secondary", on: { click: async () => { await vm.lock(); onLocked(); } } }, "Lock"),
         h("button", { class: "danger", on: { click: async () => { if (confirm("Forget this wallet? The seed is removed from this browser. Without your written recovery phrase the YEC and YED are lost.")) { await vm.forget(meta); go("home"); location.reload(); } } } }, "Forget this wallet")));

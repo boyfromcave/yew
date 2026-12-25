@@ -44,6 +44,14 @@ export function formatPriceLine(priceCents: string | bigint | number): string {
 export function shorten(s: string, head = 10, tail = 6): string {
   return s.length <= head + tail + 1 ? s : `${s.slice(0, head)}…${s.slice(-tail)}`;
 }
+/** An address in groups of `size` characters, the only places a screen may wrap it. */
+export function addressGroups(address: string, size = 8): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < address.length; i += size) out.push(address.slice(i, i + size));
+  return out;
+}
+/** The yew commit this page was built from (VITE_BUILD_COMMIT), or `unknown` when the build did not name it. */
+export function buildCommit(commit: string | undefined): string { return commit?.trim() || "unknown"; }
 /** Collateral ratio in percent from collateral zat and debt cents at a price in cents/YEC. */
 export function ratioPct(collateralZat: string | bigint, cents: string | bigint, priceCents: string | bigint): number | null {
   const c = big(cents); const p = big(priceCents);
