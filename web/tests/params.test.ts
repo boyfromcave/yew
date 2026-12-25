@@ -129,9 +129,9 @@ describe("the mirror set in Settings", () => {
   });
   it("the address a download uses is on every card", async () => {
     const core = await openWallet(), sources = () => [MIRROR];
-    await privateReview(core, sources); expect(text(root, '[data-params="from"]')).toBe(`Downloaded from ${MIRROR}.`);
-    root.replaceChildren(); await privateReview(core); expect(text(root, '[data-params="from"]')).toBe("Downloaded from this site.");
-    root.replaceChildren(); renderHome(root, await rewardWaits(core, sources)); expect(text(root, '[data-params="from"]')).toBe(`Downloaded from ${MIRROR}.`);
+    await privateReview(core, sources); expect(text(root, '[data-params="from"]')).toBe(`Source: ${MIRROR}`);
+    root.replaceChildren(); await privateReview(core); expect(text(root, '[data-params="from"]')).toBe("Source: this site");
+    root.replaceChildren(); renderHome(root, await rewardWaits(core, sources)); expect(text(root, '[data-params="from"]')).toBe(`Source: ${MIRROR}`);
     root.replaceChildren(); renderSettings(root, new SettingsVm(core, noKeystore, MIRROR), null, "0", () => {});
     await vi.waitFor(() => expect(root.textContent).toContain(`fetched once from ${MIRROR} and kept only if`)); expect(root.textContent).not.toContain("from this site");
     const field = root.querySelector<HTMLInputElement>("input[type=url]")!; field.value = ""; field.dispatchEvent(new Event("input")); field.dispatchEvent(new Event("change"));

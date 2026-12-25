@@ -37,7 +37,7 @@ function rewardsCard(vm: HomeVm): HTMLElement | null {
       "feeNote" in p && p.feeNote ? h("p", { class: "small pending", "data-reward": "fee-note" }, p.feeNote) : null,
       h("div", { class: "actions" }, h("button", { "data-reward": "confirm", on: { click: () => vm.confirmReward() } }, "Move"), h("button", { class: "secondary", on: { click: () => vm.cancelReward() } }, "Cancel"))) : null,
     s.rewardNote ? h("p", { class: "small", "data-reward": "note" }, withoutLabel(s.rewardNote)) : null,
-    s.rewardParamsFor ? [h("p", { class: "small", "data-params": "from" }, `Downloaded from ${vm.paramsFrom}.`),
+    s.rewardParamsFor ? [h("p", { class: "small", "data-params": "from" }, `Source: ${vm.paramsFrom}`),
       downloadControls("Download the proving parameters (52 MB, once) and continue", s.rewardFetching, () => vm.fetchParamsForReward(), () => vm.cancelDownload(), () => vm.state.rewardNote, { class: "secondary", "data-reward": "fetch-params" })] : null);
 }
 

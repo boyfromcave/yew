@@ -58,7 +58,7 @@ function paramsCard(vm: SendVm): HTMLElement | null {
   if (!vm.paramsMissing) return null;
   return h("div", { class: "card wrap", "data-params": "missing" },
     h("p", { class: "small", id: "params-why" }, "A private payment needs the private sending files, downloaded once and kept in this browser."),
-    h("p", { class: "small", "data-params": "from" }, `Downloaded from ${vm.paramsFrom}.`),
+    h("p", { class: "small", "data-params": "from" }, `Source: ${vm.paramsFrom}`),
     downloadControls("Download the private sending files (52 MB)", vm.state.downloading ? vm.state.fetching : null, () => vm.downloadParams(), () => vm.cancelDownload()));
 }
 
