@@ -75,6 +75,8 @@ const READ_INDEX: &str = "history_read_index_";
 pub(crate) fn multisig_read_key(policy_hash: &[u8; 32]) -> String {
     format!("multisig_read_{}", keys::hex(policy_hash))
 }
+/// Meta: how many multisig co-signer keys a finished sync has read the own addresses of.
+const COSIGNERS_READ: &str = "cosigners_read";
 /// Each request of the re-read is given this long.
 const RECHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -456,6 +458,42 @@ pub async fn sync_with_progress(
             }
             if !asked.contains(&a.address_s) {
                 pending.push((a.address_s, birthday));
+            }
+        }
+    }
+    // The own addresses of the multisig co-signer keys (specification 4.1), asked for like any own
+    // post-quantum address. A key no finished sync has read is read from the birthday.
+    let cosigners = cosigner_addresses(wallet)?;
+    let cosigners_read: u32 = (wallet.store.meta(COSIGNERS_READ)?)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if pq_indexed && !cosigners.is_empty() {
+        let own = wallet.own_hashes()?;
+        let (_, own_pq) = plain_pq_keys(wallet)?;
+        for (index, address) in &cosigners {
+            let from = if *index < cosigners_read {
+                window_from
+            } else {
+                birthday
+            };
+            let from = from.max(1);
+            if from > tip {
+                continue;
+            }
+            report.pq_addresses += 1;
+            let answer = client
+                .taddress_txs_each(address, from, tip, |txs| {
+                    collect(wallet, &run, true, tip, txs, &own, &own_pq).map(|_| ())
+                })
+                .await;
+            match answer {
+                Ok(read) => reach.note(read),
+                Err(WalletError::Net(e)) if pq_refused(&e) => {
+                    pq_indexed = false;
+                    report.pq_unindexed = true;
+                    break;
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -991,6 +1029,16 @@ pub async fn sync_with_progress(
                     .store
                     .set_history_label(txid, 0, "", "", label, true)?;
             }
+        }
+        // The co-signer keys this sync asked for. One that was paid counts as handed out, so the
+        // next sync watches the keys after it.
+        if pq && !cosigners.is_empty() {
+            wallet
+                .store
+                .set_meta(COSIGNERS_READ, &cosigners.len().to_string())?;
+            crate::multisig_send::note_cosigner_use(wallet, |id| {
+                Ok(wallet.store.has_own_output_at(&cosigner_pair(id))?)
+            })?;
         }
         // After a refusal the blocks of this sync count as read, but not for these addresses: the
         // next answer is asked for from the birthday again.
@@ -1699,7 +1747,8 @@ fn falcon_announced(wallet: &Wallet) -> bool {
 /// q/pqaddr serves `TX_PQPKH` there, in CompactTxStreamer), **with or without the Yellowback
 /// service**: a network without the YED module still has post-quantum YEC. The Falcon keys once
 /// Falcon is announced ([`falcon_announced`]; returned first, the YED steps use them too) and the
-/// SLH-DSA keys (the vault owners, `sqs…`/`tqs…`/`rqs…`) always. YED at them is only ever
+/// SLH-DSA keys (the vault owners, `sqs…`/`tqs…`/`rqs…`) always; with the Falcon keys the watched
+/// multisig co-signer keys, whose own addresses hold plain YEC only. YED at them is only ever
 /// learnt through `GetAddressTokens` (4a); without the service nothing there is a token, an
 /// output of exactly `TOKEN_VALUE` is HELD (`coins::classify_pq_listed`) and layer 3 (2c) holds
 /// any other a YED payload names.
@@ -1718,8 +1767,31 @@ fn plain_pq_keys(
     } else {
         HashMap::new()
     };
-    let own_pq = own_pq_keys(wallet, &own_falcon)?;
+    let mut own_pq = own_pq_keys(wallet, &own_falcon)?;
+    if falcon_announced(wallet) {
+        for (_, id) in crate::multisig_send::watched_cosigner_keys(wallet)? {
+            own_pq.insert(id, cosigner_pair(&id));
+        }
+    }
     Ok((own_falcon, own_pq))
+}
+
+/// What stands for the paired key hash of a multisig co-signer key, which has none: the hash of
+/// its own key hash. No address of the wallet has it, so nothing is marked used by it.
+fn cosigner_pair(id: &crate::pq::PqKeyId) -> [u8; 20] {
+    keys::hash160(&id.hash)
+}
+
+/// The `sqf…` addresses of the watched co-signer keys with their indexes
+/// (`multisig_send::watched_cosigner_keys`), once Falcon is announced.
+fn cosigner_addresses(wallet: &Wallet) -> Result<Vec<(u32, String)>, WalletError> {
+    if !falcon_announced(wallet) {
+        return Ok(Vec::new());
+    }
+    Ok(crate::multisig_send::watched_cosigner_keys(wallet)?
+        .into_iter()
+        .filter_map(|(key, id)| Some((key.index(), keys::encode_pq_yec(wallet.network, &id)?)))
+        .collect())
 }
 
 /// The server refused a post-quantum address in a taddr method: a lightwalletd before q/pqaddr
