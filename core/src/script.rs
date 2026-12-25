@@ -98,6 +98,8 @@ pub mod op {
     pub const OP_CHECKSIG: u8 = 0xac;
     /// OP_CHECKLOCKTIMEVERIFY (= OP_NOP2).
     pub const OP_CHECKLOCKTIMEVERIFY: u8 = 0xb1;
+    /// OP_CHECKPQMULTISIG, the Falcon k-of-n multisig opcode (ycash6 `src/script/pqmultisig.h`).
+    pub const OP_CHECKPQMULTISIG: u8 = 0xc3;
 }
 
 /// Append a data push exactly as `CScript::operator<<(const std::vector<unsigned char>&)`
@@ -271,6 +273,22 @@ pub fn p2sh_hash(script: &[u8]) -> Option<[u8; 20]> {
     } else {
         None
     }
+}
+
+/// The Falcon multisig output: `20 <policyHash> OP_2 OP_CHECKPQMULTISIG` (35 bytes; ycash6
+/// `src/script/pqmultisig.h`).
+pub fn pq_multisig_script(policy_hash: &[u8; 32]) -> Vec<u8> {
+    let mut s = Vec::with_capacity(35);
+    push_data(&mut s, policy_hash);
+    push_int(&mut s, i64::from(crate::pq::SCHEME_FN_DSA_512));
+    s.push(op::OP_CHECKPQMULTISIG);
+    s
+}
+
+/// The policy hash if `script` is exactly [`pq_multisig_script`].
+pub fn pq_multisig_hash(script: &[u8]) -> Option<[u8; 32]> {
+    let hash = script.get(1..33)?.try_into().ok()?;
+    (script == pq_multisig_script(&hash)).then_some(hash)
 }
 
 /// True for an `OP_RETURN` output (a payload carrier).
@@ -531,6 +549,23 @@ pub fn redeem_script_of(script_sig: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_multisig_shape_is_exact() {
+        let s = pq_multisig_script(&[7; 32]);
+        assert_eq!((s.len(), s[0], s[33], s[34]), (35, 0x20, 0x52, 0xc3));
+        assert_eq!(pq_multisig_hash(&s), Some([7; 32]));
+        assert_eq!(crate::pq::pqpkh_of(&s), None);
+        // another push length, scheme or opcode, a byte more or less: not one
+        for (at, byte) in [(0, 0x21), (33, 0x51), (33, 0x53), (34, 0xc2)] {
+            let mut t = s.clone();
+            t[at] = byte;
+            assert_eq!(pq_multisig_hash(&t), None, "{at} {byte:#x}");
+        }
+        assert_eq!(pq_multisig_hash(&[&s[..], &[0x75]].concat()), None);
+        assert_eq!(pq_multisig_hash(&s[..34]), None);
+        assert_eq!(pq_multisig_hash(&[]), None);
+    }
 
     #[test]
     fn push_boundaries_match_cscript() {

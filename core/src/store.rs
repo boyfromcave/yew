@@ -40,6 +40,10 @@ pub enum StoreError {
     /// A stored value did not parse (class name, number).
     #[error("corrupt store: {0}")]
     Corrupt(String),
+    /// A key with a limited number of signatures has no counter, or none left
+    /// ([`Store::reserve_pq_signature`]).
+    #[error("this post-quantum key may not sign: {0}")]
+    SignatureLimit(&'static str),
     /// Another sync of the same file started ([`Store::begin_found`]).
     #[error("another sync of this wallet file started; this one stopped")]
     OtherSync,
@@ -50,6 +54,10 @@ pub const SCHEMA_VERSION: i64 = 5;
 
 /// The `chain` column value of an imported key (D-W-11): outside the HD tree.
 pub const CHAIN_IMPORTED: u32 = 2;
+
+/// The chain number of a multisig co-signer key (`wallet::CosignerKeyRef`). Never written to
+/// `addresses`: [`Store::insert_address`] refuses it.
+pub const CHAIN_COSIGNER: u32 = 3;
 
 /// One row of `addresses`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -485,6 +493,43 @@ impl VaultRow {
     }
 }
 
+/// One row of `multisig_accounts`: a Falcon multisig address the wallet follows. Public data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultisigAccountRow {
+    /// The policy hash, the address's payload.
+    pub policy_hash: [u8; 32],
+    /// The serialized policy, `k ‖ n ‖ keyHash_1 .. keyHash_n`.
+    pub policy: Vec<u8>,
+    /// The index of the wallet's own co-signer key in the policy; `None` to follow only.
+    pub cosigner_index: Option<u32>,
+    /// The user's name for it.
+    pub label: String,
+    /// The height to look for its coins from.
+    pub birthday: u64,
+}
+
+/// One row of `multisig_drafts`: a spend that waits for signatures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultisigDraftRow {
+    /// Which spend: the same for every set of signatures on it.
+    pub id: [u8; 32],
+    /// The policy it spends from ([`MultisigAccountRow::policy_hash`]).
+    pub policy_hash: [u8; 32],
+    /// The container with the signatures so far.
+    pub container: Vec<u8>,
+    /// `nExpiryHeight` (0: none).
+    pub expiry_height: u64,
+}
+
+/// One row of `pq_sig_counters`: the signatures a key with a limit has made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PqSigCounter {
+    /// Signatures made, or begun.
+    pub used: u64,
+    /// `false` when the key may have signed elsewhere (a restored seed): `used` is a lower bound.
+    pub exact: bool,
+}
+
 /// The open wallet database.
 pub struct Store {
     conn: Connection,
@@ -562,6 +607,14 @@ CREATE TABLE IF NOT EXISTS claim_intents (
   delay INTEGER NOT NULL, height INTEGER NOT NULL, state TEXT NOT NULL, spend_txid BLOB NOT NULL,
   note TEXT NOT NULL DEFAULT '', pq_spend_txid BLOB NOT NULL DEFAULT x'',
   refund_script BLOB NOT NULL DEFAULT x'', refund_cents INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (txid, n));
+CREATE TABLE IF NOT EXISTS multisig_accounts (
+  policy_hash BLOB PRIMARY KEY, policy BLOB NOT NULL, cosigner_index INTEGER,
+  label TEXT NOT NULL, birthday INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS multisig_drafts (
+  id BLOB PRIMARY KEY, policy_hash BLOB NOT NULL, container BLOB NOT NULL, expiry_height INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pq_sig_counters (
+  scheme INTEGER NOT NULL, hash BLOB NOT NULL, used INTEGER NOT NULL, exact INTEGER NOT NULL,
+  PRIMARY KEY (scheme, hash));
 ";
 
 /// The additive v1 → v2 migration (W2).
@@ -821,8 +874,12 @@ impl Store {
 
     // ---- addresses
 
-    /// Insert an address row (ignored if the hash is already present).
+    /// Insert an address row (ignored if the hash is already present). A row on
+    /// [`CHAIN_COSIGNER`] is refused: a co-signer key is no address of the wallet.
     pub fn insert_address(&self, row: &AddressRow) -> Result<(), StoreError> {
+        if row.chain == CHAIN_COSIGNER {
+            return Err(StoreError::Corrupt("a co-signer key as an address".into()));
+        }
         self.conn.execute(
             "INSERT OR IGNORE INTO addresses (chain, idx, address_s, address_ye, hash160, used) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![row.chain, row.index, row.address_s, row.address_ye, row.hash160.as_slice(), row.used as i64],
@@ -1780,6 +1837,166 @@ impl Store {
         Ok(())
     }
 
+    // ---- Falcon multisig and signature counters (additive tables, no schema version change)
+
+    /// Add or replace a multisig account.
+    pub fn upsert_multisig_account(&self, a: &MultisigAccountRow) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO multisig_accounts (policy_hash, policy, cosigner_index, label, birthday)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                a.policy_hash.as_slice(),
+                a.policy,
+                a.cosigner_index,
+                a.label,
+                a.birthday as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every multisig account, by policy hash.
+    pub fn multisig_accounts(&self) -> Result<Vec<MultisigAccountRow>, StoreError> {
+        let mut q = self.conn.prepare(
+            "SELECT policy_hash, policy, cosigner_index, label, birthday FROM multisig_accounts
+             ORDER BY policy_hash",
+        )?;
+        let mut rows = q.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(MultisigAccountRow {
+                policy_hash: arr32(&r.get::<_, Vec<u8>>(0)?)?,
+                policy: r.get(1)?,
+                cosigner_index: r.get(2)?,
+                label: r.get(3)?,
+                birthday: r.get::<_, i64>(4)? as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Stop following a multisig account, and forget its drafts.
+    pub fn delete_multisig_account(&self, policy_hash: &[u8; 32]) -> Result<(), StoreError> {
+        self.atomically(|| {
+            for table in ["multisig_drafts", "multisig_accounts"] {
+                self.conn.execute(
+                    &format!("DELETE FROM {table} WHERE policy_hash = ?1"),
+                    params![policy_hash.as_slice()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Add or replace a draft.
+    pub fn upsert_multisig_draft(&self, d: &MultisigDraftRow) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO multisig_drafts (id, policy_hash, container, expiry_height)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                d.id.as_slice(),
+                d.policy_hash.as_slice(),
+                d.container,
+                d.expiry_height as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every draft, by id.
+    pub fn multisig_drafts(&self) -> Result<Vec<MultisigDraftRow>, StoreError> {
+        let mut q = self.conn.prepare(
+            "SELECT id, policy_hash, container, expiry_height FROM multisig_drafts ORDER BY id",
+        )?;
+        let mut rows = q.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(MultisigDraftRow {
+                id: arr32(&r.get::<_, Vec<u8>>(0)?)?,
+                policy_hash: arr32(&r.get::<_, Vec<u8>>(1)?)?,
+                container: r.get(2)?,
+                expiry_height: r.get::<_, i64>(3)? as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Forget a draft.
+    pub fn delete_multisig_draft(&self, id: &[u8; 32]) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM multisig_drafts WHERE id = ?1",
+            params![id.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Start the signature counter of `key`. A counter that exists stays as it is.
+    pub fn start_pq_sig_counter(
+        &self,
+        key: &crate::pq::PqKeyId,
+        start: PqSigCounter,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO pq_sig_counters (scheme, hash, used, exact) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                key.scheme,
+                key.hash.as_slice(),
+                start.used as i64,
+                start.exact
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The signature counter of `key`.
+    pub fn pq_sig_counter(
+        &self,
+        key: &crate::pq::PqKeyId,
+    ) -> Result<Option<PqSigCounter>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT used, exact FROM pq_sig_counters WHERE scheme = ?1 AND hash = ?2",
+                params![key.scheme, key.hash.as_slice()],
+                |r| {
+                    Ok(PqSigCounter {
+                        used: r.get::<_, i64>(0)? as u64,
+                        exact: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Count one signature of `key` before it is made: the new count is on disk when this returns.
+    /// Refused without a counter, or at `limit`. Not inside [`Store::atomically`], whose error
+    /// would take the count back.
+    pub fn reserve_pq_signature(
+        &self,
+        key: &crate::pq::PqKeyId,
+        limit: u64,
+    ) -> Result<u64, StoreError> {
+        if !self.conn.is_autocommit() {
+            return Err(StoreError::SignatureLimit(
+                "its counter would not be on disk before the signature",
+            ));
+        }
+        self.atomically(|| {
+            let used = self
+                .pq_sig_counter(key)?
+                .ok_or(StoreError::SignatureLimit("it has no signature counter"))?
+                .used;
+            if used >= limit {
+                return Err(StoreError::SignatureLimit("it has no signatures left"));
+            }
+            self.conn.execute(
+                "UPDATE pq_sig_counters SET used = used + 1 WHERE scheme = ?1 AND hash = ?2",
+                params![key.scheme, key.hash.as_slice()],
+            )?;
+            Ok(used + 1)
+        })
+    }
+
     // ---- layer-3 provenance verdicts (review YEW-REVIEW-4 M3; additive table)
 
     /// The stored provenance verdict of an own output: `Some("")` proven plain YEC, `Some(why)`
@@ -2589,6 +2806,152 @@ mod tests {
         assert_eq!(s.provenance(&op, 3).unwrap(), None);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file the code before the beta7 tables wrote (`store_before_beta7.sql`, the dump of one made
+    /// at commit b484876) opens, keeps every row, and gains the three tables at the same version.
+    #[test]
+    fn a_file_from_before_beta7_keeps_its_rows() {
+        const TABLES: [&str; 3] = ["multisig_accounts", "multisig_drafts", "pq_sig_counters"];
+        let dir = std::env::temp_dir().join(format!("yew-store-beta7-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.sqlite");
+        let p = path.to_str().unwrap();
+        // every row of every table the old file has, as text
+        let rows = |c: &Connection| -> Vec<String> {
+            let mut names = c
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .unwrap();
+            let names: Vec<String> = names
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let mut out = Vec::new();
+            for t in names.iter().filter(|t| !TABLES.contains(&t.as_str())) {
+                let mut q = c.prepare(&format!("SELECT * FROM {t}")).unwrap();
+                let n = q.column_count();
+                let mut found = q.query([]).unwrap();
+                while let Some(r) = found.next().unwrap() {
+                    let cols: Vec<rusqlite::types::Value> =
+                        (0..n).map(|i| r.get(i).unwrap()).collect();
+                    out.push(format!("{t} {cols:?}"));
+                }
+            }
+            out
+        };
+        let old = {
+            let c = Connection::open(p).unwrap();
+            c.execute_batch(include_str!("../tests/vectors/store_before_beta7.sql"))
+                .unwrap();
+            for t in TABLES {
+                assert!(!c.table_exists(None, t).unwrap(), "{t} in the old file");
+            }
+            rows(&c)
+        };
+        for t in [
+            "meta",
+            "addresses",
+            "utxos",
+            "history",
+            "locks",
+            "pq_holders",
+        ] {
+            assert!(old.iter().any(|r| r.starts_with(&format!("{t} "))), "{t}");
+        }
+        for _ in 0..2 {
+            let s = Store::open(p).unwrap();
+            assert_eq!(rows(&s.conn), old);
+            assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("5"));
+            assert_eq!(s.utxos().unwrap().len(), 2);
+            assert_eq!(s.addresses().unwrap().len(), 1);
+            assert!(s.multisig_accounts().unwrap().is_empty());
+            assert!(s.multisig_drafts().unwrap().is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multisig_rows_round_trip() {
+        let s = Store::open_in_memory().unwrap();
+        let account = |n: u8, cosigner_index| MultisigAccountRow {
+            policy_hash: [n; 32],
+            policy: vec![1, 1, n],
+            cosigner_index,
+            label: format!("account {n}"),
+            birthday: 7,
+        };
+        let draft = |id: u8, n: u8| MultisigDraftRow {
+            id: [id; 32],
+            policy_hash: [n; 32],
+            container: vec![id],
+            expiry_height: 40,
+        };
+        let (a, b) = (account(1, Some(u32::MAX)), account(2, None));
+        s.upsert_multisig_account(&b).unwrap();
+        s.upsert_multisig_account(&account(1, None)).unwrap();
+        s.upsert_multisig_account(&a).unwrap();
+        assert_eq!(s.multisig_accounts().unwrap(), [a, b.clone()]);
+        for d in [draft(1, 1), draft(2, 2), draft(3, 2)] {
+            s.upsert_multisig_draft(&d).unwrap();
+        }
+        let signed = MultisigDraftRow {
+            container: vec![9; 5],
+            ..draft(2, 2)
+        };
+        s.upsert_multisig_draft(&signed).unwrap();
+        s.delete_multisig_draft(&[3; 32]).unwrap();
+        assert_eq!(s.multisig_drafts().unwrap(), [draft(1, 1), signed.clone()]);
+        // an account goes with its own drafts only
+        s.delete_multisig_account(&[1; 32]).unwrap();
+        assert_eq!(s.multisig_accounts().unwrap(), [b]);
+        assert_eq!(s.multisig_drafts().unwrap(), [signed]);
+    }
+
+    /// A signature is counted before it is made: never without a counter, never past the limit,
+    /// never inside a transaction that could take the count back.
+    #[test]
+    fn signature_counter_fails_closed() {
+        let s = Store::open_in_memory().unwrap();
+        let key = crate::pq::PqKeyId {
+            scheme: 3,
+            hash: [1; 32],
+        };
+        let refused = |r: Result<u64, StoreError>| match r {
+            Err(StoreError::SignatureLimit(why)) => why,
+            other => panic!("not refused: {other:?}"),
+        };
+        assert_eq!(
+            refused(s.reserve_pq_signature(&key, 9)),
+            "it has no signature counter"
+        );
+        assert_eq!(s.pq_sig_counter(&key).unwrap(), None);
+        let start = PqSigCounter {
+            used: 1,
+            exact: false,
+        };
+        s.start_pq_sig_counter(&key, start).unwrap();
+        assert_eq!(s.reserve_pq_signature(&key, 3).unwrap(), 2);
+        // starting again never lowers it
+        s.start_pq_sig_counter(&key, start).unwrap();
+        assert_eq!(s.reserve_pq_signature(&key, 3).unwrap(), 3);
+        assert_eq!(
+            refused(s.reserve_pq_signature(&key, 3)),
+            "it has no signatures left"
+        );
+        let nested = s.atomically(|| s.reserve_pq_signature(&key, 9));
+        assert_eq!(
+            refused(nested),
+            "its counter would not be on disk before the signature"
+        );
+        let now = s.pq_sig_counter(&key).unwrap().unwrap();
+        assert_eq!((now.used, now.exact), (3, false));
+        // the same hash under another scheme is another key
+        assert_eq!(
+            s.pq_sig_counter(&crate::pq::PqKeyId { scheme: 2, ..key })
+                .unwrap(),
+            None
+        );
     }
 
     /// What a transaction spends is looked up through an index, also in a file from before it.

@@ -13,8 +13,8 @@
 //! full gate (local classes + the node's `ValidateRawTransaction`), history labels, balances.
 //!
 //! Without the default `wallet` feature the crate is its key layer only ([`keys`], [`params`],
-//! [`pq`], [`script`], [`shielded_keys`]): no network, store, prover or bridge code is compiled
-//! or linked. Offline tools build that (`default-features = false`).
+//! [`pq`], [`script`], [`shielded_keys`], [`bonsai`], [`multisig`]): no network, store, prover or
+//! bridge code is compiled or linked. Offline tools build that (`default-features = false`).
 
 #[cfg(feature = "wallet")]
 pub mod act;
@@ -22,6 +22,7 @@ pub mod act;
 /// browser shell binds the same internals through `web/core-wasm` (`wasm-bindgen`; yew/web plan §1).
 #[cfg(all(feature = "wallet", not(target_arch = "wasm32")))]
 pub mod api;
+pub mod bonsai;
 #[cfg(feature = "wallet")]
 pub mod build;
 #[cfg(feature = "wallet")]
@@ -38,12 +39,18 @@ mod frb_generated;
 #[cfg(feature = "wallet")]
 pub mod gate;
 pub mod keys;
+pub mod multisig;
+#[cfg(feature = "wallet")]
+#[path = "build/multisig_send.rs"]
+pub mod multisig_send;
 #[cfg(feature = "wallet")]
 pub mod net;
 pub mod params;
 #[cfg(feature = "wallet")]
 pub mod payload;
 pub mod pq;
+#[cfg(feature = "wallet")]
+pub mod pq_shared;
 #[cfg(target_arch = "wasm32")]
 mod pq_wasm_libc;
 #[cfg(feature = "wallet")]

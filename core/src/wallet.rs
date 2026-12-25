@@ -29,7 +29,9 @@ use crate::net::{CompactClient, NetError, Validation};
 use crate::params::{Network, GAP_LIMIT};
 use crate::shielded::{Shielded, ShieldedError};
 use crate::shielded_keys::{SaplingAccount, ShieldedKeyError};
-use crate::store::{AddressRow, MintRow, Store, StoreError, VaultRow, CHAIN_IMPORTED};
+use crate::store::{
+    AddressRow, MintRow, Store, StoreError, VaultRow, CHAIN_COSIGNER, CHAIN_IMPORTED,
+};
 use crate::tx::TxError;
 
 /// Any wallet-level error.
@@ -147,6 +149,29 @@ pub fn falcon_holder_index(chain: Chain, index: u32) -> Option<u32> {
         Chain::External => index,
         Chain::Change => CHANGE | index,
     })
+}
+
+/// The reference of one of the wallet's multisig co-signer keys. A type of its own, on a chain
+/// number no `addresses` row has ([`CHAIN_COSIGNER`]): it is never the reference of a holder,
+/// change or imported key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CosignerKeyRef(u32);
+
+impl CosignerKeyRef {
+    /// The co-signer key at `index`, a count of its own.
+    pub fn new(index: u32) -> CosignerKeyRef {
+        CosignerKeyRef(index)
+    }
+
+    /// The index.
+    pub fn index(self) -> u32 {
+        self.0
+    }
+
+    /// `(chain, index)`, as [`AddressRow`] names a key.
+    pub fn chain_index(self) -> (u32, u32) {
+        (CHAIN_COSIGNER, self.0)
+    }
 }
 
 /// The wrapping key, wiped on drop (`Wallet` itself stays `Drop`-free so a test can move its
@@ -533,6 +558,13 @@ impl Wallet {
             )));
         }
         Ok(Some(key))
+    }
+
+    /// The Falcon multisig co-signer key `key` names, from a seed label of its own
+    /// ([`crate::pq::PqSeedRoot::cosigner_key`]): no owner or holder key is ever a co-signer key.
+    /// Re-derived on every use, never stored.
+    pub fn cosigner_key(&self, key: CosignerKeyRef) -> crate::pq::PqKey {
+        self.pq_root.cosigner_key(key.index())
     }
 
     // ---- Falcon YED holders (TOK-PQ)
@@ -1325,6 +1357,44 @@ mod tests {
         let imp = w.import_wif(&wif).unwrap();
         assert!(w.falcon_holder_id(&imp).is_none());
         assert!(w.yed_holder_script(&imp, true).is_err());
+    }
+
+    /// A co-signer key is never a holder, owner, change or imported key: not its reference, its
+    /// key, nor through the accessors that look a key up. Its derivation is the node's.
+    #[test]
+    fn cosigner_keys_are_apart() {
+        let w = wallet();
+        let wif = keys::encode_wif(
+            Network::Regtest,
+            &secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap(),
+        );
+        w.import_wif(&wif).unwrap();
+        let rows = w.addresses().unwrap();
+        let chains: HashSet<u32> = rows.iter().map(|r| r.chain).collect();
+        assert_eq!(chains, HashSet::from([0, 1, CHAIN_IMPORTED]));
+        // the numbers the holder keys use, both chains
+        for index in [0, 1, 0x8000_0000, 0x8000_0001] {
+            let r = CosignerKeyRef::new(index);
+            assert_eq!(r.chain_index(), (CHAIN_COSIGNER, index));
+            assert!(rows.iter().all(|a| (a.chain, a.index) != r.chain_index()));
+            let id = w.cosigner_key(r).id();
+            assert_eq!(id, w.cosigner_key(r).id());
+            assert_eq!(id.scheme, crate::pq::SCHEME_FN_DSA_512);
+            assert_ne!(id, w.pq_root.falcon_key(index).id());
+            assert!(!w.own_falcon_holders().unwrap().contains_key(&id));
+            assert!(!w.own_pq_owners().unwrap().contains_key(&id));
+            assert!(w.falcon_key_for_id(&id).unwrap().is_none());
+        }
+        assert_eq!(Chain::from_number(CHAIN_COSIGNER), None);
+        let as_address = AddressRow {
+            chain: CHAIN_COSIGNER,
+            hash160: [9; 20],
+            address_s: "s".into(),
+            address_ye: "y".into(),
+            ..rows[0].clone()
+        };
+        assert!(w.store.insert_address(&as_address).is_err());
+        assert_eq!(w.addresses().unwrap().len(), rows.len());
     }
 
     /// The server's terms survive an offline reopen; mainnet and testnet are Falcon from day one
