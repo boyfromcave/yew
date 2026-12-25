@@ -190,6 +190,63 @@ impl MultisigDraftView {
     pub fn complete(&self) -> bool {
         self.signers.len() >= self.policy.k()
     }
+
+    /// Why this wallet will not send the payment whoever signs it, to say before signing: an
+    /// output of exactly `TOKEN_VALUE` stops at the gate, since it would look like a YED token. A
+    /// node can still send it.
+    pub fn send_refusal(&self) -> Option<String> {
+        let n = (self.outputs.iter()).position(|o| o.value == TOKEN_VALUE)?;
+        Some(format!(
+            "output {} is exactly {} YEC: this wallet does not send such a payment, it would look like a YED token",
+            n + 1,
+            format_money(TOKEN_VALUE)
+        ))
+    }
+
+    /// The lines that show the payment to a co-signer. Until the coins were compared with the
+    /// chain (`checked`: a [`CheckedAmounts`] of this draft exists), their amounts and the fee are
+    /// only the file's word, and each such line says so (specification 4.5).
+    pub fn lines(&self, network: Network, checked: bool) -> Vec<String> {
+        let unchecked = if checked { "" } else { " (unchecked)" };
+        let mut lines = vec![format!("from      {}", self.policy.address(network))];
+        for (op, amount) in &self.inputs {
+            let amount = format_money(*amount);
+            lines.push(format!(
+                "coin      {amount} YEC{unchecked} {}",
+                op.display()
+            ));
+        }
+        for out in &self.outputs {
+            lines.push(format!(
+                "{:<9} {} YEC to {}",
+                if self.is_change(out) {
+                    "change"
+                } else {
+                    "pays"
+                },
+                format_money(out.value),
+                output_address(network, &out.script_pubkey)
+            ));
+        }
+        lines.push(format!(
+            "fee       {} YEC{unchecked}",
+            format_money(self.fee)
+        ));
+        if !checked {
+            lines.push(
+                "unchecked the amounts of the coins and the fee are the file's word until the coins are compared with the chain"
+                    .into(),
+            );
+        }
+        lines.push(match self.expiry_height {
+            0 => "expiry    never expires".into(),
+            h => format!("expiry    block {h}"),
+        });
+        if let Some(why) = self.send_refusal() {
+            lines.push(format!("note      {why}"));
+        }
+        lines
+    }
 }
 
 /// Proof that the amounts and scripts of one draft's coins are those of the transactions that made
@@ -351,7 +408,7 @@ impl MultisigDraft {
             let (index, key, sigs) = (s[0], &s[1..1 + KEY_SIZE], &s[1 + KEY_SIZE..]);
             let slot = policy.key_hashes().get(usize::from(index));
             if signers.last().is_some_and(|l| l.index >= index)
-                || slot != Some(&pq::key_hash(SCHEME_FN_DSA_512, key))
+                || slot != Some(&signer_key_hash(key))
             {
                 return Err(malformed("its signers"));
             }
@@ -560,12 +617,27 @@ impl MultisigDraft {
         ))
     }
 
+    /// A draft with more inputs than a wallet makes is refused before a coin is compared or a
+    /// transaction fetched: each known parent is compared with every input.
+    fn check_input_count(&self) -> Result<(), MultisigError> {
+        let limit = input_limit(&self.policy, 0);
+        if self.tx.vin.len() > limit {
+            return Err(MultisigError::TooManyInputs(format!(
+                "it spends {} coins, at most {limit} can be sent",
+                self.tx.vin.len()
+            )));
+        }
+        Ok(())
+    }
+
     /// Check the coins against the transactions that made them, given by txid. Refused when one is
-    /// missing or is another transaction, and when an amount or a script differs.
+    /// missing or is another transaction, and when an amount or a script differs: a coin that
+    /// differs is named before a transaction that is missing (specification 4.3).
     pub fn check_amounts_with(
         &self,
         parents: &HashMap<[u8; 32], Vec<u8>>,
     ) -> Result<CheckedAmounts, MultisigError> {
+        self.check_input_count()?;
         let mut unknown = None;
         for txid in self.parents() {
             let known = match parents.get(&txid) {
@@ -582,28 +654,30 @@ impl MultisigDraft {
         }
     }
 
-    /// [`MultisigDraft::check_amounts_with`] with the transactions fetched from the server, up to
-    /// the first it does not give. A draft with more inputs than a wallet makes is refused before
-    /// anything is fetched.
+    /// [`MultisigDraft::check_amounts_with`] with the transactions fetched from the server, one at
+    /// a time and every one: a coin that differs is named also when an earlier transaction was not
+    /// given. A draft with more inputs than a wallet makes is refused before anything is fetched
+    /// (`too-many-inputs`: the node has the coins at hand and no such refusal).
     pub async fn check_amounts(
         &self,
         client: &CompactClient,
     ) -> Result<CheckedAmounts, MultisigError> {
-        let limit = input_limit(&self.policy, 0);
-        if self.tx.vin.len() > limit {
-            return Err(MultisigError::TooManyInputs(format!(
-                "it spends {} coins, at most {limit} can be sent",
-                self.tx.vin.len()
-            )));
-        }
+        self.check_input_count()?;
+        let mut unknown = None;
         for txid in self.parents() {
             let raw = crate::sync::fetch_parent(client.clone(), txid).await;
-            let raw = raw.ok_or_else(|| Self::unknown(&txid))?;
-            if !self.check_parent(&txid, &raw)? {
-                return Err(Self::unknown(&txid));
+            let known = match raw {
+                Some(raw) => self.check_parent(&txid, &raw)?,
+                None => false,
+            };
+            if !known {
+                unknown = unknown.or(Some(txid));
             }
         }
-        Ok(CheckedAmounts(self.id()))
+        match unknown {
+            Some(txid) => Err(Self::unknown(&txid)),
+            None => Ok(CheckedAmounts(self.id())),
+        }
     }
 
     /// Sign with each of `keys` that is in the policy and has no valid record yet: every input or
@@ -728,6 +802,14 @@ impl MultisigDraft {
         }
         Ok(raw)
     }
+}
+
+/// The hash of a signer's key, as the policy has it. The tests count the calls: the reader hashes
+/// no key before the count and the size of the records hold.
+fn signer_key_hash(key: &[u8]) -> [u8; 32] {
+    #[cfg(test)]
+    tests::KEY_HASHES.with(|n| n.set(n.get() + 1));
+    pq::key_hash(SCHEME_FN_DSA_512, key)
 }
 
 /// The container of the bytes before the signers.
@@ -1509,7 +1591,8 @@ pub fn drop_draft(wallet: &Wallet, id: &[u8; 32]) -> Result<(), WalletError> {
 
 /// Sign `draft` with this wallet's own keys. The caller has shown it ([`MultisigDraft::view`]).
 /// Every transaction that made a coin is fetched and compared first; there is no way around it. An
-/// unusual fee needs its acknowledgement ([`guard`]). Returns how many keys signed.
+/// unusual fee needs its acknowledgement ([`guard`]). The keys are looked for among the watched
+/// ones ([`watched_cosigner_keys`]). Returns how many keys signed.
 pub async fn sign(
     wallet: &Wallet,
     client: &CompactClient,
@@ -1525,16 +1608,22 @@ pub async fn sign(
     }
     draft.check_next(next)?;
     let checked = draft.check_amounts(client).await?;
-    let own = own_keys(wallet, &draft.policy, next_cosigner(wallet)?)?;
+    // also the keys watched past the ones handed out: a wallet restored from its phrase signs
+    // before the account file is imported
+    let search = next_cosigner(wallet)?.saturating_add(COSIGNER_LOOKAHEAD);
+    let own = own_keys(wallet, &draft.policy, search)?;
     if own.is_empty() {
-        return Err(MultisigError::NoKey.into());
+        return Err(other(format!(
+            "{} among its first {search} co-signer keys; after a restore from the phrase, import the account file first",
+            MultisigError::NoKey
+        )));
     }
     terms::require_ack(&guard(wallet, draft)?, accept_unusual_fee)?;
     let keys: Vec<PqKey> = own.into_iter().map(|k| wallet.cosigner_key(k)).collect();
     Ok(draft.sign_with(&keys, &checked, next)?)
 }
 
-/// Finish `draft` and send it: the amounts are checked again, then both gate layers
+/// Finish `draft` and send it: the amounts are checked again, then it is finished, then both gate layers
 /// ([`gate::Path::PqMultisigSpend`]), then the record and `SendTransaction` as in
 /// `pq_send::broadcast`. Returns the txid.
 pub async fn send(
@@ -1551,8 +1640,10 @@ pub async fn send(
     if !next.multisig {
         return Err(MultisigError::NotActive.into());
     }
-    let raw = draft.finalize(next)?;
+    // the order of specification 4.3: a coin that differs is named before missing signatures
+    draft.check_next(next)?;
     draft.check_amounts(client).await?;
+    let raw = draft.finalize(next)?;
     terms::require_ack(&guard(wallet, draft)?, accept_unusual_fee)?;
     let path = gate::Path::PqMultisigSpend(draft.policy.hash());
     let (tx, validation) = gate::confirm_with_scripts(
@@ -1625,6 +1716,11 @@ mod tests {
     use super::*;
     use crate::store::Store;
     use serde_json::Value;
+
+    thread_local! {
+        /// How often this thread hashed a signer's key ([`signer_key_hash`]).
+        pub(super) static KEY_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn vectors() -> Value {
         serde_json::from_str(include_str!("../../tests/vectors/pq_multisig_static.json")).unwrap()
@@ -1981,6 +2077,118 @@ mod tests {
         }
         let one_missing = draft(&[(txid, 0, 5_000_000), ([8; 32], 0, 5_000_000)]);
         assert_eq!(refused(&one_missing, &known), unknown);
+        // more inputs than a wallet makes: refused before a coin is compared, whatever is known
+        let coins = |n: u32| -> Vec<([u8; 32], u32, i64)> {
+            (0..n).map(|i| (txid, i, 5_000_000)).collect()
+        };
+        let limit = input_limit(&policy, 0) as u32;
+        assert_eq!(limit, 100);
+        let too_many = "pqmultisig-too-many-inputs";
+        assert_eq!(refused(&draft(&coins(limit + 1)), &known), too_many);
+        assert_eq!(
+            refused(&draft(&coins(limit + 1)), &HashMap::new()),
+            too_many
+        );
+        assert_eq!(refused(&draft(&coins(limit)), &known), mismatch);
+    }
+
+    /// Specification 3.9: the limit of 16 records, and their size, hold before any key is hashed.
+    #[test]
+    fn the_record_limit_comes_before_any_hash() {
+        let d = container(&vectors(), "2-of-3, signers 1 and 2");
+        let hashes = |c: &[u8]| {
+            KEY_HASHES.with(|n| n.set(0));
+            let r = MultisigDraft::parse(d.network, c);
+            (KEY_HASHES.with(|n| n.get()), r.err())
+        };
+        // the counter counts: a key is hashed for each record that is read
+        assert_eq!(hashes(&d.bytes), (2, None));
+        let unsigned = d.bytes[..d.unsigned_len].to_vec();
+        let sealed = |m: u8, records: &[&SignerRecord]| {
+            let mut b = unsigned.clone();
+            b.push(m);
+            for r in records {
+                b.extend(r.to_bytes());
+            }
+            let sum = sha2::Sha256::digest(&b);
+            b.extend_from_slice(&sum);
+            b
+        };
+        let refused = (0, Some(malformed("its signers")));
+        // 17 records, each one a record that would be read
+        assert_eq!(hashes(&sealed(17, &[&d.signers[0]; 17])), refused);
+        assert_eq!(hashes(&sealed(255, &[&d.signers[0]; 255])), refused);
+        // a count that is not the number of records
+        assert_eq!(hashes(&sealed(3, &[&d.signers[0], &d.signers[1]])), refused);
+        assert_eq!(hashes(&sealed(1, &[&d.signers[0], &d.signers[1]])), refused);
+        // 16 records are read up to the first that is out of place: one hash
+        let (n, e) = hashes(&sealed(16, &[&d.signers[0]; 16]));
+        assert_eq!((n, e), (1, Some(malformed("its signers"))));
+    }
+
+    /// What a co-signer is shown: unchecked amounts are called so, and a payment this wallet will
+    /// not send is called so before it is signed.
+    #[test]
+    fn a_draft_is_shown() {
+        let v = vectors();
+        let view = container(&v, "2-of-3, every kind of output").view();
+        let lines = view.lines(Network::Regtest, false);
+        let marked = |lines: &[String], start: &str| {
+            let of: Vec<&String> = lines.iter().filter(|l| l.starts_with(start)).collect();
+            assert!(!of.is_empty(), "{start}");
+            of.iter().filter(|l| l.contains("unchecked")).count() == of.len()
+        };
+        assert!(marked(&lines, "coin") && marked(&lines, "fee"));
+        assert!(lines.iter().any(|l| l.starts_with("unchecked")));
+        assert!(!marked(&lines, "pays") && !marked(&lines, "from"));
+        let checked = view.lines(Network::Regtest, true);
+        assert!(
+            checked.iter().all(|l| !l.contains("unchecked")),
+            "{checked:?}"
+        );
+        assert_eq!(checked.len() + 1, lines.len());
+        // every input and every output has its line, with its amount
+        let count = |start: &str| checked.iter().filter(|l| l.starts_with(start)).count();
+        assert_eq!(count("coin"), view.inputs.len());
+        assert_eq!(count("pays") + count("change"), view.outputs.len());
+        for o in &view.outputs {
+            let amount = format!(" {} YEC to ", format_money(o.value));
+            assert!(checked.iter().any(|l| l.contains(&amount)), "{amount}");
+        }
+        assert_eq!(view.send_refusal(), None);
+        assert!(checked.iter().all(|l| !l.starts_with("note")));
+
+        // an output of exactly TOKEN_VALUE: read and signed as the node does, but said
+        let policy = MultisigPolicy::new(2, &[[1; 32], [2; 32], [3; 32]]).unwrap();
+        let coin = Utxo {
+            outpoint: OutPoint {
+                txid: [7; 32],
+                n: 0,
+            },
+            address: String::new(),
+            script: policy.script(),
+            value: 5_000_000,
+            height: 1,
+            class: UtxoClass::PqMultisig,
+            cents: 0,
+        };
+        let out = |value| TxOut {
+            value,
+            script_pubkey: script::p2pkh_script(&[5; 20]),
+        };
+        let branch = params::PQREADY_BRANCH_ID;
+        let draft = |outs: Vec<TxOut>| {
+            let coins = std::slice::from_ref(&coin);
+            MultisigDraft::new(Network::Regtest, &policy, coins, outs, 9, branch).unwrap()
+        };
+        let token = draft(vec![out(1_000_000), out(TOKEN_VALUE)]).view();
+        let why = token.send_refusal().unwrap();
+        assert!(why.starts_with("output 2 is exactly 0.0001"), "{why}");
+        let lines = token.lines(Network::Regtest, true);
+        assert_eq!(lines.last(), Some(&format!("note      {why}")));
+        for near in [TOKEN_VALUE - 1, TOKEN_VALUE + 1] {
+            assert_eq!(draft(vec![out(near)]).view().send_refusal(), None);
+        }
     }
 
     /// The digests are those of `Transaction::sighash`.

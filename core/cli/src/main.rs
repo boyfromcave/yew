@@ -19,12 +19,14 @@
 //!           | pq-address [--slh] | pq-send <from> <to> <zat> | rewards | reward-move <from>
 //!           | multisig-key | multisig-create <k> <key> <key> ... | multisig-import <file> [--watch-only] [--label L]
 //!           | multisig-list | multisig-new <address> <to> <zat> <file> [--subtract-fee] | multisig-show <file>
-//!           | multisig-sign <file> [--accept ACK] | multisig-combine <out> <file> ... | multisig-send <file> [--accept ACK]
+//!           | multisig-sign <file> [--accept ACK] [--yes] | multisig-combine <out> <file> ... | multisig-send <file> [--accept ACK]
 //! ```
 //!
 //! Falcon multisig: each co-signer gives the address of `multisig-key`; `multisig-create` prints the
 //! account file, which everyone imports. A payment is a text file: `multisig-new` writes it, each
 //! co-signer looks at it (`multisig-show`) and signs it in place, `multisig-combine` joins the copies.
+//! `multisig-sign` compares the coins with the chain, shows the payment and asks before it signs
+//! (`--yes` answers for a script). Until that comparison the amounts and the fee are marked unchecked.
 //! Multisig is used from the height this build knows; on regtest `--multisig-height H` gives it.
 //!
 //! W4: `mint-start` funds the carrier and prints the mint id; after one block, `sync` (or any
@@ -89,7 +91,7 @@ fn usage() -> ! {
          \x20         | reward-move <from> [--rebuilt-fee ZAT]\n\
          \x20         | multisig-key | multisig-create <k> <key> <key> ... | multisig-import <file> [--watch-only] [--label L]\n\
          \x20         | multisig-list | multisig-new <address> <to> <zat> <file> [--subtract-fee] | multisig-show <file>\n\
-         \x20         | multisig-sign <file> [--accept ACK] | multisig-combine <out> <file> ... | multisig-send <file> [--accept ACK]\n\
+         \x20         | multisig-sign <file> [--accept ACK] [--yes] | multisig-combine <out> <file> ... | multisig-send <file> [--accept ACK]\n\
          regtest only: --multisig-height H (the first block that may hold a multisig payment)\n\
          seed: --seed-file or the YEW_SEED environment variable (a BIP39 mnemonic);\n\
          passphrase: --passphrase or YEW_PASSPHRASE (default empty)."
@@ -514,29 +516,36 @@ fn read_draft(network: Network, path: &str) -> MultisigDraft {
     fail(MultisigDraft::from_text(network, text.trim_end()))
 }
 
+/// Show a payment with its coins compared with the chain. When they cannot be, or differ, it is
+/// shown as the file says it, and the command ends with the reason.
+async fn show_checked(network: Network, client: &CompactClient, d: &MultisigDraft) {
+    let checked = d.check_amounts(client).await;
+    print_draft(network, d, checked.is_ok());
+    fail(checked);
+}
+
+/// Ask on the terminal; anything but `yes` ends the command.
+fn confirm(question: &str) {
+    use std::io::Write;
+    print!("{question} Type yes: ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if answer.trim() != "yes" {
+        fail::<()>(Err("not confirmed; nothing was signed"));
+    }
+}
+
 fn write_draft(path: &str, d: &MultisigDraft) {
     fail(std::fs::write(path, format!("{}\n", d.to_text())));
 }
 
-/// Everything a co-signer must see before signing.
-fn print_draft(network: Network, d: &MultisigDraft) {
+/// Everything a co-signer must see before signing. `checked`: the coins were compared with the
+/// chain; else the amounts and the fee are marked as the file's word.
+fn print_draft(network: Network, d: &MultisigDraft, checked: bool) {
     let v = d.view();
-    println!("from      {}", v.policy.address(network));
-    for (op, amount) in &v.inputs {
-        println!("coin      {} {}", yec(*amount), op.display());
-    }
-    for out in &v.outputs {
-        println!(
-            "{:<9} {} to {}",
-            if v.is_change(out) { "change" } else { "pays" },
-            yec(out.value),
-            ms::output_address(network, &out.script_pubkey)
-        );
-    }
-    println!("fee       {}", yec(v.fee));
-    match v.expiry_height {
-        0 => println!("expiry    never expires"),
-        h => println!("expiry    block {h}"),
+    for line in v.lines(network, checked) {
+        println!("{line}");
     }
     let names = |places: &[usize]| {
         let all: Vec<String> = places
@@ -1591,24 +1600,28 @@ async fn main() {
                 &options,
                 &next,
             ));
-            print_draft(w.network, &p.draft);
+            print_draft(w.network, &p.draft, false);
             fail(ms::keep_spend(&w, &p));
             write_draft(path, &p.draft);
             println!("wrote {path}");
         }
         "multisig-show" => {
             let path = o.rest.get(1).unwrap_or_else(|| usage());
-            print_draft(o.network, &read_draft(o.network, path));
+            print_draft(o.network, &read_draft(o.network, path), false);
         }
         "multisig-sign" => {
             let path = o.rest.get(1).unwrap_or_else(|| usage());
             let mut d = read_draft(o.network, path);
             let (w, c, _, _) = synced(&o).await;
             let next = fail(ms::NextBlock::of(&w, o.multisig_height));
-            print_draft(w.network, &d);
+            show_checked(w.network, &c, &d).await;
             let guard = fail(ms::guard(&w, &d));
             if let (Some(note), Some(ack)) = (guard.note, guard.ack) {
                 println!("{note}\nto accept it: --accept {ack}");
+            }
+            // nothing is signed before the payment was shown and the answer is yes
+            if !o.rest.iter().any(|a| a == "--yes") {
+                confirm("sign this payment with the keys of this wallet?");
             }
             let accept = option_after(&o, "--accept");
             let added = fail(ms::sign(&w, &c, &mut d, &next, accept).await);
@@ -1629,14 +1642,14 @@ async fn main() {
                 files.iter().map(|f| read_draft(o.network, f)).collect();
             let d = fail(MultisigDraft::combine_all(&drafts));
             write_draft(out, &d);
-            print_draft(o.network, &d);
+            print_draft(o.network, &d, false);
         }
         "multisig-send" => {
             let path = o.rest.get(1).unwrap_or_else(|| usage());
             let d = read_draft(o.network, path);
             let (w, mut c, mut v, _) = synced(&o).await;
             let next = fail(ms::NextBlock::of(&w, o.multisig_height));
-            print_draft(w.network, &d);
+            show_checked(w.network, &c, &d).await;
             let accept = option_after(&o, "--accept");
             let (txid, _) = fail(ms::send(&w, &mut c, &mut v, &d, &next, accept).await);
             println!("sent {txid}");
