@@ -166,6 +166,16 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
     } finally { await b.stop(); }
   }, 60000);
 
+  // a page wider than the phone gives a layout viewport wider than the visual one, and taps then miss
+  it("on the narrowest phone Home and its nav fit: the page never scrolls sideways", async () => {
+    const b = await Browser.start({ width: 320, height: 640 });
+    try {
+      await onboard(b);
+      expect(await b.run("return { page: document.documentElement.scrollWidth, screen: innerWidth, out: [...document.querySelectorAll('nav a')].filter((a) => a.getBoundingClientRect().right > innerWidth).map((a) => a.textContent) }"))
+        .toEqual({ page: 320, screen: 320, out: [] });
+    } finally { await b.stop(); }
+  }, 60000);
+
   it("a wallet forgotten while its record is written stays forgotten", async () => {
     const b = await Browser.start();
     try {

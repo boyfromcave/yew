@@ -5,8 +5,10 @@ body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 syste
 #app { max-width: 480px; margin: 0 auto; padding: 16px; }
 header.top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 header.top h1 { font-size: 20px; margin: 0; color: var(--yed); }
-header.top a, nav a { color: var(--fg); text-decoration: none; margin-left: 12px; }
-nav { display: flex; justify-content: space-around; border-top: 1px solid var(--line); padding: 10px 0; margin-top: 24px; }
+header.top a, nav a { color: var(--fg); text-decoration: none; }
+header.top a { margin-left: 12px; }
+/* a phone's width whatever its fonts: a nav wider than the screen widens the page, and taps miss */
+nav { display: flex; flex-wrap: wrap; justify-content: space-around; gap: 6px 4px; border-top: 1px solid var(--line); padding: 10px 0; margin-top: 24px; }
 nav a.active { color: var(--yed); font-weight: 600; }
 h2 { font-size: 18px; margin: 16px 0 8px; } h3 { font-size: 16px; margin: 0 0 8px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin: 10px 0; }
