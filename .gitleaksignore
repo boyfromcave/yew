@@ -92,3 +92,12 @@ a727ff18164c5236aadb3c94b11bdaef2b64cdcb:yewd/yugen/bundler-client/tests/tls/lea
 d6f68330ab7823d97bdd26fe29c15f5496af0d3a:yewd/yugen/wallet/tests/data/tls/localhost.key:private-key:1
 d6f68330ab7823d97bdd26fe29c15f5496af0d3a:yewd/yugen/wallet/tests/data/tls/selfsigned.key:private-key:1
 d6f68330ab7823d97bdd26fe29c15f5496af0d3a:yewd/yugen/wallet/tests/data/tls/wronghost.key:private-key:1
+# Post-quantum key derivation test vectors (public KAT data, byte copies of ycash6's), accepted 2026-12-25.
+c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_vectors.json:generic-api-key:15
+c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_vectors.json:generic-api-key:32
+c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_vectors.json:generic-api-key:49
+c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_vectors.json:generic-api-key:66
+c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_vectors.json:generic-api-key:83
+c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_vectors.json:generic-api-key:100
+c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_kat.json:generic-api-key:18
+c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_kat.json:generic-api-key:438

@@ -3037,7 +3037,10 @@ mod tests {
         ] {
             assert!(
                 matches!(refused, Err(StoreError::TooLarge { what: w, .. }) if w == what),
-                "{what}: {refused:?}"
+                "{what}: refused as {}",
+                refused
+                    .as_ref()
+                    .map_or_else(|e| e.to_string(), |()| "Ok".into())
             );
         }
         assert_eq!(s.multisig_accounts().unwrap(), [largest]);
@@ -3052,7 +3055,10 @@ mod tests {
             let refused = s.upsert_multisig_account(&two_byte(n));
             assert!(
                 matches!(refused, Err(StoreError::TooLarge { what: "label", size, max: 256 }) if size == 2 * n),
-                "{refused:?}"
+                "label of {n}: refused as {}",
+                refused
+                    .as_ref()
+                    .map_or_else(|e| e.to_string(), |()| "Ok".into())
             );
         }
         s.upsert_multisig_account(&two_byte(128)).unwrap();
