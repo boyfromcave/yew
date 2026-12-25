@@ -1027,10 +1027,17 @@ pub async fn vault_terms_now(
     wallet: &Wallet,
     yb: &mut YellowbackClient,
 ) -> Result<terms::VaultTerms, WalletError> {
-    let info = yb.info().await?;
+    vault_terms_of(wallet, &yb.info().await?)
+}
+
+/// [`vault_terms_now`], from the server's answer.
+pub(crate) fn vault_terms_of(
+    wallet: &Wallet,
+    info: &crate::net::rpc::YellowbackInfo,
+) -> Result<terms::VaultTerms, WalletError> {
     terms::check_server_params(wallet.network, info.params.as_ref())?;
     wallet.note_server_params(info.params.as_ref())?;
-    let t = terms::vault_terms(wallet.network, &info)?;
+    let t = terms::vault_terms(wallet.network, info)?;
     let hex = keys::hex(&t.attestor_set_id);
     match wallet.store.meta("attestor_set_id")? {
         Some(known) if known != hex => {

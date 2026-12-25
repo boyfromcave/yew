@@ -703,6 +703,12 @@ pub struct SyncEvent {
     /// cannot index them), so their coins were not looked up this run: the post-quantum balance
     /// is unknown, not 0. Show [`pq_unindexed_note`] (yew#38 review).
     pub pq_unindexed: bool,
+    /// On `Done`: the line to show while the history is still to be read once more
+    /// ([`crate::sync::HISTORY_UNCHECKED_NOTE`]), else empty.
+    pub history_note: String,
+    /// On `Done`: the line to show in place of the height synced to while the server is behind
+    /// the chain ([`crate::sync::SyncReport::behind_note`]), else empty.
+    pub behind_note: String,
 }
 
 /// The line a shell shows while [`SyncEvent::pq_unindexed`] is set
@@ -3102,6 +3108,8 @@ pub fn sync_now(sink: StreamSink<SyncEvent>) -> Result<(), YewError> {
         shielded_sendable: false,
         shielded_message: String::new(),
         pq_unindexed: false,
+        history_note: String::new(),
+        behind_note: String::new(),
     };
     let inner = sink.clone();
     type Both = (sync::SyncReport, Result<ShieldedSyncReport, YewError>);
@@ -3161,6 +3169,8 @@ pub fn sync_now(sink: StreamSink<SyncEvent>) -> Result<(), YewError> {
                     shielded_sendable: false,
                     shielded_message: String::new(),
                     pq_unindexed: false,
+                    history_note: String::new(),
+                    behind_note: String::new(),
                 });
             });
             let r = o.sync_with(Some(checking)).await?;
@@ -3204,6 +3214,8 @@ pub fn sync_now(sink: StreamSink<SyncEvent>) -> Result<(), YewError> {
                     shielded_sendable: p.percent == 100,
                     shielded_message: String::new(),
                     pq_unindexed: false,
+                    history_note: String::new(),
+                    behind_note: String::new(),
                 });
             });
             let z = o.sync_shielded(progress).await;
@@ -3245,6 +3257,12 @@ pub fn sync_now(sink: StreamSink<SyncEvent>) -> Result<(), YewError> {
                 shielded_sendable,
                 shielded_message,
                 pq_unindexed: r.pq_unindexed,
+                behind_note: r.behind_note(),
+                history_note: if r.history_unchecked {
+                    sync::HISTORY_UNCHECKED_NOTE.to_string()
+                } else {
+                    String::new()
+                },
             });
             Ok(())
         }

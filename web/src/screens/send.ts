@@ -6,7 +6,8 @@ import { SendVm } from "../vm/send";
 import { errorCard, feeLine, previewCard, resultCard, slideToConfirm, unusualFeeCard } from "../widgets";
 import { localize } from "../prefixes";
 
-export function renderSend(root: HTMLElement, vm: SendVm) {
+/** `behindNote`: Home's note while the server is behind the chain. */
+export function renderSend(root: HTMLElement, vm: SendVm, behindNote: () => string = () => "") {
   const draw = () => {
     clear(root);
     const s = vm.state;
@@ -26,6 +27,7 @@ export function renderSend(root: HTMLElement, vm: SendVm) {
       s.sources.map((x) => h("option", { value: x.address, selected: s.from === x.address }, `Post-quantum ${x.schemeName} · ${shorten(x.address, 6, 4)} · ${formatYec(x.balanceZat)} YEC`)));
     const privateToPq = vm.unavailableReason("private_to_pq");
     mount(root, h("h2", null, "Send"), h("div", { class: "seg" }, seg("yed", "YED"), seg("yec", "YEC")),
+      behindNote() ? h("p", { class: "small pending", "data-sync": "behind" }, behindNote()) : null,
       s.asset === "yec" ? [h("label", null, "From"), fromSelect,
         privateToPq ? h("p", { class: "small", "data-shape": "private_to_pq" }, localize(`Private → post-quantum (sqf…/sqs…): ${privateToPq}`)) : null] : null,
       h("label", null, "To"), to,

@@ -2708,8 +2708,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SyncEvent dco_decode_sync_event(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10)
-      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    if (arr.length != 12)
+      throw Exception('unexpected arr length: expect 12 but see ${arr.length}');
     return SyncEvent(
       stage: dco_decode_sync_stage(arr[0]),
       message: dco_decode_String(arr[1]),
@@ -2721,6 +2721,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       shieldedSendable: dco_decode_bool(arr[7]),
       shieldedMessage: dco_decode_String(arr[8]),
       pqUnindexed: dco_decode_bool(arr[9]),
+      historyNote: dco_decode_String(arr[10]),
+      behindNote: dco_decode_String(arr[11]),
     );
   }
 
@@ -3964,6 +3966,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_shieldedSendable = sse_decode_bool(deserializer);
     var var_shieldedMessage = sse_decode_String(deserializer);
     var var_pqUnindexed = sse_decode_bool(deserializer);
+    var var_historyNote = sse_decode_String(deserializer);
+    var var_behindNote = sse_decode_String(deserializer);
     return SyncEvent(
       stage: var_stage,
       message: var_message,
@@ -3975,6 +3979,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       shieldedSendable: var_shieldedSendable,
       shieldedMessage: var_shieldedMessage,
       pqUnindexed: var_pqUnindexed,
+      historyNote: var_historyNote,
+      behindNote: var_behindNote,
     );
   }
 
@@ -4994,6 +5000,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.shieldedSendable, serializer);
     sse_encode_String(self.shieldedMessage, serializer);
     sse_encode_bool(self.pqUnindexed, serializer);
+    sse_encode_String(self.historyNote, serializer);
+    sse_encode_String(self.behindNote, serializer);
   }
 
   @protected

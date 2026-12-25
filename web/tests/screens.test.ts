@@ -78,6 +78,12 @@ describe("home", () => {
     const vm = new HomeVm(core); await vm.attach(); await vm.sync();
     expect(vm.state.pqNote).toBe("post-quantum addresses not looked up");
   });
+  it("a history still to be read once more is said, and no longer once it was", async () => {
+    for (const historyNote of ["checking", ""]) {
+      const vm = new HomeVm(await openWallet(new MockCore({ historyNote }))); await vm.attach(); await vm.sync();
+      expect(vm.state.historyNote).toBe(historyNote);
+    }
+  });
 });
 
 describe("send", () => {

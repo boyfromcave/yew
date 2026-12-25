@@ -16,6 +16,8 @@ import { YellowbackVm } from "../src/vm/yellowback";
 import { renderVault } from "../src/screens/yellowback";
 import { renderMove, renderSend } from "../src/screens/send";
 import { SettingsVm } from "../src/vm/settings";
+import { HomeVm } from "../src/vm/home";
+import { renderHome } from "../src/screens/home";
 
 async function openWallet() { const c = new MockCore(); await c.open(MOCK_SEED, 0, "http://localhost:8080", "regtest"); return c; }
 
@@ -211,5 +213,20 @@ describe("review of the race fix: forms, confirm, stale errors, the exported key
     await vm.exportWif(a); expect(vm.state.wif.startsWith("c")).toBe(true); expect(vm.state.wifFor).toBe(a);
     vm.clearWif(); expect(vm.state.wif).toBe("");
     await vm.exportWif(a); expect(vm.state.wif).not.toBe(""); await vm.lock(); expect(vm.state.wif).toBe(""); expect(vm.state.wifFor).toBe("");
+  });
+});
+
+describe("a server that is behind", () => {
+  it("is said on Home in place of the synced line, and on Send", async () => {
+    for (const behindNote of ["known up to block 80", ""]) {
+      const core = new MockCore({ behindNote }); await core.open(MOCK_SEED, 0, "http://localhost:8080", "regtest");
+      const vm = new HomeVm(core); await vm.attach(); await vm.sync();
+      const home = document.createElement("div"), send = document.createElement("div");
+      const stop = [renderHome(home, vm), renderSend(send, new SendVm(core), () => vm.state.behindNote)];
+      expect(home.querySelector('[data-sync="behind"]')?.textContent ?? "").toBe(behindNote);
+      expect(home.querySelector('[data-sync="last"]') === null).toBe(behindNote !== "");
+      expect(send.querySelector('[data-sync="behind"]')?.textContent ?? "").toBe(behindNote);
+      for (const f of stop) f?.();
+    }
   });
 });

@@ -40,6 +40,9 @@ pub enum StoreError {
     /// A stored value did not parse (class name, number).
     #[error("corrupt store: {0}")]
     Corrupt(String),
+    /// Another sync of the same file started ([`Store::begin_found`]).
+    #[error("another sync of this wallet file started; this one stopped")]
+    OtherSync,
 }
 
 /// The schema version this build writes and reads.
@@ -515,9 +518,13 @@ CREATE TABLE IF NOT EXISTS history (
   yed_delta INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT '',
   verdict TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '',
   labelled INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS found_txs (id INTEGER PRIMARY KEY, txid BLOB NOT NULL UNIQUE, height INTEGER NOT NULL, shielded INTEGER NOT NULL, tx BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_txs (txid BLOB PRIMARY KEY, raw BLOB NOT NULL, expiry_height INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS own_outputs (txid BLOB NOT NULL, n INTEGER NOT NULL, value INTEGER NOT NULL, hash160 BLOB NOT NULL, PRIMARY KEY (txid, n));
 CREATE TABLE IF NOT EXISTS own_tokens (txid BLOB NOT NULL, n INTEGER NOT NULL, cents INTEGER NOT NULL, PRIMARY KEY (txid, n));
+CREATE TABLE IF NOT EXISTS spent_outputs (txid BLOB NOT NULL, n INTEGER NOT NULL, spender BLOB NOT NULL, PRIMARY KEY (txid, n, spender));
+CREATE INDEX IF NOT EXISTS spent_outputs_spender ON spent_outputs (spender);
+CREATE TABLE IF NOT EXISTS p2pkh_listed (txid BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS spent_tokens (spender BLOB NOT NULL, txid BLOB NOT NULL, n INTEGER NOT NULL, cents INTEGER NOT NULL, PRIMARY KEY (spender, txid, n));
 CREATE TABLE IF NOT EXISTS mints (
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, state TEXT NOT NULL,
@@ -592,6 +599,20 @@ DELETE FROM vaults WHERE owner_scheme = 0;
 ALTER TABLE mints DROP COLUMN owner_pubkey;
 ALTER TABLE vaults DROP COLUMN owner_pubkey;
 ";
+
+/// A transaction a running sync has read ([`Store::next_found`]).
+pub struct FoundRow {
+    /// The row's number.
+    pub id: i64,
+    /// The transaction id.
+    pub txid: [u8; 32],
+    /// The height the server gave.
+    pub height: u64,
+    /// The transaction has a shielded part (not kept in `tx`).
+    pub shielded: bool,
+    /// The transparent part, as `sync::collect` reduced it.
+    pub tx: Vec<u8>,
+}
 
 /// The owner columns of a row: `(scheme, hash)`, `(0, x'')` for none.
 fn owner_cols(o: Option<&crate::pq::PqKeyId>) -> (i64, Vec<u8>) {
@@ -747,6 +768,26 @@ impl Store {
         Ok(s)
     }
 
+    /// Run `f` in one SQLite transaction: all of its writes or none. Inside another `atomically`,
+    /// `f` is part of that one: its error must end that one too.
+    pub fn atomically<T, E: From<StoreError>>(
+        &self,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        if !self.conn.is_autocommit() {
+            return f();
+        }
+        // Immediate: another opener of the file waits here, not half-way through `f`.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(StoreError::from)?;
+        let v = f()?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(v)
+    }
+
     // ---- meta
 
     /// Read a meta value.
@@ -886,14 +927,124 @@ impl Store {
             .optional()?)
     }
 
+    // ---- found_txs: what a running sync has read so far, saved to history when it has read all
+
+    /// Start a run: forget what other runs found, and make them stop ([`Store::in_run`]).
+    /// Returns the run's name.
+    pub fn begin_found(&self) -> Result<String, StoreError> {
+        self.atomically(|| {
+            self.clear_found()?;
+            let run: String = self
+                .conn
+                .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+            self.set_meta("found_run", &run)?;
+            Ok(run)
+        })
+    }
+
+    /// [`Store::atomically`] for the writes of the sync `run`: none when another run started after
+    /// it.
+    pub fn in_run<T, E: From<StoreError>>(
+        &self,
+        run: &str,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.atomically(|| {
+            if self.meta("found_run")?.as_deref() != Some(run) {
+                return Err(StoreError::OtherSync.into());
+            }
+            f()
+        })
+    }
+
+    /// Forget every found transaction.
+    pub fn clear_found(&self) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM found_txs", [])?;
+        Ok(())
+    }
+
+    /// Keep a found transaction (the first one of a txid stays).
+    pub fn insert_found(
+        &self,
+        txid: &[u8; 32],
+        height: u64,
+        shielded: bool,
+        tx: &[u8],
+    ) -> Result<(), StoreError> {
+        self.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO found_txs (txid, height, shielded, tx) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![txid.as_slice(), height as i64, shielded, tx])?;
+        Ok(())
+    }
+
+    /// Is `txid` among the found transactions?
+    pub fn is_found(&self, txid: &[u8; 32]) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM found_txs WHERE txid = ?1")?
+            .exists([txid.as_slice()])?)
+    }
+
+    /// The number of found transactions.
+    pub fn found_count(&self) -> Result<usize, StoreError> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM found_txs", [], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    /// The first found transaction after row `id` (0 = from the start).
+    pub fn next_found(&self, id: i64) -> Result<Option<FoundRow>, StoreError> {
+        let row = self
+            .conn
+            .prepare_cached(
+                "SELECT id, txid, height, shielded, tx FROM found_txs WHERE id > ?1 ORDER BY id LIMIT 1",
+            )?
+            .query_row([id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            })
+            .optional()?;
+        row.map(|(id, txid, height, shielded, tx)| {
+            Ok(FoundRow {
+                id,
+                txid: arr32(&txid)?,
+                height: height as u64,
+                shielded,
+                tx,
+            })
+        })
+        .transpose()
+    }
+
     // ---- utxos
+
+    /// Remove one UTXO row (its spend confirmed).
+    pub fn remove_utxo(&self, op: &OutPoint) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM utxos WHERE txid = ?1 AND n = ?2",
+            params![op.txid.as_slice(), op.n],
+        )?;
+        Ok(())
+    }
 
     /// Replace the whole UTXO table with `utxos` (the server's set, classified).
     pub fn replace_utxos(&mut self, utxos: &[Utxo]) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM utxos", [])?;
+        self.atomically(|| self.put_utxos(utxos))
+    }
+
+    /// [`Store::replace_utxos`] within a transaction ([`Store::atomically`]).
+    pub(crate) fn put_utxos(&self, utxos: &[Utxo]) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM utxos", [])?;
         {
-            let mut st = tx.prepare(
+            let mut st = self.conn.prepare(
                 "INSERT INTO utxos (txid, n, address, script, value, height, class, cents) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for u in utxos {
@@ -909,7 +1060,6 @@ impl Store {
                 ])?;
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -1203,6 +1353,50 @@ impl Store {
             params![op.txid.as_slice(), op.n, value, hash160.as_slice()],
         )?;
         Ok(())
+    }
+
+    /// Remember that a server listed `txid` under an own P2PKH address.
+    pub fn insert_p2pkh_listed(&self, txid: &[u8; 32]) -> Result<(), StoreError> {
+        self.conn
+            .prepare_cached("INSERT OR IGNORE INTO p2pkh_listed (txid) VALUES (?1)")?
+            .execute([txid.as_slice()])?;
+        Ok(())
+    }
+
+    /// Was `txid` ever listed under an own P2PKH address?
+    pub fn is_p2pkh_listed(&self, txid: &[u8; 32]) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM p2pkh_listed WHERE txid = ?1")?
+            .exists([txid.as_slice()])?)
+    }
+
+    /// Remember that the confirmed transaction `spender` spent `op`.
+    pub fn insert_spent_output(&self, op: &OutPoint, spender: &[u8; 32]) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO spent_outputs (txid, n, spender) VALUES (?1, ?2, ?3)",
+            params![op.txid.as_slice(), op.n, spender.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Is it known what `spender` spends?
+    pub fn has_spends(&self, spender: &[u8; 32]) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM spent_outputs WHERE spender = ?1")?
+            .exists([spender.as_slice()])?)
+    }
+
+    /// Does the history hold a spend of `op` that confirmed above `height`?
+    pub fn spent_above(&self, op: &OutPoint, height: u64) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM spent_outputs s JOIN history h ON h.txid = s.spender
+                 WHERE s.txid = ?1 AND s.n = ?2 AND h.pending = 0 AND h.height > ?3",
+            )?
+            .exists(params![op.txid.as_slice(), op.n, height as i64])?)
     }
 
     /// The value of an own output, if known.
@@ -2393,6 +2587,39 @@ mod tests {
         s.set_provenance(&op, "still YED", 2).unwrap();
         assert_eq!(s.provenance(&op, 2).unwrap().as_deref(), Some("still YED"));
         assert_eq!(s.provenance(&op, 3).unwrap(), None);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a transaction spends is looked up through an index, also in a file from before it.
+    #[test]
+    fn spends_have_an_index() {
+        let dir = std::env::temp_dir().join(format!("yew-spends-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.sqlite");
+        let p = path.to_str().unwrap();
+        let op = OutPoint {
+            txid: [1; 32],
+            n: 2,
+        };
+        {
+            let s = Store::open(p).unwrap();
+            s.conn
+                .execute_batch("DROP INDEX spent_outputs_spender;")
+                .unwrap();
+            s.insert_spent_output(&op, &[3; 32]).unwrap();
+        }
+        let s = Store::open(p).unwrap();
+        assert!(s.has_spends(&[3; 32]).unwrap() && !s.has_spends(&[1; 32]).unwrap());
+        let plan: String = s
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM spent_outputs WHERE spender = x'03'",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("spent_outputs_spender"), "{plan}");
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

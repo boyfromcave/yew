@@ -685,6 +685,11 @@ struct SyncResult {
     pq_unindexed: bool,
     /// [`yew_core::sync::PQ_UNINDEXED_NOTE`] while `pq_unindexed`, else empty.
     pq_note: String,
+    /// [`yew_core::sync::HISTORY_UNCHECKED_NOTE`] while the history is still to be read once
+    /// more, else empty.
+    history_note: String,
+    /// [`yew_core::sync::SyncReport::behind_note`]: empty unless the server is behind.
+    behind_note: String,
 }
 
 /// One sync to the server's tip (`api::sync_now`): the transparent side (addresses, YED,
@@ -747,6 +752,12 @@ pub async fn sync() -> Result<JsValue, JsValue> {
                 pq_unindexed: r.pq_unindexed,
                 pq_note: if r.pq_unindexed {
                     yew_core::sync::PQ_UNINDEXED_NOTE.to_string()
+                } else {
+                    String::new()
+                },
+                behind_note: r.behind_note(),
+                history_note: if r.history_unchecked {
+                    yew_core::sync::HISTORY_UNCHECKED_NOTE.to_string()
                 } else {
                     String::new()
                 },

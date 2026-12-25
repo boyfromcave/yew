@@ -168,6 +168,9 @@ serde_json = "=1.0.157"
 # The tests' pre-ZIP-212 notes (`Shielded::receive_pre_zip212_for_test`): the note encryption
 # trait sapling-crypto implements; already in Cargo.lock (sapling-crypto's own dependency).
 zcash_note_encryption = "=0.4.1"
+# The stand-in lightwalletd of `tests/index_height.rs` (HTTP/2 with trailers); already in Cargo.lock
+# (tonic's channel).
+h2 = "=0.4.19"
 
 [build-dependencies]
 # The vendored Falcon C (`pq-c/falcon`, build.rs): the `cc` already in Cargo.lock (rusqlite's
