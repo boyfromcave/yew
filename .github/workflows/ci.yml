@@ -617,6 +617,7 @@ jobs:
         env:
           CC_wasm32_unknown_unknown: clang-18
           AR_wasm32_unknown_unknown: llvm-ar-18
+          VITE_BUILD_COMMIT: ${{ github.sha }}
         run: scripts/build-release.sh
       - name: verify the served bundle (sums + SRI)
         working-directory: web

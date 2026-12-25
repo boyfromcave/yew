@@ -1,15 +1,16 @@
 // Shared widgets: the preview card (fee, verdict, reveal warning), slide-to-confirm (the one
 // gesture that calls confirm()), the result, the error card, a QR, a progress bar.
 import { h, copy } from "./dom";
-import { formatYec, shorten } from "./format";
+import { addressGroups, formatYec, shorten } from "./format";
 import qrcode from "qrcode-generator";
 
-export function errorCard(text: string, kind = ""): HTMLElement | null {
+/** `downloadBelow`: the screen shows the private sending files' Download button under this card. */
+export function errorCard(text: string, kind = "", downloadBelow = false): HTMLElement | null {
   if (!text) return null;
   // a broadcast whose outcome is unknown ("…; status unknown, txid …: check before sending again"):
   // the core's text stands as it is, and no hint may suggest that nothing was sent
   if (text.includes("status unknown, txid")) return h("div", { class: "card error", role: "alert" }, h("p", null, text), h("p", { class: "small" }, "This transaction may have reached the network: look up its txid before you send again."));
-  const hint = kind === "gate" ? "The node refused this transaction; nothing was sent." : kind === "network" ? "The server did not answer." : kind === "params" ? "Fetch the private sending files in Settings." : "";
+  const hint = kind === "gate" ? "The node refused this transaction; nothing was sent." : kind === "network" ? "The server did not answer." : kind === "params" ? (downloadBelow ? "Download the private sending files with the button below." : "Fetch the private sending files in Settings.") : "";
   return h("div", { class: "card error", role: "alert" }, h("p", null, text), hint ? h("p", { class: "small" }, hint) : null);
 }
 
@@ -17,6 +18,17 @@ export function row(k: string, v: string): HTMLElement { return h("div", { class
 
 export function previewCard(title: string, rows: [string, string][], warning?: string): HTMLElement {
   return h("div", { class: "card preview" }, h("h3", null, title), rows.map(([k, v]) => row(k, v)), warning ? h("p", { class: "warn" }, warning) : null);
+}
+
+/** The preview card, its values wrapped at words and the addresses (the rows named in `addresses`) only
+ *  between their groups. */
+export function reviewCard(title: string, rows: [string, string][], warning?: string, addresses: string[] = ["To"]): HTMLElement {
+  const card = previewCard(title, rows, warning);
+  card.querySelectorAll<HTMLElement>(".row .v").forEach((v, i) => {
+    v.style.wordBreak = "normal"; v.style.overflowWrap = "anywhere"; // over .row .v's break-all
+    if (addresses.includes(rows[i][0])) v.replaceChildren(...addressGroups(rows[i][1]).flatMap((g, n) => (n ? [h("wbr"), g] : [g])));
+  });
+  return card;
 }
 
 /** Review YEW-REVIEW-4 M2 / YEW-REVIEW-5 L4: an unusual fee's note and its own confirmation step. The

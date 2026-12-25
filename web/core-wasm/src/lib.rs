@@ -1117,6 +1117,7 @@ pub async fn fetch_params(f: Option<js_sys::Function>, sources: JsValue) -> Resu
                 err(
                     match e {
                         ParamsError::Mismatch { .. } | ParamsError::Refused(_) => "params",
+                        ParamsError::Storage => "store",
                         _ => "network",
                     },
                     e,

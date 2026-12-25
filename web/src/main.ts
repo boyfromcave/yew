@@ -66,8 +66,9 @@ async function main() {
   let open = false;
 
   const history = new HistoryVm(core), settings = new SettingsVm(core, keystore, paramsSource, network, !!fixedServer), yb = new YellowbackVm(core);
-  // the reward card's parameter download takes the source Settings has (the page's own by default)
-  const home = new HomeVm(core, () => settings.paramsSources()), receive = new ReceiveVm(core), send = new SendVm(core), move = new SendVm(core, "yec");
+  // the parameter downloads (the reward card, the review cards) take the source Settings has (the page's own by default)
+  const sources = () => settings.paramsSources();
+  const home = new HomeVm(core, sources), receive = new ReceiveVm(core), send = new SendVm(core, "yed", undefined, sources), move = new SendVm(core, "yec", undefined, sources);
   let unsub: (() => void) | undefined;
 
   const shell = (name: string, body: HTMLElement) => {

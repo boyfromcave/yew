@@ -162,6 +162,12 @@ pub enum ParamsError {
     /// The files are not there.
     #[error("the Sapling proving parameters are not downloaded yet ({0})")]
     Missing(String),
+    /// A browser download broke off after the source answered.
+    #[error("The download was interrupted. Check your connection and try again.")]
+    Interrupted,
+    /// The browser's cache would not open or read the files.
+    #[error("This browser did not let the wallet keep the files. Allow site data for this page, then try again.")]
+    Storage,
 }
 
 /// What [`status`] reports.
@@ -819,7 +825,7 @@ pub async fn fetch_with(
 /// verifies is deleted, as in [`fetch`].
 #[cfg(target_arch = "wasm32")]
 pub async fn cached() -> Result<Option<(Vec<u8>, Vec<u8>)>, ParamsError> {
-    let cache = web::open_cache(SPEND.name).await?;
+    let cache = web::open_cache().await?;
     let Some(spend) = web::cached_param(&cache, &SPEND).await? else {
         return Ok(None);
     };
@@ -886,33 +892,31 @@ pub fn wrong_file_text(url: &str, f: &ParamFile, got_bytes: u64, got_sha256: &st
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::{ParamFile, ParamsError, CACHE_NAME};
-    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 
     fn scope() -> web_sys::WorkerGlobalScope {
         js_sys::global().unchecked_into()
     }
 
-    fn transfer(name: &'static str, e: JsValue) -> ParamsError {
-        ParamsError::Transfer(name.into(), format!("{e:?}"))
-    }
-
+    // A browser error value never goes into a message: its debug form is a JS dump.
     async fn response_bytes(
-        name: &'static str,
         resp: &web_sys::Response,
+        failed: ParamsError,
     ) -> Result<Vec<u8>, ParamsError> {
-        let buf = JsFuture::from(resp.array_buffer().map_err(|e| transfer(name, e))?)
-            .await
-            .map_err(|e| transfer(name, e))?;
+        let Ok(pending) = resp.array_buffer() else {
+            return Err(failed);
+        };
+        let buf = JsFuture::from(pending).await.map_err(|_| failed)?;
         Ok(js_sys::Uint8Array::new(&buf).to_vec())
     }
 
     /// The Cache API cache holding the verified files.
-    pub async fn open_cache(name: &'static str) -> Result<web_sys::Cache, ParamsError> {
-        let caches = scope().caches().map_err(|e| transfer(name, e))?;
+    pub async fn open_cache() -> Result<web_sys::Cache, ParamsError> {
+        let caches = scope().caches().map_err(|_| ParamsError::Storage)?;
         Ok(JsFuture::from(caches.open(CACHE_NAME))
             .await
-            .map_err(|e| transfer(name, e))?
+            .map_err(|_| ParamsError::Storage)?
             .unchecked_into())
     }
 
@@ -926,11 +930,11 @@ mod web {
         let key = format!("/{name}");
         let hit = JsFuture::from(cache.match_with_str(&key))
             .await
-            .map_err(|e| transfer(name, e))?;
+            .map_err(|_| ParamsError::Storage)?;
         if hit.is_undefined() {
             return Ok(None);
         }
-        let data = response_bytes(name, &hit.unchecked_into()).await?;
+        let data = response_bytes(&hit.unchecked_into(), ParamsError::Storage).await?;
         if super::verify_bytes(f, &data).is_ok() {
             return Ok(Some(data));
         }
@@ -940,7 +944,7 @@ mod web {
 
     pub async fn fetch_param(f: &ParamFile, sources: &[&str]) -> Result<Vec<u8>, ParamsError> {
         let name = f.name;
-        let cache = open_cache(name).await?;
+        let cache = open_cache().await?;
         let key = format!("/{name}");
         if let Some(data) = cached_param(&cache, f).await? {
             return Ok(data);
@@ -954,7 +958,7 @@ mod web {
                     let detail = e
                         .dyn_ref::<js_sys::Error>()
                         .map(|e| String::from(e.message()))
-                        .unwrap_or_else(|| format!("{e:?}"));
+                        .unwrap_or_default();
                     last = ParamsError::Transfer(
                         name.into(),
                         super::fetch_refused_text(&url, &detail),
@@ -966,7 +970,7 @@ mod web {
                 last = ParamsError::Refused(super::http_refused_text(&url, resp.status()));
                 continue;
             }
-            let data = response_bytes(name, &resp).await?;
+            let data = response_bytes(&resp, ParamsError::Interrupted).await?;
             if let Err(e) = super::verify_bytes(f, &data) {
                 last = match e {
                     ParamsError::Mismatch {
@@ -1016,6 +1020,24 @@ mod tests {
         assert!(t.contains("no CORS header") && t.contains("Source, in Settings"));
         assert!(!t.contains("__wbg") && !t.contains("JsValue"));
         assert!(fetch_refused_text("http://127.0.0.1:1/x", "").contains("(no answer)"));
+    }
+
+    #[test]
+    fn a_broken_browser_transfer_reads_as_a_sentence() {
+        assert_eq!(
+            ParamsError::Interrupted.to_string(),
+            "The download was interrupted. Check your connection and try again."
+        );
+        assert!(ParamsError::Storage
+            .to_string()
+            .ends_with("then try again."));
+        // the browser half formats no JS value into a message
+        let src = include_str!("sapling_params.rs");
+        let web = &src[src.find("mod web {").unwrap()..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            !web.contains(":?}"),
+            "a JS value's debug form in the browser code"
+        );
     }
 
     #[test]
