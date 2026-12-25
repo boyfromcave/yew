@@ -1232,7 +1232,9 @@ fn unread_coins(
             script: u.script,
             value_zat: u.value,
             height,
-            coinbase: matches!(u.class, UtxoClass::Coinbase | UtxoClass::PqCoinbase),
+            // the only multisig coin that is held is a mining reward
+            coinbase: matches!(u.class, UtxoClass::Coinbase | UtxoClass::PqCoinbase)
+                || question == Listed::Multisig && u.class == UtxoClass::Held,
         });
     }
     Ok(kept)
