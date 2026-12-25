@@ -816,6 +816,33 @@ async fn a_server_without_multisig() {
     assert_eq!((a.balance, a.locked), (YEC, 0));
 }
 
+/// A payment that confirms while the server refuses the address is found later, however many blocks
+/// were read in between, and not taken for expired.
+#[tokio::test]
+async fn a_payment_confirmed_unseen() {
+    let mut t = Three::new().await;
+    t.mine(&t.funding(9, &[YEC]));
+    t.sync(0).await;
+    let mut d = t.pay(0, YEC / 2);
+    t.sign(1, &mut d).await.unwrap();
+    t.sign(2, &mut d).await.unwrap();
+    let txid = t.send(0, &d).await.unwrap();
+    let tx = t.chain.lock().unwrap().sent.pop().unwrap();
+    t.mine(&tx);
+    for (refuses, tip) in [(true, 500), (true, 3_000), (false, 3_001)] {
+        {
+            let mut c = t.chain.lock().unwrap();
+            c.refuses_multisig = refuses;
+            (c.tip, c.index) = (tip, tip);
+        }
+        t.sync(0).await;
+    }
+    let id = yew_core::tx::txid_from_hex(&txid).unwrap();
+    let row = t.w[0].store.history_row(&id).unwrap().unwrap();
+    assert_eq!((row.height, row.pending), (102, false), "{row:?}");
+    assert_eq!(t.balance(0), YEC - YEC / 2 - d.view().fee);
+}
+
 impl Three {
     /// A payment of `value` by the first wallet, not kept.
     fn pay_plan(&self, value: i64) -> Result<ms::SpendPreview, String> {
