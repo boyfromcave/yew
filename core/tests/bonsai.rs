@@ -18,6 +18,8 @@ use yew_core::tx::{OutPoint, Transaction, TxIn, TxOut};
 use yew_core::wallet::{Wallet, WalletError, BONSAI_RESTORE_MARGIN};
 
 const LIMIT: u64 = 1 << 21;
+/// The chain's tip in these tests; Bonsai's first block is the one after it.
+const TIP: u64 = 100;
 
 fn load(name: &str) -> Value {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors");
@@ -49,7 +51,15 @@ fn hd_seed() -> Vec<u8> {
 
 fn wallet_at(path: &Path) -> Wallet {
     let store = Store::open(path.to_str().unwrap()).unwrap();
-    Wallet::from_parts(store, Network::Regtest, &hd_seed(), None).unwrap()
+    active(Wallet::from_parts(store, Network::Regtest, &hd_seed(), None).unwrap())
+}
+
+/// A regtest wallet whose node has Bonsai from the block after [`TIP`].
+fn active(w: Wallet) -> Wallet {
+    if w.network == Network::Regtest {
+        w.set_regtest_bonsai_height(Some(TIP + 1)).unwrap();
+    }
+    w
 }
 
 fn wallet_at_seed(seed: &[u8]) -> Wallet {
@@ -63,7 +73,7 @@ fn wallet_at_seed(seed: &[u8]) -> Wallet {
 }
 
 fn wallet_on(network: Network) -> Wallet {
-    Wallet::from_parts(Store::open_in_memory().unwrap(), network, &hd_seed(), None).unwrap()
+    active(Wallet::from_parts(Store::open_in_memory().unwrap(), network, &hd_seed(), None).unwrap())
 }
 
 /// A wallet file in a directory of its own, removed at the end.
@@ -185,7 +195,7 @@ fn vectors_reproduce_every_signature() {
             let branch = u32::from_str_radix(s["branchId"].as_str().unwrap(), 16).unwrap();
             let amount = coin["value"].as_i64().unwrap();
             let before = used(&w, &id);
-            w.sign_bonsai_input(&mut tx, n, &bytes(&coin["script"]), amount, branch)
+            w.sign_bonsai_input(&mut tx, n, &bytes(&coin["script"]), amount, TIP, branch)
                 .unwrap();
             assert!(tx.vin[n].script_sig == script_sig, "{name}: scriptSig");
             assert_eq!(used(&w, &id), before + 1, "{name}");
@@ -281,10 +291,10 @@ fn mainnet_is_refused() {
         ("address", w.bonsai_address(0).err()),
         ("keys", w.own_bonsai_keys().err()),
         ("counter", w.start_bonsai_counter(&id, &[]).err()),
-        ("signature", w.sign_bonsai_digest(&id, &[1; 32]).err()),
+        ("signature", w.sign_bonsai_digest(&id, &[1; 32], TIP).err()),
         (
             "input",
-            w.sign_bonsai_input(&mut tx, 0, &script, 1, PQREADY_BRANCH_ID)
+            w.sign_bonsai_input(&mut tx, 0, &script, 1, TIP, PQREADY_BRANCH_ID)
                 .err(),
         ),
     ] {
@@ -305,9 +315,12 @@ fn signing_at_the_limit_is_refused() {
         exact: false,
     };
     w.store.start_pq_sig_counter(&id, start).unwrap();
-    assert_eq!(w.sign_bonsai_digest(&id, &[1; 32]).unwrap().number, LIMIT);
+    assert_eq!(
+        w.sign_bonsai_digest(&id, &[1; 32], TIP).unwrap().number,
+        LIMIT
+    );
     for _ in 0..2 {
-        let e = w.sign_bonsai_digest(&id, &[1; 32]).unwrap_err();
+        let e = w.sign_bonsai_digest(&id, &[1; 32], TIP).unwrap_err();
         assert_eq!(refusal(e), "it has no signatures left");
         assert_eq!(used(&w, &id), LIMIT);
     }
@@ -328,7 +341,7 @@ fn what_is_not_an_own_bonsai_coin_is_not_signed() {
         hash: [7; 32],
     };
     assert!(w.start_bonsai_counter(&foreign, &[]).is_err());
-    assert!(w.sign_bonsai_digest(&foreign, &[1; 32]).is_err());
+    assert!(w.sign_bonsai_digest(&foreign, &[1; 32], TIP).is_err());
     let v = load("pq_bonsai_vectors.json");
     let (tx, _) = Transaction::parse(&bytes(&v["spends"][0]["tx"])).unwrap();
     let own = pq::pqpkh_script(&id).unwrap();
@@ -339,7 +352,9 @@ fn what_is_not_an_own_bonsai_coin_is_not_signed() {
         (9, &own, PQREADY_BRANCH_ID),
     ] {
         let mut t = tx.clone();
-        assert!(w.sign_bonsai_input(&mut t, n, script, 1, branch).is_err());
+        assert!(w
+            .sign_bonsai_input(&mut t, n, script, 1, TIP, branch)
+            .is_err());
         assert_eq!(t, tx);
     }
     assert_eq!(used(&w, &id), before);
@@ -353,7 +368,7 @@ fn the_counter_survives_a_crash_before_the_send() {
     if let Ok(path) = std::env::var(CHILD) {
         let w = wallet_at(Path::new(&path));
         let id = w.bonsai_key_id(0).unwrap();
-        let s = w.sign_bonsai_digest(&id, &[1; 32]).unwrap();
+        let s = w.sign_bonsai_digest(&id, &[1; 32], TIP).unwrap();
         std::fs::write(format!("{path}.number"), s.number.to_string()).unwrap();
         std::process::abort();
     }
@@ -378,7 +393,7 @@ fn the_counter_survives_a_crash_before_the_send() {
         assert_eq!(crashed, last + 1);
         let w = wallet_at(&file);
         assert_eq!(used(&w, &id), crashed, "the count of the lost signature");
-        last = w.sign_bonsai_digest(&id, &[2; 32]).unwrap().number;
+        last = w.sign_bonsai_digest(&id, &[2; 32], TIP).unwrap().number;
         assert_eq!(last, crashed + 1);
     }
 }
@@ -398,7 +413,7 @@ fn two_wallets_on_one_file_never_share_a_number() {
         let signer = || {
             let w = wallet_at(&file);
             (0..8u8)
-                .map(|i| w.sign_bonsai_digest(&id, &[i; 32]).unwrap().number)
+                .map(|i| w.sign_bonsai_digest(&id, &[i; 32], TIP).unwrap().number)
                 .collect::<Vec<_>>()
         };
         let threads = [s.spawn(signer), s.spawn(signer)];
@@ -419,7 +434,7 @@ fn own_spends(w: &Wallet, id: &PqKeyId, n: u8) -> Vec<Transaction> {
         .map(|i| {
             let mut t = tx.clone();
             t.vin[0].prevout.txid = [i; 32];
-            w.sign_bonsai_input(&mut t, 0, &script, 1_000, PQREADY_BRANCH_ID)
+            w.sign_bonsai_input(&mut t, 0, &script, 1_000, TIP, PQREADY_BRANCH_ID)
                 .unwrap();
             t
         })
@@ -438,11 +453,11 @@ fn a_restore_counts_the_chain_and_adds_the_margin() {
     chain.extend(own_spends(&old, &other, 2));
 
     let w = wallet_on(Network::Regtest);
-    let e = w.sign_bonsai_digest(&id, &[1; 32]).unwrap_err();
+    let e = w.sign_bonsai_digest(&id, &[1; 32], TIP).unwrap_err();
     assert_eq!(refusal(e), "it has no signature counter");
     let c = w.start_bonsai_counter(&id, &chain).unwrap();
     assert_eq!((c.used, c.exact), (BONSAI_RESTORE_MARGIN + 3, false));
-    let number = w.sign_bonsai_digest(&id, &[1; 32]).unwrap().number;
+    let number = w.sign_bonsai_digest(&id, &[1; 32], TIP).unwrap().number;
     assert_eq!(number, BONSAI_RESTORE_MARGIN + 4);
     // reading the same history again neither lowers nor raises it
     assert_eq!(w.start_bonsai_counter(&id, &chain).unwrap().used, number);
@@ -485,7 +500,7 @@ fn only_what_may_be_a_signature_of_the_key_is_counted() {
     };
     let mut real = unsigned(900);
     signer
-        .sign_bonsai_input(&mut real, 0, &script, 1_000, PQREADY_BRANCH_ID)
+        .sign_bonsai_input(&mut real, 0, &script, 1_000, TIP, PQREADY_BRANCH_ID)
         .unwrap();
     let with = |value: i64, script_sig: Vec<u8>| {
         let mut t = unsigned(value);
@@ -564,7 +579,7 @@ fn an_older_file_is_lifted_by_the_chain() {
     let w = wallet_at(&file);
     assert_eq!(used(&w, &id), last - 3, "the older count");
     assert_eq!(w.start_bonsai_counter(&id, &chain).unwrap().used, last);
-    let number = w.sign_bonsai_digest(&id, &[1; 32]).unwrap().number;
+    let number = w.sign_bonsai_digest(&id, &[1; 32], TIP).unwrap().number;
     assert_eq!(number, last + 1);
 }
 

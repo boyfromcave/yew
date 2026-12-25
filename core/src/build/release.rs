@@ -358,12 +358,13 @@ pub(crate) fn sign_own_coin(
     key: &CoinKey,
     script_pubkey: &[u8],
     amount: i64,
+    tip: u64,
     branch_id: u32,
 ) -> Result<(), WalletError> {
     let digest = match key {
         CoinKey::Pq(key) => tx.sign_pqpkh_input(index, key, script_pubkey, amount, branch_id)?,
         CoinKey::Bonsai => {
-            wallet.sign_bonsai_input(tx, index, script_pubkey, amount, branch_id)?;
+            wallet.sign_bonsai_input(tx, index, script_pubkey, amount, tip, branch_id)?;
             let hash_type = crate::params::SIGHASH_ALL;
             tx.sighash(index, script_pubkey, amount, hash_type, branch_id)?
         }
@@ -448,6 +449,9 @@ fn pq_move(
             "the post-quantum key does not match the coin's script".into(),
         ));
     }
+    if owner.scheme == crate::pq::SCHEME_BONSAI {
+        wallet.bonsai_usable_after(tip)?;
+    }
     let dest = wallet.change_address()?;
     let mut tx = Transaction::new_v4();
     tx.expiry_height = (tip as u32).saturating_add(TX_EXPIRY_DELTA);
@@ -481,6 +485,7 @@ fn pq_move(
         key,
         script_pubkey,
         value_in,
+        tip,
         branch_id,
     )?;
     tx.check_script_sig_sizes()?;
@@ -1090,6 +1095,7 @@ mod tests {
         let store = crate::store::Store::open_in_memory().unwrap();
         let mut w =
             Wallet::from_parts(store, crate::params::Network::Regtest, &seed, None).unwrap();
+        w.set_regtest_bonsai_height(Some(501)).unwrap();
         let id = w.bonsai_key_id(0).unwrap();
         let coin = OutPoint {
             txid: [0xc0; 32],
@@ -1109,6 +1115,35 @@ mod tests {
         assert_eq!((split.scheme(3), split.ecc()), (4_000_000, 0));
         let e = build_pq_coin_move(&w, &coin, 500, 0x6d5b_7a31).unwrap_err();
         assert!(e.to_string().contains("no signature counter"), "{e}");
+        // not before Bonsai's first block, and that is said before the coin is looked at closer:
+        // one too small for its fee
+        let dust = Utxo {
+            outpoint: OutPoint {
+                txid: [0xc1; 32],
+                n: 0,
+            },
+            value: 2_000,
+            ..row.clone()
+        };
+        w.store.replace_utxos(&[row.clone(), dust.clone()]).unwrap();
+        let small = build_pq_coin_move(&w, &dust.outpoint, 500, 0x6d5b_7a31).unwrap_err();
+        assert!(
+            small.to_string().starts_with("pq-coin-too-small"),
+            "{small}"
+        );
+        for early in [(dust.outpoint, 499), (coin, 499), (coin, 0)] {
+            let e = build_pq_coin_move(&w, &early.0, early.1, 0x6d5b_7a31).unwrap_err();
+            assert!(e.to_string().contains("from block 501 on"), "{e}");
+        }
+        w.set_regtest_bonsai_height(None).unwrap();
+        let e = build_pq_coin_move(&w, &dust.outpoint, 500, 0x6d5b_7a31).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot be used on this network"),
+            "{e}"
+        );
+        w.set_regtest_bonsai_height(Some(501)).unwrap();
+        w.store.replace_utxos(std::slice::from_ref(&row)).unwrap();
+        assert_eq!(w.store.pq_sig_counter(&id).unwrap(), None);
         let start = w.start_bonsai_counter(&id, &[]).unwrap().used;
         let m = build_pq_coin_move(&w, &coin, 500, 0x6d5b_7a31).unwrap();
         assert_eq!(

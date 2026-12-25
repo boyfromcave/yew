@@ -128,6 +128,9 @@ pub struct Wallet {
     /// The server's post-quantum terms as last read (`params.pq`, rpcversion 7): the size fee
     /// rate and the Falcon activation ([`Wallet::pq_terms`]).
     pq_terms: std::sync::Mutex<crate::build::terms::PqTerms>,
+    /// Regtest only: the node's `-pqbonsaiheight`, when the shell was told it
+    /// ([`Wallet::set_regtest_bonsai_height`]). Not kept in the file.
+    regtest_bonsai_height: std::sync::Mutex<Option<u64>>,
     /// Why the last server's terms were refused ([`Wallet::note_server_params`]), `None` once a
     /// server's terms were accepted: a post-quantum send refuses with it rather than price itself
     /// on older terms (review YEW-REVIEW-3 M1).
@@ -368,6 +371,7 @@ impl Wallet {
             falcon_ids: std::sync::Mutex::new(HashMap::new()),
             pq_terms: std::sync::Mutex::new(stored_terms),
             terms_refused: std::sync::Mutex::new(None),
+            regtest_bonsai_height: std::sync::Mutex::new(None),
             shielded: None,
         };
         w.ensure_gap()?;
@@ -596,6 +600,54 @@ impl Wallet {
         }
     }
 
+    /// The first block that may pay to or spend from a Bonsai address: the network's
+    /// ([`Network::pq_first_use_height`]); `None` while it has none, and then nothing does. Regtest
+    /// has no height of its own and takes the one it was told.
+    pub fn bonsai_first_use_height(&self) -> Option<u64> {
+        let compiled = self
+            .network
+            .pq_first_use_height(crate::params::PqFeature::Bonsai);
+        match self.network {
+            Network::Regtest => {
+                let told = self.regtest_bonsai_height.lock();
+                compiled.or(*told.unwrap_or_else(|e| e.into_inner()))
+            }
+            Network::Mainnet | Network::Testnet => compiled,
+        }
+    }
+
+    /// Regtest: the node's `-pqbonsaiheight` (`None`: it has none). Refused on the other networks,
+    /// whose height is compiled in.
+    pub fn set_regtest_bonsai_height(&self, height: Option<u64>) -> Result<(), WalletError> {
+        if self.network != Network::Regtest {
+            return Err(WalletError::Other(
+                "the Bonsai height of this network is not set by hand".into(),
+            ));
+        }
+        *self
+            .regtest_bonsai_height
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = height;
+        Ok(())
+    }
+
+    /// Refuses unless the block after `tip` may hold a payment to a Bonsai address or a spend from
+    /// one. Every builder asks this before it selects a coin or counts a signature: a coin paid
+    /// there earlier cannot be spent, and a spend made earlier uses up signatures for nothing.
+    pub fn bonsai_usable_after(&self, tip: u64) -> Result<(), WalletError> {
+        self.bonsai_allowed()?;
+        let next = tip.saturating_add(1);
+        match self.bonsai_first_use_height() {
+            Some(first) if next >= first => Ok(()),
+            Some(first) => Err(WalletError::Other(format!(
+                "pqbonsai-not-active: Bonsai addresses can be used from block {first} on, the next block is {next}"
+            ))),
+            None => Err(WalletError::Other(
+                "pqbonsai-not-active: Bonsai addresses cannot be used on this network yet".into(),
+            )),
+        }
+    }
+
     /// The id of the Bonsai key paired with the external key at `index`, the pairing rule of
     /// [`Wallet::pq_owner_key`]. Cached in the store, as the key is not free to make; signing makes
     /// the key again and checks it.
@@ -761,23 +813,26 @@ impl Wallet {
         Ok(self.store.pq_sig_counter(id)?.unwrap_or(start))
     }
 
-    /// Sign the 32-byte sighash `digest` with the own Bonsai key `id`: the signature (no hashtype),
-    /// the public key, and the signature's number, which is on disk before the signature is made.
+    /// Sign the 32-byte sighash `digest` with the own Bonsai key `id`, for the block after `tip`:
+    /// the signature (no hashtype), the public key, and the signature's number, which is on disk
+    /// before the signature is made. Refused, and nothing counted, before Bonsai's first block.
     pub fn sign_bonsai_digest(
         &self,
         id: &crate::pq::PqKeyId,
         digest: &[u8; 32],
+        tip: u64,
     ) -> Result<BonsaiSignature, WalletError> {
-        self.sign_bonsai_with(id, |key| key.sign(digest))
+        self.sign_bonsai_with(id, tip, |key| key.sign(digest))
     }
 
     /// [`Wallet::sign_bonsai_digest`] with the signer given (a test looks at the store from there).
     fn sign_bonsai_with(
         &self,
         id: &crate::pq::PqKeyId,
+        tip: u64,
         signer: impl FnOnce(&crate::bonsai::BonsaiKey) -> Result<Vec<u8>, crate::bonsai::SignerFault>,
     ) -> Result<BonsaiSignature, WalletError> {
-        self.bonsai_allowed()?;
+        self.bonsai_usable_after(tip)?;
         let index = *self
             .own_bonsai_keys()?
             .get(id)
@@ -800,17 +855,19 @@ impl Wallet {
     }
 
     /// Sign input `index` of `tx` (no shielded part), which spends a coin of `amount` zat at the own
-    /// Bonsai `script_pubkey`, `SIGHASH_ALL` under the next block's `branch_id`, and set its
-    /// scriptSig. The caller has checked that the next block may hold it (`pqfeatures`).
+    /// Bonsai `script_pubkey`, `SIGHASH_ALL` under `branch_id`, the branch of the block after `tip`,
+    /// and set its scriptSig. Refused before Bonsai's first block
+    /// ([`Wallet::bonsai_usable_after`]).
     pub fn sign_bonsai_input(
         &self,
         tx: &mut crate::tx::Transaction,
         index: usize,
         script_pubkey: &[u8],
         amount: i64,
+        tip: u64,
         branch_id: u32,
     ) -> Result<(), WalletError> {
-        self.bonsai_allowed()?;
+        self.bonsai_usable_after(tip)?;
         if !crate::params::pq_active(branch_id) {
             return Err(WalletError::Other(
                 "pqbonsai-not-active: the next block has no post-quantum signatures".into(),
@@ -821,7 +878,7 @@ impl Wallet {
             .ok_or_else(|| WalletError::Other("the coin is not a Bonsai coin".into()))?;
         let hash_type = crate::params::SIGHASH_ALL;
         let digest = tx.sighash(index, script_pubkey, amount, hash_type, branch_id)?;
-        let mut s = self.sign_bonsai_digest(&id, &digest)?;
+        let mut s = self.sign_bonsai_digest(&id, &digest, tip)?;
         s.signature.push(hash_type as u8);
         tx.vin[index].script_sig =
             crate::pq::pqpkh_script_sig(&s.signature, &s.public_key).map_err(TxError::from)?;
@@ -1668,7 +1725,10 @@ mod tests {
         let p = path.to_str().unwrap();
         let open = || {
             let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
-            Wallet::from_parts(Store::open(p).unwrap(), Network::Regtest, &seed, None).unwrap()
+            let w =
+                Wallet::from_parts(Store::open(p).unwrap(), Network::Regtest, &seed, None).unwrap();
+            w.set_regtest_bonsai_height(Some(101)).unwrap();
+            w
         };
         let w = open();
         let id = w.bonsai_key_id(0).unwrap();
@@ -1676,7 +1736,7 @@ mod tests {
         w.start_bonsai_counter(&id, &[]).unwrap();
         let first = BONSAI_RESTORE_MARGIN + 1;
         let on_disk = std::cell::Cell::new(0);
-        let failed = w.sign_bonsai_with(&id, |_| {
+        let failed = w.sign_bonsai_with(&id, 100, |_| {
             on_disk.set(used(&Store::open(p).unwrap()));
             Err(crate::bonsai::SignerFault)
         });
@@ -1684,18 +1744,20 @@ mod tests {
         let e = failed.unwrap_err().to_string();
         assert!(e.starts_with("pqbonsai-signer-fault"), "{e}");
         let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            w.sign_bonsai_with(&id, |_| panic!("the process dies here"))
+            w.sign_bonsai_with(&id, 100, |_| panic!("the process dies here"))
         }));
         assert!(died.is_err());
         drop(w);
         let w = open();
         assert_eq!(used(&w.store), first + 1);
         assert_eq!(
-            w.sign_bonsai_digest(&id, &[1; 32]).unwrap().number,
+            w.sign_bonsai_digest(&id, &[1; 32], 100).unwrap().number,
             first + 2
         );
         // not inside a transaction, which could take the count back
-        let nested = w.store.atomically(|| w.sign_bonsai_digest(&id, &[2; 32]));
+        let nested = w
+            .store
+            .atomically(|| w.sign_bonsai_digest(&id, &[2; 32], 100));
         assert!(matches!(
             nested,
             Err(WalletError::Store(StoreError::SignatureLimit(_)))
@@ -1703,6 +1765,70 @@ mod tests {
         assert_eq!(used(&w.store), first + 2);
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bonsai is used from its first block on, the network's own (`Network::pq_first_use_height`):
+    /// before it, and on a network without one, nothing is signed and nothing counted. Only regtest
+    /// takes a height it is told.
+    #[test]
+    fn bonsai_signs_only_from_its_first_block() {
+        use crate::params::PqFeature;
+        let w = wallet();
+        let id = w.bonsai_key_id(0).unwrap();
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        let used = || w.store.pq_sig_counter(&id).unwrap().unwrap().used;
+        let script = crate::pq::pqpkh_script(&id).unwrap();
+        let mut tx = crate::tx::Transaction::new_v4();
+        tx.vin.push(crate::tx::TxIn::new(crate::tx::OutPoint {
+            txid: [1; 32],
+            n: 0,
+        }));
+        let branch = crate::params::PQREADY_BRANCH_ID;
+        let refused = |tip: u64, tx: &mut crate::tx::Transaction| {
+            let before = (used(), tx.clone());
+            let texts = [
+                w.bonsai_usable_after(tip).unwrap_err().to_string(),
+                w.sign_bonsai_digest(&id, &[1; 32], tip)
+                    .unwrap_err()
+                    .to_string(),
+                w.sign_bonsai_input(tx, 0, &script, 5, tip, branch)
+                    .unwrap_err()
+                    .to_string(),
+            ];
+            assert_eq!((used(), tx.clone()), before, "nothing counted or signed");
+            assert!(texts.iter().all(|t| *t == texts[0]), "{texts:?}");
+            texts[0].clone()
+        };
+        // no height: never
+        assert_eq!(w.bonsai_first_use_height(), None);
+        let none = "pqbonsai-not-active: Bonsai addresses cannot be used on this network yet";
+        assert_eq!(refused(0, &mut tx), none);
+        assert_eq!(refused(u64::MAX, &mut tx), none);
+        // a height: from the block before it on
+        w.set_regtest_bonsai_height(Some(200)).unwrap();
+        assert_eq!(w.bonsai_first_use_height(), Some(200));
+        let early = "pqbonsai-not-active: Bonsai addresses can be used from block 200 on, the next block is 199";
+        assert_eq!(refused(198, &mut tx), early);
+        let start = used();
+        w.bonsai_usable_after(199).unwrap();
+        w.sign_bonsai_digest(&id, &[1; 32], 199).unwrap();
+        w.sign_bonsai_input(&mut tx, 0, &script, 5, 200, branch)
+            .unwrap();
+        assert_eq!(used(), start + 2);
+        w.set_regtest_bonsai_height(None).unwrap();
+        assert_eq!(refused(500, &mut tx), none);
+
+        // the other networks have the compiled height, today none, and take no other
+        for network in [Network::Testnet, Network::Mainnet] {
+            let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
+            let w = Wallet::from_parts(Store::open_in_memory().unwrap(), network, &seed, None);
+            let w = w.unwrap();
+            let e = w.set_regtest_bonsai_height(Some(1)).unwrap_err();
+            assert!(e.to_string().contains("not set by hand"), "{e}");
+            let compiled = network.pq_first_use_height(PqFeature::Bonsai);
+            assert_eq!((w.bonsai_first_use_height(), compiled), (None, None));
+            assert!(w.bonsai_usable_after(1_000_000).is_err(), "{network:?}");
+        }
     }
 
     /// A counter starts and is lifted to the margin above what was seen, and never above the key's
@@ -1725,6 +1851,7 @@ mod tests {
     #[test]
     fn a_wrong_cached_bonsai_id_does_not_sign() {
         let w = wallet();
+        w.set_regtest_bonsai_height(Some(101)).unwrap();
         let wrong = w.bonsai_key_id(1).unwrap();
         let hex = keys::hex(&wrong.to_bytes());
         w.store.set_meta("bonsai_id:0", &hex).unwrap();
@@ -1737,7 +1864,7 @@ mod tests {
             .unwrap();
         w.start_bonsai_counter(&wrong, &[]).unwrap();
         let before = w.store.pq_sig_counter(&wrong).unwrap();
-        let e = w.sign_bonsai_digest(&wrong, &[1; 32]).unwrap_err();
+        let e = w.sign_bonsai_digest(&wrong, &[1; 32], 100).unwrap_err();
         assert!(e.to_string().contains("does not match its key"), "{e}");
         assert_eq!(w.store.pq_sig_counter(&wrong).unwrap(), before);
     }

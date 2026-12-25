@@ -145,6 +145,9 @@ pub fn plan_sapling_to_pq(
             "an FN-DSA-512 (scheme 2) post-quantum address can be paid only once Falcon is active at the next block",
         ));
     }
+    if id.scheme == crate::pq::SCHEME_BONSAI {
+        wallet.bonsai_usable_after(tip)?;
+    }
     // never a YEC output that looks like a token
     let (amount, amount_bumped) = if amount == TOKEN_VALUE {
         (amount + 1, true)
@@ -597,6 +600,32 @@ mod tests {
             &w, &t, &e
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The private balance pays no Bonsai address before Bonsai's first block.
+    #[test]
+    fn no_bonsai_recipient_before_its_first_block() {
+        let seed = crate::keys::seed_from_mnemonic(PHRASE, "").unwrap();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let regtest = crate::params::Network::Regtest;
+        let mut w = Wallet::from_parts(store, regtest, &seed, None).unwrap();
+        let id = crate::pq::PqKeyId {
+            scheme: crate::pq::SCHEME_BONSAI,
+            hash: [7; 32],
+        };
+        let to = crate::keys::encode_pq_yec(regtest, &id).unwrap();
+        let plan =
+            |w: &mut Wallet, tip| match plan_sapling_to_pq(w, &to, 1_000, tip, VAULT_BRANCH_ID) {
+                Ok(_) => String::new(),
+                Err(e) => e.to_string(),
+            };
+        let e = plan(&mut w, 120);
+        assert!(e.contains("cannot be used on this network yet"), "{e}");
+        w.set_regtest_bonsai_height(Some(122)).unwrap();
+        let e = plan(&mut w, 120);
+        assert!(e.contains("from block 122 on"), "{e}");
+        let e = plan(&mut w, 121);
+        assert!(!e.contains("pqbonsai"), "{e}");
     }
 
     /// The refusal's text (a built preview is too large to print).

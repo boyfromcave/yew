@@ -2336,8 +2336,9 @@ fn spend_bonsai(signer: &Wallet, coin: &Transaction) -> Transaction {
     let mut t = pay(signer, 0, value - 30_000, &[out(coin)]);
     t.vout[0].script_pubkey = script.clone();
     let branch = yew_core::params::PQREADY_BRANCH_ID;
+    signer.set_regtest_bonsai_height(Some(1)).unwrap();
     signer
-        .sign_bonsai_input(&mut t, 0, &script, value, branch)
+        .sign_bonsai_input(&mut t, 0, &script, value, 1, branch)
         .unwrap();
     t
 }

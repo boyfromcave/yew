@@ -256,6 +256,9 @@ fn build(
             "an FN-DSA-512 (scheme 2) post-quantum address can be spent from only once Falcon is active at the next block",
         ));
     }
+    if id.scheme == crate::pq::SCHEME_BONSAI {
+        wallet.bonsai_usable_after(tip)?;
+    }
     let key = own_coin_key(wallet, &id)?.ok_or_else(|| {
         other("From address does not belong to this node, post-quantum key not found.")
     })?;
@@ -280,6 +283,9 @@ fn build(
                 return Err(other(
                     "an FN-DSA-512 (scheme 2) post-quantum address can be paid only once Falcon is active at the next block",
                 ));
+            }
+            if r.scheme == crate::pq::SCHEME_BONSAI {
+                wallet.bonsai_usable_after(tip)?;
             }
         }
         Some(dest.script())
@@ -383,7 +389,9 @@ fn build(
         );
     }
     for (i, c) in p.selected.iter().enumerate() {
-        sign_own_coin(wallet, &mut tx, i, &id, &key, &c.script, c.value, branch_id)?;
+        sign_own_coin(
+            wallet, &mut tx, i, &id, &key, &c.script, c.value, tip, branch_id,
+        )?;
     }
     #[cfg(not(target_arch = "wasm32"))]
     let sign_millis = Some(started.elapsed().as_millis() as u64);
@@ -853,6 +861,7 @@ mod tests {
         let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
         let store = Store::open_in_memory().unwrap();
         let mut w = Wallet::from_parts(store, Network::Regtest, &seed, None).unwrap();
+        w.set_regtest_bonsai_height(Some(101)).unwrap();
         let (id, from) = (w.bonsai_key_id(0).unwrap(), w.bonsai_address(0).unwrap());
         let coin = |(i, v): (usize, &i64)| Utxo {
             outpoint: OutPoint {
@@ -964,6 +973,39 @@ mod tests {
         let to = keys::encode_p2pkh(Network::Mainnet, &[0x42; 20]);
         let e = build_pq_send(&w, &from, &to, 1_000_000, 100, branch).unwrap_err();
         assert!(e.to_string().contains("Invalid from address"), "{e}");
+    }
+
+    /// Before Bonsai's first block a Bonsai address is neither a source nor a recipient, whoever
+    /// its key is, and no signature is counted.
+    #[test]
+    fn bonsai_is_no_source_and_no_recipient_before_its_first_block() {
+        let branch = params::PQREADY_BRANCH_ID;
+        let (w, id, from) = bonsai_wallet(&[3_000_000]);
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        let start = signatures(&w, &id);
+        let foreign = crate::pq::PqKeyId {
+            hash: [7; 32],
+            ..id
+        };
+        let other = keys::encode_pq_yec(Network::Regtest, &foreign).unwrap();
+        // a Falcon source of another wallet with coins, paying a Bonsai address
+        let (falcon, falcon_from, _) = wallet_with(&[(3_000_000, UtxoClass::PqOwned)]);
+        for height in [None, Some(102)] {
+            w.set_regtest_bonsai_height(height).unwrap();
+            falcon.set_regtest_bonsai_height(height).unwrap();
+            for source in [&from, &other] {
+                let e = build_pq_send(&w, source, &ecc_to(), 1_000_000, 100, branch).unwrap_err();
+                assert!(e.to_string().starts_with("pqbonsai-not-active"), "{e}");
+            }
+            let e = build_pq_send(&falcon, &falcon_from, &other, 1_000_000, 100, branch);
+            let e = e.unwrap_err();
+            assert!(e.to_string().starts_with("pqbonsai-not-active"), "{e}");
+            assert_eq!(signatures(&w, &id), start);
+        }
+        // the block before the first one: both
+        build_pq_send(&falcon, &falcon_from, &other, 1_000_000, 101, branch).unwrap();
+        build_pq_send(&w, &from, &ecc_to(), 1_000_000, 101, branch).unwrap();
+        assert_eq!(signatures(&w, &id), start.map(|s| s + 1));
     }
 
     /// ycash6 `EnsurePQSourceSpendable`: a post-quantum source spends from PQREADY on (alone, a

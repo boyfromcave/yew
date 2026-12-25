@@ -109,6 +109,9 @@ pub fn build_yec_send(
                 "an FN-DSA-512 (scheme 2) post-quantum address can be paid only once Falcon is active at the next block".into(),
             ));
         }
+        if id.scheme == crate::pq::SCHEME_BONSAI {
+            wallet.bonsai_usable_after(tip)?;
+        }
     }
     let total: i64 = inputs.iter().map(|u| u.value).sum();
     let mut fee = FEE_ZAT;
@@ -410,6 +413,18 @@ mod tests {
             hash: [7; 32],
         };
         let to = keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+        // not before Bonsai's first block: the coin could not be spent
+        let send = |tip| build_yec_send(&w, &to, 20_000, false, false, tip, 0x5051_5231);
+        let e = send(100).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot be used on this network yet"),
+            "{e}"
+        );
+        w.set_regtest_bonsai_height(Some(102)).unwrap();
+        let e = send(100).unwrap_err();
+        assert!(e.to_string().contains("from block 102 on"), "{e}");
+        send(101).unwrap();
+        w.set_regtest_bonsai_height(Some(101)).unwrap();
         let e = build_yec_send(&w, &to, 20_000, false, false, 100, 1).unwrap_err();
         assert!(e.to_string().contains("PQREADY upgrade is active"), "{e}");
         let p = build_yec_send(&w, &to, 20_000, false, false, 100, 0x5051_5231).unwrap();
