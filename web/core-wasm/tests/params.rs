@@ -95,7 +95,11 @@ async fn a_server_that_drips_is_stopped_by_the_limit_on_the_whole() {
            for (let i = 0; i < 30 && !signal.aborted; i++) { await new Promise((ok) => realTimeout.call(self, ok, 100)); if (!signal.aborted) c.enqueue(new Uint8Array(1)); }
            if (!signal.aborted) c.close(); }))",
     );
-    assert!(matches!(error().await, ParamsError::Interrupted));
+    // it is on the whole: no further source is asked after it
+    let e = fetch(&[MIRROR, "https://n.example/"]).await.unwrap_err();
+    assert!(matches!(e, ParamsError::Interrupted), "{e}");
+    assert_eq!(recorded("asked"), format!("{MIRROR}{}", SPEND.name));
+    nothing_runs_on();
 }
 
 #[wasm_bindgen_test]
