@@ -1157,8 +1157,8 @@ fn bonsai_address_vectors() {
     assert_eq!((rows(&v, "invalid_addresses").len(), yed), (24, 3));
 }
 
-/// `pq_bonsai_vectors.json`: the scriptSig of every signer's spend, and the digest of every spend
-/// that has a whole signature and no shielded part. The signatures themselves wait for `yew_core::bonsai`.
+/// `pq_bonsai_vectors.json`: the scriptSig and signature of every signer's spend, and the digest of
+/// every spend that has a whole signature and no shielded part.
 #[test]
 fn bonsai_spend_vectors() {
     use yew_core::pq;
@@ -1187,8 +1187,8 @@ fn bonsai_spend_vectors() {
             let msg = hash_field(s, "digest");
             assert_eq!(
                 yew_core::bonsai::verify(&pk, &sig[..sig.len() - 1], &msg),
-                Err(pq::PqError::NotInBuild("Bonsai (post-quantum scheme 3)")),
-                "{name}: check the signature here once the scheme is in the build"
+                Ok(true),
+                "{name}: signature"
             );
             signed += 1;
         }

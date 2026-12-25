@@ -727,6 +727,12 @@ fn owner_of(scheme: i64, hash: &[u8]) -> Result<Option<crate::pq::PqKeyId>, Stor
     }))
 }
 
+/// Sync with `F_FULLFSYNC`: plain `fsync` on iOS and macOS leaves a commit, such as a signature
+/// count, in the drive's cache. SQLite has the setting on every system and uses it on those two.
+fn full_fsync(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch("PRAGMA fullfsync=ON;")
+}
+
 impl Store {
     /// Open (or create) the database at `path` and ensure the schema. On Unix the file is made
     /// owner-only (`0600`; SQLite creates it `0644 & ~umask`, and its `-wal` / `-shm` files
@@ -755,6 +761,9 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Store, StoreError> {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        if cfg!(any(target_os = "ios", target_os = "macos")) {
+            full_fsync(&conn)?;
+        }
         // Read the version before creating tables: a v1 `utxos` must be altered, not recreated.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
@@ -2461,6 +2470,23 @@ mod tests {
             0o600
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A commit is on the drive: `synchronous` FULL (2) everywhere, and `fullfsync` on iOS and macOS.
+    /// The statement is run and read back on every system.
+    #[test]
+    fn commits_are_synced_to_the_drive() {
+        let s = Store::open_in_memory().unwrap();
+        let read = |name: &str| -> i64 {
+            s.conn
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(read("synchronous"), 2);
+        let apple = cfg!(any(target_os = "ios", target_os = "macos"));
+        assert_eq!(read("fullfsync"), i64::from(apple));
+        full_fsync(&s.conn).unwrap();
+        assert_eq!((read("fullfsync"), read("synchronous")), (1, 2));
     }
 
     #[test]
