@@ -2419,6 +2419,18 @@ async fn the_coinbase_step_heights_are_read_again() {
     assert_eq!(f.w.chain.pq_coinbase_steps, Some((Some(63), Some(73))));
 }
 
+/// Bonsai's activation height is the node's `pqfeatures.bonsai.height`, read at every sync: none from
+/// a node without it.
+#[tokio::test]
+async fn the_bonsai_activation_height_is_read() {
+    let mut f = fixture("bonsai-activation").await;
+    for height in [None, Some(40), Some(41), None] {
+        f.node.0.lock().unwrap().bonsai_height = height;
+        f.mine_sync().await;
+        assert_eq!(f.w.chain.bonsai_activation, height.map(|h| h as u32));
+    }
+}
+
 /// Review L-1: PQREADY active alone, below Vault (the node lists `50515231` and no Vault height):
 /// post-quantum addresses are issued, paid and spent, the post-quantum input signed under the
 /// PQREADY branch the node names for the next block, and the coinbase rule's step 1 read and

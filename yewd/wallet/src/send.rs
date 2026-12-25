@@ -228,17 +228,10 @@ impl Wallet {
         self.network != yew_core::params::Network::Regtest
     }
 
-    /// The post-quantum coinbase rule (ycash6 `IsCoinbaseShieldingWaived`, doc/pqready.md): a
-    /// coinbase output paying `script`, spent in the next block, is under no shielding rule: from
-    /// step 2 every one, from step 1 one that pays a post-quantum key hash (TX_PQPKH). The steps
-    /// are the node's ([`crate::ChainFacts::pq_coinbase_steps`]); while unknown, none is waived.
+    /// Whether a coinbase output paying `script` is under no shielding rule in the next block
+    /// ([`crate::ChainFacts::coinbase_waived`]).
     pub(crate) fn coinbase_waived(&self, script: &[u8]) -> bool {
-        let Some((step1, step2)) = self.chain.pq_coinbase_steps else {
-            return false;
-        };
-        let next = self.tip_height() + 1;
-        step2.is_some_and(|h| next >= h)
-            || (step1.is_some_and(|h| next >= h) && yew_core::pq::pqpkh_of(script).is_some())
+        self.chain.coinbase_waived(self.tip_height() + 1, script)
     }
 
     /// From step 2 of the post-quantum coinbase rule at the next block no coinbase coin must be
