@@ -140,6 +140,9 @@ pub enum GateError {
     /// A post-quantum spend pays an output of exactly `TOKEN_VALUE` (it would look like a token).
     #[error("gate: output {0} is exactly TOKEN_VALUE; a plain YEC output must not look like a YED token")]
     TokenValuedOutput(usize),
+    /// The multisig path's shape rule was broken.
+    #[error("gate: a spend of a shared address {0}")]
+    MultisigShape(&'static str),
     /// A plain-YEC input that the payload of its creating transaction assigns YED to (layer 3).
     #[error("gate: input {outpoint} carries YED (the {payload} payload of the transaction that created it assigns it); spending it as plain YEC would burn the YED")]
     InputCarriesYed {
@@ -266,6 +269,14 @@ pub enum Path {
     /// note; no payload. The remote layer is mandatory. The MINT is unchanged: it spends the
     /// staged output as an ordinary `YEC` input.
     CarrierFromSapling(CarrierOutputs),
+    /// A spend of one followed Falcon multisig account, named by its policy hash
+    /// (`crate::multisig_send`): `PQ_MULTISIG` inputs only, each stored at the account's script
+    /// ([`check_with_scripts`]) and signed with the account's policy; outputs P2PKH, P2SH,
+    /// `TX_PQPKH` or multisig only, no payload, none of exactly `TOKEN_VALUE`; nothing shielded.
+    /// Plain YEC: the node's dry run runs when the server offers Yellowback. Layer 3 does not
+    /// apply: a multisig output can hold no YED, and `multisig_send` compares every coin with the
+    /// transaction that made it.
+    PqMultisigSpend([u8; 32]),
 }
 
 /// The two transparent outputs a carrier funding from another source than the ECC coins must pay
@@ -367,6 +378,7 @@ impl Path {
             Path::PqToSapling(_) => "post-quantum to Sapling",
             Path::CarrierFromPq(..) => "carrier from post-quantum",
             Path::CarrierFromSapling(_) => "carrier from Sapling",
+            Path::PqMultisigSpend(_) => "shared address send",
         }
     }
 
@@ -389,6 +401,7 @@ impl Path {
             Path::SaplingToPq(_) | Path::CarrierFromSapling(_) => false,
             Path::PqToSapling(_) => matches!(c, UtxoClass::PqOwned | UtxoClass::PqCoinbase),
             Path::CarrierFromPq(..) => c == UtxoClass::PqOwned,
+            Path::PqMultisigSpend(_) => c == UtxoClass::PqMultisig,
         }
     }
 
@@ -407,6 +420,7 @@ impl Path {
                 | Path::PqSpend
                 | Path::SaplingToPq(_)
                 | Path::PqToSapling(_)
+                | Path::PqMultisigSpend(_)
         )
     }
 }
@@ -711,6 +725,28 @@ pub fn check_with_scripts(
                 .position(|o| o.value == crate::params::TOKEN_VALUE)
             {
                 return Err(GateError::TokenValuedOutput(i + 1));
+            }
+        }
+        Path::PqMultisigSpend(account) => {
+            no_payload(&tx)?;
+            let want = Some(script::pq_multisig_script(&account));
+            if tx.vin.iter().any(|i| script_of(&i.prevout) != want) {
+                return Err(GateError::MultisigShape("spends only that address's coins"));
+            }
+            if !tx.vin.iter().all(|i| {
+                i.script_sig.len() <= crate::pq::MAX_STANDARD_PQ_SCRIPTSIG
+                    && crate::multisig::script_sig_policy(&i.script_sig)
+                        .is_some_and(|p| p.hash() == account)
+            }) {
+                return Err(GateError::MultisigShape(
+                    "carries that address's policy and signatures in every input",
+                ));
+            }
+            if !(tx.vout.iter()).all(|o| crate::multisig_send::is_payable(&o.script_pubkey)) {
+                return Err(GateError::MultisigShape("pays addresses only"));
+            }
+            if let Some(i) = (tx.vout.iter()).position(|o| o.value == crate::params::TOKEN_VALUE) {
+                return Err(GateError::TokenValuedOutput(i));
             }
         }
         Path::Shielded => unreachable!("checked by check_shielded above"),
@@ -1336,7 +1372,8 @@ mod tests {
                 | Path::SaplingToPq(_)
                 | Path::PqToSapling(_)
                 | Path::CarrierFromPq(..)
-                | Path::CarrierFromSapling(_) => p,
+                | Path::CarrierFromSapling(_)
+                | Path::PqMultisigSpend(_) => p,
             }
         }
         [
@@ -1358,12 +1395,14 @@ mod tests {
             Path::PqToSapling(id),
             Path::CarrierFromPq(id, want),
             Path::CarrierFromSapling(want),
+            Path::PqMultisigSpend([9; 32]),
         ]
         .map(listed)
         .to_vec()
     }
 
-    /// No path spends a multisig coin, whatever else the transaction is.
+    /// No path but the shared address send spends a multisig coin, whatever else the transaction
+    /// is.
     #[test]
     fn no_path_spends_a_multisig_coin() {
         let op = |b: u8| OutPoint {
@@ -1373,8 +1412,13 @@ mod tests {
         let (named, coin) = (op(1), op(2));
         let class = |o: &OutPoint| (*o == coin).then_some(UtxoClass::PqMultisig);
         let paths = every_path(named);
-        assert_eq!(paths.len(), 18);
+        assert_eq!(paths.len(), 19);
         for path in paths {
+            // the path made to spend one, tested with the multisig spends
+            if let Path::PqMultisigSpend(_) = path {
+                assert!(path.allows(UtxoClass::PqMultisig));
+                continue;
+            }
             assert!(!path.allows(UtxoClass::PqMultisig), "{path:?}");
             // the named paths do not classify their first input, so the coin is the second there
             let is_named = matches!(
