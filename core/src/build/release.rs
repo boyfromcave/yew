@@ -361,6 +361,36 @@ pub(crate) fn sign_own_coin(
     tip: u64,
     branch_id: u32,
 ) -> Result<(), WalletError> {
+    let unchanged = |_: &mut Transaction| {};
+    sign_own_coin_with(
+        wallet,
+        tx,
+        index,
+        id,
+        key,
+        script_pubkey,
+        amount,
+        tip,
+        branch_id,
+        unchanged,
+    )
+}
+
+/// [`sign_own_coin`]; `signed` sees the transaction between the signer and the check (a test
+/// spoils the signature there, as a faulty signer would).
+#[allow(clippy::too_many_arguments)]
+fn sign_own_coin_with(
+    wallet: &Wallet,
+    tx: &mut Transaction,
+    index: usize,
+    id: &PqKeyId,
+    key: &CoinKey,
+    script_pubkey: &[u8],
+    amount: i64,
+    tip: u64,
+    branch_id: u32,
+    signed: impl FnOnce(&mut Transaction),
+) -> Result<(), WalletError> {
     let digest = match key {
         CoinKey::Pq(key) => tx.sign_pqpkh_input(index, key, script_pubkey, amount, branch_id)?,
         CoinKey::Bonsai => {
@@ -369,6 +399,7 @@ pub(crate) fn sign_own_coin(
             tx.sighash(index, script_pubkey, amount, hash_type, branch_id)?
         }
     };
+    signed(tx);
     let ok =
         crate::pq::parse_pqpkh_script_sig(&tx.vin[index].script_sig).is_some_and(|(sig, pk)| {
             let sig = &sig[..sig.len() - 1];
@@ -1083,6 +1114,76 @@ mod tests {
             .to_string()
             .starts_with("pq-coin-unknown"));
         assert_eq!(w.balances().unwrap().pq_coins, vec![op(1), op(3)]);
+    }
+
+    /// A signature is checked before it leaves, whatever the scheme: one bit wrong in it, or the
+    /// key of another, and the builder gives an error instead of a transaction.
+    #[test]
+    fn a_signature_that_does_not_verify_does_not_leave() {
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let seed = crate::keys::seed_from_mnemonic(phrase, "").unwrap();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let w = Wallet::from_parts(store, crate::params::Network::Regtest, &seed, None).unwrap();
+        w.set_regtest_bonsai_height(Some(1)).unwrap();
+        let bonsai = w.bonsai_key_id(0).unwrap();
+        w.start_bonsai_counter(&bonsai, &[]).unwrap();
+        let slh = w.pq_owner_id(0);
+        let slh_key = own_coin_key(&w, &slh).unwrap().unwrap();
+        let cases = [(bonsai, CoinKey::Bonsai), (slh, slh_key)];
+        for (id, key) in &cases {
+            let script = crate::pq::pqpkh_script(id).unwrap();
+            let mut tx = Transaction::new_v4();
+            tx.vin.push(TxIn::new(OutPoint {
+                txid: [3; 32],
+                n: 0,
+            }));
+            let sign = |tx: &mut Transaction, spoil: Option<usize>| {
+                let signed = |tx: &mut Transaction| {
+                    if let Some(at) = spoil {
+                        let (mut sig, pk) =
+                            crate::pq::parse_pqpkh_script_sig(&tx.vin[0].script_sig).unwrap();
+                        sig[at] ^= 1;
+                        tx.vin[0].script_sig = crate::pq::pqpkh_script_sig(&sig, &pk).unwrap();
+                    }
+                };
+                sign_own_coin_with(&w, tx, 0, id, key, &script, 5_000, 10, 0x6d5b_7a31, signed)
+            };
+            sign(&mut tx.clone(), None).unwrap();
+            for at in [0, 100] {
+                let e = sign(&mut tx.clone(), Some(at)).unwrap_err();
+                let text = "the post-quantum signature does not verify";
+                assert_eq!(e.to_string(), text, "scheme {}", id.scheme);
+            }
+        }
+    }
+
+    /// `pq_move` signs only with the owner's key and only for the owner's script.
+    #[test]
+    fn a_coin_move_needs_the_owners_key_and_script() {
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let seed = crate::keys::seed_from_mnemonic(phrase, "").unwrap();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let w = Wallet::from_parts(store, crate::params::Network::Regtest, &seed, None).unwrap();
+        let (owner, other) = (w.pq_owner_id(0), w.pq_owner_id(1));
+        let key = |id: &PqKeyId| own_coin_key(&w, id).unwrap().unwrap();
+        let script = |id: &PqKeyId| crate::pq::pqpkh_script(id).unwrap();
+        let coin = OutPoint {
+            txid: [0xc2; 32],
+            n: 0,
+        };
+        let go = |spk: &[u8], owner: &PqKeyId, key: &CoinKey| {
+            pq_move(&w, coin, coin, 4_000_000, spk, owner, key, 500, 0x6d5b_7a31)
+        };
+        go(&script(&owner), &owner, &key(&owner)).unwrap();
+        let mismatch = "the post-quantum key does not match the coin's script";
+        // the key of another id
+        let e = go(&script(&owner), &owner, &key(&other)).unwrap_err();
+        assert_eq!(e.to_string(), mismatch);
+        // the script of another id, and no post-quantum script at all
+        for spk in [script(&other), script::p2pkh_script(&[5; 20])] {
+            let e = go(&spk, &owner, &key(&owner)).unwrap_err();
+            assert_eq!(e.to_string(), mismatch);
+        }
     }
 
     /// A Bonsai coin is moved like the others: 7,902 bytes of scriptSig, the fee of that size, one

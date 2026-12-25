@@ -833,7 +833,13 @@ mod tests {
             assert_eq!(script_sig_size(&spk), size, "{spk:02x?}");
             assert_eq!(crate::tx::script_sig_size_bound(&spk), size, "{spk:02x?}");
         }
-        assert_eq!(pq_input_size(1), crate::params::pq_spend_input_size(1));
+        // one size for an input wherever it is priced: every scheme, and none for an unknown one
+        for scheme in 0..=4 {
+            let priced = crate::params::pq_spend_input_size(scheme);
+            let known = (1..=3).contains(&scheme);
+            assert_eq!(priced, if known { pq_input_size(scheme) } else { 0 });
+        }
+        assert_eq!(crate::params::pq_spend_input_size(3), 7_945);
         // Bonsai: 7,902 bytes of pushes, 7,945 the input (ycash6 `gen_pq_combined_vectors.py`)
         assert_eq!(pq_input_size(3), 7_945);
         assert_eq!(script_sig_size(&pq_script(3, 0)), 7_902);

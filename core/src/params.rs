@@ -1274,9 +1274,10 @@ pub fn attested_rate_zat_per_kb(usd_per_kb_micro: i64, price_micro_usd: i64, flo
 }
 
 /// `PQSpendInputSize` (`ycash-dd/src/policy/policy.cpp`): one post-quantum input's serialized size —
-/// the outpoint and sequence (40), the scriptSig's compact size and the chunked pushes. SLH-DSA 7,981.
+/// the outpoint and sequence (40), the scriptSig's compact size and the chunked pushes. SLH-DSA 7,981,
+/// Falcon 1,620, Bonsai 7,945; 0 for a scheme that is not registered.
 pub fn pq_spend_input_size(scheme: u8) -> usize {
-    match crate::pq::pq_sig_pushes_size(scheme) {
+    match crate::pq::plain_sig_pushes_size(scheme) {
         Some(ss) => 40 + if ss > 252 { 3 } else { 1 } + ss,
         None => 0,
     }
