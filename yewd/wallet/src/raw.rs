@@ -736,4 +736,26 @@ mod tests {
         assert_eq!(script_num(&[0x81]), -1);
         assert_eq!(script_num(&[0xff, 0x00]), 255);
     }
+
+    /// The node's `Solver` knows `TX_PQPKH` for schemes 1 and 2 only: a scheme 3 (Bonsai) output is
+    /// nonstandard, without an address.
+    #[test]
+    fn a_scheme_3_output_is_nonstandard() {
+        for (op_n, prefix) in [(0x51, Some("rqs")), (0x52, Some("rqf")), (0x53, None)] {
+            let spk = [&[0x20][..], &[7; 32], &[op_n, 0xc2]].concat();
+            let json = script_pubkey_json(Network::Regtest, &spk, false).text();
+            match prefix {
+                Some(p) => {
+                    let (typ, dest) = solve(Network::Regtest, &spk);
+                    assert_eq!(typ, "pqpubkeyhash");
+                    assert!(dest.unwrap().1[0].starts_with(p));
+                    assert!(json.contains("addresses"), "{json}");
+                }
+                None => {
+                    assert_eq!(solve(Network::Regtest, &spk), ("nonstandard", None));
+                    assert!(!json.contains("addresses"), "{json}");
+                }
+            }
+        }
+    }
 }
