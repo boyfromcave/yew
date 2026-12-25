@@ -1014,12 +1014,29 @@ fn own_keys(
     Ok(own)
 }
 
+/// Whether this wallet watches the own addresses of its co-signer keys: once this build knows a
+/// first-use height of multisig for the network, or the wallet has handed out a key or follows an
+/// account. Until then a wallet that never used multisig asks a server for nothing more than
+/// before: the feature is not in use by default.
+fn watches_cosigner_keys(wallet: &Wallet) -> Result<bool, WalletError> {
+    Ok(wallet
+        .network
+        .pq_first_use_height(PqFeature::Multisig)
+        .is_some()
+        || next_cosigner(wallet)? > 0
+        || !wallet.store.multisig_accounts()?.is_empty())
+}
+
 /// The co-signer keys whose own `sqf…` addresses the wallet watches (specification 4.1): every key
 /// handed out and the [`COSIGNER_LOOKAHEAD`] after them, so a wallet restored from its phrase
-/// finds what was paid to them. Coins there are a plain post-quantum balance.
+/// finds what was paid to them. Coins there are a plain post-quantum balance. None while multisig
+/// is not in use here (`watches_cosigner_keys`).
 pub fn watched_cosigner_keys(
     wallet: &Wallet,
 ) -> Result<Vec<(CosignerKeyRef, PqKeyId)>, WalletError> {
+    if !watches_cosigner_keys(wallet)? {
+        return Ok(Vec::new());
+    }
     let watched = next_cosigner(wallet)?.saturating_add(COSIGNER_LOOKAHEAD);
     (0..watched)
         .map(|index| {
