@@ -1114,11 +1114,13 @@ fn bonsai_address_vectors() {
     assert_eq!(v["scheme"], SCHEME_BONSAI);
     assert_eq!(rows(&v, "keys").len(), 6);
     for k in rows(&v, "keys") {
+        assert_eq!(hex_field(k, "seed").len(), yew_core::bonsai::SEED_SIZE);
         let id = PqKeyId::of(SCHEME_BONSAI, &hex_field(k, "pk"));
         assert_eq!(id.hash, hash_field(k, "keyhash"));
         let script = hex_field(k, "script");
         assert_eq!(pq::pqpkh_script(&id).as_ref(), Some(&script));
-        assert_eq!(pq::pqpkh_of(&script), Some(id));
+        assert_eq!(pq::pq_coin_of(&script), Some(id));
+        assert_eq!(pq::pqpkh_of(&script), None);
         for (name, network) in NETWORKS {
             let a = k["addresses"][name].as_str().unwrap();
             assert_eq!(keys::encode_pq_yec(network, &id).as_deref(), Some(a));
@@ -1243,6 +1245,7 @@ fn multisig_address_and_cosigner_vectors() {
     assert_eq!(c["scheme"], pq::SCHEME_FN_DSA_512);
     assert_eq!(c["maxkeys"], yew_core::multisig::MAX_KEYS);
     assert_eq!(c["maxstandardk"], yew_core::multisig::MAX_STANDARD_K);
+    assert_eq!(c["maxcontainer"], yew_core::multisig::MAX_CONTAINER);
     assert_eq!(
         c["cosignerlabel"].as_str().unwrap().as_bytes(),
         pq::DERIVE_INFO_COSIGNER
@@ -1259,7 +1262,7 @@ fn multisig_address_and_cosigner_vectors() {
         let spk = hex_field(p, "script");
         assert_eq!(script::pq_multisig_script(&hash), spk);
         assert_eq!(script::pq_multisig_hash(&spk), Some(hash));
-        assert_eq!(pq::pqpkh_of(&spk), None);
+        assert_eq!(pq::pq_coin_of(&spk), None);
         for (name, network) in NETWORKS {
             let a = p["addresses"][name].as_str().unwrap();
             assert_eq!(keys::encode_pq_multisig(network, &hash), a);
@@ -1310,7 +1313,7 @@ fn shared_and_combined_vectors_are_read() {
         let v = load(file);
         assert_eq!(v["format"], format);
         assert_eq!(rows(&v, "cases").len(), count);
-        let (mut members, mut multisig, mut bonsai) = (0, 0, 0);
+        let (mut members, mut multisig, mut bonsai, mut leaders) = (0, 0, 0, 0);
         for c in rows(&v, "cases") {
             let name = c["name"].as_str().unwrap();
             let (tx, _) = Transaction::parse(&hex_field(c, "tx")).unwrap();
@@ -1329,17 +1332,24 @@ fn shared_and_combined_vectors_are_read() {
             for (i, role) in rows(c, "roles").iter().enumerate() {
                 let spk = &spent[i].script_pubkey;
                 multisig += usize::from(script::pq_multisig_hash(spk).is_some());
-                let coin = pq::pqpkh_of(spk);
+                let coin = pq::pq_coin_of(spk);
                 bonsai += usize::from(coin.is_some_and(|id| id.scheme == pq::SCHEME_BONSAI));
                 if role != "NONE" {
                     assert!(coin.is_some(), "{name}: input {i}");
                     let member = role == "MEMBER";
                     assert_eq!(tx.vin[i].script_sig.is_empty(), member, "{name}: input {i}");
                     members += usize::from(member);
+                    // the byte after a leader's signature, but for scriptSigs no signer makes
+                    let pushed = pq::parse_pqpkh_script_sig(&tx.vin[i].script_sig);
+                    if let (true, Some((sig, _))) = (role == "LEADER" && c["valid"] == true, pushed)
+                    {
+                        assert_eq!(sig.last(), Some(&pq_shared::SIGHASH_PQ_SHARED), "{name}");
+                        leaders += 1;
+                    }
                 }
             }
         }
-        assert!(members > 0, "{file}");
+        assert!(members > 0 && leaders > 0, "{file}");
         assert_eq!(multisig > 0, file == "pq_combined_vectors.json", "{file}");
         assert!(bonsai > 0, "{file}");
     }
@@ -1347,7 +1357,8 @@ fn shared_and_combined_vectors_are_read() {
 
 /// `fixtures/beta7_blockchaininfo.json` keeps the shapes of the node's `getblockchaininfo`: no
 /// `pqfeatures` before rpcversion 15, and in each entry `nextblock` is the next block at or above
-/// `useheight`, itself never below `height`.
+/// `useheight`, itself never below `height`. An entry has the node's fields and no other. Bonsai is
+/// in the answers of a node built with it (`bonsaibuilt`) and in no other.
 #[test]
 fn beta7_blockchaininfo_fixture() {
     use yew_core::params::PqFeature;
@@ -1357,8 +1368,8 @@ fn beta7_blockchaininfo_fixture() {
     // [first allowing tip seen, last tip before it seen] per feature
     let mut seen = [[false; 2]; 3];
     let mut beta6 = 0;
-    for a in rows(&v, "answers") {
-        let (name, a, node) = (&a["name"], &a["answer"], &a["node"]);
+    for answer in rows(&v, "answers") {
+        let (name, a, node) = (&answer["name"], &answer["answer"], &answer["node"]);
         let tip = a["blocks"].as_u64().unwrap();
         let next = u32::from_str_radix(a["consensus"]["nextblock"].as_str().unwrap(), 16).unwrap();
         let network = Network::from_name(a["chain"].as_str().unwrap()).unwrap();
@@ -1373,6 +1384,14 @@ fn beta7_blockchaininfo_fixture() {
         };
         assert_eq!(node, "6.25.0-beta7", "{name}");
         assert!(features["peerminimum"].is_u64());
+        let names = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+        for key in names(features) {
+            let known = PqFeature::ALL.iter().any(|f| f.rpc_name() == key);
+            assert!(known || key == "peerminimum", "{name}: {key}");
+        }
+        let bonsai_built = answer.get("bonsaibuilt").is_some_and(|b| b == true);
+        assert_eq!(features.get("bonsai").is_some(), bonsai_built, "{name}");
+        assert!(!bonsai_built || a["chain"] == "regtest", "{name}");
         for (n, f) in PqFeature::ALL.into_iter().enumerate() {
             let Some(e) = features.get(f.rpc_name()) else {
                 continue;
@@ -1381,7 +1400,14 @@ fn beta7_blockchaininfo_fixture() {
             assert!(use_height >= e["height"].as_u64().unwrap());
             assert_eq!(e["nextblock"], tip + 1 >= use_height, "{name}");
             let multisig = f == PqFeature::Multisig;
-            assert_eq!(e.as_object().unwrap().len(), if multisig { 5 } else { 3 });
+            let mut want = vec!["height", "nextblock", "useheight"];
+            if multisig {
+                want.extend(["maxk", "maxn"]);
+            }
+            let mut fields = names(e);
+            fields.sort();
+            want.sort();
+            assert_eq!(fields, want, "{name}: {}", f.rpc_name());
             if multisig {
                 assert_eq!(e["maxk"], yew_core::multisig::MAX_STANDARD_K);
                 assert_eq!(e["maxn"], yew_core::multisig::MAX_KEYS);

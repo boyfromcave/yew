@@ -278,10 +278,18 @@ pub fn pqpkh_script(id: &PqKeyId) -> Option<Vec<u8>> {
     Some(s)
 }
 
-/// The form of a post-quantum coin (`IsPQCoin`, `src/script/pqshared.cpp`, exact): `size == 35 &&
-/// s[0] == 0x20 && s[33] ∈ {OP_1, OP_2, OP_3} && s[34] == OP_CHECKPQSIG`. Any other scheme byte is
-/// non-standard. Who may hold YED or own a vault is [`PqKeyId::is_known`]'s to say.
+/// The `Solver` match for `TX_PQPKH` (spec §2.1; ycash6 `src/script/standard.cpp`, exact): `size ==
+/// 35 && s[0] == 0x20 && s[33] ∈ {OP_1, OP_2} && s[34] == OP_CHECKPQSIG`. Any other scheme byte is
+/// non-standard to the node: no address, no post-quantum dust threshold, in no post-quantum balance.
+/// [`pq_coin_of`] also takes scheme 3.
 pub fn pqpkh_of(spk: &[u8]) -> Option<PqKeyId> {
+    pq_coin_of(spk).filter(PqKeyId::is_known)
+}
+
+/// The script of any plain post-quantum coin, scheme 3 included (`IsPQCoin`, ycash6
+/// `src/script/pqshared.cpp`, exact): what a shared signature may group, and what the gate takes for
+/// a post-quantum output. For what the node names or prices, [`pqpkh_of`].
+pub fn pq_coin_of(spk: &[u8]) -> Option<PqKeyId> {
     if spk.len() == PQPKH_SCRIPT_SIZE
         && spk[0] == 0x20
         && spk[33] >= op::OP_1
@@ -831,11 +839,13 @@ mod tests {
         }
     }
 
-    /// The Falcon-512 KATs the node checks (`tests/vectors/pq_falcon_kat.json`, a byte copy of
-    /// ycash-dd `src/test/data/pq_falcon_kat.json`), replayed through the NIST DRBG: the NIST
+    /// The Falcon-512 KATs of `tests/vectors/pq_falcon_kat.json`, replayed through the NIST DRBG: the NIST
     /// round-3 entries (counts 0–4: keys equal, the signature equals the round-3 compressed
     /// signature in the padded layout) and PQClean's padded KAT (count 0) — an independent check
-    /// of the vendored C against the Falcon reference and PQClean.
+    /// of the vendored C against the Falcon reference and PQClean. The file is an extract of the
+    /// node's `src/test/data/pq_falcon_kat.json`, not a byte copy: the same `r3` and `padded`
+    /// entries, without its `r3_all` list (100 entries), under a shorter comment.
+    /// `scripts/check-node-vectors.sh` does not compare it.
     #[test]
     fn falcon_reproduces_the_nist_kats() {
         let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -957,7 +967,10 @@ mod tests {
         assert_eq!(pqpkh_script(&falcon).unwrap()[33], 0x52);
         let bonsai = PqKeyId { scheme: 3, ..id };
         let b = pqpkh_script(&bonsai).unwrap();
-        assert_eq!((b[33], pqpkh_of(&b)), (0x53, Some(bonsai)));
+        // scheme 3 is a coin of `IsPQCoin` and nothing to the `Solver`
+        assert_eq!((b[33], pq_coin_of(&b)), (0x53, Some(bonsai)));
+        assert_eq!(pqpkh_of(&b), None);
+        assert_eq!((pqpkh_of(&s), pq_coin_of(&s)), (Some(id), Some(id)));
         assert!(!bonsai.is_known());
         assert_eq!(pqpkh_script(&PqKeyId { scheme: 4, ..id }), None);
         // scheme 4 as OP_4, scheme pushed as data, a trailing byte, a short hash: not PQPKH
@@ -965,6 +978,7 @@ mod tests {
             let mut t = s.clone();
             t[33] = op_n;
             assert_eq!(pqpkh_of(&t), None, "{op_n:#x}");
+            assert_eq!(pq_coin_of(&t), None, "{op_n:#x}");
         }
         let mut d = s[..33].to_vec();
         d.extend_from_slice(&[0x01, 0x01, 0xc2]);

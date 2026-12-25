@@ -1,5 +1,5 @@
 {
- "_comment": "getblockchaininfo answers in the shape src/rpc/blockchain.cpp writes at the two commits in `source`, by hand, not recorded from a node. Hashes, amounts, sizes and counts are examples. So is the first-use height 540000 (the example of the node's doc/yellowback-rpc.md): no network has one. The regtest answers are of a node with -nuparams=50515231:200 (every earlier upgrade at 1) -pqfalconheight=210 -pqbonsaiheight=220.",
+ "_comment": "getblockchaininfo answers in the shape src/rpc/blockchain.cpp writes at the two commits in `source`, by hand, not recorded from a node. Hashes, amounts, sizes and counts are examples. So are the first-use height 540000 and peerminimum 270400 (the schedule of the node's src/test/pq_features_tests.cpp): no network has one. The node at source.beta7 has no Bonsai in its build (BonsaiBuilt() in src/crypto/pq/bonsai.cpp) and answers no pqfeatures.bonsai. The regtest answers, marked bonsaibuilt, are of a node built with it, with -nuparams=50515231:200 (every earlier upgrade at 1) -pqfalconheight=210 -pqbonsaiheight=220.",
  "source": {
   "repo": "boyfromcave/ycash6",
   "beta6": "0378051b2a9324d14c214f262285993e2fbf91f1",
@@ -736,11 +736,6 @@
       "nextblock": false,
       "maxk": 5,
       "maxn": 16
-     },
-     "bonsai": {
-      "height": 510400,
-      "useheight": 540000,
-      "nextblock": false
      }
     },
     "consensus": {
@@ -992,11 +987,6 @@
       "nextblock": true,
       "maxk": 5,
       "maxn": 16
-     },
-     "bonsai": {
-      "height": 510400,
-      "useheight": 540000,
-      "nextblock": true
      }
     },
     "consensus": {
@@ -1008,6 +998,7 @@
   {
    "name": "regtest, a height per feature, last tip before sharedsignatures",
    "node": "6.25.0-beta7",
+   "bonsaibuilt": true,
    "answer": {
     "chain": "regtest",
     "blocks": 198,
@@ -1242,6 +1233,7 @@
   {
    "name": "regtest, a height per feature, first tip that allows sharedsignatures",
    "node": "6.25.0-beta7",
+   "bonsaibuilt": true,
    "answer": {
     "chain": "regtest",
     "blocks": 199,
@@ -1476,6 +1468,7 @@
   {
    "name": "regtest, a height per feature, last tip before multisig",
    "node": "6.25.0-beta7",
+   "bonsaibuilt": true,
    "answer": {
     "chain": "regtest",
     "blocks": 208,
@@ -1710,6 +1703,7 @@
   {
    "name": "regtest, a height per feature, first tip that allows multisig",
    "node": "6.25.0-beta7",
+   "bonsaibuilt": true,
    "answer": {
     "chain": "regtest",
     "blocks": 209,
@@ -1944,6 +1938,7 @@
   {
    "name": "regtest, a height per feature, last tip before bonsai",
    "node": "6.25.0-beta7",
+   "bonsaibuilt": true,
    "answer": {
     "chain": "regtest",
     "blocks": 218,
@@ -2178,6 +2173,7 @@
   {
    "name": "regtest, a height per feature, first tip that allows bonsai",
    "node": "6.25.0-beta7",
+   "bonsaibuilt": true,
    "answer": {
     "chain": "regtest",
     "blocks": 219,
