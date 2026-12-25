@@ -121,6 +121,11 @@ fn files_are_bounded_while_they_are_read() {
         &["multisig-import", deep.to_str().unwrap()],
         "pqmultisig-record-mismatch: it is nested too deep",
     );
+    // a payment file one byte longer than the longest container text with its line end
+    let long = d.join("long.txt");
+    let size = yew_core::multisig_send::MAX_CONTAINER_TEXT + 3;
+    std::fs::write(&long, "A".repeat(size)).unwrap();
+    refused(&["multisig-show", long.to_str().unwrap()], large);
     // a container that is none
     let none = d.join("none.txt");
     std::fs::write(&none, "WVBNVA==\n").unwrap();
