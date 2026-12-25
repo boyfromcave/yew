@@ -14,6 +14,10 @@ declare module "node:fs" {
   export function rmSync(path: string, options: { recursive: boolean; force: boolean }): void;
   export function readFileSync(path: string, encoding: "utf8"): string;
 }
+declare module "node:http" {
+  interface Answer { writeHead(status: number, headers: Record<string, string>): void; end(body: string): void }
+  export function createServer(fn: (request: unknown, answer: Answer) => void): { listen(port: number, host: string, fn: () => void): void; address(): { port: number }; close(): void };
+}
 declare module "node:net" {
   export function createServer(): { listen(port: number, host: string, fn: () => void): void; address(): { port: number }; close(fn: () => void): void };
 }

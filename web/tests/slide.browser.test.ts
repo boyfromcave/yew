@@ -5,6 +5,7 @@
 // Slide to send under real pointer input: Chrome, driven through chromedriver, on the dev server's
 // mock core. Only a full drag confirms. In CI a missing chromedriver is a failure, not a skip.
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer as createHttp } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { env } from "node:process";
@@ -69,7 +70,11 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
       root: new URL("..", import.meta.url).pathname, cacheDir, logLevel: "error", server: { port: 0, host: "127.0.0.1", hmr: false },
       optimizeDeps: { include: ["qrcode-generator"] },
       // the dev server serves the stylesheet as <style>, which the page's policy refuses
-      plugins: [{ name: "dev-style", transformIndexHtml: (html) => html.replace("style-src 'self'", "style-src 'self' 'unsafe-inline'") }],
+      plugins: [{ name: "probe-worker", configureServer: (s) => { s.middlewares.use("/probe-worker.js", (q, r) => {
+        r.setHeader("Content-Type", "text/javascript"); r.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+        if (q.originalUrl?.includes("policy")) r.setHeader("Content-Security-Policy", "connect-src 'self'");
+        r.end("onmessage = (e) => fetch(e.data).then(() => postMessage('asked'), () => postMessage('refused'));");
+      }); } }, { name: "dev-style", transformIndexHtml: (html) => html.replace("style-src 'self'", "style-src 'self' 'unsafe-inline'") }],
     });
     await server.listen(); url = `${server.resolvedUrls!.local[0]}?mock=1`;
   }, 60000);
@@ -142,8 +147,13 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
       await onboard(b);
       await sendForm(b);
       await b.run("const s = document.querySelector('select'); s.selectedIndex = 1; s.dispatchEvent(new Event('change'))");
-      await b.type("//input[@type='text']", "rqf1Recipient0000000000000000000000000000000000000000000000000000"); await b.type("//input[@inputmode='decimal']", "0.1");
-      await b.click("//button[text()='Preview']"); await b.see("back to the same");
+      // tried again as a whole: the check of the address may redraw the form under the typing
+      await b.until("the preview", async () => {
+        if ((await b.text()).includes("back to the same")) return true;
+        if (await b.run<boolean>("return document.querySelector('input[type=text]').disabled")) return false; // answer pending
+        await b.type("//input[@type='text']", "rqf1Recipient0000000000000000000000000000000000000000000000000000"); await b.type("//input[@inputmode='decimal']", "0.1");
+        await b.click("//button[text()='Preview']", 500); return false;
+      });
       // every run of characters without an allowed break must lie on one line
       const r = await b.run<{ broken: string[]; lines: number; overflow: boolean }>(`
         const broken = [], rows = [...document.querySelectorAll('.row .v')];
@@ -154,6 +164,32 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
         return { broken, lines: new Set([...to.getClientRects()].map((c) => Math.round(c.top))).size, overflow: document.documentElement.scrollWidth > innerWidth };`);
       expect(r.broken).toEqual([]); expect(r.lines).toBeGreaterThan(1); expect(r.overflow).toBe(false);
     } finally { await b.stop(); }
+  }, 60000);
+
+  it("a wallet forgotten while its record is written stays forgotten", async () => {
+    const b = await Browser.start();
+    try {
+      await b.open(url);
+      // a module of its own, so that its database is not the page's
+      expect(await b.run(`const k = await import('/src/keystore.ts?race'); k.useDatabase('yew-race');
+        const meta = { birthday: 0, serverUrl: 'x', network: 'regtest', createdAt: 0 }, patch = { paramsMirror: 'https://m.example/' }, left = [];
+        const save = () => k.saveSeed('words', { method: 'passphrase', passphrase: 'long enough' }, meta);
+        await save(); await k.updateMeta(patch); left.push((await k.walletMeta()).paramsMirror);
+        await k.forget(); await k.updateMeta(patch); left.push(await k.hasWallet());
+        for (let i = 0; i < 5; i++) { await save(); await Promise.all([k.updateMeta(patch), k.forget()]); left.push(await k.hasWallet()); }
+        return left;`)).toEqual(["https://m.example/", ...Array(6).fill(false)]);
+    } finally { await b.stop(); }
+  }, 60000);
+
+  it("the page's <meta> policy governs the page, not its worker; the header of the worker's script does", async () => {
+    const other = createHttp((_, r) => { r.writeHead(200, { "Access-Control-Allow-Origin": "*" }); r.end("x"); });
+    await new Promise<void>((ok) => other.listen(0, "127.0.0.1", ok));
+    const b = await Browser.start(), to = `http://127.0.0.1:${other.address().port}/f`;
+    try {
+      await b.open(url);
+      expect(await b.run(`const to = arguments[0], ask = (script) => new Promise((ok) => { const w = new Worker(script); w.onmessage = (e) => { w.terminate(); ok(e.data); }; w.postMessage(to); });
+        return [await fetch(to).then(() => 'asked', () => 'refused'), await ask('/probe-worker.js'), await ask('/probe-worker.js?policy')];`, to)).toEqual(["refused", "asked", "refused"]);
+    } finally { await b.stop(); other.close(); }
   }, 60000);
 
   it("a mirror set in Settings is kept over a reload, a wrong one is refused, and long texts fit a phone", async () => {

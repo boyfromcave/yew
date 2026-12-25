@@ -45,30 +45,39 @@ export function hostedParamsText(message: string): string {
   return message.replace(", or enter a mirror under Source, in Settings.", ".");
 }
 
-export const MIRROR_FORM = "The mirror must be a web address that starts with https://, without a user name or password.";
+export const MIRROR_FORM = "The mirror must be a web address that starts with https://, in plain letters, without a user name or password, spaces, \"?\", \"#\", \"\\\" or \"..\".";
+/** The longest mirror address that is taken and kept. */
+export const MIRROR_MAX = 2000;
 /** The base URL, ending in `/`, of the mirror typed as `text`; "" for none (the page's own site). Only
- *  https, http on this computer, or a path on this site; anything else throws MIRROR_FORM, which
- *  repeats nothing of the text (it may hold a password). */
+ *  https, http on this computer, or a path on this site, and only an address the browser takes as it is
+ *  written: one whose host or path it would change (another number form or script of the host, a user
+ *  name, dot segments, backslashes, a second leading slash) could lead to a host the user does not see.
+ *  Anything else throws MIRROR_FORM, which repeats nothing of the text (it may hold a password). */
 export function mirrorBase(text: string): string {
   const t = text.trim();
   if (!t) return "";
-  const site = "https://this-site.invalid", path = t.startsWith("/");
+  const m = t.length > MIRROR_MAX ? null : /^(?:(https?):\/\/([^/]+))?(\/.*)?$/i.exec(t);
+  if (!m) throw new Error(MIRROR_FORM);
+  const scheme = m[1]?.toLowerCase(), host = m[2]?.toLowerCase(), path = m[3] ?? "/";
   let u: URL;
-  try { u = path ? new URL(t, site) : new URL(t); } catch { throw new Error(MIRROR_FORM); }
-  const allowed = path ? u.origin === site && !t.startsWith("//")
-    : /^https:\/\//i.test(t) || (/^http:\/\//i.test(t) && ["localhost", "127.0.0.1"].includes(u.hostname));
-  if (!allowed || u.username || u.password || u.search || u.hash) throw new Error(MIRROR_FORM);
-  const base = u.pathname.endsWith("/") ? u.pathname : `${u.pathname}/`;
-  return path ? base : u.origin + base;
+  try { u = new URL(t, "https://this-site.invalid"); } catch { throw new Error(MIRROR_FORM); }
+  const written = u.pathname === path && !/%(?:2f|5c)/i.test(path)
+    && (!host || host.replace(scheme === "https" ? /:443$/ : /:80$/, "") === u.host);
+  if (!written || (scheme === "http" && !["localhost", "127.0.0.1"].includes(u.hostname))) throw new Error(MIRROR_FORM);
+  return (host ? u.origin : "") + (path.endsWith("/") ? path : `${path}/`);
 }
 
-/** Where a download goes, for the screens: `sources` as the core gets them. */
-export function downloadSource(sources: () => string[]): string {
+/** Where a download goes, for the screens: `sources` as the core gets them, resolved as the browser
+ *  resolves them on `page`, so that the site named is the one asked. */
+export function downloadSource(sources: () => string[], page = location.href): string {
   try {
-    const [base] = sources();
-    return !base ? "this site" : base.startsWith("/") ? `this site (${base})` : base;
+    const [base] = sources(), site = new URL(page).origin;
+    if (!base) return `this site (${site})`;
+    const u = new URL(base, page);
+    return base.startsWith("/") && u.origin === site ? `this site (${u.href})` : u.href;
   } catch { return "the mirror set in Settings (its address cannot be used)"; }
 }
 
-/** What the Source field says a mirror needs, beside the right files (README, "The Sapling proving files"). */
-export const MIRROR_NEEDS = "A mirror must let web pages download from it (CORS), and this site's security policy (connect-src), set by whoever serves this wallet, must allow it.";
+/** What the Source field says a mirror needs, beside the right files (README, "The Sapling proving
+ *  files"). The policy is the worker script's own: a page's <meta> policy does not reach a worker. */
+export const MIRROR_NEEDS = "A mirror must let web pages download from it (CORS) and send the files itself, not redirect to another address. If the server of this wallet sends a security policy with the wallet's worker script, its connect-src must allow the mirror.";

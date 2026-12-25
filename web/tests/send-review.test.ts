@@ -107,6 +107,13 @@ describe("private sending files on the review card", () => {
     const card = root.querySelector(".card.error")!, below = button(root, DOWNLOAD)!;
     expect(card.compareDocumentPosition(below) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
+  it("downloaded on the card, then lost before confirm: the download is offered again, not called ready", async () => {
+    const core = await openWallet(); const { vm, root } = await privateReview(core);
+    await vm.downloadParams(); expect(root.textContent).toContain("Private sending files ready."); expect(slider(root).disabled).toBe(false);
+    core.confirm = async () => { throw new Error("params: Private sending needs a one-time download of 52 MB (the Sapling proving parameters)."); };
+    await vm.confirm();
+    expect(button(root, DOWNLOAD)).toBeDefined(); expect(slider(root).disabled).toBe(true); expect(root.textContent).not.toContain("Private sending files ready.");
+  });
   it("fetched in Settings meanwhile: the next visit frees the slider", async () => {
     const core = await openWallet(); const { vm } = await privateReview(core);
     await core.fetch_params(() => {});

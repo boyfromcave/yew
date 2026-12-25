@@ -9,7 +9,7 @@ import { downloadControls, errorCard, showDownload } from "../widgets";
 import type { WalletMeta } from "../keystore";
 
 /** `hosted`: the server of a hosted build (VITE_DEFAULT_SERVER), else "": such a build cannot change its
- *  server and takes the proving files from its own site only (the page's policy allows nothing else).
+ *  server and takes the proving files from its own site only.
  *  `commit`: the yew commit of the build. */
 export function renderSettings(root: HTMLElement, vm: SettingsVm, meta: WalletMeta | null, version: string, onLocked: () => void, hosted = "", commit: string | undefined = import.meta.env.VITE_BUILD_COMMIT) {
   let showTrust = false;
@@ -33,7 +33,7 @@ export function renderSettings(root: HTMLElement, vm: SettingsVm, meta: WalletMe
         h("p", { class: "wrap", tabindex: -1, "data-focus": "params-done" }, s.params === null ? "Checking…" : s.params.present ? `Ready (${mb.toFixed(1)} MB in the browser cache).` : ["Not fetched. Needed before any private send or shield; 52 MB, fetched once from ", from, " and kept only if the fingerprints built into YEW match."]),
         s.params && !s.params.present ? [
           s.fetching ? null :
-          hosted ? h("p", { class: "small" }, "On this hosted wallet they come only from this site: its security policy lets the page download from no other address.")
+          hosted ? h("p", { class: "small" }, "On this hosted wallet they come only from this site: it takes no mirror.")
             : [h("label", null, "Source (advanced: a mirror; the fingerprints are checked either way)"), src, wrong, h("p", { class: "small", id: "mirror-needs" }, MIRROR_NEEDS)],
           downloadControls("Fetch (52 MB)", s.fetching, () => vm.fetchParams(), () => vm.cancelDownload())] : null),
       h("div", { class: "card" }, h("h3", null, trustTitle), h("p", { class: "small" }, "The trust statement shown at setup."), h("button", { class: "secondary", on: { click: () => { showTrust = true; draw(); } } }, "Read")),

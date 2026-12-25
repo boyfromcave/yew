@@ -17,9 +17,12 @@ export interface SettingsState {
 export interface Forgettable { forget(): Promise<void>; updateMeta?(patch: Partial<WalletMeta>): Promise<void> }
 export class SettingsVm extends Vm<SettingsState> {
   private wifSeq = 0;
+  /** The mirror of the page's link (`?params=`): used on this visit, never kept unless the user edits it. */
+  private link: string;
   /** `hosted`: a hosted build, which fetches the proving files from its own site only (no mirror). */
   constructor(private core: Core, private keystore: Forgettable, paramsSource = "", private network = "regtest", private hosted = false) {
     super({ params: null, fetching: null, wif: "", wifFor: "", error: "", status: "", paramsSource: hosted ? "" : paramsSource });
+    this.link = hosted ? "" : paramsSource.trim();
   }
   /** `fresh`: whether the answer is still wanted; a stale call's error is dropped like its answer (beta3 review). */
   private async run(f: () => Promise<void>, fresh: () => boolean = () => true) {
@@ -40,15 +43,15 @@ export class SettingsVm extends Vm<SettingsState> {
     await this.keystore.updateMeta?.({ paramsMirror }).catch(() => {}); // this visit still has it
     return "";
   }
-  /** On opening the wallet: the mirror it kept, unless the page was given one (`?params=`), which is kept now. */
-  async restoreMirror(kept = "") {
-    if (this.hosted) return;
-    if (this.state.paramsSource.trim()) await this.saveMirror(); else this.set({ paramsSource: kept });
+  /** On opening the wallet: the mirror it kept, unless the page was given one (`?params=`): that one is for
+   *  this visit, and the kept one stays as it is. `kept`: as read from the browser's storage. */
+  restoreMirror(kept?: unknown) {
+    if (!this.hosted && !this.link) this.set({ paramsSource: typeof kept === "string" ? kept : "" });
   }
   async fetchParams(): Promise<DownloadResult> {
     if (this.state.fetching) return "failed";
     this.set({ error: "", status: "", fetching: STARTING });
-    void this.saveMirror();
+    if (this.state.paramsSource.trim() !== this.link) void this.saveMirror();
     const { result, error } = await downloadParamsFiles(this.core, this.paramsSources, this.hosted, (p) => this.setProgress({ fetching: p }));
     this.set({ fetching: null, error });
     if (result === "ready") await this.run(async () => this.set({ params: await this.core.params_status(), status: "Private sending files ready." }));

@@ -183,7 +183,7 @@ export class SendVm extends Vm<SendState> {
       if (this.paramsMissing) throw new Error("invalid: download the private sending files first");
       const r = await this.core.confirm(id, ack ?? undefined).catch((e) => {
         // the browser dropped its cache since the preview: the card offers the download again
-        if (kindOf(e) === "params" && this.provesAtConfirm) this.state.paramsReady = false;
+        if (kindOf(e) === "params" && this.provesAtConfirm) Object.assign(this.state, { paramsReady: false, downloaded: false });
         throw e;
       });
       // a sent payment's form is done with: the next send starts empty (its message included)
