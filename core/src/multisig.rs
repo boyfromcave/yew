@@ -119,6 +119,9 @@ pub enum MultisigError {
     Expired,
     #[error("pqmultisig-amount-mismatch: the coin {0} is not what the file says")]
     AmountMismatch(String),
+    /// Not a refusal of the node's wallet: the node refuses the finished transaction.
+    #[error("pqmultisig-mining-reward: the coin {0} is a mining reward, which cannot be paid to an address")]
+    MiningReward(String),
     #[error("pqmultisig-amounts-unknown: {0}")]
     AmountsUnknown(String),
     #[error("pqmultisig-no-key: this wallet has none of the keys")]

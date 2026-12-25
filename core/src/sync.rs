@@ -684,7 +684,8 @@ pub async fn sync_with_progress(
         }
     }
     // 2b''. The coins of the followed multisig accounts, in no balance of the wallet. A mining
-    // reward could not be spent to an address, so it is not offered.
+    // reward could not be spent to an address, so it is not offered: one the server flags is HELD
+    // here, one it does not flag in step 2b' (`mark_coinbase`), from its creating transaction.
     let mut multisig_rows: Vec<Utxo> = Vec::new();
     for a in &accounts {
         if multisig_refused {
@@ -764,6 +765,7 @@ pub async fn sync_with_progress(
     // provenance check and the fee reserve, so no ordinary path ever selects one.
     let mut prefetched = mark_coinbase(wallet, &run, client, &mut utxos, &flagged_coinbase).await?;
     prefetched.extend(mark_coinbase(wallet, &run, client, &mut pq_rows, &flagged_coinbase).await?);
+    mark_coinbase(wallet, &run, client, &mut multisig_rows, &flagged_coinbase).await?;
     report.provenance_held = hold_unproven(
         wallet,
         &run,
@@ -1514,8 +1516,9 @@ pub(crate) fn is_coinbase_tx(tx: &Transaction) -> bool {
 /// lightwalletd, or an index such as ycash-infra's yindex that does not fill it) costs one
 /// `GetTransaction` per new transaction, once. The answer is stored for good (a txid's
 /// coinbase-ness never changes). A row whose transaction cannot be fetched or does not match
-/// its txid is `HELD` for this sync: it is not offered until the wallet knows. Returns the
-/// fetched transactions, verified by txid, for step 2c to reuse.
+/// its txid is `HELD` for this sync: it is not offered until the wallet knows. A `PQ_MULTISIG`
+/// row is read the same way and is `HELD` when it is a reward. Returns the fetched transactions,
+/// verified by txid, for step 2c to reuse.
 async fn mark_coinbase(
     wallet: &Wallet,
     run: &str,
@@ -1526,7 +1529,10 @@ async fn mark_coinbase(
     let mut known: HashMap<[u8; 32], bool> = HashMap::new();
     let mut want: Vec<[u8; 32]> = Vec::new();
     for u in rows.iter() {
-        if !matches!(u.class, UtxoClass::Yec | UtxoClass::PqOwned) {
+        if !matches!(
+            u.class,
+            UtxoClass::Yec | UtxoClass::PqOwned | UtxoClass::PqMultisig
+        ) {
             continue;
         }
         let id = u.outpoint.txid;
@@ -1574,10 +1580,15 @@ async fn mark_coinbase(
         }
     }
     for u in rows.iter_mut() {
-        if !matches!(u.class, UtxoClass::Yec | UtxoClass::PqOwned) {
+        if !matches!(
+            u.class,
+            UtxoClass::Yec | UtxoClass::PqOwned | UtxoClass::PqMultisig
+        ) {
             continue;
         }
         match known.get(&u.outpoint.txid) {
+            // a multisig spend always has a transparent output, so no path spends such a reward
+            Some(true) if u.class == UtxoClass::PqMultisig => u.class = UtxoClass::Held,
             Some(true) => u.class = coins::coinbase_class(u.class),
             Some(false) => {}
             None => u.class = UtxoClass::Held,
@@ -3000,6 +3011,9 @@ mod tests {
             row(3, UtxoClass::Yec),
             row(4, UtxoClass::PqOwned),
             row(5, UtxoClass::Token),
+            row(2, UtxoClass::PqMultisig),
+            row(3, UtxoClass::PqMultisig),
+            row(4, UtxoClass::PqMultisig),
         ];
         let flagged: HashSet<OutPoint> = [
             row(1, UtxoClass::Yec).outpoint,
@@ -3019,7 +3033,11 @@ mod tests {
                 UtxoClass::PqCoinbase,
                 UtxoClass::Yec,
                 UtxoClass::Held,
-                UtxoClass::Token
+                UtxoClass::Token,
+                // a shared-address coin: a reward and one that cannot be checked are held
+                UtxoClass::Held,
+                UtxoClass::PqMultisig,
+                UtxoClass::Held
             ]
         );
         assert_eq!(w.store.tx_coinbase(&[1; 32]).unwrap(), Some(true));

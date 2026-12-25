@@ -41,6 +41,8 @@ struct Chain {
     txs: Vec<(u64, Transaction)>,
     /// Multisig addresses are refused, as by a server that does not know them.
     refuses_multisig: bool,
+    /// These addresses are refused the same way.
+    refuses: Vec<String>,
     /// What `GetTransaction` gives for a txid instead of the transaction; empty: an error.
     lies: HashMap<[u8; 32], Vec<u8>>,
     /// The coins of this transaction are named as mining rewards.
@@ -119,7 +121,9 @@ impl Chain {
             }
             "GetTaddressTxids" => {
                 let f = rpc::TransparentAddressBlockFilter::decode(body).unwrap();
-                if self.refuses_multisig && multisig(&f.address) {
+                if self.refuses_multisig && multisig(&f.address)
+                    || self.refuses.contains(&f.address)
+                {
                     return Err(3);
                 }
                 let r = f.range.unwrap();
@@ -138,7 +142,9 @@ impl Chain {
             }
             "GetAddressUtxos" => {
                 let a = rpc::GetAddressUtxosArg::decode(body).unwrap();
-                if self.refuses_multisig && a.addresses.iter().any(|a| multisig(a)) {
+                if self.refuses_multisig && a.addresses.iter().any(|a| multisig(a))
+                    || a.addresses.iter().any(|a| self.refuses.contains(a))
+                {
                     return Err(3);
                 }
                 let read = || self.txs.iter().filter(|(h, _)| *h <= self.index);
@@ -967,6 +973,68 @@ async fn a_mining_reward_is_not_offered() {
     }
 }
 
+/// A mining reward a server does not mark (an older lightwalletd, an index that does not fill the
+/// flag) is read from its transaction: it is in no balance and no payment. A co-signer's payment
+/// that spends it is neither signed nor sent, whatever the server says.
+#[tokio::test]
+async fn a_mining_reward_without_the_flag() {
+    let mut t = Three::new().await;
+    let mut reward = t.funding(9, &[5 * YEC, YEC]);
+    reward.vin[0].prevout = OutPoint {
+        txid: [0; 32],
+        n: u32::MAX,
+    };
+    let own = t.w[0].addresses().unwrap()[0].hash160;
+    reward.vout[1].script_pubkey = script::p2pkh_script(&own);
+    let reward_id = reward.txid().unwrap();
+    let plain = t.funding(8, &[YEC]);
+    t.mine(&reward);
+    t.mine(&plain);
+    t.sync(0).await;
+    assert_eq!(t.balance(0), YEC);
+    let class = |w: &Wallet, n: u32| {
+        let op = OutPoint { txid: reward_id, n };
+        w.store.utxo_class(&op).unwrap()
+    };
+    assert_eq!(class(&t.w[0], 0), Some(UtxoClass::Held));
+    assert_eq!(class(&t.w[0], 1), Some(UtxoClass::Coinbase));
+    // the answer is kept: the next sync does not ask for the transaction again
+    t.chain.lock().unwrap().asked.clear();
+    t.sync(0).await;
+    assert!(!t.chain.lock().unwrap().asked.contains(&reward_id));
+    assert_eq!(class(&t.w[0], 0), Some(UtxoClass::Held));
+    // the builder takes the other coin, though the reward is larger
+    let too_much = t.pay_plan(2 * YEC);
+    assert!(too_much.is_err(), "{too_much:?}");
+    let d = t.pay(0, YEC / 2);
+    let inputs = d.view().inputs;
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].0.txid, plain.txid().unwrap());
+    // a co-signer's payment that spends the reward: the amount is right, it is refused
+    let spends_reward = read(&rebuilt(&d, 2, |tx, amounts| {
+        tx.vin[0].prevout = OutPoint {
+            txid: reward_id,
+            n: 0,
+        };
+        amounts[0] = 5 * YEC;
+        let last = tx.vout.len() - 1;
+        tx.vout[last].value += 4 * YEC;
+    }));
+    assert_eq!(spends_reward.view().fee, d.view().fee);
+    for n in [1, 2] {
+        let mut signed = spends_reward.clone();
+        let e = t.sign(n, &mut signed).await.unwrap_err();
+        assert!(e.starts_with("pqmultisig-mining-reward"), "{e}");
+        assert_eq!(signed, spends_reward);
+    }
+    let e = t.send(0, &spends_reward).await.unwrap_err();
+    assert!(e.starts_with("pqmultisig-mining-reward"), "{e}");
+    assert!(t.chain.lock().unwrap().sent.is_empty());
+    // the payment of the other coin is signed as ever
+    let mut ok = d.clone();
+    assert_eq!(t.sign(1, &mut ok).await, Ok(1));
+}
+
 /// An address followed later: its history and coins are read from the start, or from the height the
 /// user gives; what it pays to the wallet's own address counts as the wallet's.
 #[tokio::test]
@@ -1307,4 +1375,324 @@ async fn a_listed_coin_with_another_script() {
     t.chain.lock().unwrap().listed_script = None;
     t.sync(0).await;
     assert_eq!(t.balance(0), YEC);
+}
+
+/// A chain at height 100 and a client of its server.
+async fn chain_at_100() -> (Shared, CompactClient) {
+    let chain: Shared = Arc::new(Mutex::new(Chain {
+        tip: 100,
+        index: 100,
+        ..Default::default()
+    }));
+    let client = CompactClient::connect(&listen(chain.clone()))
+        .await
+        .unwrap();
+    (chain, client)
+}
+
+/// A transaction that spends `prevout` and pays `value` to each of `scripts`.
+fn paying(prevout: OutPoint, value: i64, scripts: &[Vec<u8>]) -> Transaction {
+    let mut t = Transaction::new_v4();
+    t.vin.push(TxIn::new(prevout));
+    for s in scripts {
+        t.vout.push(TxOut {
+            value,
+            script_pubkey: s.clone(),
+        });
+    }
+    t
+}
+
+const SOME_COIN: OutPoint = OutPoint {
+    txid: [1; 32],
+    n: 0,
+};
+
+/// A co-signer key watched for the first time is read from the wallet's birthday, not from the
+/// last blocks: a payment older than the reorg window has its history row.
+#[tokio::test]
+async fn a_new_cosigner_key_is_read_from_the_birthday() {
+    let mut w = falcon_wallet(1);
+    let (chain, mut client) = chain_at_100().await;
+    let key_id = w
+        .cosigner_key(yew_core::wallet::CosignerKeyRef::new(0))
+        .id();
+    let address = keys::encode_pq_yec(NET, &key_id).unwrap();
+    let paid = paying(SOME_COIN, YEC, &[script_of(&address).unwrap()]);
+    let paid_id = paid.txid().unwrap();
+    chain.lock().unwrap().mine(paid); // 101
+    chain.lock().unwrap().tip = 300;
+    chain.lock().unwrap().index = 300;
+    // not in use yet: the blocks up to 300 count as read, the key's address was never asked for
+    sync::sync(&mut w, &mut client, None).await.unwrap();
+    assert!(w.store.history_row(&paid_id).unwrap().is_none());
+    const { assert!(300 - 101 > sync::REORG_WINDOW) };
+    let (key, handed) = ms::new_cosigner_key(&w).unwrap();
+    assert_eq!((key.index(), &handed), (0, &address));
+    sync::sync(&mut w, &mut client, None).await.unwrap();
+    let row = w.store.history_row(&paid_id).unwrap().unwrap();
+    assert_eq!((row.height, row.yec_delta), (101, YEC));
+    assert_eq!(ms::cosigner_key_balances(&w).unwrap()[0].balance, YEC);
+    // a key that comes into the watch later, by a payment to a key before it, likewise
+    let later = ms::watched_cosigner_keys(&w).unwrap();
+    assert_eq!(later.len(), 21);
+    let new_id = w
+        .cosigner_key(yew_core::wallet::CosignerKeyRef::new(21))
+        .id();
+    let new_address = keys::encode_pq_yec(NET, &new_id).unwrap();
+    let old = paying(
+        OutPoint {
+            txid: [2; 32],
+            n: 0,
+        },
+        2 * YEC,
+        &[script_of(&new_address).unwrap()],
+    );
+    let old_id = old.txid().unwrap();
+    {
+        let mut c = chain.lock().unwrap();
+        c.txs.push((150, old));
+        c.tip = 600;
+        c.index = 600;
+    }
+    sync::sync(&mut w, &mut client, None).await.unwrap();
+    assert!(w.store.history_row(&old_id).unwrap().is_none());
+    // two more keys handed out: key 21 is watched now
+    ms::new_cosigner_key(&w).unwrap();
+    ms::new_cosigner_key(&w).unwrap();
+    sync::sync(&mut w, &mut client, None).await.unwrap();
+    let row = w.store.history_row(&old_id).unwrap().unwrap();
+    assert_eq!((row.height, row.yec_delta), (150, 2 * YEC));
+}
+
+/// A server that refuses the address of a co-signer key does not stop the sync, and the keys do
+/// not count as read: when a server answers, they are read from the birthday.
+#[tokio::test]
+async fn a_server_refuses_the_cosigner_addresses() {
+    let mut w = falcon_wallet(1);
+    let (chain, mut client) = chain_at_100().await;
+    let (_, address) = ms::new_cosigner_key(&w).unwrap();
+    let own = w.addresses().unwrap()[0].hash160;
+    let paid = paying(SOME_COIN, YEC, &[script_of(&address).unwrap()]);
+    let paid_id = paid.txid().unwrap();
+    let other = OutPoint {
+        txid: [2; 32],
+        n: 0,
+    };
+    {
+        let mut c = chain.lock().unwrap();
+        c.mine(paid); // 101
+        c.mine(paying(other, 3 * YEC, &[script::p2pkh_script(&own)]));
+        c.tip = 300;
+        c.index = 300;
+        c.refuses = vec![address.clone()];
+    }
+    let r = sync::sync(&mut w, &mut client, None).await.unwrap();
+    assert!(r.pq_unindexed);
+    // the rest of the wallet is synced
+    assert_eq!(r.yec.0 + r.yec.1, 3 * YEC);
+    assert!(ms::cosigner_key_balances(&w).unwrap().is_empty());
+    assert!(w.store.history_row(&paid_id).unwrap().is_none());
+    // the server answers: the payment, 199 blocks back, is found
+    chain.lock().unwrap().refuses.clear();
+    let r = sync::sync(&mut w, &mut client, None).await.unwrap();
+    assert!(!r.pq_unindexed);
+    assert_eq!(ms::cosigner_key_balances(&w).unwrap()[0].balance, YEC);
+    let row = w.store.history_row(&paid_id).unwrap().unwrap();
+    assert_eq!((row.height, row.yec_delta), (101, YEC));
+}
+
+/// A mining reward paid to a co-signer key's own address is part of that key's balance, in its own
+/// class, whether the server marks it or not.
+#[tokio::test]
+async fn a_mining_reward_at_a_cosigner_key() {
+    for flagged in [false, true] {
+        let mut w = falcon_wallet(1);
+        let (chain, mut client) = chain_at_100().await;
+        let (key, address) = ms::new_cosigner_key(&w).unwrap();
+        let null = OutPoint {
+            txid: [0; 32],
+            n: u32::MAX,
+        };
+        let key_script = script_of(&address).unwrap();
+        let reward = paying(null, 5 * YEC, std::slice::from_ref(&key_script));
+        let reward_id = reward.txid().unwrap();
+        let plain = paying(SOME_COIN, YEC, &[key_script]);
+        chain.lock().unwrap().coinbase = flagged.then_some(reward_id);
+        chain.lock().unwrap().mine(reward);
+        chain.lock().unwrap().mine(plain);
+        sync::sync(&mut w, &mut client, None).await.unwrap();
+        let op = OutPoint {
+            txid: reward_id,
+            n: 0,
+        };
+        assert_eq!(
+            w.store.utxo_class(&op).unwrap(),
+            Some(UtxoClass::PqCoinbase)
+        );
+        let held = ms::cosigner_key_balances(&w).unwrap();
+        let both = ms::CosignerKeyBalance {
+            key,
+            address,
+            balance: 6 * YEC,
+            coins: 2,
+        };
+        assert_eq!(held, [both], "flagged: {flagged}");
+    }
+}
+
+/// A kept hash of a co-signer key that is not the hash of the key: the key is derived again and
+/// compared before it signs, so the coin of another key is not spent with it.
+#[tokio::test]
+async fn a_damaged_kept_hash_is_refused() {
+    let w = falcon_wallet(1);
+    ms::new_cosigner_key(&w).unwrap();
+    let watched = ms::watched_cosigner_keys(&w).unwrap();
+    let (key, id) = watched[1];
+    assert_eq!(ms::cosigner_key_for(&w, &id).unwrap().unwrap().id(), id);
+    // key 1 is kept with the hash of another wallet's key
+    let stranger = wallet(2).cosigner_key(key).id();
+    assert_ne!(stranger, id);
+    (w.store)
+        .set_meta("cosigner_key_1", &keys::hex(&stranger.hash))
+        .unwrap();
+    assert_eq!(ms::watched_cosigner_keys(&w).unwrap()[1].1, stranger);
+    let e = error(ms::cosigner_key_for(&w, &stranger).map(|k| k.map(|k| k.id())));
+    assert!(e.contains("the kept hash of co-signer key 1"), "{e}");
+    // the plain send from that address is refused with the same words
+    let from = keys::encode_pq_yec(NET, &stranger).unwrap();
+    let to = keys::encode_p2pkh(NET, &[0x42; 20]);
+    let r = yew_core::build::pq_send::build_pq_send(&w, &from, &to, YEC, 101, PQREADY_BRANCH_ID);
+    let e = error(r.map(|p| p.txid));
+    assert!(e.contains("the kept hash of co-signer key 1"), "{e}");
+    assert!(ms::cosigner_key_for(&w, &id).unwrap().is_none());
+}
+
+/// A wallet that only follows an account, with no key of its own handed out, watches its
+/// co-signer keys: what was paid to one is found.
+#[tokio::test]
+async fn a_watch_only_wallet_watches_its_keys() {
+    let t = Three::new().await;
+    let mut w = falcon_wallet(5);
+    assert!(ms::watched_cosigner_keys(&w).unwrap().is_empty());
+    let options = ImportOptions {
+        watch_only: true,
+        ..Default::default()
+    };
+    let a = ms::import_account(&w, &t.policy.to_record(NET), &options).unwrap();
+    assert_eq!(a.own_key, None);
+    let watched = ms::watched_cosigner_keys(&w).unwrap();
+    assert_eq!(watched.len(), 20);
+    let address = keys::encode_pq_yec(NET, &watched[0].1).unwrap();
+    let mut client = t.client.clone();
+    (t.chain.lock().unwrap()).mine(paying(SOME_COIN, YEC, &[script_of(&address).unwrap()]));
+    sync::sync(&mut w, &mut client, None).await.unwrap();
+    let held = ms::cosigner_key_balances(&w).unwrap();
+    assert_eq!((held.len(), held[0].balance), (1, YEC));
+    assert_eq!(held[0].address, address);
+}
+
+/// `sign` looks for its key among the ones handed out and 20 more: with none handed out, key 19
+/// signs and key 20 does not.
+#[tokio::test]
+async fn sign_looks_twenty_keys_ahead() {
+    let (chain, mut client) = chain_at_100().await;
+    let mut builder = wallet(1);
+    let own = ms::new_cosigner_key(&builder).unwrap().1;
+    let third = ms::new_cosigner_key(&wallet(3)).unwrap().1;
+    let restored = wallet(2);
+    let key_address = |index: u32| {
+        let id = restored
+            .cosigner_key(yew_core::wallet::CosignerKeyRef::new(index))
+            .id();
+        keys::encode_pq_yec(NET, &id).unwrap()
+    };
+    let next = NextBlock {
+        height: 103,
+        branch_id: PQREADY_BRANCH_ID,
+        multisig: true,
+    };
+    let mut drafts = Vec::new();
+    for (salt, index) in [(1u8, 19u32), (2, 20)] {
+        let all = [own.clone(), key_address(index), third.clone()];
+        let policy = MultisigPolicy::create(NET, 2, &all).unwrap();
+        ms::import_account(&builder, &policy.to_record(NET), &ImportOptions::default()).unwrap();
+        let prevout = OutPoint {
+            txid: [salt; 32],
+            n: 0,
+        };
+        chain
+            .lock()
+            .unwrap()
+            .mine(paying(prevout, YEC, &[policy.script()]));
+        drafts.push(policy.hash());
+    }
+    sync::sync(&mut builder, &mut client, None).await.unwrap();
+    let to = vec![(keys::encode_p2pkh(NET, &[0x42; 20]), YEC / 2)];
+    let o = SpendOptions::default();
+    let mut drafts = drafts.iter().map(|hash| {
+        ms::build_spend(&builder, hash, &to, &o, &next)
+            .unwrap()
+            .draft
+    });
+    let (mut with_19, mut with_20) = (drafts.next().unwrap(), drafts.next().unwrap());
+    assert_eq!(
+        ms::sign(&restored, &client, &mut with_19, &next, None)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(with_19.view().signers.len(), 1);
+    let before = with_20.clone();
+    let e = error(ms::sign(&restored, &client, &mut with_20, &next, None).await);
+    assert!(e.starts_with("pqmultisig-no-key: "), "{e}");
+    assert!(e.contains("among its first 20 co-signer keys"), "{e}");
+    assert_eq!(with_20, before);
+    // signing handed out nothing
+    assert_eq!(ms::new_cosigner_key(&restored).unwrap().0.index(), 0);
+}
+
+/// A caller that compared the coins itself hands the proof on: nothing is fetched a second time,
+/// and the proof of another payment neither signs nor sends.
+#[tokio::test]
+async fn a_proof_is_of_one_payment() {
+    let mut t = Three::new().await;
+    t.mine(&t.funding(9, &[YEC]));
+    t.mine(&t.funding(8, &[2 * YEC]));
+    t.sync(0).await;
+    let (first, second) = (t.pay(0, YEC + YEC / 2), t.pay(0, YEC / 2));
+    assert_ne!(first.id(), second.id());
+    let next = t.next();
+    let proof = first.check_amounts(&t.client).await.unwrap();
+    let other = second.check_amounts(&t.client).await.unwrap();
+    t.chain.lock().unwrap().asked.clear();
+    let mut signed = first.clone();
+    let e = error(ms::sign_checked(&t.w[1], &mut signed, &other, &next, None));
+    assert!(e.starts_with("pqmultisig-amounts-unknown"), "{e}");
+    assert_eq!(signed, first);
+    assert_eq!(
+        ms::sign_checked(&t.w[1], &mut signed, &proof, &next, None).unwrap(),
+        1
+    );
+    assert_eq!(
+        ms::sign_checked(&t.w[2], &mut signed, &proof, &next, None).unwrap(),
+        1
+    );
+    // the record is the one `sign` makes
+    let mut by_sign = first.clone();
+    assert_eq!(t.sign(1, &mut by_sign).await, Ok(1));
+    let (one, both) = (by_sign.view().signers, signed.view().signers);
+    assert_eq!((one.len(), both.len()), (1, 2));
+    assert!(both.contains(&one[0]) && signed.view().invalid_signers.is_empty());
+    assert_eq!(signed.id(), first.id());
+    t.chain.lock().unwrap().asked.clear();
+    let yb = YellowbackClient::from_channel(t.client.channel());
+    let (mut v, _) = Validator::detect(yb).await.unwrap();
+    let sent = ms::send_checked(&t.w[0], &mut t.client, &mut v, &signed, &other, &next, None).await;
+    assert!(error(sent.map(|s| s.0)).starts_with("pqmultisig-amounts-unknown"));
+    assert!(t.chain.lock().unwrap().sent.is_empty());
+    let sent = ms::send_checked(&t.w[0], &mut t.client, &mut v, &signed, &proof, &next, None).await;
+    sent.unwrap();
+    assert_eq!(t.chain.lock().unwrap().sent.len(), 1);
+    assert!(t.chain.lock().unwrap().asked.is_empty());
 }
