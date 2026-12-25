@@ -2706,3 +2706,72 @@ async fn pq_shieldcoinbase_into_sapling_meets_the_no_deposit_height() {
     );
     assert_eq!(f.node.0.lock().unwrap().sent.len(), sent);
 }
+
+/// `signrawtransaction` beside a shared post-quantum signature (`yew_core::pq_shared`): an empty
+/// input whose coin has the script of a lower input signed with `SIGHASH_PQ_SHARED` is a member
+/// and stays empty, the other inputs of the wallet are signed, and the answer is complete. An
+/// empty input beside an ordinary signature of its address is unsigned, and is signed.
+#[tokio::test]
+async fn signrawtransaction_leaves_a_shared_member_empty() {
+    use yew_core::pq::{self, SCHEME_FN_DSA_512};
+    use yew_core::pq_shared::SIGHASH_PQ_SHARED;
+    use yew_core::tx::{Transaction, TxIn, TxOut};
+    let mut f = fixture("signraw-shared").await;
+    // two coins of the Falcon address and one of the ECC address, each paid by its own transaction
+    let pays: Vec<Vec<u8>> = [&f.fn_, &f.fn_, &f.ecc]
+        .into_iter()
+        .zip(20u32..)
+        .map(|(a, n)| payment(OutPoint { txid: [9; 32], n }, addr_script(a), COIN))
+        .collect();
+    let mut txs = vec![coinbase(2, vec![0x51], 0)];
+    txs.extend(pays.iter().cloned());
+    f.node.mine(txs, 0);
+    f.w.sync(&f.node).await.unwrap();
+    let mut tx = Transaction::new_v4();
+    for raw in &pays {
+        let txid = Transaction::parse(raw).unwrap().0.txid().unwrap();
+        tx.vin.push(TxIn::new(OutPoint { txid, n: 0 }));
+    }
+    tx.vout.push(TxOut {
+        value: 3 * COIN - 100_000,
+        script_pubkey: addr_script(&f.ecc),
+    });
+    tx.expiry_height = 50;
+    async fn sign(f: &mut Fix, tx: &Transaction) -> (Transaction, bool) {
+        let hex_in = hex::encode(tx.serialize().unwrap());
+        let v = call_json(&mut f.w, &f.node, "signrawtransaction", &[json!(hex_in)]).await;
+        let raw = hex::decode(v["hex"].as_str().unwrap()).unwrap();
+        (
+            Transaction::parse(&raw).unwrap().0,
+            v["complete"].as_bool().unwrap(),
+        )
+    }
+    // nothing signed: every input is the wallet's to sign, each by itself
+    let (alone, complete) = sign(&mut f, &tx).await;
+    assert!(complete && alone.vin.iter().all(|i| !i.script_sig.is_empty()));
+    let ordinary = alone.vin[0].script_sig.clone();
+    let (sig, pk) = pq::parse_pqpkh_script_sig(&ordinary).unwrap();
+    assert_eq!(sig.len(), pq::sig_size(SCHEME_FN_DSA_512) + 1);
+    assert_eq!(sig.last(), Some(&1));
+    // input 0 leads a shared signature (the node checks it, not yewd): input 1 is its member
+    let mut marked = sig.clone();
+    *marked.last_mut().unwrap() = SIGHASH_PQ_SHARED;
+    let leader = pq::pqpkh_script_sig(&marked, &pk).unwrap();
+    let mut shared = tx.clone();
+    shared.vin[0].script_sig = leader.clone();
+    let (out, complete) = sign(&mut f, &shared).await;
+    assert_eq!(out.vin[0].script_sig, leader);
+    assert!(out.vin[1].script_sig.is_empty(), "the member was signed");
+    assert!(!out.vin[2].script_sig.is_empty(), "the ECC input");
+    assert!(complete);
+    // signed again, it is unchanged
+    assert_eq!(sign(&mut f, &out).await, (out.clone(), true));
+    // beside an ordinary signature the empty input is unsigned: it gets its own
+    let mut half = tx.clone();
+    half.vin[0].script_sig = ordinary.clone();
+    let (out, complete) = sign(&mut f, &half).await;
+    assert_eq!(out.vin[0].script_sig, ordinary);
+    let (sig, _) = pq::parse_pqpkh_script_sig(&out.vin[1].script_sig).expect("signed");
+    assert_eq!(sig.last(), Some(&1));
+    assert!(complete && !out.vin[2].script_sig.is_empty());
+}

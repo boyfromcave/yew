@@ -51,7 +51,7 @@ pub(crate) enum LockFrom {
 
 /// A funded and signed lock: a transparent transaction, or one with a Sapling part (hex).
 pub(crate) enum Funded {
-    Coins(Transaction),
+    Coins(Box<Transaction>),
     Sapling(String),
 }
 
@@ -296,7 +296,7 @@ impl Wallet {
                 ),
             ));
         }
-        Ok(Funded::Coins(signed))
+        Ok(Funded::Coins(Box::new(signed)))
     }
 
     /// `SaplingLockBuilder`: the V paid from the notes of a Sapling `from`, change a note back to
