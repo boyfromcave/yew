@@ -1235,14 +1235,16 @@ fn mint_source_of(
     if from == MINT_FROM_PRIVATE {
         return Ok(crate::build::mint::MintSource::Sapling);
     }
-    keys::parse_pq_yec_address(network, from)
-        .map(crate::build::mint::MintSource::Pq)
-        .map_err(|_| {
-            YewError::new(
-                ErrorKind::Input,
-                "Fund the mint from your public balance, your private balance or one of your post-quantum (sqf…/sqs…) addresses.",
-            )
-        })
+    let id = keys::parse_pq_yec_address(network, from).map_err(|_| {
+        YewError::new(
+            ErrorKind::Input,
+            "Fund the mint from your public balance, your private balance or one of your post-quantum (sqf…/sqs…) addresses.",
+        )
+    })?;
+    // refused here, before an estimate is made of it
+    crate::build::mint::no_bonsai_source(&id)
+        .map_err(|e| YewError::new(ErrorKind::Input, e.to_string()))?;
+    Ok(crate::build::mint::MintSource::Pq(id))
 }
 
 /// [`redeem_preview`]: the signed REDEEM (or VOID release) waiting for [`redeem_confirm`]
@@ -4150,6 +4152,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.to_string_lossy().into_owned()
+    }
+
+    /// The source of a mint: the public balance, the private one, an sqf…/sqs… address. A Bonsai
+    /// address is refused by name, on the networks that have them.
+    #[test]
+    fn a_mint_names_no_bonsai_source() {
+        use crate::build::mint::{MintSource, NO_MINT_FROM_BONSAI};
+        let regtest = params::Network::Regtest;
+        let id = |scheme| crate::pq::PqKeyId {
+            scheme,
+            hash: [7; 32],
+        };
+        let address = |scheme| keys::encode_pq_yec(regtest, &id(scheme)).unwrap();
+        assert_eq!(mint_source_of(regtest, " "), Ok(MintSource::Ecc));
+        assert_eq!(mint_source_of(regtest, "private"), Ok(MintSource::Sapling));
+        for scheme in [1, 2] {
+            let source = mint_source_of(regtest, &address(scheme));
+            assert_eq!(source, Ok(MintSource::Pq(id(scheme))));
+        }
+        let e = mint_source_of(regtest, &address(3)).unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Input, NO_MINT_FROM_BONSAI)
+        );
+        let e = mint_source_of(regtest, "nonsense").unwrap_err();
+        assert!(e.message.starts_with("Fund the mint from"), "{e}");
     }
 
     #[test]

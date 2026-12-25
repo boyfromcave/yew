@@ -766,6 +766,7 @@ pub fn plan_pq_funding(
 ) -> Result<PqFunding, WalletError> {
     use super::any_to_any::{self as plan, PlanRecipient, PqCoin};
     let other = |m: &str| WalletError::Other(m.to_string());
+    no_bonsai_source(id)?;
     if let Some(why) = wallet.terms_refused() {
         return Err(WalletError::Other(format!(
             "The server's fee terms were refused, so nothing is sent: {why}"
@@ -1498,6 +1499,35 @@ pub fn staged_for_mint_zat(wallet: &Wallet) -> Result<i64, WalletError> {
         .sum())
 }
 
+/// What a mint says of a Bonsai source, before anything is planned, priced or signed.
+pub const NO_MINT_FROM_BONSAI: &str = "A mint cannot be funded from a Bonsai address. Fund it from your public balance, your private balance or one of your sqf…/sqs… addresses.";
+
+/// A Bonsai address funds no mint: its key signs only plain sends, each one counted.
+pub fn no_bonsai_source(id: &crate::pq::PqKeyId) -> Result<(), WalletError> {
+    if id.scheme == crate::pq::SCHEME_BONSAI {
+        return Err(WalletError::Other(NO_MINT_FROM_BONSAI.into()));
+    }
+    Ok(())
+}
+
+/// The key that signs a mint's carrier funding from the own post-quantum address `id`.
+fn pq_carrier_key(
+    wallet: &Wallet,
+    id: &crate::pq::PqKeyId,
+    branch_id: u32,
+) -> Result<crate::pq::PqKey, WalletError> {
+    let other = |m: &str| WalletError::Other(m.into());
+    no_bonsai_source(id)?;
+    if !crate::params::vault_active(branch_id) {
+        return Err(other(
+            "post-quantum addresses can be spent from only once the vault upgrade is active at the next block",
+        ));
+    }
+    super::release::own_pq_key(wallet, id)?.ok_or_else(|| {
+        other("From address does not belong to this node, post-quantum key not found.")
+    })
+}
+
 /// [`carrier_step`] from a post-quantum source: [`plan_pq_funding`], each input signed with
 /// the source's key through the existing `Transaction::sign_pqpkh_input` and checked against
 /// its digest, the signed size re-priced, the fee bounded by this build's limit and by the
@@ -1517,14 +1547,7 @@ where
 {
     use super::any_to_any as plan;
     let other = |m: String| WalletError::Other(m);
-    if !crate::params::vault_active(branch_id) {
-        return Err(other(
-            "post-quantum addresses can be spent from only once the vault upgrade is active at the next block".into(),
-        ));
-    }
-    let key = super::release::own_pq_key(wallet, &id)?.ok_or_else(|| {
-        other("From address does not belong to this node, post-quantum key not found.".into())
-    })?;
+    let key = pq_carrier_key(wallet, &id, branch_id)?;
     // review YEW-REVIEW-8 M2: the staged key is recorded before anything is built, and the gate
     // compares the outputs with what the record and the carrier script say
     let stage_row = record_stage_key(wallet, &carrier_row.hash160)?;
@@ -2737,6 +2760,27 @@ mod tests {
             .unwrap();
         let carrier = script::p2sh_script(&[7; 20]);
         let stage = script::p2pkh_script(&[8; 20]);
+        // A Bonsai address funds no mint, own and with coins or not: said at once, in the plan the
+        // estimate uses and where the carrier's key is looked up, before the vault upgrade is.
+        let bonsai = w.bonsai_key_id(0).unwrap();
+        let foreign = crate::pq::PqKeyId {
+            hash: [0x32; 32],
+            ..bonsai
+        };
+        for b in [bonsai, foreign] {
+            let e = plan_pq_funding(&w, &b, &carrier, 200_000_000, &stage, 100).map(|f| f.plan.fee);
+            assert_eq!(e.unwrap_err().to_string(), NO_MINT_FROM_BONSAI);
+            for branch in [crate::params::VAULT_BRANCH_ID, 1] {
+                let e = pq_carrier_key(&w, &b, branch).map(|k| k.id());
+                assert_eq!(e.unwrap_err().to_string(), NO_MINT_FROM_BONSAI);
+            }
+        }
+        assert_eq!(
+            pq_carrier_key(&w, &id, crate::params::VAULT_BRANCH_ID)
+                .map(|k| k.id())
+                .ok(),
+            Some(id)
+        );
         let f = plan_pq_funding(&w, &id, &carrier, 200_000_000, &stage, 100).unwrap();
         assert_eq!(f.available, 300_000_000);
         let p = &f.plan;
