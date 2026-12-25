@@ -13,7 +13,7 @@ use yew_core::bonsai::{self, BonsaiKey, BonsaiMode};
 use yew_core::keys::{self, unhex};
 use yew_core::params::{Network, PQREADY_BRANCH_ID};
 use yew_core::pq::{self, PqKeyId, PqSeedRoot, SCHEME_BONSAI};
-use yew_core::store::{PqSigCounter, Store, StoreError};
+use yew_core::store::{Store, StoreError};
 use yew_core::tx::{OutPoint, Transaction, TxIn, TxOut};
 use yew_core::wallet::{Wallet, WalletError, BONSAI_RESTORE_MARGIN};
 
@@ -97,6 +97,16 @@ impl Drop for Scratch {
     }
 }
 
+/// Write the counter of `id` into the wallet file by hand: no function of the crate sets one.
+fn set_counter(file: &Path, id: &PqKeyId, used: u64) {
+    let c = rusqlite::Connection::open(file).unwrap();
+    c.execute(
+        "INSERT OR REPLACE INTO pq_sig_counters (scheme, hash, used, exact) VALUES (?1, ?2, ?3, 0)",
+        rusqlite::params![id.scheme, id.hash.as_slice(), used as i64],
+    )
+    .unwrap();
+}
+
 fn used(w: &Wallet, id: &PqKeyId) -> u64 {
     w.store.pq_sig_counter(id).unwrap().unwrap().used
 }
@@ -131,8 +141,11 @@ fn vectors_reproduce_every_key_and_address() {
             (Network::Testnet, "test"),
             (Network::Regtest, "regtest"),
         ] {
-            let address = keys::encode_pq_yec(net, &id);
+            let address = keys::pq_yec_form(net, &id);
             assert_eq!(address.as_deref(), k["addresses"][field].as_str(), "{name}");
+            // the wallet makes the address on the test networks only
+            let made = keys::encode_pq_yec(net, &id);
+            assert_eq!(made, address.filter(|_| net != Network::Mainnet), "{name}");
         }
         if mode_of(k) == BonsaiMode::Regular {
             assert_eq!(BonsaiKey::derive(&root, index).id(), id, "{name}");
@@ -185,7 +198,7 @@ fn vectors_reproduce_every_signature() {
         };
         let keys = v["keys"].as_array().unwrap();
         let k = keys.iter().find(|k| k["name"] == signer).unwrap();
-        let made = bonsai::sign(&arr(&k["seed"]), mode_of(k), &msg).unwrap();
+        let made = bonsai::uncounted::sign(&arr(&k["seed"]), mode_of(k), &msg).unwrap();
         assert!(made == sig, "{name}: signature bytes");
         signed += 1;
         if signer == "hd-0" && *hash_type == 1 {
@@ -249,7 +262,8 @@ fn library_known_answers() {
 fn a_malformed_key_or_signature_is_refused() {
     let key = BonsaiKey::from_seed(&[3; bonsai::SEED_SIZE], BonsaiMode::Regular);
     let (pk, msg) = (key.public_key(), [5; 32]);
-    let sig = key.sign(&msg).unwrap();
+    let seed = [3; bonsai::SEED_SIZE];
+    let sig = bonsai::uncounted::sign(&seed, BonsaiMode::Regular, &msg).unwrap();
     let refused = |pk: &[u8], sig: &[u8], msg: &[u8; 32]| {
         assert_eq!(bonsai::verify(pk, sig, msg), Ok(false));
         assert!(!bonsai::is_canonical(pk, sig, msg));
@@ -277,13 +291,12 @@ fn a_malformed_key_or_signature_is_refused() {
 #[test]
 fn mainnet_is_refused() {
     let id = wallet_on(Network::Testnet).bonsai_key_id(0).unwrap();
-    let w = wallet_on(Network::Mainnet);
     // even with a counter in the file
-    let start = PqSigCounter {
-        used: 0,
-        exact: false,
-    };
-    w.store.start_pq_sig_counter(&id, start).unwrap();
+    let dir = Scratch::new("mainnet");
+    drop(Store::open(dir.file().to_str().unwrap()).unwrap());
+    set_counter(&dir.file(), &id, 0);
+    let store = Store::open(dir.file().to_str().unwrap()).unwrap();
+    let w = Wallet::from_parts(store, Network::Mainnet, &hd_seed(), None).unwrap();
     let mut tx = Transaction::new_v4();
     let script = pq::pqpkh_script(&id).unwrap();
     for (what, e) in [
@@ -308,13 +321,10 @@ fn mainnet_is_refused() {
 /// The last signature is made, the next is refused, and the count stays at the limit.
 #[test]
 fn signing_at_the_limit_is_refused() {
-    let w = wallet_on(Network::Regtest);
-    let id = w.bonsai_key_id(0).unwrap();
-    let start = PqSigCounter {
-        used: LIMIT - 1,
-        exact: false,
-    };
-    w.store.start_pq_sig_counter(&id, start).unwrap();
+    let dir = Scratch::new("limit");
+    let id = wallet_at(&dir.file()).bonsai_key_id(0).unwrap();
+    set_counter(&dir.file(), &id, LIMIT - 1);
+    let w = wallet_at(&dir.file());
     assert_eq!(
         w.sign_bonsai_digest(&id, &[1; 32], TIP).unwrap().number,
         LIMIT

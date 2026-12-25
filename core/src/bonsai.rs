@@ -9,7 +9,8 @@
 //!
 //! Signing is deterministic and keeps no state in the key, but a key may make only
 //! [`BonsaiMode::signature_limit`] signatures in its life, over all copies of its seed. Nothing here
-//! counts them or knows the network: a wallet signs with `Wallet::sign_bonsai_input` only.
+//! counts them or knows the network, so nothing here signs for another crate: a wallet signs with
+//! `Wallet::sign_bonsai_input` only, and the node's vectors through [`uncounted`].
 
 use zpq_blake2_160::{KeyMode, SigningKey, PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
 
@@ -50,6 +51,24 @@ impl BonsaiMode {
 pub struct SignerFault;
 
 /// A key ready to sign. The seed is not kept; the crate wipes what it derives from it on drop.
+///
+/// Another crate has its public key and id, and no signature of it:
+///
+/// ```
+/// use yew_core::bonsai::{BonsaiKey, BonsaiMode};
+/// let key = BonsaiKey::from_seed(&[7; 60], BonsaiMode::Regular);
+/// let _ = key.public_key();
+/// ```
+///
+/// ```compile_fail
+/// use yew_core::bonsai::{BonsaiKey, BonsaiMode};
+/// let key = BonsaiKey::from_seed(&[7; 60], BonsaiMode::Regular);
+/// let _ = key.sign(&[9; 32]);
+/// ```
+///
+/// ```compile_fail
+/// let _ = yew_core::bonsai::sign(&[7; 60], yew_core::bonsai::BonsaiMode::Regular, &[9; 32]);
+/// ```
 pub struct BonsaiKey(SigningKey);
 
 impl std::fmt::Debug for BonsaiKey {
@@ -91,8 +110,9 @@ impl BonsaiKey {
         PqKeyId::of(SCHEME_BONSAI, &self.public_key())
     }
 
-    /// The signature (no hashtype) over a 32-byte sighash. The caller has counted it.
-    pub fn sign(&self, msg: &[u8; 32]) -> Result<Vec<u8>, SignerFault> {
+    /// The signature (no hashtype) over a 32-byte sighash. The caller has counted it: only the
+    /// wallet, after `Store::reserve_pq_signature`.
+    pub(crate) fn sign(&self, msg: &[u8; 32]) -> Result<Vec<u8>, SignerFault> {
         self.sign_with(msg, |_, _| {})
     }
 
@@ -141,14 +161,20 @@ pub fn public_key(
     Ok(BonsaiKey::from_seed(seed, mode).public_key())
 }
 
-/// `pq::BonsaiSign`: the signature (no hashtype) over a 32-byte sighash. The caller counts the
-/// signature first (`Store::reserve_pq_signature`).
-pub fn sign(
-    seed: &[u8; SEED_SIZE],
-    mode: BonsaiMode,
-    msg: &[u8; 32],
-) -> Result<Vec<u8>, SignerFault> {
-    BonsaiKey::from_seed(seed, mode).sign(msg)
+/// Signing that no counter sees and no network refuses: for the node's vectors, which give a seed
+/// and the bytes its signature must have. Never for a key that holds coins.
+#[doc(hidden)]
+pub mod uncounted {
+    use super::{BonsaiKey, BonsaiMode, SignerFault, SEED_SIZE};
+
+    /// `pq::BonsaiSign`: the signature (no hashtype) of `seed`'s key over a 32-byte sighash.
+    pub fn sign(
+        seed: &[u8; SEED_SIZE],
+        mode: BonsaiMode,
+        msg: &[u8; 32],
+    ) -> Result<Vec<u8>, SignerFault> {
+        BonsaiKey::from_seed(seed, mode).sign(msg)
+    }
 }
 
 /// `pq::BonsaiVerify`: `Ok(false)` for a bad signature or a wrong length. Consensus's rule: a

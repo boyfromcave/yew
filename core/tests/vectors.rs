@@ -1134,7 +1134,11 @@ fn bonsai_address_vectors() {
         assert_eq!(pq::pqpkh_of(&script), None);
         for (name, network) in NETWORKS {
             let a = k["addresses"][name].as_str().unwrap();
-            assert_eq!(keys::encode_pq_yec(network, &id).as_deref(), Some(a));
+            assert_eq!(keys::pq_yec_form(network, &id).as_deref(), Some(a));
+            // made by this build on the test networks only
+            let made = keys::encode_pq_yec(network, &id);
+            assert_eq!(made.is_some(), network != Network::Mainnet, "{name}");
+            assert_eq!(made.as_deref().unwrap_or(a), a);
             assert_eq!(keys::encode_pq_yellowback(network, &id), None);
             let dest = keys::YecDestination::Pq(id);
             assert_eq!(dest.script(), script);

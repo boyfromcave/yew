@@ -434,7 +434,8 @@ mod tests {
             (tx.vout[0].value, &tx.vout[0].script_pubkey),
             (20_000, &script)
         );
-        let main = keys::encode_pq_yec(Network::Mainnet, &id).unwrap();
+        assert_eq!(keys::encode_pq_yec(Network::Mainnet, &id), None);
+        let main = keys::pq_yec_form(Network::Mainnet, &id).unwrap();
         let e = send_path(Network::Mainnet, &main).unwrap_err().to_string();
         assert!(e.contains("test networks"), "{e}");
     }

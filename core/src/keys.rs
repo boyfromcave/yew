@@ -460,8 +460,19 @@ pub fn parse_pq_address(network: Network, s: &str) -> Result<crate::pq::PqKeyId,
 
 /// The post-quantum plain-YEC address of a `CPQKeyID` (D-Q-20, D-9): `Base58Check(version ‖
 /// keyHash)`, `sqf…`/`sqs…`/`sqb…` (test `tqf…`/`tqs…`/`tqb…`, regtest `rqf…`/`rqs…`/`rqb…`), 53
-/// characters. `None` for a scheme without a version.
+/// characters. `None` for a scheme without a version, and for Bonsai on mainnet, where no address
+/// of it is made: this build does not pay or spend one there ([`parse_pq_yec_address`]).
 pub fn encode_pq_yec(network: Network, id: &crate::pq::PqKeyId) -> Option<String> {
+    if !payable(network, id) {
+        return None;
+    }
+    pq_yec_form(network, id)
+}
+
+/// The text of a post-quantum plain-YEC address whether or not this build makes one: what the
+/// node's vectors hold, and what a refusal is tested with.
+#[doc(hidden)]
+pub fn pq_yec_form(network: Network, id: &crate::pq::PqKeyId) -> Option<String> {
     Some(encode_pq(network.pq_yec_version(id.scheme)?, &id.hash))
 }
 

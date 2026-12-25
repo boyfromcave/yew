@@ -542,6 +542,24 @@ pub struct MultisigDraftRow {
 }
 
 /// One row of `pq_sig_counters`: the signatures a key with a limit has made.
+///
+/// Another crate reads a counter and cannot start one: a key signs only after its history was
+/// read, and then from the margin above it (`Wallet::start_bonsai_counter`).
+///
+/// ```
+/// use yew_core::{pq::PqKeyId, store::Store};
+/// let key = PqKeyId { scheme: 3, hash: [1; 32] };
+/// let store = Store::open_in_memory().unwrap();
+/// assert_eq!(store.pq_sig_counter(&key).unwrap(), None);
+/// ```
+///
+/// ```compile_fail
+/// use yew_core::{pq::PqKeyId, store::{PqSigCounter, Store}};
+/// let key = PqKeyId { scheme: 3, hash: [1; 32] };
+/// let store = Store::open_in_memory().unwrap();
+/// let start = PqSigCounter { used: 0, exact: false };
+/// store.start_pq_sig_counter(&key, start).unwrap();
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqSigCounter {
     /// Signatures made, or begun.
@@ -2037,8 +2055,9 @@ impl Store {
         Ok(())
     }
 
-    /// Start the signature counter of `key`. A counter that exists stays as it is.
-    pub fn start_pq_sig_counter(
+    /// Start the signature counter of `key`. A counter that exists stays as it is. Only the wallet
+    /// starts one, after the key's history was read (`Wallet::start_bonsai_counter`).
+    pub(crate) fn start_pq_sig_counter(
         &self,
         key: &crate::pq::PqKeyId,
         start: PqSigCounter,

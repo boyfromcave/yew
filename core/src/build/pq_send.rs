@@ -969,7 +969,7 @@ mod tests {
         let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
         let store = Store::open_in_memory().unwrap();
         let w = Wallet::from_parts(store, Network::Mainnet, &seed, None).unwrap();
-        let from = keys::encode_pq_yec(Network::Mainnet, &id).unwrap();
+        let from = keys::pq_yec_form(Network::Mainnet, &id).unwrap();
         let to = keys::encode_p2pkh(Network::Mainnet, &[0x42; 20]);
         let e = build_pq_send(&w, &from, &to, 1_000_000, 100, branch).unwrap_err();
         assert!(e.to_string().contains("Invalid from address"), "{e}");
