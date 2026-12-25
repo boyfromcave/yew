@@ -234,6 +234,58 @@ fn unsigned(key: &PqKey, n: u32) -> (Transaction, Vec<TxOut>) {
     (tx, spent)
 }
 
+/// Two node rules of `ComputePQShared` the vector files have no case for: a spent coin the node
+/// does not know (it writes the null output, value -1) leaves no input with a role, whichever
+/// input it is; and only the Sapling and Yugen version groups can share.
+#[test]
+fn an_unknown_coin_or_another_version_group_has_no_group() {
+    let key = PqKey::from_seed(pq::SCHEME_FN_DSA_512, &KEY_SEED).unwrap();
+    let (mut tx, mut spent) = unsigned(&key, 3);
+    pq_shared::sign_group(&mut tx, &spent, &key, VAULT_BRANCH_ID).unwrap();
+    // a P2PKH input beside the group, signed
+    tx.vin.push(TxIn::new(OutPoint {
+        txid: [8; 32],
+        n: 0,
+    }));
+    tx.vin[3].script_sig = vec![0x51];
+    spent.push(TxOut {
+        value: 5_000,
+        script_pubkey: script::p2pkh_script(&[0x33; 20]),
+    });
+    let roles =
+        |tx: &Transaction, spent: &[TxOut]| pq_shared::compute(tx, spent).unwrap().map(|s| s.roles);
+    use PqShareRole::{Leader, Member};
+    let group = Some(vec![Leader, Member, Member, PqShareRole::None]);
+    assert_eq!(roles(&tx, &spent), group);
+    // an unknown coin: of a member, of the leader, of the input outside the group
+    for i in 0..4 {
+        let mut unknown = spent.clone();
+        unknown[i] = TxOut {
+            value: -1,
+            script_pubkey: Vec::new(),
+        };
+        assert_eq!(roles(&tx, &unknown), None, "coin {i} unknown");
+        // the value alone says so: the script may still be there
+        let mut null_value = spent.clone();
+        null_value[i].value = -1;
+        assert_eq!(roles(&tx, &null_value), None, "coin {i} with value -1");
+    }
+    // a coin of value 0 is a coin
+    let mut zero = spent.clone();
+    zero[3].value = 0;
+    assert_eq!(roles(&tx, &zero), group);
+    // the version group
+    assert_eq!(tx.version_group_id, SAPLING_VERSION_GROUP_ID);
+    let mut yugen = tx.clone();
+    yugen.version_group_id = YUGEN_VERSION_GROUP_ID;
+    assert_eq!(roles(&yugen, &spent), group);
+    for other in [0, 0x03C4_8270, SAPLING_VERSION_GROUP_ID + 1, u32::MAX] {
+        let mut foreign = tx.clone();
+        foreign.version_group_id = other;
+        assert_eq!(roles(&foreign, &spent), None, "version group {other:08x}");
+    }
+}
+
 /// The local check refuses the signed transaction after any change of what it commits to, an input
 /// added or removed, and an empty input with no signature before it.
 #[test]

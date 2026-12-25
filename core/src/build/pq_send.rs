@@ -130,6 +130,10 @@ impl SaplingSide {
     }
 }
 
+/// The node's `TX_EXPIRY_HEIGHT_THRESHOLD` (ycash6 `src/consensus/consensus.h`): an expiry
+/// height must be below it.
+const TX_EXPIRY_HEIGHT_THRESHOLD: u32 = 500_000_000;
+
 fn other(m: impl Into<String>) -> WalletError {
     WalletError::Other(m.into())
 }
@@ -146,7 +150,7 @@ pub fn build_pq_send(
 ) -> Result<PqSendPreview, WalletError> {
     let share_from = share_from(wallet);
     build(
-        wallet, None, from, to, amount, tip, branch_id, false, share_from,
+        wallet, None, from, to, amount, tip, branch_id, false, share_from, None,
     )
 }
 
@@ -164,7 +168,7 @@ pub fn build_pq_to_sapling(
 ) -> Result<PqSendPreview, WalletError> {
     let (side, share_from) = (Some(side), share_from(wallet));
     build(
-        wallet, side, from, to, amount, tip, branch_id, false, share_from,
+        wallet, side, from, to, amount, tip, branch_id, false, share_from, None,
     )
 }
 
@@ -192,56 +196,67 @@ pub fn build_pq_reward_move(
         ));
     }
     let (side, share_from) = (Some(side), share_from(wallet));
-    build(wallet, side, from, to, 0, tip, branch_id, true, share_from)
-}
-
-/// [`build_pq_send`] as from a first-use height at or below the next block (tests of the shells:
-/// no network has such a height).
-#[cfg(test)]
-pub(crate) fn build_sharing_for_test(
-    wallet: &Wallet,
-    from: &str,
-    to: &str,
-    amount: i64,
-    tip: u64,
-    branch_id: u32,
-) -> PqSendPreview {
     build(
-        wallet,
-        None,
-        from,
-        to,
-        amount,
-        tip,
-        branch_id,
-        false,
-        Some(0),
+        wallet, side, from, to, 0, tip, branch_id, true, share_from, None,
     )
-    .expect("a send")
 }
 
 /// The first height whose block may hold a shared signature of this wallet; `None`: never share.
+/// Never again once a server has refused one ([`Wallet::note_shared_refused`]): the next preview
+/// then has one signature per input, so a refusal is no dead end.
 fn share_from(wallet: &Wallet) -> Option<u64> {
+    if wallet.shared_refused() {
+        return None;
+    }
+    #[cfg(any(test, feature = "share-for-test"))]
+    if let Some(h) = wallet.share_from_for_test() {
+        return Some(h);
+    }
     wallet
         .network
         .pq_first_use_height(PqFeature::SharedSignatures)
 }
 
-/// Whether `e`, [`broadcast`]'s error for `p`, is the server refusing a transaction that shares a
-/// signature: its node's verdict on the send or on the dry run. Then [`rebuild_alone`].
+/// The one refusal that means "this server does not take shared signatures yet": the reject
+/// reason of the node's relay policy, ycash6 `upgrade/pqready` at `0f32cd26`,
+/// `src/policy/pqfeatures.cpp:49` (`PQFeatureRelayRefusal`), given by `AcceptToMemoryPool` as
+/// `REJECT_NONSTANDARD` (`src/main.cpp:2300-2301`). `sendrawtransaction` answers
+/// `-26` with `"64: pq-shared-signature-not-yet"` (`src/rpc/rawtransaction.cpp:1413`), which
+/// lightwalletd hands on as `SendResponse.errorMessage`. The node's dry run does not apply this
+/// rule, so no dry-run verdict means it.
+pub const SHARED_NOT_YET: &str = "pq-shared-signature-not-yet";
+
+/// Whether a `SendResponse.errorMessage` is [`SHARED_NOT_YET`]: the reason alone, or after the
+/// node's reject code (`"64: "`). Nothing else: no other reason, no text around it.
+fn is_shared_not_yet(message: &str) -> bool {
+    let m = message.trim();
+    let reason = match m.split_once(": ") {
+        Some((code, rest)) if !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => m,
+    };
+    reason == SHARED_NOT_YET
+}
+
+/// Whether `e`, [`broadcast`]'s error for `p`, is the server refusing a transaction because it
+/// shares a signature: the node's own reason for that ([`SHARED_NOT_YET`]) on the send, and no
+/// other refusal (an expired, spent or underpaid send is not answered by signing it again), no
+/// dry-run verdict, no timeout and no lost reply. Then [`rebuild_alone`].
 pub fn shared_refused(p: &PqSendPreview, e: &WalletError) -> bool {
     use crate::net::NetError;
     p.shared
         && matches!(
             e,
-            WalletError::Net(NetError::SendRejected { .. })
-                | WalletError::Gate(gate::GateError::Refused { .. })
+            WalletError::Net(NetError::SendRejected { message, .. }) if is_shared_not_yet(message)
         )
 }
 
-/// The refused send `p` ([`shared_refused`]) built again with one signature per input: a new
-/// preview with its own fee, to be confirmed like any other. Once only: the new preview shares
-/// nothing. `sapling` as for the refused one.
+/// The refused send `p` ([`shared_refused`]) built again with one signature per input, at `tip`
+/// (the present one: the new expiry counts from it) under `branch_id`: a new preview with its own
+/// fee, to be confirmed by itself ([`require_rebuilt_fee`]). Once only: the new preview shares
+/// nothing. `sapling` as for the refused one. It spends coins of the refused send only, so a
+/// coin that came since is never added and both can never be mined; an ordinary send pays the
+/// same amount (the higher fee comes out of the change), a reward move the same coins less the
+/// higher fee. Coins that do not cover the higher fee: an error, and the next preview decides.
 pub fn rebuild_alone(
     wallet: &Wallet,
     sapling: Option<&SaplingSide>,
@@ -253,47 +268,163 @@ pub fn rebuild_alone(
         return Err(other("this send already has one signature per input"));
     }
     let reward = p.inputs.iter().any(|u| u.class.is_coinbase());
+    let only = Some(p.inputs.as_slice());
     let mut q = build(
-        wallet, sapling, &p.from, &p.to, p.amount, tip, branch_id, reward, None,
+        wallet, sapling, &p.from, &p.to, p.amount, tip, branch_id, reward, None, only,
     )?;
     q.amount_bumped = p.amount_bumped;
-    // A server that kept the refused one must not be able to have both mined.
+    // A server that kept the refused one must not be able to have both mined, and the user is
+    // shown no coin the first preview did not show.
     let spent = |u: &Utxo| p.inputs.iter().any(|v| v.outpoint == u.outpoint);
-    if !q.inputs.iter().any(spent) {
+    if q.inputs.is_empty() || !q.inputs.iter().all(spent) {
         return Err(other(
             "the wallet's coins changed since the refused send; start the send again",
+        ));
+    }
+    // never more than the first preview showed (a reward move: less, by the higher fee)
+    if q.amount > p.amount || (!reward && q.amount != p.amount) {
+        return Err(other(
+            "the amount changed since the refused send; start the send again",
         ));
     }
     Ok(q)
 }
 
-/// What a shell does with `e`, [`broadcast`]'s error for `p`: `Some` is the refused shared send
-/// ([`shared_refused`]) built again ([`rebuild_alone`]), to be shown ([`rebuilt_notice`]) and
-/// confirmed like any other preview. `None`: `e` stands, as for any other error and for a
-/// rebuild that fails.
-pub fn rebuild_refused(
+/// What the first preview showed, for the confirmation of its rebuild.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstPreview {
+    /// Its fee, zat.
+    pub fee: i64,
+    /// The amount it paid, zat.
+    pub amount: i64,
+    /// Its change, zat.
+    pub change: i64,
+    /// The number of coins it spent.
+    pub inputs: usize,
+    /// Its `nExpiryHeight`.
+    pub expiry_height: u32,
+}
+
+/// A refused shared send built again ([`answer_refusal`]): not sent, and sent only by a
+/// confirmation that names its fee ([`require_rebuilt_fee`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rebuilt {
+    /// The send with one signature per input.
+    pub preview: PqSendPreview,
+    /// The server's own words for the refusal.
+    pub refusal: String,
+    /// What the refused preview showed.
+    pub first: FirstPreview,
+}
+
+impl Rebuilt {
+    /// What the shell shows before the second confirmation: the server's words, the new fee
+    /// against the first, and every other figure that changed (amount, change, coins, expiry).
+    pub fn notice(&self) -> String {
+        use crate::build::any_to_any::format_money;
+        let (q, f) = (&self.preview, &self.first);
+        let mut s = format!(
+            "The server refused the send: {}. It does not accept one signature for several coins of an address yet. The send was signed again, each coin by itself, and is not sent yet. Fee: {} YEC instead of {} YEC.",
+            self.refusal,
+            format_money(q.fee),
+            format_money(f.fee)
+        );
+        if q.amount != f.amount {
+            s.push_str(&format!(
+                " Amount: {} YEC instead of {} YEC.",
+                format_money(q.amount),
+                format_money(f.amount)
+            ));
+        }
+        if q.change != f.change {
+            s.push_str(&format!(
+                " Change: {} YEC instead of {} YEC.",
+                format_money(q.change),
+                format_money(f.change)
+            ));
+        }
+        if q.inputs.len() != f.inputs {
+            s.push_str(&format!(
+                " Coins spent: {} instead of {}.",
+                q.inputs.len(),
+                f.inputs
+            ));
+        }
+        if q.expiry_height != f.expiry_height {
+            s.push_str(&format!(
+                " Expires at block {} instead of {}.",
+                q.expiry_height, f.expiry_height
+            ));
+        }
+        s.push_str(" Confirm the new fee to send it.");
+        s
+    }
+}
+
+/// The second confirmation of a rebuilt send: `named` is the fee, zat, the user confirmed. It
+/// must be the rebuild's own; `None`, or the fee of the first preview, refuses with the notice
+/// and the rebuild stays. No shell broadcasts a [`Rebuilt`] without this.
+pub fn require_rebuilt_fee(r: &Rebuilt, named: Option<i64>) -> Result<(), WalletError> {
+    if named == Some(r.preview.fee) {
+        return Ok(());
+    }
+    Err(other(r.notice()))
+}
+
+/// What a shell does with `e`, [`broadcast`]'s error for `p`.
+#[derive(Debug)]
+pub enum RefusalAnswer {
+    /// `e` as it is: any error but the refusal of a shared signature ([`shared_refused`]).
+    Stands(WalletError),
+    /// The refused shared send built again ([`rebuild_alone`]): to be kept, shown
+    /// ([`Rebuilt::notice`]) and sent only after [`require_rebuilt_fee`].
+    Rebuilt(Box<Rebuilt>),
+    /// The server refused the shared signature and the send could not be built again (the coins
+    /// do not cover the higher fee, …): the refusal with `message`, which says both. The next
+    /// preview shares nothing.
+    NotRebuilt {
+        /// The server's refusal.
+        refusal: WalletError,
+        /// The text to show in its place.
+        message: String,
+    },
+}
+
+/// The answer to `e`, [`broadcast`]'s error for `p`, for every shell (the app, the browser, the
+/// CLI): only a refused shared send ([`shared_refused`]) is built again, at `tip` and `branch_id`
+/// as [`rebuild_alone`]; the wallet remembers the refusal, so no later preview shares. Any other
+/// error is returned as it is and nothing is rebuilt.
+pub fn answer_refusal(
     wallet: &Wallet,
     sapling: Option<&SaplingSide>,
     p: &PqSendPreview,
-    e: &WalletError,
+    e: WalletError,
     tip: u64,
     branch_id: u32,
-) -> Option<PqSendPreview> {
-    if !shared_refused(p, e) {
-        return None;
+) -> RefusalAnswer {
+    if !shared_refused(p, &e) {
+        return RefusalAnswer::Stands(e);
     }
-    rebuild_alone(wallet, sapling, p, tip, branch_id).ok()
-}
-
-/// What the shell says in place of the refusal of `p` when it holds `q`, its rebuild
-/// ([`rebuild_refused`]): nothing was sent, and the new fee.
-pub fn rebuilt_notice(p: &PqSendPreview, q: &PqSendPreview) -> String {
-    use crate::build::any_to_any::format_money;
-    format!(
-        "Nothing was sent: the server does not accept one signature for several coins of an address yet. The send was signed again, each coin by itself: the fee is {} YEC instead of {} YEC. Confirm again to send it.",
-        format_money(q.fee),
-        format_money(p.fee)
-    )
+    wallet.note_shared_refused();
+    match rebuild_alone(wallet, sapling, p, tip, branch_id) {
+        Ok(q) => RefusalAnswer::Rebuilt(Box::new(Rebuilt {
+            preview: q,
+            refusal: e.to_string(),
+            first: FirstPreview {
+                fee: p.fee,
+                amount: p.amount,
+                change: p.change,
+                inputs: p.inputs.len(),
+                expiry_height: p.expiry_height,
+            },
+        })),
+        Err(why) => RefusalAnswer::NotRebuilt {
+            message: format!(
+                "The server refused the send: {e}. It does not accept one signature for several coins of an address yet, and the send could not be signed again, each coin by itself ({why}). Nothing was signed again. Start the send again: it will be signed coin by coin, at a higher fee."
+            ),
+            refusal: e,
+        },
+    }
 }
 
 /// The exact amount of a reward move: the plan over `coins` (all coinbase) whose one Sapling
@@ -345,9 +476,17 @@ fn build(
     branch_id: u32,
     reward: bool,
     share_from: Option<u64>,
+    only: Option<&[Utxo]>,
 ) -> Result<PqSendPreview, WalletError> {
     if amount <= 0 && !reward {
         return Err(other("amount must be positive"));
+    }
+    // the height is the server's word: one that leaves no room for the next block and the
+    // expiry is refused, never wrapped
+    if tip >= u64::from(TX_EXPIRY_HEIGHT_THRESHOLD - TX_EXPIRY_DELTA) {
+        return Err(other(
+            "the server's block height is out of range; nothing was built",
+        ));
     }
     let from = from.trim();
     let to = to.trim();
@@ -423,6 +562,8 @@ fn build(
         .iter()
         .filter(|u| u.class == want_class && u.script == source && u.height > 0)
         .filter(|u| !reward || coins::coinbase_matures_in(u.height, tip) == 0)
+        // a rebuild: the coins of the refused send and no other
+        .filter(|u| only.is_none_or(|o| o.iter().any(|v| v.outpoint == u.outpoint)))
         .map(|u| PqCoin {
             outpoint: u.outpoint,
             value: u.value,
@@ -510,6 +651,8 @@ fn build(
     let spent = spent_outs(&p.selected);
     if shared {
         pq_shared::sign_group(&mut tx, &spent, &key, branch_id)?;
+        // A second line: `sign_group` has verified its own signature, and nothing changes `tx`
+        // between here and the bytes.
         pq_shared::verify(&tx, &spent, branch_id)?;
     }
     for (i, c) in p.selected.iter().enumerate().filter(|_| !shared) {
@@ -646,12 +789,16 @@ fn finish_to_sapling(
         hybrid::sign_hybrid(h, tx, &inputs, branch_id, rand_core::OsRng)
     }
     .map_err(refused)?;
+    #[cfg(test)]
+    let raw = tests::tampered(raw);
     let sign_millis = millis_since(started);
     // the final bytes, parsed: every signature checked against the digest it signed (as the
     // transparent send and `release::pq_move`)
     let (signed, txid) = Transaction::parse(&raw)?;
     if shared {
-        // over the Sapling part of the bytes themselves, not of the prepared bundle
+        // over the Sapling part of the bytes themselves, not of the prepared bundle: the one
+        // check that the bytes to be sent carry the signature (`sign_hybrid_shared` verified it
+        // over the bundle's hashes, before the bytes were made)
         pq_shared::verify(&signed, &spent, branch_id)?;
     }
     for (i, d) in digests.iter().enumerate() {
@@ -820,6 +967,8 @@ fn check_signed_locally(
         }
         let id = crate::pq::pqpkh_of(&c.script)
             .ok_or_else(|| other("a selected coin is not a post-quantum (TX_PQPKH) output"))?;
+        // A second line for a shared send: `pq_shared::verify` has checked the leader's key
+        // against its coin; for a send with one signature per input this is the check.
         if !shared.as_ref().is_some_and(|s| s.is_member(i)) {
             let (_, pk) = crate::pq::parse_pqpkh_script_sig(&tx.vin[i].script_sig)
                 .ok_or_else(|| other("a post-quantum input carries no signature"))?;
@@ -1603,7 +1752,10 @@ mod tests {
     /// A send at tip 100 with the given first-use height.
     fn send(w: &Wallet, from: &str, amount: i64, share_from: Option<u64>) -> PqSendPreview {
         let (to, branch) = (ecc_to(), VAULT_BRANCH_ID);
-        build(w, None, from, &to, amount, 100, branch, false, share_from).unwrap()
+        build(
+            w, None, from, &to, amount, 100, branch, false, share_from, None,
+        )
+        .unwrap()
     }
 
     fn sapling_side() -> (SaplingSide, String) {
@@ -1721,7 +1873,7 @@ mod tests {
             let amount = if reward { 0 } else { 3_500_000 };
             let make = |share_from| {
                 let (s, b) = (Some(&side), VAULT_BRANCH_ID);
-                build(&w, s, &from, &to, amount, 110, b, reward, share_from).unwrap()
+                build(&w, s, &from, &to, amount, 110, b, reward, share_from, None).unwrap()
             };
             let p = make(Some(111));
             assert_eq!((p.inputs.len(), p.shared), (4, true));
@@ -1745,11 +1897,137 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// Set: [`tampered`] changes the signed bytes of a send to Sapling on this thread
+        /// ([`another_lock_time`]).
+        static TAMPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The signed bytes of a send to Sapling as `finish_to_sapling` goes on with them: changed
+    /// when a test asks for it, to show that the checks after signing read the bytes.
+    pub(super) fn tampered(raw: Vec<u8>) -> Vec<u8> {
+        if TAMPER.with(|t| t.get()) {
+            another_lock_time(raw)
+        } else {
+            raw
+        }
+    }
+
+    /// `raw` with its lock time changed: a field the shared signature's message covers and no
+    /// other local check reads.
+    fn another_lock_time(mut raw: Vec<u8>) -> Vec<u8> {
+        let (tx, _) = Transaction::parse(&raw).unwrap();
+        let var = |n: usize| if n < 0xfd { 1 } else { 3 };
+        let ins: usize = tx
+            .vin
+            .iter()
+            .map(|i| 36 + var(i.script_sig.len()) + i.script_sig.len() + 4)
+            .sum();
+        let outs: usize = tx
+            .vout
+            .iter()
+            .map(|o| 8 + var(o.script_pubkey.len()) + o.script_pubkey.len())
+            .sum();
+        let at = 8 + var(tx.vin.len()) + ins + var(tx.vout.len()) + outs;
+        assert_eq!(raw[at..at + 4], tx.lock_time.to_le_bytes());
+        assert_eq!(raw[at + 4..at + 8], tx.expiry_height.to_le_bytes());
+        raw[at] ^= 1;
+        raw
+    }
+
+    /// The final bytes of a shared send to Sapling are verified themselves: bytes that differ
+    /// from what was signed in a field only the signature covers are refused, for a send and for
+    /// a reward move.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_final_bytes_of_a_sapling_send_are_verified() {
+        let (side, to) = sapling_side();
+        for (class, reward) in [(UtxoClass::PqOwned, false), (UtxoClass::PqCoinbase, true)] {
+            let (w, from, _) = coins_of(SCHEMES[1], &[1_000_000; 3], class);
+            let make = |share_from| {
+                let (s, b, amount) = (
+                    Some(&side),
+                    VAULT_BRANCH_ID,
+                    if reward { 0 } else { 2_500_000 },
+                );
+                build(&w, s, &from, &to, amount, 110, b, reward, share_from, None)
+            };
+            assert!(make(Some(0)).unwrap().shared);
+            TAMPER.with(|t| t.set(true));
+            let shared = make(Some(0));
+            TAMPER.with(|t| t.set(false));
+            let e = shared.unwrap_err().to_string();
+            assert!(e.contains("the signature does not verify"), "{e}");
+        }
+    }
+
+    /// Review YEW-REVIEW-7 L3 for the shared signature: its message carries the branch, so
+    /// `sign_hybrid_shared` refuses a branch other than the one the Sapling part was prepared
+    /// under, before anything is signed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_shared_signature_is_refused_under_another_branch_than_the_parts() {
+        use crate::build::hybrid;
+        use crate::sapling_part::{SaplingOut, SaplingPart};
+        let (side, to) = sapling_side();
+        let key = crate::pq::PqKey::from_seed(crate::pq::SCHEME_FN_DSA_512, &[3u8; 48]).unwrap();
+        let mut tx = Transaction::new_v4();
+        let mut spent = Vec::new();
+        for n in 0..2 {
+            tx.vin.push(TxIn::new(OutPoint { txid: [9; 32], n }));
+            spent.push(TxOut {
+                value: 1_000_000,
+                script_pubkey: crate::pq::pqpkh_script(&key.id()).unwrap(),
+            });
+        }
+        let part = SaplingPart {
+            target_height: 100,
+            vault_height: None,
+            spends: Vec::new(),
+            outputs: vec![SaplingOut::Shielded {
+                address: to,
+                value: 1_000,
+                memo: String::new(),
+                own: false,
+            }],
+            anchor: String::new(),
+            params_dir: side.params_dir.display().to_string(),
+        };
+        let shared = |branch| {
+            let h = prepare_from_dir(&side, Network::Regtest, &part, &tx, VAULT_BRANCH_ID).unwrap();
+            hybrid::sign_hybrid_shared(h, tx.clone(), &spent, &key, branch, rand_core::OsRng)
+        };
+        let e = shared(0x4dec_4df0).err().unwrap();
+        assert!(e.1.contains("prepared under another"), "{e:?}");
+        assert!(shared(VAULT_BRANCH_ID).is_ok());
+    }
+
+    /// The node's refusal of a shared signature, as lightwalletd hands it on.
+    fn not_yet() -> WalletError {
+        WalletError::Net(crate::net::NetError::SendRejected {
+            code: -26,
+            message: format!("64: {SHARED_NOT_YET}"),
+        })
+    }
+
+    fn rejected(message: &str) -> WalletError {
+        WalletError::Net(crate::net::NetError::SendRejected {
+            code: -26,
+            message: message.into(),
+        })
+    }
+
+    fn rebuilt(a: RefusalAnswer) -> Rebuilt {
+        match a {
+            RefusalAnswer::Rebuilt(r) => *r,
+            other => panic!("not rebuilt: {other:?}"),
+        }
+    }
+
     /// A shared send the node refuses is undone, then rebuilt once with one signature per input:
     /// another preview, with its own txid and higher fee, over the same coins.
     #[tokio::test]
     async fn a_refused_shared_send_is_rebuilt_alone() {
-        use crate::net::NetError;
         let (w, from, _) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
         let p = send(&w, &from, 2_500_000, Some(101));
         let e = mint::send_recorded(
@@ -1760,26 +2038,11 @@ mod tests {
             &p.inputs,
             || Ok(()),
             || Ok(()),
-            async {
-                Err(WalletError::Net(NetError::SendRejected {
-                    code: -26,
-                    message: "pq-shared-signature-not-yet".into(),
-                }))
-            },
+            async { Err(not_yet()) },
         )
         .await
         .unwrap_err();
         assert!(shared_refused(&p, &e));
-        let dry_run = WalletError::Gate(gate::GateError::Refused {
-            valid: false,
-            verdict: "not-ok".into(),
-            burned: 0,
-            would_be_rejected: true,
-            unconfirmed_inputs: 0,
-        });
-        assert!(shared_refused(&p, &dry_run));
-        // an unknown outcome is not a refusal: the send may be on its way
-        assert!(!shared_refused(&p, &other("server replied x for txid y")));
         let q = rebuild_alone(&w, None, &p, 100, VAULT_BRANCH_ID).unwrap();
         assert_eq!((q.amount, q.inputs.len(), q.shared), (p.amount, 3, false));
         assert!(q.txid != p.txid && q.fee > p.fee);
@@ -1788,59 +2051,374 @@ mod tests {
         // once
         assert!(!shared_refused(&q, &e));
         assert!(rebuild_alone(&w, None, &q, 100, VAULT_BRANCH_ID).is_err());
-        // never over other coins alone: both could then be mined
+        // never over other coins: both could then be mined
         let mut elsewhere = p.clone();
         for u in &mut elsewhere.inputs {
             u.outpoint.n = 9;
         }
-        let e = rebuild_alone(&w, None, &elsewhere, 100, VAULT_BRANCH_ID).unwrap_err();
-        assert!(e.to_string().contains("coins changed"), "{e}");
+        assert!(rebuild_alone(&w, None, &elsewhere, 100, VAULT_BRANCH_ID).is_err());
     }
 
-    /// What the shells call after a failed broadcast: the rebuild for a refused shared send, with
-    /// a notice that names both fees; nothing for another error, for a send that shares nothing
-    /// and for a rebuild that fails.
+    /// Only the node's own reason for refusing a shared signature counts (ycash6
+    /// `src/policy/pqfeatures.cpp:49`), alone or after its reject code. Every other refusal, a
+    /// dry-run verdict, a timeout, a lost reply and an unknown outcome stand as they are: nothing
+    /// is rebuilt, and the wallet goes on sharing.
     #[test]
-    fn a_refusal_is_answered_with_the_rebuild() {
+    fn only_the_nodes_own_refusal_is_rebuilt() {
         use crate::net::NetError;
         let (w, from, _) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
         let p = send(&w, &from, 2_500_000, Some(101));
-        let refused = || {
-            WalletError::Net(NetError::SendRejected {
-                code: -26,
-                message: "pq-shared-signature-not-yet".into(),
+        for yes in [
+            "pq-shared-signature-not-yet",
+            "64: pq-shared-signature-not-yet",
+            " 64: pq-shared-signature-not-yet\n",
+        ] {
+            assert!(shared_refused(&p, &rejected(yes)), "{yes:?}");
+        }
+        let dry_run = || {
+            WalletError::Gate(gate::GateError::Refused {
+                valid: false,
+                verdict: SHARED_NOT_YET.into(),
+                burned: 0,
+                would_be_rejected: true,
+                unconfirmed_inputs: 0,
             })
         };
-        let at = |p: &PqSendPreview, e: &WalletError| {
-            rebuild_refused(&w, None, p, e, 100, VAULT_BRANCH_ID)
+        let status = |c: tonic::Code| {
+            WalletError::Net(NetError::Status(tonic::Status::new(c, SHARED_NOT_YET)))
         };
-        let q = at(&p, &refused()).expect("rebuilt");
-        assert!(!q.shared && q.fee > p.fee && q.inputs == p.inputs);
-        assert_eq!((q.amount, &q.to, &q.from), (p.amount, &p.to, &p.from));
-        let notice = rebuilt_notice(&p, &q);
-        let fees = format!(
-            "the fee is {} YEC instead of {} YEC",
-            crate::build::any_to_any::format_money(q.fee),
-            crate::build::any_to_any::format_money(p.fee)
-        );
-        assert!(
-            notice.starts_with("Nothing was sent") && notice.contains(&fees),
-            "{notice}"
-        );
-        // an unknown outcome: the first send may be on its way
-        assert_eq!(at(&p, &other("server replied x for txid y")), None);
-        // once: the rebuild shares nothing
-        assert_eq!(at(&q, &refused()), None);
-        // a rebuild that fails leaves the refusal
-        let mut elsewhere = p.clone();
-        for u in &mut elsewhere.inputs {
-            u.outpoint.n = 9;
+        let others: Vec<WalletError> = [
+            "tx-expiring-soon",
+            "18: bad-txns-inputs-spent",
+            "txn-already-in-mempool",
+            "insufficient fee",
+            "",
+            "64: pq-multisig-not-yet",
+            "64: pq-bonsai-not-yet",
+            "64: pq-shared-signature-not-yet, and more",
+            "x: pq-shared-signature-not-yet",
+            "16: mandatory-script-verify-flag-failed (OP_CHECKPQSIG shared signature group not valid)",
+        ]
+        .into_iter()
+        .map(rejected)
+        .chain([
+            dry_run(),
+            status(tonic::Code::DeadlineExceeded),
+            status(tonic::Code::Unavailable),
+            status(tonic::Code::InvalidArgument),
+            other(format!("{SHARED_NOT_YET}; status unknown, txid 00: check before sending again")),
+            WalletError::Gate(gate::GateError::Validate(SHARED_NOT_YET.into())),
+        ])
+        .collect();
+        for e in others {
+            let text = e.to_string();
+            assert!(!shared_refused(&p, &e), "{text}");
+            match answer_refusal(&w, None, &p, e, 100, VAULT_BRANCH_ID) {
+                RefusalAnswer::Stands(e) => assert_eq!(e.to_string(), text),
+                other => panic!("{text}: {other:?}"),
+            }
+            assert!(!w.shared_refused(), "{text}");
         }
-        assert_eq!(at(&elsewhere, &refused()), None);
+        // a send that shares nothing: its refusal stands, whatever the text
+        let alone = send(&w, &from, 2_500_000, None);
+        assert!(!shared_refused(&alone, &not_yet()));
+        assert!(matches!(
+            answer_refusal(&w, None, &alone, not_yet(), 100, VAULT_BRANCH_ID),
+            RefusalAnswer::Stands(_)
+        ));
+        assert!(!w.shared_refused());
     }
 
-    /// Every shell that broadcasts a post-quantum send answers its refusal with the rebuild: the
-    /// one place of each that calls [`broadcast`] passes the error to [`rebuild_refused`].
+    /// What the shells call after a failed broadcast. The rebuild comes with the server's words,
+    /// both fees and every figure that changed; it is confirmed only by naming its own fee; and
+    /// the wallet shares no more.
+    #[test]
+    fn a_refusal_is_answered_with_the_rebuild() {
+        use crate::build::any_to_any::format_money;
+        let (w, from, _) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
+        w.set_share_from_for_test(Some(0));
+        let to = ecc_to();
+        let p = build_pq_send(&w, &from, &to, 2_500_000, 100, VAULT_BRANCH_ID).unwrap();
+        assert!(p.shared);
+        // the present tip, not the refused preview's
+        let r = rebuilt(answer_refusal(
+            &w,
+            None,
+            &p,
+            not_yet(),
+            150,
+            VAULT_BRANCH_ID,
+        ));
+        let q = &r.preview;
+        assert!(!q.shared && q.fee > p.fee && q.inputs == p.inputs);
+        assert_eq!((q.amount, &q.to, &q.from), (p.amount, &p.to, &p.from));
+        assert_eq!(q.change, p.change - (q.fee - p.fee));
+        assert_eq!((p.expiry_height, q.expiry_height), (140, 190));
+        assert_eq!(r.refusal, not_yet().to_string());
+        assert_eq!(
+            r.first,
+            FirstPreview {
+                fee: p.fee,
+                amount: p.amount,
+                change: p.change,
+                inputs: 3,
+                expiry_height: 140
+            }
+        );
+        let notice = r.notice();
+        for part in [
+            "The server refused the send: send rejected (-26): 64: pq-shared-signature-not-yet."
+                .to_string(),
+            format!(
+                "Fee: {} YEC instead of {} YEC.",
+                format_money(q.fee),
+                format_money(p.fee)
+            ),
+            format!(
+                "Change: {} YEC instead of {} YEC.",
+                format_money(q.change),
+                format_money(p.change)
+            ),
+            "Expires at block 190 instead of 140.".to_string(),
+            "is not sent yet".to_string(),
+        ] {
+            assert!(notice.contains(&part), "{part}: {notice}");
+        }
+        // what did not change is not named
+        assert!(
+            !notice.contains("Amount:") && !notice.contains("Coins spent:"),
+            "{notice}"
+        );
+        // the second confirmation names the new fee, and no other
+        for named in [None, Some(p.fee), Some(q.fee - 1), Some(q.fee + 1), Some(0)] {
+            let e = require_rebuilt_fee(&r, named).unwrap_err();
+            assert_eq!(e.to_string(), notice, "{named:?}");
+        }
+        require_rebuilt_fee(&r, Some(q.fee)).unwrap();
+        // remembered: the next preview has one signature per input
+        assert!(w.shared_refused());
+        let next = build_pq_send(&w, &from, &to, 2_500_000, 100, VAULT_BRANCH_ID).unwrap();
+        assert!(!next.shared && next.fee == q.fee);
+        // once: the rebuild shares nothing, so its refusal stands
+        assert!(matches!(
+            answer_refusal(&w, None, q, not_yet(), 150, VAULT_BRANCH_ID),
+            RefusalAnswer::Stands(_)
+        ));
+    }
+
+    /// The rebuild spends the coins of the refused send only. Coins that do not cover the higher
+    /// fee: no rebuild, the server's words with the reason, and the next preview shares nothing. A
+    /// coin that came since the preview is not taken.
+    #[test]
+    fn a_rebuild_takes_no_other_coin() {
+        let (mut w, from, id) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
+        w.set_share_from_for_test(Some(0));
+        let to = ecc_to();
+        let p = build_pq_send(&w, &from, &to, 2_990_000, 100, VAULT_BRANCH_ID).unwrap();
+        assert!(p.shared && p.inputs.len() == 3);
+        // a coin the preview did not show
+        let mut utxos = p.inputs.clone();
+        utxos.push(Utxo {
+            outpoint: OutPoint {
+                txid: [9; 32],
+                n: 0,
+            },
+            address: from.clone(),
+            script: crate::pq::pqpkh_script(&id).unwrap(),
+            value: 900_000_000,
+            height: 10,
+            class: UtxoClass::PqOwned,
+            cents: 0,
+        });
+        w.store.replace_utxos(&utxos).unwrap();
+        match answer_refusal(&w, None, &p, not_yet(), 100, VAULT_BRANCH_ID) {
+            RefusalAnswer::NotRebuilt { refusal, message } => {
+                assert_eq!(refusal.to_string(), not_yet().to_string());
+                assert!(
+                    message.starts_with(&format!("The server refused the send: {refusal}."))
+                        && message.contains("Insufficient")
+                        && message.contains("Nothing was signed again"),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(w.shared_refused());
+        // the next preview decides over all coins, each signed by itself
+        let next = build_pq_send(&w, &from, &to, 2_990_000, 100, VAULT_BRANCH_ID).unwrap();
+        assert!(!next.shared && next.inputs.iter().any(|u| u.outpoint.txid == [9; 32]));
+        // with the same list and an amount the three coins cover, the rebuild keeps to them
+        let mut w2 = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned).0;
+        w2.set_share_from_for_test(Some(0));
+        let p = build_pq_send(&w2, &from, &to, 2_500_000, 100, VAULT_BRANCH_ID).unwrap();
+        w2.store.replace_utxos(&utxos).unwrap();
+        let r = rebuilt(answer_refusal(
+            &w2,
+            None,
+            &p,
+            not_yet(),
+            100,
+            VAULT_BRANCH_ID,
+        ));
+        assert_eq!(r.preview.inputs, p.inputs);
+        assert_eq!(r.preview.amount, p.amount);
+    }
+
+    /// A refused reward move is rebuilt as a reward move (no transparent output, the same coins,
+    /// the amount less by the higher fee, and the notice says so), a refused send to Sapling as a
+    /// send to Sapling of the same amount. A reward that matured since is not swept in.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn reward_moves_and_sapling_sends_are_rebuilt_as_what_they_were() {
+        use crate::build::any_to_any::format_money;
+        let (side, to) = sapling_side();
+        // a reward move
+        let (mut w, from, id) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqCoinbase);
+        w.set_share_from_for_test(Some(0));
+        let p = build_pq_reward_move(&w, &side, &from, &to, 200, VAULT_BRANCH_ID).unwrap();
+        assert!(p.shared && p.inputs.len() == 3 && p.amount == 3_000_000 - p.fee);
+        let mut utxos = p.inputs.clone();
+        utxos.push(Utxo {
+            outpoint: OutPoint {
+                txid: [9; 32],
+                n: 0,
+            },
+            address: from.clone(),
+            script: crate::pq::pqpkh_script(&id).unwrap(),
+            value: 900_000_000,
+            height: 10,
+            class: UtxoClass::PqCoinbase,
+            cents: 0,
+        });
+        w.store.replace_utxos(&utxos).unwrap();
+        let r = rebuilt(answer_refusal(
+            &w,
+            Some(&side),
+            &p,
+            not_yet(),
+            200,
+            VAULT_BRANCH_ID,
+        ));
+        let q = &r.preview;
+        assert!(!q.shared && q.fee > p.fee);
+        assert_eq!(q.inputs.len(), 3);
+        assert!(q.inputs.iter().all(|u| p.inputs.contains(u)));
+        assert_eq!(q.amount, 3_000_000 - q.fee);
+        assert_eq!((q.change, q.path), (0, gate::Path::PqToSapling(id)));
+        let tx = parsed(q);
+        assert!(tx.vout.is_empty());
+        assert_eq!(tx.shielded.value_balance, -q.amount);
+        assert_eq!(paid_fee(q), q.fee);
+        let amounts = format!(
+            "Amount: {} YEC instead of {} YEC.",
+            format_money(q.amount),
+            format_money(p.amount)
+        );
+        assert!(r.notice().contains(&amounts), "{}", r.notice());
+        // without the Sapling side there is no rebuild of it
+        let (w, from, _) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqCoinbase);
+        w.set_share_from_for_test(Some(0));
+        let p = build_pq_reward_move(&w, &side, &from, &to, 200, VAULT_BRANCH_ID).unwrap();
+        assert!(matches!(
+            answer_refusal(&w, None, &p, not_yet(), 200, VAULT_BRANCH_ID),
+            RefusalAnswer::NotRebuilt { .. }
+        ));
+        // a send to Sapling
+        let (w, from, id) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
+        w.set_share_from_for_test(Some(0));
+        let p =
+            build_pq_to_sapling(&w, &side, &from, &to, 2_500_000, 100, VAULT_BRANCH_ID).unwrap();
+        assert!(p.shared);
+        let r = rebuilt(answer_refusal(
+            &w,
+            Some(&side),
+            &p,
+            not_yet(),
+            100,
+            VAULT_BRANCH_ID,
+        ));
+        let q = &r.preview;
+        assert!(!q.shared && q.fee > p.fee && q.inputs == p.inputs);
+        assert_eq!((q.amount, q.path), (p.amount, gate::Path::PqToSapling(id)));
+        assert_eq!(parsed(q).shielded.value_balance, -p.amount);
+        assert_eq!(paid_fee(q), q.fee);
+    }
+
+    /// The rebuild of a send whose amount was raised off `TOKEN_VALUE` says so too, and pays the
+    /// raised amount once (not raised again).
+    #[test]
+    fn a_rebuild_keeps_the_bumped_mark() {
+        // small coins, so that the amount of a token takes more than one
+        let (w2, from2, _) = coins_of(SCHEMES[1], &[TOKEN_VALUE + 2_000; 3], UtxoClass::PqOwned);
+        w2.set_share_from_for_test(Some(0));
+        let p = build_pq_send(&w2, &from2, &ecc_to(), TOKEN_VALUE, 100, VAULT_BRANCH_ID).unwrap();
+        assert!(p.shared && p.amount_bumped && p.amount == TOKEN_VALUE + 1);
+        let r = rebuilt(answer_refusal(
+            &w2,
+            None,
+            &p,
+            not_yet(),
+            100,
+            VAULT_BRANCH_ID,
+        ));
+        assert!(r.preview.amount_bumped);
+        assert_eq!(r.preview.amount, TOKEN_VALUE + 1);
+    }
+
+    /// A height the server only claims: one that leaves no room for the next block and the
+    /// expiry is refused, never wrapped into a small expiry height.
+    #[test]
+    fn a_height_out_of_range_builds_nothing() {
+        let (w, from, _) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
+        for tip in [u64::MAX, 4_294_967_300, 499_999_960, 500_000_000] {
+            let e =
+                build_pq_send(&w, &from, &ecc_to(), 2_500_000, tip, VAULT_BRANCH_ID).unwrap_err();
+            assert!(e.to_string().contains("out of range"), "{tip}: {e}");
+        }
+        let p = build_pq_send(
+            &w,
+            &from,
+            &ecc_to(),
+            2_500_000,
+            499_999_959,
+            VAULT_BRANCH_ID,
+        )
+        .unwrap();
+        assert_eq!(p.expiry_height, 499_999_999);
+        // the rebuild as well
+        let shared = send(&w, &from, 2_500_000, Some(0));
+        assert!(rebuild_alone(&w, None, &shared, u64::MAX, VAULT_BRANCH_ID).is_err());
+    }
+
+    /// No network shares, and the hook that lets a test share is not in a build without the
+    /// `share-for-test` feature: the manifest's default features do not name it.
+    #[test]
+    fn nothing_shares_without_the_test_hook() {
+        let (w, from, _) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
+        let p = build_pq_send(&w, &from, &ecc_to(), 2_500_000, 100, VAULT_BRANCH_ID).unwrap();
+        assert!(!p.shared);
+        let manifest = include_str!("../../Cargo.toml");
+        let default = manifest
+            .lines()
+            .find(|l| l.starts_with("default = "))
+            .expect("default features");
+        assert_eq!(default, "default = [\"wallet\"]");
+        let wallet = &manifest[manifest.find("wallet = [").unwrap()..];
+        let wallet = &wallet[..wallet.find(']').unwrap()];
+        assert!(!wallet.contains("share-for-test"));
+        for shell in [
+            include_str!("../../cli/Cargo.toml"),
+            include_str!("../../../web/core-wasm/Cargo.toml"),
+        ] {
+            let deps = &shell[shell.find("[dependencies]").unwrap()..];
+            let deps = &deps[..deps.find("[dev-dependencies]").unwrap()];
+            assert!(!deps.contains("share-for-test"));
+        }
+    }
+
+    /// Every shell that broadcasts a post-quantum send hands its error to [`answer_refusal`] in
+    /// the one place that calls [`broadcast`], and sends a rebuild only through
+    /// [`require_rebuilt_fee`].
     #[test]
     fn every_shell_rebuilds_a_refused_shared_send() {
         for (file, text, helper) in [
@@ -1853,7 +2431,7 @@ mod tests {
             (
                 "core/cli/src/main.rs",
                 include_str!("../../cli/src/main.rs"),
-                "pq_rebuilt(",
+                "pq_refused(",
             ),
         ] {
             let calls: Vec<usize> = text
@@ -1865,8 +2443,16 @@ mod tests {
             let after = &text[calls[0]..];
             let end = after.find("\n}\n").expect("the function's end");
             assert!(after[..end].contains(helper), "{file}: {helper}");
-            assert!(text.contains("rebuild_refused("), "{file}");
+            assert!(text.contains("answer_refusal("), "{file}");
+            assert!(text.contains("require_rebuilt_fee("), "{file}");
         }
+        // the app and the browser rebuild at the tip their connection knows, not at a constant
+        let api = include_str!("../api.rs");
+        assert!(api.contains("let at = (conn.tip, conn.branch_id);"));
+        assert!(api.contains("answer_refusal(wallet, side.as_ref(), p, e, at.0, at.1)"));
+        let web = include_str!("../../../web/core-wasm/src/lib.rs");
+        assert!(web.contains("let (tip, branch_id) = (conn.tip, conn.branch_id);"));
+        assert!(web.contains("answer_refusal(wallet, side.as_ref(), p, e, tip, branch_id)"));
     }
 
     /// Two YED tokens of one Falcon holder are signed one by one, and a mint funded from three

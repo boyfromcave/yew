@@ -162,6 +162,7 @@ pub fn sign_group(
     let mut sig = key.sign(&digest(&signed, &shared, &script, branch_id)?);
     sig.push(SIGHASH_PQ_SHARED);
     signed.vin[i].script_sig = pq::pqpkh_script_sig(&sig, key.public_key())?;
+    // A second line: every caller verifies the whole transaction again ([`verify`]).
     verify_leader(&signed, &shared, i, &script, branch_id)?;
     *tx = signed;
     Ok(())
@@ -186,7 +187,7 @@ pub fn verify(tx: &Transaction, spent: &[TxOut], branch_id: u32) -> Result<(), T
 
 /// The leader's own check: its key is the coin's, the last byte is [`SIGHASH_PQ_SHARED`], and the
 /// signature holds over [`digest`].
-fn verify_leader(
+pub fn verify_leader(
     tx: &Transaction,
     shared: &PqSharedData,
     i: usize,

@@ -57,6 +57,10 @@ wallet = [
     "dep:getrandom",
     "dep:getrandom_03",
 ]
+# Tests of the shells only (core/cli, web/core-wasm: a dev-dependency feature): opens
+# `Wallet::set_share_from_for_test`, a first-use height of shared signatures given by the test. No
+# release build enables it, and no network has such a height.
+share-for-test = []
 
 # Allow-list: plan §3.3 only (checked by scripts/check-deps.sh against scripts/allowed-deps.txt).
 # tonic 0.14 moved its prost codec into `tonic-prost`; it is counted as part of tonic.

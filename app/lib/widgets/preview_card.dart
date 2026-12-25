@@ -146,6 +146,42 @@ class YedPreviewCard extends StatelessWidget {
 /// transaction's size, and a post-quantum signature is large (SLH-DSA ~7.9 KB, FN-DSA-512 ~1.6 KB
 /// per input), so the card shows the size and the signing time next to the fee, before the
 /// slider. The change goes back to the source address.
+/// Above the preview of a send the core signed again (ErrorKind.sendRebuilt): the core's notice
+/// (the server's words, that nothing was sent), then the new fee against the first and every
+/// amount that changed.
+class PqRebuiltNotice extends StatelessWidget {
+  const PqRebuiltNotice(this.r, {super.key});
+  final PqSendRebuiltInfo r;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = yewColors(context);
+    final t = Theme.of(context).textTheme;
+    final p = r.preview;
+    return Card(
+      key: const Key('pq-rebuilt'),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Not sent — confirm the new fee', style: t.titleMedium?.copyWith(color: c.danger)),
+            const SizedBox(height: 8),
+            Text(r.notice, key: const Key('pq-rebuilt-notice'), style: t.bodySmall),
+            const SizedBox(height: 8),
+            PreviewRow('Fee', '${formatYec(p.feeZat)} YEC (was ${formatYec(r.firstFeeZat)} YEC)', key: const Key('pq-rebuilt-fee'), color: c.danger, emphasis: true),
+            if (p.amountZat != r.firstAmountZat)
+              PreviewRow('Amount', '${formatYec(p.amountZat)} YEC (was ${formatYec(r.firstAmountZat)} YEC)', key: const Key('pq-rebuilt-amount'), emphasis: true),
+            if (p.changeZat != r.firstChangeZat)
+              PreviewRow('Change', '${formatYec(p.changeZat)} YEC (was ${formatYec(r.firstChangeZat)} YEC)', key: const Key('pq-rebuilt-change')),
+            if (p.inputs != r.firstInputs) PreviewRow('Coins', '${p.inputs} (was ${r.firstInputs})', key: const Key('pq-rebuilt-coins')),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class PqSendPreviewCard extends StatelessWidget {
   const PqSendPreviewCard(this.p, {super.key});
   final PqSendPreviewInfo p;

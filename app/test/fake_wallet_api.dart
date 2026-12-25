@@ -678,15 +678,100 @@ class FakeWalletApi implements WalletApi {
     );
   }
 
+  /// Set: the server refuses the shared signature of a post-quantum send. The first
+  /// [pqSendConfirm] then sends nothing and answers ErrorKind.sendRebuilt; this is the rebuilt
+  /// send the core keeps under the same id ([pqSendRebuilt]).
+  PqSendRebuiltInfo? pqRebuilt;
+
+  /// The preview ids under which a rebuilt send is kept.
+  final Set<String> pqRebuiltHeld = {};
+
   @override
   Future<SendResult> pqSendConfirm({required String previewId, String? acceptUnusualFee}) async {
     calls.add('pqConfirm $previewId${acceptUnusualFee == null ? '' : ' ack=$acceptUnusualFee'}');
+    // the core's rule: this call never sends a rebuilt send
+    if (pqRebuiltHeld.contains(previewId)) throw YewError(kind: ErrorKind.sendRebuilt, message: pqRebuilt!.notice);
     // the core's rule: a flagged fee needs exactly its acknowledgement
     if (pqFeeAck != null && acceptUnusualFee != pqFeeAck) {
       throw const YewError(kind: ErrorKind.other, message: 'unusual-fee: this fee needs its own confirmation.');
     }
     if (pqConfirmError != null) throw pqConfirmError!;
+    if (pqRebuilt != null) {
+      pqRebuiltHeld.add(previewId);
+      throw YewError(kind: ErrorKind.sendRebuilt, message: pqRebuilt!.notice);
+    }
     return SendResult(txid: 'qq' * 32, verdict: 'ok');
+  }
+
+  @override
+  Future<PqSendRebuiltInfo> pqSendRebuilt({required String previewId}) async {
+    calls.add('pqRebuilt $previewId');
+    if (!pqRebuiltHeld.contains(previewId)) {
+      throw const YewError(kind: ErrorKind.previewExpired, message: 'This preview is no longer valid. Start the send again.');
+    }
+    return pqRebuilt!;
+  }
+
+  @override
+  Future<SendResult> pqSendConfirmRebuilt({required String previewId, required int feeZat, String? acceptUnusualFee}) async {
+    calls.add('pqConfirmRebuilt $previewId fee=$feeZat${acceptUnusualFee == null ? '' : ' ack=$acceptUnusualFee'}');
+    if (!pqRebuiltHeld.contains(previewId)) {
+      throw const YewError(kind: ErrorKind.previewExpired, message: 'This preview is no longer valid. Start the send again.');
+    }
+    final q = pqRebuilt!.preview;
+    // the core's rules: the fee named is the rebuilt send's own, and so is the acknowledgement
+    if (feeZat != q.feeZat) throw YewError(kind: ErrorKind.sendRebuilt, message: pqRebuilt!.notice);
+    if (acceptUnusualFee != q.unusualFeeAck) {
+      throw const YewError(kind: ErrorKind.other, message: 'unusual-fee: this fee needs its own confirmation.');
+    }
+    pqRebuiltHeld.remove(previewId);
+    return SendResult(txid: 'rr' * 32, verdict: 'ok');
+  }
+
+  /// A rebuilt send as the core returns it: [previewId]'s send at [feeZat] (was [firstFeeZat]).
+  static PqSendRebuiltInfo rebuiltInfo({
+    required String previewId,
+    required String from,
+    required String to,
+    required int amountZat,
+    required int firstAmountZat,
+    required int feeZat,
+    required int firstFeeZat,
+    required int changeZat,
+    required int firstChangeZat,
+    int inputs = 2,
+    String? feeNote,
+    String? unusualFeeAck,
+  }) {
+    const refusal = 'send rejected (-26): 64: pq-shared-signature-not-yet';
+    return PqSendRebuiltInfo(
+      preview: PqSendPreviewInfo(
+        previewId: previewId,
+        from: from,
+        schemeName: 'FN-DSA-512',
+        to: to,
+        amountZat: amountZat,
+        amountBumped: false,
+        feeZat: feeZat,
+        changeZat: changeZat,
+        inputs: inputs,
+        sizeBytes: 3300,
+        signMillis: BigInt.from(24),
+        feeNote: feeNote,
+        unusualFeeAck: unusualFeeAck,
+        expiryHeight: 560,
+        txid: 'rr' * 32,
+        fromPrivate: false,
+      ),
+      notice:
+          'The server refused the send: $refusal. It does not accept one signature for several coins of an address yet. '
+          'The send was signed again, each coin by itself, and is not sent yet. Confirm the new fee to send it.',
+      refusal: refusal,
+      firstFeeZat: firstFeeZat,
+      firstAmountZat: firstAmountZat,
+      firstChangeZat: firstChangeZat,
+      firstInputs: inputs,
+    );
   }
 
   @override

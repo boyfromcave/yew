@@ -31,6 +31,7 @@ export '../src/rust/api.dart'
         ParamsProgress,
         ParamsStatus,
         PqSendPreviewInfo,
+        PqSendRebuiltInfo,
         PqSource,
         ReceiveKind,
         Recipient,
@@ -136,6 +137,17 @@ abstract class WalletApi {
   Future<PqSendPreviewInfo> pqSendPreview({required String from, required String to, required int zat});
 
   Future<SendResult> pqSendConfirm({required String previewId, String? acceptUnusualFee});
+
+  /// The send kept under [previewId] after [pqSendConfirm] answered ErrorKind.sendRebuilt: the
+  /// server refused the shared signature and the core signed the send again, each coin by itself.
+  /// Nothing was sent. Show it (the new fee against the first, every amount that changed) before
+  /// [pqSendConfirmRebuilt].
+  Future<PqSendRebuiltInfo> pqSendRebuilt({required String previewId});
+
+  /// The second confirmation of a rebuilt send, under the same [previewId]. [feeZat] is the fee
+  /// the user confirmed: the core sends only when it is the rebuilt send's own. An unusual fee
+  /// needs the rebuilt send's own acknowledgement.
+  Future<SendResult> pqSendConfirmRebuilt({required String previewId, required int feeZat, String? acceptUnusualFee});
 
   /// The wallet's mining rewards (coinbase outputs; beta4), oldest first: in no balance and no
   /// send until moved to the private balance at the exact amount.

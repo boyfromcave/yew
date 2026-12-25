@@ -1,7 +1,7 @@
 import { mount } from "../dom";
 import { clear, go, h } from "../dom";
 import { formatSigning, formatYec, formatYed, shorten } from "../format";
-import type { PqSendPreview } from "../core";
+import type { PqSendPreview, PqSendRebuilt } from "../core";
 import { SendVm } from "../vm/send";
 import { errorCard, feeLine, previewCard, resultCard, slideToConfirm, unusualFeeCard } from "../widgets";
 import { localize } from "../prefixes";
@@ -43,9 +43,9 @@ export function renderSend(root: HTMLElement, vm: SendVm, behindNote: () => stri
             : s.yec.funding !== "shielded" && s.yecToPrivate ? publicToPrivateNote : undefined),
         s.yec.paramsNeeded ? h("p", { class: "small" }, "Proved in this browser at confirm (private spends take a while).") : null,
         slideToConfirm("Slide to send", () => vm.confirm(), s.busy), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null,
-      s.pq ? [pqPreviewCard(s.pq),
+      s.pq ? [s.rebuilt ? pqRebuiltCard(s.rebuilt) : null, pqPreviewCard(s.pq),
         unusualFeeCard(s.pq.feeNote, s.feeAccepted, () => vm.acceptFee()),
-        slideToConfirm(`Slide to send ${formatYec(s.pq.amountZat)} YEC`, () => vm.confirm(), s.busy || (!!s.pq.unusualFeeAck && !s.feeAccepted)), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null);
+        slideToConfirm(s.rebuilt ? `Slide to send at the new fee of ${formatYec(s.pq.feeZat)} YEC` : `Slide to send ${formatYec(s.pq.amountZat)} YEC`, () => vm.confirm(), s.busy || (!!s.pq.unusualFeeAck && !s.feeAccepted)), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null);
   };
   // the From chooser's balances change with every send and sync: read them again on every visit
   draw(); vm.loadSources(); return vm.subscribe(draw);
@@ -56,6 +56,18 @@ export const publicToPrivateNote = "Paid from your public balance: the amount an
 
 /** A post-quantum send's preview (app/lib/widgets/preview_card.dart PqSendPreviewCard): the fee, the
  *  signed size and the signing time ("not measured" where the platform has no clock: the browser). */
+/** Above the preview of a send the core signed again (`rebuilt: …`): the core's notice (the server's words,
+ *  that nothing was sent), then the new fee against the first and every amount that changed. */
+export function pqRebuiltCard(r: PqSendRebuilt): HTMLElement {
+  const p = r.preview;
+  const rows: [string, string][] = [["Fee", `${formatYec(p.feeZat)} YEC (was ${formatYec(r.firstFeeZat)} YEC)`]];
+  if (p.amountZat !== r.firstAmountZat) rows.push(["Amount", `${formatYec(p.amountZat)} YEC (was ${formatYec(r.firstAmountZat)} YEC)`]);
+  if (p.changeZat !== r.firstChangeZat) rows.push(["Change", `${formatYec(p.changeZat)} YEC (was ${formatYec(r.firstChangeZat)} YEC)`]);
+  if (p.inputs !== r.firstInputs) rows.push(["Coins", `${p.inputs} (was ${r.firstInputs})`]);
+  return h("div", { class: "card error", role: "alert", "data-card": "pq-rebuilt" }, h("h3", null, "Not sent — confirm the new fee"),
+    h("p", { "data-rebuilt": "notice" }, r.notice), rows.map(([k, v]) => h("div", { class: "row", "data-rebuilt": k.toLowerCase() }, h("span", null, k), h("span", null, v))));
+}
+
 export function pqPreviewCard(p: PqSendPreview): HTMLElement {
   const ms = p.signMillis;
   const signing = formatSigning(ms);

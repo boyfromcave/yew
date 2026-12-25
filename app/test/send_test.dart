@@ -292,6 +292,125 @@ void main() {
     expect(find.text('Sent'), findsNothing);
   });
 
+  PqSendRebuiltInfo rebuiltSend({String? feeNote, String? ack}) => FakeWalletApi.rebuiltInfo(
+    previewId: 'q1',
+    from: fakePqSlh,
+    to: fakeS,
+    amountZat: 50000000,
+    firstAmountZat: 50000000,
+    feeZat: 9000,
+    firstFeeZat: 2000,
+    changeZat: 43000,
+    firstChangeZat: 50000,
+    feeNote: feeNote,
+    unusualFeeAck: ack,
+  );
+
+  Future<void> previewPqSend(WidgetTester tester, Harness h) async {
+    await openSend(tester, h);
+    await choosePqSource(tester);
+    await tester.enterText(find.byKey(const Key('address')), fakeS);
+    await tester.enterText(find.byKey(const Key('amount')), '0.5');
+    await tester.tap(find.byKey(const Key('preview')));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('a send the server refused for its shared signature is shown signed again; only a second slide at the new fee sends it', (tester) async {
+    final h = Harness(withWallet: true);
+    h.api.pqSourcesAnswer = const [slhSource];
+    h.api.pqRebuilt = rebuiltSend();
+    await previewPqSend(tester, h);
+    expect(find.byKey(const Key('pq-rebuilt')), findsNothing);
+    expect(find.text('Slide to send 0.50000000 YEC'), findsOneWidget);
+    // the first confirmation: refused, signed again, nothing sent
+    await tester.longPress(find.byKey(const Key('slide-to-confirm')));
+    await tester.pumpAndSettle();
+    expect(h.api.calls, containsAllInOrder(['pqConfirm q1', 'pqRebuilt q1']));
+    expect(h.api.calls.where((c) => c.startsWith('pqConfirmRebuilt')), isEmpty);
+    expect(find.text('qq' * 32), findsNothing);
+    expect(find.text('rr' * 32), findsNothing);
+    // the notice, the new fee against the first and the change that changed; the same amount is not listed
+    expect(find.byKey(const Key('pq-rebuilt')), findsOneWidget);
+    expect((tester.widget(find.byKey(const Key('pq-rebuilt-notice'))) as Text).data, h.api.pqRebuilt!.notice);
+    expect(find.descendant(of: find.byKey(const Key('pq-rebuilt-fee')), matching: find.text('0.00009000 YEC (was 0.00002000 YEC)')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const Key('pq-rebuilt-change')), matching: find.text('0.00043000 YEC (was 0.00050000 YEC)')), findsOneWidget);
+    expect(find.byKey(const Key('pq-rebuilt-amount')), findsNothing);
+    // the card below is the rebuilt send's
+    expect(find.descendant(of: find.byKey(const Key('pq-preview')), matching: find.text('0.00009000 YEC')), findsOneWidget);
+    expect(find.text('Slide to send at the new fee of 0.00009000 YEC'), findsOneWidget);
+    // the second confirmation names the fee shown, under the same id
+    await tester.ensureVisible(find.byKey(const Key('slide-to-confirm')));
+    await tester.longPress(find.byKey(const Key('slide-to-confirm')));
+    await tester.pumpAndSettle();
+    expect(h.api.calls.last, 'pqConfirmRebuilt q1 fee=9000');
+    expect(h.api.calls.where((c) => c.startsWith('pqConfirm q1')).length, 1);
+    expect(find.text('rr' * 32), findsOneWidget);
+  });
+
+  testWidgets('a rebuilt send that is cancelled is not sent', (tester) async {
+    final h = Harness(withWallet: true);
+    h.api.pqSourcesAnswer = const [slhSource];
+    h.api.pqRebuilt = rebuiltSend();
+    await previewPqSend(tester, h);
+    await tester.longPress(find.byKey(const Key('slide-to-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('pq-rebuilt')), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('cancel')));
+    await tester.tap(find.byKey(const Key('cancel')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('pq-rebuilt')), findsNothing);
+    expect(find.byKey(const Key('pq-preview')), findsNothing);
+    expect(h.api.calls.where((c) => c.startsWith('pqConfirmRebuilt')), isEmpty);
+    expect(find.byKey(const Key('preview')), findsOneWidget);
+  });
+
+  testWidgets('a rebuilt send with an unusual fee needs that fee\'s own confirmation: the first one\'s is not taken over', (tester) async {
+    final h = Harness(withWallet: true);
+    h.api.pqSourcesAnswer = const [slhSource];
+    const first = 'Unusual fee: 0.00002 YEC, the first one.';
+    const second = 'Unusual fee: 0.00009 YEC, the rebuilt one.';
+    h.api.pqFeeNote = first;
+    h.api.pqFeeAck = 'accept-unusual-fee:2000:q1';
+    h.api.pqRebuilt = rebuiltSend(feeNote: second, ack: 'accept-unusual-fee:9000:rr');
+    await previewPqSend(tester, h);
+    await tester.longPress(find.byKey(const Key('slide-to-confirm')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('unusual-fee-accept')));
+    await tester.pumpAndSettle();
+    expect(h.api.calls, containsAllInOrder(['pqConfirm q1 ack=accept-unusual-fee:2000:q1', 'pqRebuilt q1']));
+    expect(find.byKey(const Key('pq-rebuilt')), findsOneWidget);
+    // the second slide asks again, with the rebuilt send's note; declining sends nothing
+    await tester.ensureVisible(find.byKey(const Key('slide-to-confirm')));
+    await tester.longPress(find.byKey(const Key('slide-to-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: find.byKey(const Key('unusual-fee-dialog')), matching: find.text(second)), findsOneWidget);
+    await tester.tap(find.byKey(const Key('unusual-fee-cancel')));
+    await tester.pumpAndSettle();
+    expect(h.api.calls.where((c) => c.startsWith('pqConfirmRebuilt')), isEmpty);
+    expect(find.byKey(const Key('pq-rebuilt')), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('slide-to-confirm')));
+    await tester.longPress(find.byKey(const Key('slide-to-confirm')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('unusual-fee-accept')));
+    await tester.pumpAndSettle();
+    expect(h.api.calls.last, 'pqConfirmRebuilt q1 fee=9000 ack=accept-unusual-fee:9000:rr');
+    expect(find.text('rr' * 32), findsOneWidget);
+  });
+
+  testWidgets('any other refusal of a post-quantum send is shown as it is and nothing is kept', (tester) async {
+    final h = Harness(withWallet: true);
+    h.api.pqSourcesAnswer = const [slhSource];
+    const spent = 'send rejected (-26): 18: bad-txns-inputs-spent';
+    h.api.pqConfirmError = const YewError(kind: ErrorKind.network, message: spent);
+    await previewPqSend(tester, h);
+    await tester.longPress(find.byKey(const Key('slide-to-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.text(spent), findsOneWidget);
+    expect(find.byKey(const Key('pq-rebuilt')), findsNothing);
+    expect(h.api.calls.where((c) => c.startsWith('pqRebuilt')), isEmpty);
+    expect(h.api.calls.where((c) => c.startsWith('pqConfirmRebuilt')), isEmpty);
+  });
+
   testWidgets('an unusually high post-quantum fee is marked with the core\'s reason; no clock reads "not measured"', (tester) async {
     final h = Harness(withWallet: true);
     h.api.pqSourcesAnswer = const [slhSource];

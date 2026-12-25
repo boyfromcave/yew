@@ -7,7 +7,7 @@
 // (post-quantum to ys1…, private to post-quantum) are named by the core (`unavailable_shapes`)
 // and shown as one line instead of an option. A post-quantum preview shows the fee, the signed
 // size and the signing time ("not measured" here), and a flagged fee its separate confirmation.
-import type { Core, MoveDirection, PqSendPreview, PqSource, Unavailable, YecPreview, YedPreview } from "../core";
+import type { Core, MoveDirection, PqSendPreview, PqSendRebuilt, PqSource, Unavailable, YecPreview, YedPreview } from "../core";
 import { kindOf, messageOf } from "../core";
 import { parseYecZat, parseYedCents } from "../format";
 import { Vm } from "./base";
@@ -26,6 +26,9 @@ export interface SendState {
   /** The shapes this build cannot run, with the core's one-line reason. */
   unavailable: Unavailable[];
   pq: PqSendPreview | null;
+  /** Set when the server refused `pq`'s shared signature and the core signed the send again (`rebuilt: …`):
+   *  `pq` is then the rebuilt send, shown with this notice, and the next slide is its own confirmation. */
+  rebuilt: PqSendRebuilt | null;
   /** The `yec` preview's recipient is private (ys1…), from that preview's own address check. */
   yecToPrivate: boolean;
   /** The direction `move` was previewed for (the Move screen shows only a preview of its own direction). */
@@ -45,7 +48,7 @@ export class SendVm extends Vm<SendState> {
    *  direction, "Change"): a preview asked for before it is dropped, never shown (beta3). */
   private gen = 0;
   constructor(private core: Core, asset: Asset = "yed") {
-    super({ asset, to: "", amount: "", memo: "", toKind: "", busy: false, error: "", errorKind: "", yec: null, yed: null, move: null, txid: "", feeAccepted: false, from: "", sources: [], unavailable: [], pq: null, moveDirection: null, yecToPrivate: false });
+    super({ asset, to: "", amount: "", memo: "", toKind: "", busy: false, error: "", errorKind: "", yec: null, yed: null, move: null, txid: "", feeAccepted: false, from: "", sources: [], unavailable: [], pq: null, rebuilt: null, moveDirection: null, yecToPrivate: false });
   }
   /** `g`: the generation a preview was asked for in; its error is dropped, like its answer, once the
    *  user has left that selection (beta3 review). A confirm passes none: its error always shows. */
@@ -53,7 +56,7 @@ export class SendVm extends Vm<SendState> {
     this.set({ busy: true, error: "", errorKind: "" });
     try { await f(); } catch (e) { if (g === undefined || g === this.gen) this.set({ error: messageOf(e), errorKind: kindOf(e) }); } finally { this.set({ busy: false }); }
   }
-  reset() { this.gen++; this.set({ yec: null, yed: null, move: null, moveDirection: null, pq: null, error: "", errorKind: "", txid: "", feeAccepted: false }); }
+  reset() { this.gen++; this.set({ yec: null, yed: null, move: null, moveDirection: null, pq: null, rebuilt: null, error: "", errorKind: "", txid: "", feeAccepted: false }); }
   setAsset(asset: Asset) { this.set({ asset }); this.reset(); }
   /** The From chooser's contents: the post-quantum sources and what this build cannot do. A source that
    *  dropped out of the list (spent, a refresh) falls back to Automatic (review YEW-REVIEW-3 L5). */
@@ -134,6 +137,20 @@ export class SendVm extends Vm<SendState> {
   get feeAck(): string | null { return this.state.yed?.unusualFeeAck ?? this.state.pq?.unusualFeeAck ?? null; }
   /** The user's own confirmation of an unusual fee (the separate step; the slider stays off until then). */
   acceptFee() { this.set({ feeAccepted: true }); }
+  /** The broadcast of the preview `id`. A rebuilt send goes out only by its own confirmation, naming the fee the
+   *  card shows. A post-quantum send the core answers with `rebuilt: …` was not sent: the rebuilt one is fetched
+   *  and shown in its place (null), its unusual fee, if any, to be accepted anew; nothing else is done. */
+  private async send(id: string, ack: string | undefined) {
+    const rebuilt = this.state.rebuilt;
+    if (rebuilt) return this.core.confirm_rebuilt(id, rebuilt.preview.feeZat, ack);
+    try { return await this.core.confirm(id, ack); }
+    catch (e) {
+      if (kindOf(e) !== "rebuilt" || !this.state.pq) throw e;
+      const again = await this.core.pq_send_rebuilt(id);
+      this.set({ rebuilt: again, pq: again.preview, feeAccepted: false });
+      return null;
+    }
+  }
   /** The one path that signs and broadcasts. An unusual fee's acknowledgement goes back only after
    *  acceptFee(); without it the core refuses and nothing is sent. */
   confirm() {
@@ -141,9 +158,10 @@ export class SendVm extends Vm<SendState> {
       const id = this.previewId; if (!id) throw new Error("invalid: nothing to confirm");
       const ack = this.feeAck;
       if (ack && !this.state.feeAccepted) throw new Error("invalid: this fee is unusual; press \"Pay this fee\" first");
-      const r = await this.core.confirm(id, ack ?? undefined);
+      const r = await this.send(id, ack ?? undefined);
+      if (!r) return;
       // a sent payment's form is done with: the next send starts empty (its message included)
-      this.set({ txid: r.txid, yec: null, yed: null, move: null, moveDirection: null, pq: null, feeAccepted: false, to: "", toKind: "", amount: "", memo: "" });
+      this.set({ txid: r.txid, yec: null, yed: null, move: null, moveDirection: null, pq: null, rebuilt: null, feeAccepted: false, to: "", toKind: "", amount: "", memo: "" });
     });
   }
 }

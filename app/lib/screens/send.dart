@@ -79,6 +79,11 @@ class _SendScreenState extends State<SendScreen> {
   /// The From value of the private balance (never an address).
   static const privateSource = 'private';
   PqSendPreviewInfo? _pq;
+
+  /// Set when the server refused [_pq]'s shared signature and the core signed the send again
+  /// (ErrorKind.sendRebuilt): [_pq] is then the rebuilt send, shown with this notice, and the
+  /// next slide is its own confirmation, naming its fee.
+  PqSendRebuiltInfo? _rebuilt;
   SendResult? _result;
 
   @override
@@ -93,6 +98,7 @@ class _SendScreenState extends State<SendScreen> {
     _yec = null;
     _yed = null;
     _pq = null;
+    _rebuilt = null;
     _error = null;
     _needYec = false;
   });
@@ -222,8 +228,28 @@ class _SendScreenState extends State<SendScreen> {
         final ack = await acceptUnusualFee(context, note: _yed!.feeNote, ack: _yed!.unusualFeeAck);
         r = await app.api.sendYedConfirm(previewId: _yed!.previewId, acceptUnusualFee: ack);
       } else if (_pq != null) {
+        // an unusual fee's acknowledgement is the shown send's own, the rebuilt one's included
         final ack = await acceptUnusualFee(context, note: _pq!.feeNote, ack: _pq!.unusualFeeAck);
-        r = await app.api.pqSendConfirm(previewId: _pq!.previewId, acceptUnusualFee: ack);
+        if (_rebuilt != null) {
+          // the second confirmation: of the rebuilt send, by the fee the card shows
+          r = await app.api.pqSendConfirmRebuilt(previewId: _pq!.previewId, feeZat: _pq!.feeZat, acceptUnusualFee: ack);
+        } else {
+          try {
+            r = await app.api.pqSendConfirm(previewId: _pq!.previewId, acceptUnusualFee: ack);
+          } catch (e) {
+            if (kindOf(e) != ErrorKind.sendRebuilt) rethrow;
+            // nothing was sent: the send was signed again under the same id. Show it; only a new
+            // slide sends it.
+            final rebuilt = await app.api.pqSendRebuilt(previewId: _pq!.previewId);
+            if (!mounted) return;
+            setState(() {
+              _rebuilt = rebuilt;
+              _pq = rebuilt.preview;
+              _error = null;
+            });
+            return;
+          }
+        }
       } else {
         r = await _confirmYec(app);
       }
@@ -239,6 +265,7 @@ class _SendScreenState extends State<SendScreen> {
         _yed = null;
         _yec = null;
         _pq = null;
+        _rebuilt = null;
       });
     }
   }
@@ -426,12 +453,17 @@ class _SendScreenState extends State<SendScreen> {
             ],
             if (_yec != null) YecPreviewCard(_yec!),
             if (_yed != null) YedPreviewCard(_yed!),
+            if (_rebuilt != null) PqRebuiltNotice(_rebuilt!),
             if (_pq != null) PqSendPreviewCard(_pq!),
             if (hasPreview) ...[
               const SizedBox(height: 16),
               SlideToConfirm(
+                // a rebuilt send starts a slider of its own: the first one's slide is used up
+                key: _rebuilt != null ? const ValueKey('confirm-rebuilt') : null,
                 label: _yed != null
                     ? 'Slide to send ${formatYed(_yed!.totalCents)}'
+                    : _rebuilt != null
+                    ? 'Slide to send at the new fee of ${formatYec(_pq!.feeZat)} YEC'
                     : 'Slide to send ${formatYec((_pq?.amountZat ?? _yec!.amountZat))} YEC',
                 color: accent,
                 enabled: _yed == null || _yed!.dryRun.accepted,

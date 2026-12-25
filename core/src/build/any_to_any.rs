@@ -15,7 +15,6 @@
 //! ycash-dd 8e67b2a35's PQ fee cap, byte for byte, with yewd's two additions (the checked
 //! recipient total, review L2; the unsettled fee).
 
-use std::collections::HashSet;
 use std::fmt;
 
 use crate::params::{zip317_conventional_fee, ZIP317_INPUT_SIZE, ZIP317_OUTPUT_SIZE};
@@ -669,13 +668,10 @@ pub(crate) fn plan_pq_source_sharing<K: Clone>(
             return Err(PlanError::TooManyInputs(selected.len()));
         }
         let scripts: Vec<&[u8]> = selected.iter().map(|c| c.script.as_slice()).collect();
-        // one check per signature: a group has one
-        let checks = if share {
-            scripts.iter().collect::<HashSet<_>>().len()
-        } else {
-            scripts.len()
-        };
-        let sigops = checks * PQ_SIGOP_COST
+        // one check per input, also in a group: the node's `GetPQSigOpCount` counts the script of
+        // every spent coin (ycash6 0f32cd26 `src/policy/policy.cpp:451-476`), and its relay limit
+        // is the one a plan must pass
+        let sigops = scripts.len() * PQ_SIGOP_COST
             + outs
                 .iter()
                 .filter(|o| crate::script::p2pkh_hash(&o.0).is_some())
@@ -920,8 +916,8 @@ mod tests {
         assert_eq!((s.scheme(1), s.scheme(2)), (70, 9));
     }
 
-    /// The shared shape: one signature check and one full input per address. The plan everyone else
-    /// calls prices one signature per input.
+    /// The shared shape: one full input per address; the signature checks are counted per input all
+    /// the same. The plan everyone else calls prices one signature per input.
     #[test]
     fn a_shared_plan_counts_one_signature() {
         let src = pq_script(2, 5);
@@ -943,10 +939,12 @@ mod tests {
             9 * (pq_input_size(2) - 41)
         );
         assert!(shared.fee < alone.fee);
-        // 3,801 outputs: 200 + 3,801 checks are over the limit, 20 + 3,801 are not
+        // 3,801 outputs: 200 + 3,801 checks are over the limit, shared or not (the node counts
+        // every input's script, `GetPQSigOpCount`); 3,800 are at it
         assert_eq!(plan(3_801, false), Err(PlanError::TooManySigops(4_001)));
+        assert_eq!(plan(3_801, true), Err(PlanError::TooManySigops(4_001)));
         assert!(!matches!(
-            plan(3_801, true),
+            plan(3_800, true),
             Err(PlanError::TooManySigops(_))
         ));
     }
