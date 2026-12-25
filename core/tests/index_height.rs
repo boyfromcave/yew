@@ -81,7 +81,8 @@ struct Chain {
     /// The history of this address is refused.
     refused: String,
     /// Questions answered by another server, with this height: the history of an address, histories
-    /// `"from the birthday"`, `"coins"`, `"pq coins"`.
+    /// `"from the birthday"`, `"coins"`, `"pq coins"`, and of these the list of Bonsai addresses
+    /// alone, `"bonsai coins"`.
     behind: HashMap<String, u64>,
     /// The one of these questions whose answer does not say a height.
     silent: String,
@@ -97,6 +98,8 @@ struct Chain {
     no_pq: bool,
     /// Bonsai addresses alone are refused, as by a server from before them.
     no_bonsai: bool,
+    /// Bonsai addresses are refused in the list of coins only.
+    no_bonsai_coins: bool,
     /// The tokens the Yellowback service lists.
     tokens: Vec<rpc::YedToken>,
     /// The vault the Yellowback service knows.
@@ -222,13 +225,17 @@ impl Chain {
             "GetAddressUtxos" => {
                 self.lists += 1;
                 let a = rpc::GetAddressUtxosArg::decode(body).unwrap();
+                let of_bonsai = a.addresses.iter().any(|a| bonsai(a));
                 if self.no_pq && a.addresses.iter().any(|a| pq(a))
-                    || self.no_bonsai && a.addresses.iter().any(|a| bonsai(a))
+                    || (self.no_bonsai || self.no_bonsai_coins) && of_bonsai
                 {
                     return Err(3);
                 }
                 let of_pq = a.addresses.iter().any(|a| pq(a));
                 self.read = level(self, if of_pq { "pq coins" } else { "coins" });
+                if of_bonsai && self.behind.contains_key("bonsai coins") {
+                    self.read = level(self, "bonsai coins");
+                }
                 let read = || self.txs.iter().filter(|(h, _)| *h <= self.read);
                 let mut l = rpc::GetAddressUtxosReplyList::default();
                 for address in &a.addresses {
@@ -2640,6 +2647,103 @@ async fn a_server_without_bonsai_serves_the_rest() {
         run(&mut w, &mut c).await;
         assert_eq!(state(&w, &late).0, 124);
     }
+}
+
+/// A server that shows the history of a Bonsai address and refuses it in the list of coins: the
+/// sync goes on without the Bonsai coins and says so, as after a refusal of the history.
+#[tokio::test]
+async fn a_bonsai_refusal_in_the_list_of_coins_is_said_and_not_an_error() {
+    let (mut w, dir) = unsynced();
+    let (slh, bonsai) = (pay_pq(&w, 1, 2 * YEC), pay_bonsai(&w, 0, 3 * YEC));
+    let chain: Shared = Arc::new(Mutex::new(Chain {
+        tip: 100,
+        index: 100,
+        states: true,
+        no_bonsai_coins: true,
+        txs: vec![(95, slh), (96, bonsai)],
+        _dir: dir,
+        ..Default::default()
+    }));
+    let mut c = serve(chain.clone()).await;
+    let r = sync::sync(&mut w, &mut c, None).await;
+    let r = r.expect("a refusal of Bonsai coins is no failure of the sync");
+    assert!(r.bonsai_unindexed && !r.pq_unindexed);
+    assert_eq!(w.balances().unwrap().yec_pq_zat, 2 * YEC);
+    chain.lock().unwrap().no_bonsai_coins = false;
+    assert!(!run(&mut w, &mut c).await.bonsai_unindexed);
+    assert_eq!(w.balances().unwrap().yec_pq_zat, 5 * YEC);
+}
+
+/// The two lists of post-quantum coins are two answers: a coin the wallet knows from a block that
+/// the list of Bonsai coins has not read stays, though the other list is level. And the other way.
+#[tokio::test]
+async fn the_lists_of_pq_coins_cover_what_the_lower_of_them_read() {
+    for behind in ["bonsai coins", "pq coins"] {
+        let (mut w, dir) = unsynced();
+        let (slh, bonsai) = (pay_pq(&w, 1, 2 * YEC), pay_bonsai(&w, 0, 3 * YEC));
+        let chain: Shared = Arc::new(Mutex::new(Chain {
+            tip: 100,
+            index: 100,
+            states: true,
+            txs: vec![(95, slh), (96, bonsai)],
+            _dir: dir,
+            ..Default::default()
+        }));
+        let mut c = serve(chain.clone()).await;
+        run(&mut w, &mut c).await;
+        assert_eq!(w.balances().unwrap().yec_pq_zat, 5 * YEC);
+        {
+            let mut c = chain.lock().unwrap();
+            c.behind.insert(behind.into(), 90);
+            if behind == "pq coins" {
+                // only the other list: the Bonsai one is level
+                c.behind.insert("bonsai coins".into(), 101);
+            }
+            (c.tip, c.index) = (101, 101);
+        }
+        run(&mut w, &mut c).await;
+        assert_eq!(w.balances().unwrap().yec_pq_zat, 5 * YEC, "{behind}");
+        assert_eq!(bonsai_coins(&w).len(), 1, "{behind}");
+    }
+}
+
+/// After a server that refused every post-quantum address, the Bonsai addresses are read from the
+/// birthday again: a signature another copy of the phrase made in the meantime is counted, however
+/// long ago, and not left to the full re-read of the history, which may fail and then waits.
+#[tokio::test]
+async fn bonsai_is_read_from_the_birthday_after_a_refusal_of_all() {
+    let (other, _dir) = unsynced();
+    let id = other.bonsai_key_id(0).unwrap();
+    other.start_bonsai_counter(&id, &[]).unwrap();
+    let coin = pay_bonsai(&other, 0, 5 * YEC);
+    let spend = spend_bonsai(&other, &coin);
+    let (mut w, dir) = unsynced();
+    let chain: Shared = Arc::new(Mutex::new(Chain {
+        tip: 100,
+        index: 100,
+        states: true,
+        txs: vec![(20, coin.clone())],
+        _dir: dir,
+        ..Default::default()
+    }));
+    let mut c = serve(chain.clone()).await;
+    run(&mut w, &mut c).await;
+    assert_eq!(counted(&w), Some(0));
+    chain.lock().unwrap().txs.push((104, spend.clone()));
+    chain.lock().unwrap().no_pq = true;
+    for tip in [110, 140] {
+        at(&chain, tip, tip);
+        assert!(run(&mut w, &mut c).await.pq_unindexed);
+        assert_eq!(counted(&w), Some(0));
+    }
+    chain.lock().unwrap().no_pq = false;
+    let wait = format!("1:{}", i64::MAX / 2);
+    w.store.set_meta("history_recheck_wait", &wait).unwrap();
+    at(&chain, 141, 141);
+    let r = run(&mut w, &mut c).await;
+    assert!(!r.pq_unindexed && !r.bonsai_unindexed && r.history_unchecked);
+    assert_eq!(counted(&w), Some(1));
+    assert_eq!(state(&w, &spend).0, 104);
 }
 
 /// A wallet file from a build that did not look up Bonsai addresses: their history is read from the
