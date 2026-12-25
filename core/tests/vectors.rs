@@ -1355,16 +1355,61 @@ fn shared_and_combined_vectors_are_read() {
     }
 }
 
+/// `text` as JSON, or the reason why not: `serde_json` keeps the last of two equal keys, here they
+/// are an error. The value must have as many keys as the text.
+fn json_without_duplicate_keys(text: &str) -> Result<Value, String> {
+    fn keys(v: &Value) -> usize {
+        match v {
+            Value::Object(o) => o.len() + o.values().map(keys).sum::<usize>(),
+            Value::Array(a) => a.iter().map(keys).sum(),
+            _ => 0,
+        }
+    }
+    let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    // a colon outside a string follows a key, in JSON that parsed
+    let (mut colons, mut in_string, mut chars) = (0, false, text.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_string = !in_string,
+            '\\' => drop(chars.next()),
+            ':' if !in_string => colons += 1,
+            _ => {}
+        }
+    }
+    if keys(&v) != colons {
+        return Err("a duplicate key".into());
+    }
+    Ok(v)
+}
+
+/// The fixture's reader refuses a second key of any object, equal or not.
+#[test]
+fn a_duplicate_key_is_refused() {
+    let read = json_without_duplicate_keys;
+    let entry = r#""bonsai": {"height": 5, "useheight": 9, "nextblock": false}"#;
+    assert!(read(&format!("{{{entry}}}")).is_ok());
+    assert!(read(r#"{"a": ": \": :", "b\\\":": [1.50, "x:y"]}"#).is_ok());
+    for text in [
+        format!("{{{entry}, {entry}}}"),
+        format!(r#"{{{entry}, "bonsai": {{}}}}"#),
+        r#"{"bonsai": {"height": 5, "height": 6}}"#.into(),
+        r#"[{"a": [{"b": 1, "b": 1}]}]"#.into(),
+    ] {
+        assert_eq!(read(&text), Err("a duplicate key".into()), "{text}");
+    }
+}
+
 /// `fixtures/beta7_blockchaininfo.json` keeps the shapes of the node's `getblockchaininfo`: no
 /// `pqfeatures` before rpcversion 15, and in each entry `nextblock` is the next block at or above
 /// `useheight`, itself never below `height`. An entry has the node's fields and no other. Bonsai is
-/// in the answers of a node built with it (`bonsaibuilt`) and in no other.
+/// in the answers of a node built with it (`bonsaibuilt`) and in no other. No object has a key
+/// twice: the core has no parser of `pqfeatures` yet, and the one that comes has to decide on that.
 #[test]
 fn beta7_blockchaininfo_fixture() {
     use yew_core::params::PqFeature;
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/beta7_blockchaininfo.json");
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let v = json_without_duplicate_keys(&std::fs::read_to_string(path).unwrap()).unwrap();
     // [first allowing tip seen, last tip before it seen] per feature
     let mut seen = [[false; 2]; 3];
     let mut beta6 = 0;
