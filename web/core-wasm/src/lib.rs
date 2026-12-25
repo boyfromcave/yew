@@ -1086,7 +1086,7 @@ pub async fn params_status() -> Result<JsValue, JsValue> {
 /// `f({bytesDone, bytesTotal, name})` before and after each file and with each MiB of it. A
 /// rejected file is not cached. Must run before a private send or shield is confirmed.
 /// [`cancel_params`] ends it, and a server that sends nothing for
-/// `sapling_params::STALL_SECONDS`.
+/// `sapling_params::STALL_SECONDS`, or needs more than `LIMIT_SECONDS` in all.
 #[wasm_bindgen]
 pub async fn fetch_params(f: Option<js_sys::Function>, sources: JsValue) -> Result<(), JsValue> {
     let sources: Vec<String> = if sources.is_undefined() || sources.is_null() {
