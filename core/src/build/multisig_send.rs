@@ -1897,6 +1897,18 @@ mod tests {
         assert_eq!((good, bad), (11, 65));
     }
 
+    /// `finalize` checks what it made by the opcode's rules, not by how it made it: signers in the
+    /// wrong order, which no reader lets through, do not leave it.
+    #[test]
+    fn a_finished_spend_is_verified() {
+        let mut d = container(&vectors(), "2-of-3, signers 1 and 2");
+        assert!(d.finalize(&next_of(&d)).is_ok());
+        d.signers.reverse();
+        assert_eq!(d.view().signers, [1, 0]);
+        let e = d.finalize(&next_of(&d));
+        assert_eq!(code(&e), "pqmultisig-signature-invalid");
+    }
+
     /// Each kind of output has an address that pays it.
     #[test]
     fn output_addresses() {
