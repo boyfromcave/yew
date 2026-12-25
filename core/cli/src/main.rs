@@ -518,10 +518,24 @@ fn read_draft(network: Network, path: &str) -> MultisigDraft {
 
 /// Show a payment with its coins compared with the chain. When they cannot be, or differ, it is
 /// shown as the file says it, and the command ends with the reason.
-async fn show_checked(network: Network, client: &CompactClient, d: &MultisigDraft) {
+/// Returns the proof of the comparison, so that the core does not fetch the coins a second time.
+async fn show_checked(
+    network: Network,
+    client: &CompactClient,
+    d: &MultisigDraft,
+    next: &ms::NextBlock,
+) -> ms::CheckedAmounts {
     let checked = d.check_amounts(client).await;
     print_draft(network, d, checked.is_ok());
-    fail(checked);
+    if let Some(why) = d.view().expiring_soon(next.height) {
+        println!("note      {why}");
+    }
+    fail(checked)
+}
+
+/// Whether the line typed at a question confirms it: `yes` alone. No input, `y` and `no` do not.
+fn confirms(answer: &str) -> bool {
+    answer.trim() == "yes"
 }
 
 /// Ask on the terminal; anything but `yes` ends the command.
@@ -531,7 +545,7 @@ fn confirm(question: &str) {
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
     let _ = std::io::stdin().read_line(&mut answer);
-    if answer.trim() != "yes" {
+    if !confirms(&answer) {
         fail::<()>(Err("not confirmed; nothing was signed"));
     }
 }
@@ -1614,7 +1628,7 @@ async fn main() {
             let mut d = read_draft(o.network, path);
             let (w, c, _, _) = synced(&o).await;
             let next = fail(ms::NextBlock::of(&w, o.multisig_height));
-            show_checked(w.network, &c, &d).await;
+            let checked = show_checked(w.network, &c, &d, &next).await;
             let guard = fail(ms::guard(&w, &d));
             if let (Some(note), Some(ack)) = (guard.note, guard.ack) {
                 println!("{note}\nto accept it: --accept {ack}");
@@ -1624,7 +1638,7 @@ async fn main() {
                 confirm("sign this payment with the keys of this wallet?");
             }
             let accept = option_after(&o, "--accept");
-            let added = fail(ms::sign(&w, &c, &mut d, &next, accept).await);
+            let added = fail(ms::sign_checked(&w, &mut d, &checked, &next, accept));
             write_draft(path, &d);
             let v = d.view();
             println!(
@@ -1649,9 +1663,10 @@ async fn main() {
             let d = read_draft(o.network, path);
             let (w, mut c, mut v, _) = synced(&o).await;
             let next = fail(ms::NextBlock::of(&w, o.multisig_height));
-            show_checked(w.network, &c, &d).await;
+            let checked = show_checked(w.network, &c, &d, &next).await;
             let accept = option_after(&o, "--accept");
-            let (txid, _) = fail(ms::send(&w, &mut c, &mut v, &d, &next, accept).await);
+            let sent = ms::send_checked(&w, &mut c, &mut v, &d, &checked, &next, accept).await;
+            let (txid, _) = fail(sent);
             println!("sent {txid}");
         }
         other => {
@@ -2060,5 +2075,16 @@ mod tests {
         assert!(at("loop {") < at("let ack = p.fee_guard.ack.clone();"));
         assert!(at("let ack = p.fee_guard.ack.clone();") < at("send(&p, ack.as_deref()).await"));
         assert_eq!(body.matches("fee_guard.ack").count(), 1);
+    }
+
+    /// `multisig-sign` signs after `yes` only.
+    #[test]
+    fn only_yes_confirms() {
+        for yes in ["yes", "yes\n", " yes \r\n"] {
+            assert!(confirms(yes), "{yes:?}");
+        }
+        for no in ["", "\n", "y", "no", "Yes", "YES", "yes please", "yes\nyes"] {
+            assert!(!confirms(no), "{no:?}");
+        }
     }
 }
