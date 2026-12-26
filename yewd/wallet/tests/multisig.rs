@@ -547,6 +547,52 @@ async fn newtx_locks_the_coins_it_picks() {
     assert_eq!(l[0]["utxocount"], json!(2));
 }
 
+/// ycash6 `ReleasePQMultisigLocks`: a coin `newtx` locked stays locked below the draft's expiry
+/// height and is picked again once the tip reaches it.
+#[tokio::test(flavor = "current_thread")]
+async fn newtx_lock_ends_at_the_expiry_height() {
+    let (node, mut ws, a, coin) = setup("lockexpiry").await;
+    let w = &mut ws[0];
+    let to = call_json(w, &node, "getnewaddress", &[]).await;
+    let out = json!([{"address": to, "amount": 1.5}]);
+    let opts = json!({"expirydelta": 4});
+    let t1 = call_json(
+        w,
+        &node,
+        "pqmultisig_newtx",
+        &[a["address"].clone(), out.clone(), opts.clone()],
+    )
+    .await;
+    let expiry = t1["expiryheight"].as_u64().unwrap();
+    let tip = || node.0.lock().unwrap().blocks.len() as u64 - 1;
+    while tip() + 1 < expiry {
+        mine_next(&node, vec![coinbase(tip() as u32 + 1, vec![0x51], 0)]);
+        w.sync(&node).await.unwrap();
+        assert!(
+            w.call(
+                &node,
+                "pqmultisig_newtx",
+                &[a["address"].clone(), out.clone(), opts.clone()]
+            )
+            .await
+            .is_err(),
+            "locked at tip {}",
+            tip()
+        );
+    }
+    mine_next(&node, vec![coinbase(tip() as u32 + 1, vec![0x51], 0)]);
+    w.sync(&node).await.unwrap();
+    assert_eq!(tip(), expiry);
+    let t2 = call_json(
+        w,
+        &node,
+        "pqmultisig_newtx",
+        &[a["address"].clone(), out, opts],
+    )
+    .await;
+    assert_eq!(t2["inputs"][0]["txid"], json!(txid_hex(&coin.txid)));
+}
+
 /// MS 4.3 / MS-6a: a coin paid to a co-signer key's own `rqf…` address is the wallet's own
 /// post-quantum coin, spendable, and `pqmultisig_list` does not count it.
 #[tokio::test(flavor = "current_thread")]
