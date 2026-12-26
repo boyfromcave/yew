@@ -282,8 +282,10 @@ pub struct TypeSplit {
 }
 
 impl TypeSplit {
-    /// Count a coin of `value` zat paying `script`. A scheme 3 coin is Bonsai, as in a node built
-    /// with Bonsai (its `PQSchemeOfScript` follows the `Solver`).
+    /// Count a coin of `value` zat paying `script`. A scheme 3 coin goes to [`TypeSplit::bonsai`],
+    /// which stays out of [`TypeSplit::pq_total`]: the node's `PQSchemeOfScript` (ycash6
+    /// `src/wallet/rpcwallet.cpp`) matches `OP_1`/`OP_2` only, so `GetWalletBalanceSplit` counts a
+    /// Bonsai coin as ECC, with or without Bonsai built.
     pub fn add(&mut self, script: &[u8], value: i64) {
         self.transparent += value;
         if let Some(id) = pq::pq_coin_of(script) {
@@ -295,12 +297,12 @@ impl TypeSplit {
         }
     }
 
-    /// The post-quantum part of every registered scheme.
+    /// The post-quantum part as the node's wallet split counts it: schemes 1 and 2 (Bonsai not).
     pub fn pq_total(&self) -> i64 {
-        self.pq[1] + self.pq[2] + self.bonsai
+        self.pq[1] + self.pq[2]
     }
 
-    /// The ECC (P2PKH and any other non-PQ script) part.
+    /// The ECC part as the node counts it: P2PKH, any other non-PQ script and Bonsai.
     pub fn ecc(&self) -> i64 {
         self.transparent - self.pq_total()
     }
@@ -865,7 +867,7 @@ mod tests {
         assert_eq!((s.transparent, s.ecc(), s.pq_total()), (579, 500, 79));
         assert_eq!((s.scheme(1), s.scheme(2), s.scheme(9)), (70, 9, 0));
         s.add(&pq_script(3, 3), 4);
-        assert_eq!((s.transparent, s.ecc(), s.pq_total()), (583, 500, 83));
+        assert_eq!((s.transparent, s.ecc(), s.pq_total()), (583, 504, 79));
         assert_eq!((s.scheme(3), s.pq), (4, [0, 70, 9]));
     }
 

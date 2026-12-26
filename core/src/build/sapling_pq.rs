@@ -436,6 +436,7 @@ pub fn build_sapling_to_pq(
     let fee_note = fee_guard.note.clone();
     let path = gate::Path::SaplingToPq(id);
     gate::check(path, &raw, |op| wallet.store.utxo_class(op).ok().flatten())?;
+    gate::check_network(wallet.network, &raw)?;
     Ok(SaplingPqPreview {
         to,
         id,
@@ -471,6 +472,7 @@ pub async fn broadcast(
     accept_unusual_fee: Option<&str>,
 ) -> Result<(String, Option<Validation>), WalletError> {
     terms::require_ack(&p.fee_guard, accept_unusual_fee)?;
+    gate::check_network(wallet.network, &p.raw)?;
     let (_, validation) = gate::confirm(validator, p.path, &p.raw, |op| {
         wallet.store.utxo_class(op).ok().flatten()
     })
@@ -626,6 +628,35 @@ mod tests {
         assert!(e.contains("from block 122 on"), "{e}");
         let e = plan(&mut w, 121);
         assert!(!e.contains("pqbonsai"), "{e}");
+    }
+
+    /// Sapling to Bonsai through the builder from Bonsai's first-use height: the builder's own
+    /// gate check admits the scheme 3 recipient, and the gate admits it for that key only.
+    #[test]
+    fn sapling_to_bonsai_builds_from_its_first_block() {
+        let (mut w, _dir, f) = wallet_with_notes("bonsai", &[2_000_000]);
+        w.set_regtest_bonsai_height(Some(121)).unwrap();
+        let id = crate::pq::PqKeyId {
+            scheme: crate::pq::SCHEME_BONSAI,
+            hash: [0x5b; 32],
+        };
+        let to = keys::encode_pq_yec(w.network, &id).unwrap();
+        let side = SaplingSide::of(&w, &params_dir()).unwrap();
+        let p = build(&mut w, &side, &to, 1_000_000, VAULT_BRANCH_ID, &f).unwrap();
+        assert_eq!(p.path, gate::Path::SaplingToPq(id));
+        let (tx, _) = crate::tx::Transaction::parse(&p.raw).unwrap();
+        assert_eq!(tx.vout.len(), 1);
+        assert_eq!(
+            Some(tx.vout[0].script_pubkey.clone()),
+            crate::pq::pqpkh_script(&id)
+        );
+        let none = |_: &crate::tx::OutPoint| None;
+        assert!(gate::check(gate::Path::SaplingToPq(id), &p.raw, none).is_ok());
+        assert!(gate::check_network(w.network, &p.raw).is_ok());
+        assert_eq!(
+            gate::check_network(crate::params::Network::Mainnet, &p.raw),
+            Err(gate::GateError::BonsaiOnMainnet(0))
+        );
     }
 
     /// The refusal's text (a built preview is too large to print).

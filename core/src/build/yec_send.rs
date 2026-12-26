@@ -156,6 +156,7 @@ pub fn build_yec_send(
     let txid = tx.txid()?;
     // The gate sees the bytes that will be sent (D-W-5); `broadcast` runs it again.
     gate::check(path, &raw, |op| wallet.store.utxo_class(op).ok().flatten())?;
+    gate::check_network(wallet.network, &raw)?;
     Ok(YecSendPreview {
         to: to.to_string(),
         amount,
@@ -188,6 +189,7 @@ pub async fn broadcast(
     // when the server offers it; without the service (W-P1) the local layer and layer 3 below
     let path = send_path(wallet.network, &preview.to)?;
     gate::refuse_held_absent(validator, path, wallet.has_held_yed()?)?;
+    gate::check_network(wallet.network, &preview.raw)?;
     gate::confirm(validator, path, &preview.raw, |op| {
         wallet.store.utxo_class(op).ok().flatten()
     })

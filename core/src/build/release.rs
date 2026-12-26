@@ -525,6 +525,7 @@ fn pq_move(
     gate::check(gate::Path::PqSweep(coin), &raw, |op| {
         wallet.store.utxo_class(op).ok().flatten()
     })?;
+    gate::check_network(wallet.network, &raw)?;
     // review YEW-REVIEW-4 M2: a plain post-quantum spend's fee, bounded and flagged
     let fee_guard = wallet.guard_fee(
         super::terms::FeeKind::Plain,
@@ -561,6 +562,7 @@ async fn broadcast_pq_sweep(
         txid: row.spend_txid,
         n: 0,
     };
+    gate::check_network(wallet.network, &p.raw)?;
     let (tx, validation) = gate::confirm(validator, gate::Path::PqSweep(coin), &p.raw, |op| {
         wallet.store.utxo_class(op).ok().flatten()
     })
@@ -659,6 +661,7 @@ async fn broadcast_pq_coin_move(
                 coin.display()
             ))
         })?;
+    gate::check_network(wallet.network, &p.raw)?;
     let (tx, validation) = gate::confirm(validator, gate::Path::PqSweep(coin), &p.raw, |op| {
         wallet.store.utxo_class(op).ok().flatten()
     })
@@ -1213,7 +1216,7 @@ mod tests {
         };
         w.store.replace_utxos(std::slice::from_ref(&row)).unwrap();
         let split = w.balances().unwrap().yec_pq_by_scheme;
-        assert_eq!((split.scheme(3), split.ecc()), (4_000_000, 0));
+        assert_eq!((split.scheme(3), split.pq_total()), (4_000_000, 0));
         let e = build_pq_coin_move(&w, &coin, 500, 0x6d5b_7a31).unwrap_err();
         assert!(e.to_string().contains("no signature counter"), "{e}");
         // not before Bonsai's first block, and that is said before the coin is looked at closer:

@@ -428,6 +428,7 @@ fn build(
     gate::check(gate::Path::PqSpend, &raw, |op| {
         wallet.store.utxo_class(op).ok().flatten()
     })?;
+    gate::check_network(wallet.network, &raw)?;
     Ok(PqSendPreview {
         from: from.to_string(),
         scheme: id.scheme,
@@ -555,6 +556,7 @@ fn finish_to_sapling(
         |op| wallet.store.utxo_class(op).ok().flatten(),
         |op| script_of(wallet, op),
     )?;
+    gate::check_network(wallet.network, &raw)?;
     Ok(PqSendPreview {
         from: from.to_string(),
         scheme: id.scheme,
@@ -713,6 +715,7 @@ pub async fn broadcast(
     // the has-held-YED guard (beta2 item 32): without the service a post-quantum coin carrying
     // YED at another value than TOKEN_VALUE could not be told apart from plain YEC
     gate::refuse_held_absent(validator, p.path, wallet.has_held_yed()?)?;
+    gate::check_network(wallet.network, &p.raw)?;
     let (_, validation) = gate::confirm_with_scripts(
         validator,
         p.path,
