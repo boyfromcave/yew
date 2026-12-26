@@ -223,12 +223,18 @@ impl Wallet {
             }
         }
         let z_outs = plan::padded(1);
-        let (bytes, conventional) = plan::shape_size(
-            sel.iter().map(|c| c.script.as_slice()),
-            &Vec::<(Vec<u8>, i64)>::new(),
-            0,
-            z_outs,
-        );
+        // shared signatures (SS §2.8 step 4): one full input per address when the next block takes them
+        let scripts: Vec<&[u8]> = sel.iter().map(|c| c.script.as_slice()).collect();
+        let (bytes, conventional) = if next.share {
+            plan::shape_size_shared(&scripts, &Vec::<(Vec<u8>, i64)>::new(), 0, z_outs)
+        } else {
+            plan::shape_size(
+                scripts.iter().copied(),
+                &Vec::<(Vec<u8>, i64)>::new(),
+                0,
+                z_outs,
+            )
+        };
         let needed = plan::pq_builder_fee(
             fee.unwrap_or(plan::LEGACY_DEFAULT_FEE),
             bytes,

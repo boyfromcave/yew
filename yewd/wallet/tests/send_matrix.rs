@@ -2872,3 +2872,197 @@ async fn signrawtransaction_gives_no_role_beside_an_unknown_coin() {
     // and the signature made without it no longer holds
     assert_eq!(answer(&mut f, &blind).await, (false, vec![1]));
 }
+
+// ------------------------------------------------------------------ shared signatures (beta7 CL-18)
+
+/// The input bytes of `tx` (outpoint, sequence, compact size, scriptSig): clients §2.5.
+fn input_bytes(tx: &Transaction) -> usize {
+    tx.vin
+        .iter()
+        .map(|i| 40 + if i.script_sig.len() < 0xfd { 1 } else { 3 } + i.script_sig.len())
+        .sum()
+}
+
+/// The spent coins of `tx`, in input order, from the wallet's view.
+fn spent_of(f: &Fix, tx: &Transaction) -> Vec<yew_core::tx::TxOut> {
+    tx.vin
+        .iter()
+        .map(|i| {
+            let (script_pubkey, value) = f.prevout(&i.prevout.txid, i.prevout.n);
+            yew_core::tx::TxOut {
+                value,
+                script_pubkey,
+            }
+        })
+        .collect()
+}
+
+/// A fixture whose Falcon address holds its 5 YEC coin and ten more of 1 YEC; with `share` the node
+/// lists `pqfeatures.sharedsignatures.nextblock: true`.
+async fn eleven_falcon_coins(name: &str, share: bool) -> Fix {
+    let mut f = fixture(name).await;
+    f.node.0.lock().unwrap().shared_signatures = share;
+    let fn_ = f.fn_.clone();
+    let mut block = vec![coinbase(2, vec![0x51], 0)];
+    block.extend(
+        (0..10u32).map(|n| payment(OutPoint { txid: [6; 32], n }, addr_script(&fn_), COIN)),
+    );
+    f.node.mine(block, 0);
+    f.w.sync(&f.node).await.unwrap();
+    f
+}
+
+/// N-5: `z_sendmany` from one Falcon address shares one signature over its eleven coins when the
+/// next block takes it: the inputs are 1,620 + 10 x 41 bytes (clients §2.5), the group verifies
+/// (`pq_shared::verify`), and the fee, priced on that size, is below the fee of the same send
+/// signed input by input (1,620 x 11 bytes), which is what a node without the entry gets.
+#[tokio::test]
+async fn z_sendmany_shares_one_signature_per_address() {
+    let to = yew_core::keys::encode_p2pkh(Network::Regtest, &[0x33; 20]);
+    let mut fees = Vec::new();
+    for share in [false, true] {
+        let mut f = eleven_falcon_coins(if share { "share-on" } else { "share-off" }, share).await;
+        let fn_ = f.fn_.clone();
+        f.send(&fn_, &[(&to, 14 * COIN)], None, None).await.unwrap();
+        let (tx, raw) = f.last_sent();
+        assert_eq!(tx.vin.len(), 11);
+        let spent = spent_of(&f, &tx);
+        if share {
+            assert_eq!(
+                input_bytes(&tx),
+                1_620 + 10 * 41,
+                "clients §2.5, Falcon shared"
+            );
+            assert!(
+                tx.vin[1..].iter().all(|i| i.script_sig.is_empty()),
+                "members empty"
+            );
+            yew_core::pq_shared::verify(&tx, &spent, VAULT_BRANCH).unwrap();
+        } else {
+            assert_eq!(input_bytes(&tx), 11 * 1_620, "clients §2.5, Falcon today");
+            check_pq_signatures(&f, &tx);
+        }
+        let paid: i64 = tx.vout.iter().map(|o| o.value).sum();
+        let fee = spent.iter().map(|o| o.value).sum::<i64>() - paid;
+        // the fee covers the signed size at the plain post-quantum rate
+        assert!(fee >= (yewd_wallet::pq_fee_rate() * raw.len() as i64 + 999) / 1000);
+        fees.push(fee);
+    }
+    assert!(fees[1] < fees[0], "the shared send pays less: {fees:?}");
+}
+
+/// N-5: `z_mergetoaddress` of one Falcon address's eleven coins shares, priced on the shared size:
+/// 1,620 + 10 x 41 input bytes, a fee below the same merge signed input by input.
+#[tokio::test]
+async fn z_mergetoaddress_shares_one_signature_per_address() {
+    let mut fees = Vec::new();
+    for share in [false, true] {
+        let mut f = eleven_falcon_coins(if share { "merge-on" } else { "merge-off" }, share).await;
+        let to = text_of(f.w.call(&f.node, "getnewaddress", &[]).await.unwrap());
+        let fn_ = f.fn_.clone();
+        let p = vec![
+            json!([fn_]),
+            json!(to),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!("NoPrivacy"),
+        ];
+        let r = call_json(&mut f.w, &f.node, "z_mergetoaddress", &p).await;
+        assert_eq!(r["mergingUTXOs"].as_i64(), Some(11));
+        let opid = r["opid"].as_str().unwrap().to_string();
+        let res = call_json(&mut f.w, &f.node, "z_getoperationresult", &[json!([opid])]).await;
+        assert_eq!(res[0]["status"], "success", "{res}");
+        let (tx, raw) = f.last_sent();
+        let spent = spent_of(&f, &tx);
+        if share {
+            assert_eq!(input_bytes(&tx), 1_620 + 10 * 41);
+            yew_core::pq_shared::verify(&tx, &spent, VAULT_BRANCH).unwrap();
+        } else {
+            assert_eq!(input_bytes(&tx), 11 * 1_620);
+        }
+        let fee = 15 * COIN - tx.vout[0].value;
+        assert!(fee >= (yewd_wallet::pq_fee_rate() * raw.len() as i64 + 999) / 1000);
+        fees.push(fee);
+    }
+    assert!(fees[1] < fees[0], "the shared merge pays less: {fees:?}");
+}
+
+/// N-5: `signrawtransaction` signs input by input unless asked with "ALL|PQSHARED"; asked, it
+/// shares, and an unknown amount is refused.
+#[tokio::test]
+async fn signrawtransaction_shares_only_when_asked() {
+    let mut f = eleven_falcon_coins("raw-share", true).await;
+    let to = yew_core::keys::encode_p2pkh(Network::Regtest, &[0x33; 20]);
+    let mut t = Transaction::new_v4();
+    t.expiry_height = 100;
+    let script = addr_script(&f.fn_);
+    let mine: Vec<(String, u32)> =
+        f.w.coins
+            .iter()
+            .filter(|c| c.script == script && c.value == COIN)
+            .map(|c| (c.txid.clone(), c.vout))
+            .take(3)
+            .collect();
+    for (txid, n) in &mine {
+        t.vin.push(yew_core::tx::TxIn::new(OutPoint {
+            txid: yew_core::tx::txid_from_hex(txid).unwrap(),
+            n: *n,
+        }));
+    }
+    t.vout.push(yew_core::tx::TxOut {
+        value: 29 * COIN / 10,
+        script_pubkey: addr_script(&to),
+    });
+    let unsigned = hex::encode(t.serialize().unwrap());
+    let sign = |kind: Option<&str>, prevtxs: Value| {
+        let mut p = vec![json!(unsigned), prevtxs, Value::Null];
+        if let Some(k) = kind {
+            p.push(json!(k));
+        }
+        p
+    };
+    let decode = |v: &Value| {
+        let raw = hex::decode(v["hex"].as_str().unwrap()).unwrap();
+        Transaction::parse(&raw).unwrap().0
+    };
+    let r = call_json(
+        &mut f.w,
+        &f.node,
+        "signrawtransaction",
+        &sign(None, Value::Null),
+    )
+    .await;
+    let alone = decode(&r);
+    assert!(
+        alone.vin.iter().all(|i| !i.script_sig.is_empty()),
+        "ALL: one each"
+    );
+    let r = call_json(
+        &mut f.w,
+        &f.node,
+        "signrawtransaction",
+        &sign(Some("ALL|PQSHARED"), Value::Null),
+    )
+    .await;
+    let shared = decode(&r);
+    assert!(!shared.vin[0].script_sig.is_empty());
+    assert!(shared.vin[1..].iter().all(|i| i.script_sig.is_empty()));
+    yew_core::pq_shared::verify(&shared, &spent_of(&f, &shared), VAULT_BRANCH).unwrap();
+    let no_amount = json!([{"txid": mine[0].0, "vout": mine[0].1,
+        "scriptPubKey": hex::encode(&script)}]);
+    let e =
+        f.w.call(
+            &f.node,
+            "signrawtransaction",
+            &sign(Some("ALL|PQSHARED"), no_amount),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        e.message.starts_with("ALL|PQSHARED needs the amount"),
+        "{}",
+        e.message
+    );
+}

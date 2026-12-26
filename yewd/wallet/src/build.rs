@@ -54,6 +54,10 @@ pub struct Next {
     /// The Sapling no-deposit height the node reports (`getblockchaininfo.saplingNoDeposit`,
     /// [`crate::no_deposit`]); `None` where it has none.
     pub sapling_no_deposit: Option<u32>,
+    /// The next block may hold a shared post-quantum signature
+    /// (`getblockchaininfo.pqfeatures.sharedsignatures.nextblock`, beta7 SS §2.7): a client shares
+    /// only when the entry is present and true.
+    pub share: bool,
 }
 
 impl Next {
@@ -213,6 +217,7 @@ pub async fn next_block(node: &dyn Node) -> Result<Next, RpcError> {
         height,
         branch,
         sapling_no_deposit: crate::no_deposit::height_of(&info),
+        share: info["pqfeatures"]["sharedsignatures"]["nextblock"].as_bool() == Some(true),
     })
 }
 
@@ -692,6 +697,29 @@ impl Wallet {
         branch: u32,
         sapling: Option<yewd_proto::SaplingPart>,
     ) -> Result<String, RpcError> {
+        self.sign_inputs_hex_share(
+            tx, prevouts, keys, extra_own, path, cap, branch, sapling, false,
+        )
+        .await
+    }
+
+    /// [`Wallet::sign_inputs_hex`]; with `share`, the inputs of this wallet's post-quantum keys that
+    /// spend one script are signed with one shared signature (beta7 SS §2.8). The signer is asked to
+    /// share only when some such script has two or more inputs: a lone input is signed as before.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sign_inputs_hex_share(
+        &self,
+        tx: &Transaction,
+        prevouts: &[NodeCoin],
+        keys: &[KeyRef],
+        extra_own: &[OwnOutput],
+        path: GatePath,
+        cap: i64,
+        branch: u32,
+        sapling: Option<yewd_proto::SaplingPart>,
+        share: bool,
+    ) -> Result<String, RpcError> {
+        let share_pq = share && shares_a_script(prevouts, keys);
         let mut inputs = Vec::with_capacity(tx.vin.len());
         let mut signed = BTreeSet::new();
         for (i, (vin, p)) in tx.vin.iter().zip(prevouts).enumerate() {
@@ -749,7 +777,7 @@ impl Wallet {
             outflow_cap_zat: cap,
             preview,
             sapling,
-            share_pq: false,
+            share_pq,
         };
         match self.signer.request(Request::Sign(req)) {
             Ok(Response::Signed(s)) => Ok(s.tx),
@@ -1241,6 +1269,25 @@ impl Wallet {
             .get(&op_str(templ))
             .and_then(|h| parse_hex_tx(h))
     }
+}
+
+/// Some post-quantum address is spent by two or more inputs, and every input that spends an address
+/// spent more than once is this wallet's key of it with an empty scriptSig still to sign (SS §2.2):
+/// groups the signer can share. A group already signed (a leader and its members given back) or
+/// with a foreign input is not asked for: its inputs are signed, or kept, one by one.
+pub fn shares_a_script(prevouts: &[NodeCoin], keys: &[KeyRef]) -> bool {
+    let mut groups: std::collections::BTreeMap<&[u8], (usize, bool)> = Default::default();
+    for (p, k) in prevouts.iter().zip(keys) {
+        if yew_core::pq::pq_coin_of(&p.script).is_some() {
+            let g = groups.entry(p.script.as_slice()).or_insert((0, true));
+            g.0 += 1;
+            let own = matches!(k, KeyRef::Pq { .. })
+                && yew_core::pq::pq_coin_of(&p.script).is_some_and(|id| id.is_known());
+            g.1 &= own;
+        }
+    }
+    let repeated: Vec<_> = groups.values().filter(|g| g.0 > 1).collect();
+    !repeated.is_empty() && repeated.iter().all(|g| g.1)
 }
 
 pub fn parse_hex_tx(h: &str) -> Option<Transaction> {

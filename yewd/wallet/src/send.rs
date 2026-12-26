@@ -786,9 +786,15 @@ impl Wallet {
                 Err(e) => Err(e.into()),
             };
         }
+        // "ALL|PQSHARED" (beta7 SS-3, N-5): the inputs of one post-quantum address share one
+        // signature; the default "ALL" signs input by input, as a raw transaction may have
+        // several signers and must not change form unasked
+        let mut share = false;
         if let Some(t) = param(p, 3).and_then(|v| v.as_str()) {
-            if t != "ALL" {
-                return Err(invalid(format!("yewd: sighash type {t} is not signed by the wallet (ALL only); pass privatekeys to sign with the node")));
+            match t {
+                "ALL" => {}
+                "ALL|PQSHARED" => share = true,
+                _ => return Err(invalid(format!("yewd: sighash type {t} is not signed by the wallet (ALL or ALL|PQSHARED only); pass privatekeys to sign with the node"))),
             }
         }
         let hexs = p[0]
@@ -817,12 +823,17 @@ impl Wallet {
                 };
                 let script = hex::decode(o["scriptPubKey"].as_str().unwrap_or(""))
                     .map_err(|_| invalid("scriptPubKey must be hexadecimal string"))?;
-                let value = o
+                let amount = o
                     .get("amount")
                     .filter(|v| !v.is_null())
                     .map(amount_param)
-                    .transpose()?
-                    .unwrap_or(0);
+                    .transpose()?;
+                if share && amount.is_none() {
+                    return Err(invalid(format!(
+                        "ALL|PQSHARED needs the amount of every spent coin: prevtx {txid}:{vout} has none"
+                    )));
+                }
+                let value = amount.unwrap_or(0);
                 given.push((
                     op,
                     NodeCoin {
@@ -873,20 +884,36 @@ impl Wallet {
                 *key = KeyRef::None;
             }
         }
+        if share && !bound {
+            return Err(invalid(
+                "ALL|PQSHARED needs every spent coin: an input's coin is unknown",
+            ));
+        }
         let mut out = tx.clone();
         if bound && keys.iter().any(|k| *k != KeyRef::None) {
             let next = next_block(node).await?;
-            out = self
-                .sign_inputs(
+            let hexs = self
+                .sign_inputs_hex_share(
                     &tx,
                     &coins,
                     &keys,
                     &[],
-                    GatePath::Raw,
+                    // a shared signature is made for a plain YEC payment only (SS §2.8, clients
+                    // §2.4 rule 5): the signer checks the transaction as one
+                    if share && crate::build::shares_a_script(&coins, &keys) {
+                        GatePath::Yec
+                    } else {
+                        GatePath::Raw
+                    },
                     MAX_MONEY,
                     next.branch,
+                    None,
+                    share,
                 )
                 .await?;
+            out = crate::build::parse_hex_tx(&hexs).ok_or_else(|| {
+                RpcError::new(code::INTERNAL_ERROR, "yewd: the signer's transaction")
+            })?;
         }
         // the node verifies (ycash6: its own signrawtransaction with no keys; kogany: yed_validaterawtransaction)
         let signed_hex = tx_hex(&out)?;

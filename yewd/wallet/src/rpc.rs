@@ -2429,6 +2429,30 @@ impl Wallet {
             o.push("pqscheme", J::from(id.scheme as i64));
             o.push("pqschemename", J::Str(pq_scheme_name(id.scheme).into()));
             o.push("pqkeyhash", J::Str(hex::encode(id.hash)));
+        } else if let Ok(h) = ykeys::parse_pq_multisig_address(self.network, a) {
+            // beta7 N-3, MS §4.3 (ycash6 validateaddress): a Falcon multisig address; k and n are
+            // null where the wallet does not hold the policy
+            o.push("isvalid", J::Bool(true));
+            o.push("address", J::Str(a.into()));
+            o.push("address_type", J::Str("pqmultisig".into()));
+            o.push("type", J::Str("pqmultisig".into()));
+            o.push(
+                "ismine",
+                J::Bool(
+                    self.book
+                        .owns_script(&yew_core::script::pq_multisig_script(&h))
+                        .is_some(),
+                ),
+            );
+            o.push("isscript", J::Bool(false));
+            o.push("pqscheme", J::from(yew_core::pq::SCHEME_FN_DSA_512 as i64));
+            o.push(
+                "pqmultisig",
+                J::obj()
+                    .with("policyhash", hex::encode(h))
+                    .with("k", J::Null)
+                    .with("n", J::Null),
+            );
         } else if let Some(script) = parse_taddr_script(self.network, a)
             .filter(|_| ykeys::parse_pq_yec_address(self.network, a).is_err())
         {

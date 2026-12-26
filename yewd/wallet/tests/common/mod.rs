@@ -77,6 +77,8 @@ pub struct Chain {
     pub pqready_height: Option<u64>,
     /// Bonsai's activation height, listed in `pqfeatures` with a later first-use height.
     pub bonsai_height: Option<u64>,
+    /// `pqfeatures.sharedsignatures` is listed with `nextblock: true` (beta7 SS §2.7).
+    pub shared_signatures: bool,
     /// The Sapling no-deposit height `getblockchaininfo.saplingNoDeposit` reports (none:
     /// the object is absent, as on a node without it).
     pub sapling_no_deposit: Option<u64>,
@@ -312,6 +314,13 @@ impl Node for MockNode {
                     if let Some(h) = c.bonsai_height {
                         v["pqfeatures"] = json!({"peerminimum": 0, "bonsai":
                             {"height": h, "useheight": h + 50, "nextblock": false}});
+                    }
+                    if c.shared_signatures {
+                        if v.get("pqfeatures").is_none() {
+                            v["pqfeatures"] = json!({"peerminimum": 0});
+                        }
+                        v["pqfeatures"]["sharedsignatures"] =
+                            json!({"height": 1, "useheight": 1, "nextblock": true});
                     }
                     if let Some(h) = c.sapling_no_deposit {
                         v["saplingNoDeposit"] =

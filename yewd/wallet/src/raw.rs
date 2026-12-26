@@ -342,9 +342,19 @@ pub fn solve(network: Network, s: &[u8]) -> (&'static str, Option<(i64, Vec<Stri
             return ("multisig", Some((m, addrs)));
         }
     }
-    if let Some(id) = yew_core::pq::pqpkh_of(s) {
-        let a = yew_core::keys::encode_pq_yec(network, &id).unwrap_or_default();
-        return ("pqpubkeyhash", Some((1, vec![a])));
+    // TX_PQPKH of schemes 1 and 2, and of scheme 3 (Bonsai, beta7) where the network has its
+    // address (`sqb…` is not made on mainnet); a Bonsai output without an address stays nonstandard
+    if let Some(id) = yew_core::pq::pq_coin_of(s) {
+        if let Some(a) = yew_core::keys::encode_pq_yec(network, &id) {
+            return ("pqpubkeyhash", Some((1, vec![a])));
+        }
+    }
+    // TX_PQMULTISIG (beta7 MS §3.7, ycash6 `Solver`): the `sqk…` address of its policy hash
+    if let Some(h) = yew_core::script::pq_multisig_hash(s) {
+        return (
+            "pqmultisig",
+            Some((1, vec![yew_core::keys::encode_pq_multisig(network, &h)])),
+        );
     }
     if yew_core::vault::parse_vault(s).is_some() {
         return ("vault", None);
@@ -737,25 +747,29 @@ mod tests {
         assert_eq!(script_num(&[0xff, 0x00]), 255);
     }
 
-    /// The node's `Solver` knows `TX_PQPKH` for schemes 1 and 2 only: a scheme 3 (Bonsai) output is
-    /// nonstandard, without an address.
+    /// `Solver` (beta7): `TX_PQPKH` of schemes 1, 2 and 3 with their addresses (a Bonsai output on
+    /// mainnet has none and stays nonstandard), `TX_PQMULTISIG` with its `sqk…` address.
     #[test]
-    fn a_scheme_3_output_is_nonstandard() {
-        for (op_n, prefix) in [(0x51, Some("rqs")), (0x52, Some("rqf")), (0x53, None)] {
+    fn the_beta7_forms_are_named() {
+        for (op_n, prefix) in [(0x51, "rqs"), (0x52, "rqf"), (0x53, "rqb")] {
             let spk = [&[0x20][..], &[7; 32], &[op_n, 0xc2]].concat();
             let json = script_pubkey_json(Network::Regtest, &spk, false).text();
-            match prefix {
-                Some(p) => {
-                    let (typ, dest) = solve(Network::Regtest, &spk);
-                    assert_eq!(typ, "pqpubkeyhash");
-                    assert!(dest.unwrap().1[0].starts_with(p));
-                    assert!(json.contains("addresses"), "{json}");
-                }
-                None => {
-                    assert_eq!(solve(Network::Regtest, &spk), ("nonstandard", None));
-                    assert!(!json.contains("addresses"), "{json}");
-                }
-            }
+            let (typ, dest) = solve(Network::Regtest, &spk);
+            assert_eq!(typ, "pqpubkeyhash");
+            assert!(dest.unwrap().1[0].starts_with(prefix));
+            assert!(json.contains("addresses"), "{json}");
         }
+        let bonsai = [&[0x20][..], &[7; 32], &[0x53, 0xc2]].concat();
+        assert_eq!(solve(Network::Mainnet, &bonsai), ("nonstandard", None));
+        let ms = yew_core::script::pq_multisig_script(&[9; 32]);
+        let (typ, dest) = solve(Network::Regtest, &ms);
+        assert_eq!(typ, "pqmultisig");
+        assert_eq!(
+            dest.unwrap().1,
+            vec![yew_core::keys::encode_pq_multisig(
+                Network::Regtest,
+                &[9; 32]
+            )]
+        );
     }
 }
