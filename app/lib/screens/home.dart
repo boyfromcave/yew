@@ -275,6 +275,13 @@ class _YecSplit extends StatelessWidget {
             'PQ · FN-DSA-512',
             b.yecPqFalconZat,
           ),
+          if (b.yecPqBonsaiZat > 0)
+            line(
+              const Key('yec-pq-bonsai'),
+              Icons.shield_outlined,
+              'PQ · Bonsai',
+              b.yecPqBonsaiZat,
+            ),
         ],
         if (app.pqUnindexed) note(app.api.pqUnindexedNote(), const Key('pq-unindexed')),
         if (app.behindNote.isNotEmpty) note(app.behindNote, const Key('server-behind')),
