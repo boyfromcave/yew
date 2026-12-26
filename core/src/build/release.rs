@@ -442,7 +442,7 @@ pub fn build_pq_coin_move(
             u.class.as_str()
         )));
     }
-    let id = crate::pq::pqpkh_of(&u.script).ok_or_else(|| {
+    let id = crate::pq::pq_coin_of(&u.script).ok_or_else(|| {
         WalletError::Other(format!(
             "pq-coin-script: {} is not a TX_PQPKH",
             coin.display()
@@ -474,7 +474,7 @@ fn pq_move(
     branch_id: u32,
 ) -> Result<ReleaseBuild, WalletError> {
     if matches!(key, CoinKey::Pq(k) if k.id() != *owner)
-        || crate::pq::pqpkh_of(script_pubkey) != Some(*owner)
+        || crate::pq::pq_coin_of(script_pubkey) != Some(*owner)
     {
         return Err(WalletError::Other(
             "the post-quantum key does not match the coin's script".into(),

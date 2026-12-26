@@ -715,7 +715,7 @@ pub async fn sync_with_progress(
             }
         }
         for u in &pq_rows {
-            if let Some(h) = crate::pq::pqpkh_of(&u.script).and_then(|id| own_pq.get(&id)) {
+            if let Some(h) = crate::pq::pq_coin_of(&u.script).and_then(|id| own_pq.get(&id)) {
                 wallet.store.insert_own_output(&u.outpoint, u.value, h)?;
                 wallet.store.mark_used(h)?;
             }
@@ -1095,7 +1095,7 @@ fn unread_coins(
             continue;
         };
         if !from_list
-            || crate::pq::pqpkh_of(&u.script).is_some() != pq
+            || crate::pq::pq_coin_of(&u.script).is_some() != pq
             || listed
                 .iter()
                 .any(|l| (l.txid, l.index) == (u.outpoint.txid, u.outpoint.n))
@@ -1151,7 +1151,7 @@ fn collect(
             for o in &mut tx.vout {
                 // Another address may turn out to be an own one.
                 let address = script::p2pkh_hash(&o.script_pubkey).is_some()
-                    || crate::pq::pqpkh_of(&o.script_pubkey).is_some()
+                    || crate::pq::pq_coin_of(&o.script_pubkey).is_some()
                     || script::pq_multisig_hash(&o.script_pubkey).is_some();
                 if !address {
                     o.script_pubkey
@@ -2310,7 +2310,7 @@ fn p2pkh_only(
 ) -> bool {
     let pays = |o: &TxOut| script::p2pkh_hash(&o.script_pubkey).is_some_and(|h| own.contains(&h));
     let own_pq_payee = |o: &TxOut| {
-        crate::pq::pqpkh_of(&o.script_pubkey).is_some_and(|id| own_pq.contains_key(&id))
+        crate::pq::pq_coin_of(&o.script_pubkey).is_some_and(|id| own_pq.contains_key(&id))
     };
     let spends = |i: &TxIn| {
         script::pushes(&i.script_sig)
@@ -2334,7 +2334,7 @@ fn own_payee(
     script::p2pkh_hash(&o.script_pubkey)
         .filter(|h| own.contains(h))
         .or_else(|| {
-            crate::pq::pqpkh_of(&o.script_pubkey)
+            crate::pq::pq_coin_of(&o.script_pubkey)
                 .and_then(|id| own_pq.get(&id))
                 .copied()
         })
@@ -2523,7 +2523,7 @@ async fn falcon_token_utxos(
         .store
         .utxos()?
         .into_iter()
-        .filter(|u| crate::pq::pqpkh_of(&u.script).is_some())
+        .filter(|u| crate::pq::pq_coin_of(&u.script).is_some())
         .map(|u| (u.outpoint, (u.script, u.value)))
         .collect();
     let mut fetched: HashMap<[u8; 32], Option<Transaction>> = HashMap::new();

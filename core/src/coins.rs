@@ -278,14 +278,15 @@ pub fn classify(
     }
 }
 
-/// The class of a `TX_PQPKH` output: [`UtxoClass::PqOwned`] when `is_own_pq` claims its key id,
-/// else `Foreign`; `None` when `script` is not `TX_PQPKH` (use [`classify`]). The sync's rows
+/// The class of a post-quantum coin, Bonsai included ([`crate::pq::pq_coin_of`]):
+/// [`UtxoClass::PqOwned`] when `is_own_pq` claims its key id, else `Foreign`; `None` when `script`
+/// is no post-quantum coin (use [`classify`]). The sync's rows
 /// for the `sq…` addresses use [`classify_pq_listed`], which adds the token marker.
 pub fn classify_pqpkh(
     script: &[u8],
     is_own_pq: impl Fn(&crate::pq::PqKeyId) -> bool,
 ) -> Option<UtxoClass> {
-    let id = crate::pq::pqpkh_of(script)?;
+    let id = crate::pq::pq_coin_of(script)?;
     Some(if is_own_pq(&id) {
         UtxoClass::PqOwned
     } else {
@@ -308,7 +309,7 @@ pub fn classify_pq_listed(
     is_own_pq: impl Fn(&crate::pq::PqKeyId) -> bool,
     tokens: &HashMap<OutPoint, u64>,
 ) -> (UtxoClass, u64) {
-    match crate::pq::pqpkh_of(script) {
+    match crate::pq::pq_coin_of(script) {
         Some(id) if is_own_pq(&id) => {
             if tokens.contains_key(outpoint) || value == TOKEN_VALUE {
                 (UtxoClass::Held, 0)

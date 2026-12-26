@@ -666,7 +666,7 @@ fn check_signed_locally(
                 "the signed transaction's inputs are not the selected coins",
             ));
         }
-        let id = crate::pq::pqpkh_of(&c.script)
+        let id = crate::pq::pq_coin_of(&c.script)
             .ok_or_else(|| other("a selected coin is not a post-quantum (TX_PQPKH) output"))?;
         let (_, pk) = crate::pq::parse_pqpkh_script_sig(&tx.vin[i].script_sig)
             .ok_or_else(|| other("a post-quantum input carries no signature"))?;
@@ -938,7 +938,7 @@ mod tests {
         let to = w.bonsai_address(1).unwrap();
         let p = send(&to, branch).unwrap();
         let (tx, _) = Transaction::parse(&p.raw).unwrap();
-        let paid = crate::pq::pqpkh_of(&tx.vout[0].script_pubkey);
+        let paid = crate::pq::pq_coin_of(&tx.vout[0].script_pubkey);
         assert_eq!(paid, Some(w.bonsai_key_id(1).unwrap()));
     }
 

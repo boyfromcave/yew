@@ -1144,8 +1144,8 @@ mod tests {
         assert_eq!(pq_scheme_name(4), None);
     }
 
-    /// Bonsai and Falcon multisig addresses are read and never paid: each parser of a payable
-    /// address refuses them with their own error.
+    /// Falcon multisig addresses are read and never paid, Bonsai ones are paid as plain YEC on the
+    /// test networks only: each parser of a payable address refuses the rest with their own error.
     #[test]
     fn bonsai_and_multisig_addresses_are_refused_where_one_is_paid() {
         let id = crate::pq::PqKeyId {
@@ -1153,8 +1153,9 @@ mod tests {
             hash: [0x42; 32],
         };
         for net in [Network::Mainnet, Network::Testnet, Network::Regtest] {
-            let bonsai = encode_pq_yec(net, &id).unwrap();
+            let bonsai = pq_yec_form(net, &id).unwrap();
             let multisig = encode_pq_multisig(net, &[0x42; 32]);
+            let test_net = net != Network::Mainnet;
             for (a, dest) in [
                 (&bonsai, YecDestination::Pq(id)),
                 (&multisig, YecDestination::PqMultisig([0x42; 32])),
@@ -1169,6 +1170,10 @@ mod tests {
                     ("yed", parse_yed_destination(net, a).map(|_| ())),
                     ("address", parse_address(net, a).map(|_| ())),
                 ] {
+                    if test_net && parser == "yec" && dest == YecDestination::Pq(id) {
+                        assert!(refused.is_ok(), "{parser} {a}: {refused:?}");
+                        continue;
+                    }
                     assert!(
                         refused.as_ref().is_err_and(own),
                         "{parser} {a}: {refused:?}"
@@ -1176,10 +1181,14 @@ mod tests {
                 }
             }
             let refused = parse_pq_yec_address(net, &bonsai);
-            assert!(
-                matches!(refused, Err(KeyError::BonsaiAddress(_))),
-                "{refused:?}"
-            );
+            if test_net {
+                assert!(matches!(refused, Ok(got) if got == id), "{refused:?}");
+            } else {
+                assert!(
+                    matches!(refused, Err(KeyError::BonsaiAddress(_))),
+                    "{refused:?}"
+                );
+            }
             let refused = parse_pq_yec_address(net, &multisig);
             assert!(
                 matches!(refused, Err(KeyError::WrongNetwork(..))),

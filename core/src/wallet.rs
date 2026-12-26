@@ -921,7 +921,7 @@ impl Wallet {
                 "pqbonsai-not-active: the next block has no post-quantum signatures".into(),
             ));
         }
-        let id = crate::pq::pqpkh_of(script_pubkey)
+        let id = crate::pq::pq_coin_of(script_pubkey)
             .filter(|id| id.scheme == crate::pq::SCHEME_BONSAI)
             .ok_or_else(|| WalletError::Other("the coin is not a Bonsai coin".into()))?;
         let hash_type = crate::params::SIGHASH_ALL;

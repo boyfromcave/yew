@@ -516,6 +516,18 @@ pub fn check_with_scripts(
             None => Ok(()),
         }
     };
+    // the post-quantum send and coin move pay Bonsai (test networks, from its first-use height:
+    // `Wallet::bonsai_usable_after`, asked by every builder before it builds); multisig stays shut
+    let no_multisig = |tx: &Transaction| -> Result<(), GateError> {
+        match tx
+            .vout
+            .iter()
+            .position(|o| script::pq_multisig_hash(&o.script_pubkey).is_some())
+        {
+            Some(i) => Err(GateError::PqOutputOnYecPath(i)),
+            None => Ok(()),
+        }
+    };
     let one_carrier_last = |name: &'static str| -> Result<(), GateError> {
         if carriers.len() != 1 || carriers[0] != tx.vin.len() - 1 {
             return Err(GateError::CarrierShape(name));
@@ -533,7 +545,7 @@ pub fn check_with_scripts(
             no_payload(&tx)?;
             let mut paid = 0;
             for o in &tx.vout {
-                match crate::pq::pqpkh_of(&o.script_pubkey) {
+                match crate::pq::pq_coin_of(&o.script_pubkey) {
                     Some(k) if k == id => paid += 1,
                     Some(_) => {
                         return Err(GateError::YecToPqShape(
@@ -643,7 +655,7 @@ pub fn check_with_scripts(
         }
         Path::PqSpend => {
             no_payload(&tx)?;
-            no_unpaid_form(&tx)?;
+            no_multisig(&tx)?;
             if let Some(i) = tx
                 .vout
                 .iter()
@@ -654,7 +666,7 @@ pub fn check_with_scripts(
         }
         Path::PqSweep(named) => {
             no_payload(&tx)?;
-            no_unpaid_form(&tx)?;
+            no_multisig(&tx)?;
             if tx.vin.len() != 1 {
                 return Err(GateError::VaultShape(path.name(), named.display()));
             }
@@ -729,7 +741,8 @@ fn is_pq_output(script: &[u8]) -> bool {
 
 /// A post-quantum output no send of this build may pay, scheme 3 or multisig: the gate's own refusal
 /// beside the address parser's (`keys::parse_yec_destination`), as a coin paid before its form's
-/// first-use height cannot be spent. A build that pays one of them opens it path by path.
+/// first-use height cannot be spent. Bonsai is open on the post-quantum send, the coin move and
+/// the payment to a post-quantum key (`no_multisig`, `Path::YecToPq`).
 fn is_unpaid_pq_output(script: &[u8]) -> bool {
     is_pq_output(script) && crate::pq::pqpkh_of(script).is_none()
 }
@@ -1451,8 +1464,9 @@ mod tests {
         }
     }
 
-    /// The paths that may pay post-quantum keys pay schemes 1 and 2 only: a scheme 3 or multisig
-    /// output is refused, also where the path names a scheme 3 key.
+    /// No path pays a multisig output. Scheme 3 (Bonsai) is paid by the post-quantum send, the coin
+    /// move and the payment to a named post-quantum key only; the other paths refuse it, also where
+    /// the path names a scheme 3 key.
     #[test]
     fn no_path_pays_a_form_this_build_must_not_pay() {
         let op = |b: u8| OutPoint {
@@ -1491,7 +1505,17 @@ mod tests {
             Path::Release,
             Path::Sweep,
         ] {
-            for bad in [spk(3), multisig.clone()] {
+            let bonsai_open = matches!(path, Path::PqSpend | Path::PqSweep(_));
+            if bonsai_open {
+                let outs = [p2pkh.clone(), (50_000, spk(3))];
+                assert_eq!(run(path, &outs, &[]), Ok(()), "{path:?} 3");
+            }
+            let bad_forms = if bonsai_open {
+                vec![multisig.clone()]
+            } else {
+                vec![spk(3), multisig.clone()]
+            };
+            for bad in bad_forms {
                 assert_eq!(
                     run(path, &[p2pkh.clone(), (50_000, bad)], &[]),
                     Err(GateError::PqOutputOnYecPath(1)),
@@ -1535,16 +1559,24 @@ mod tests {
             ] {
                 let outs = |s: Vec<u8>| [before, &[(50_000, s)]].concat();
                 let paid = run(path, &outs(spk(scheme)), &spk(scheme));
-                let expected = if scheme == 3 { refused } else { &Ok(()) };
+                let bonsai_open = matches!(path, Path::YecToPq(_));
+                let expected = if scheme == 3 && !bonsai_open {
+                    refused
+                } else {
+                    &Ok(())
+                };
                 assert_eq!(&paid, expected, "{path:?}");
                 let paid = run(path, &outs(multisig.clone()), &spk(scheme));
                 assert_eq!(&paid, refused, "{path:?} multisig");
             }
         }
         // beside the right recipient too
-        for bad in [spk(3), multisig] {
+        let other_key = Err(GateError::YecToPqShape(
+            "must not pay a post-quantum key other than the recipient",
+        ));
+        for (bad, refused) in [(spk(3), &other_key), (multisig, &to_pq)] {
             let outs = [(50_000, spk(2)), (40_000, bad)];
-            assert_eq!(run(Path::YecToPq(key(2)), &outs, &[]), to_pq);
+            assert_eq!(&run(Path::YecToPq(key(2)), &outs, &[]), refused);
         }
     }
 
