@@ -185,15 +185,8 @@ impl CosignerKeyRef {
     }
 }
 
-/// Signatures added to the count of a Bonsai key's signatures the wallet was shown, when its
-/// counter starts and whenever it is lifted: half its limit. The chain does not show what was signed
-/// and never handed out, nor what another copy of the phrase signs meanwhile. With half, one store
-/// makes at most 2^20 signatures with a key, so two stores of this wallet stay within the 2^21
-/// together. Three or more that a server hides the spends from, or a node wallet with the same
-/// phrase (it starts 1,024 above the chain and does not follow it), are outside that guarantee:
-/// the count is a lower bound. The key weakens slowly past its limit, with no cliff, and the half
-/// that is left is far more than a wallet key spends coins.
-pub const BONSAI_RESTORE_MARGIN: u64 = 1 << 20;
+/// Restore margin of a Bonsai key's counter: ycash6's `PQ_BONSAI_RESTORE_MARGIN` (src/wallet/pqbonsai.h).
+pub const BONSAI_RESTORE_MARGIN: u64 = 1024;
 
 /// A counted Bonsai signature ([`Wallet::sign_bonsai_digest`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1942,6 +1935,51 @@ mod tests {
             assert_eq!((w.bonsai_first_use_height(), compiled), (None, None));
             assert!(w.bonsai_usable_after(1_000_000).is_err(), "{network:?}");
         }
+    }
+
+    /// Restoring the same phrase twice starts each copy at the margin, never lowers a counter that
+    /// signed, and leaves the key far from its limit.
+    #[test]
+    fn restoring_twice_keeps_the_bonsai_key_usable() {
+        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+        let dir = std::env::temp_dir().join(format!("yew-bonsai-restore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str| {
+            let p = dir.join(name);
+            let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
+            let w = Wallet::from_parts(
+                Store::open(p.to_str().unwrap()).unwrap(),
+                Network::Regtest,
+                &seed,
+                None,
+            )
+            .unwrap();
+            w.set_regtest_bonsai_height(Some(101)).unwrap();
+            w
+        };
+        let first = open("a.sqlite");
+        let id = first.bonsai_key_id(0).unwrap();
+        assert_eq!(
+            first.start_bonsai_counter(&id, &[]).unwrap().used,
+            BONSAI_RESTORE_MARGIN
+        );
+        let signed = first.sign_bonsai_digest(&id, &[1; 32], 100).unwrap().number;
+        assert_eq!(signed, BONSAI_RESTORE_MARGIN + 1);
+        for name in ["b.sqlite", "c.sqlite"] {
+            let w = open(name);
+            assert_eq!(
+                w.start_bonsai_counter(&id, &[]).unwrap().used,
+                BONSAI_RESTORE_MARGIN
+            );
+        }
+        // a restart never lowers the counter that signed
+        assert_eq!(first.start_bonsai_counter(&id, &[]).unwrap().used, signed);
+        assert!(
+            3 * BONSAI_RESTORE_MARGIN < limit / 100,
+            "restores use up the key"
+        );
+        assert!(first.bonsai_signatures_left(&id, 1000).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A counter starts and is lifted to the margin above what was seen, and never above the key's
