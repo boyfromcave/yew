@@ -72,7 +72,11 @@ fn shielded_err(e: ShieldedError) -> JsValue {
 
 /// The contract's kind of a core error (`api.rs`'s `From<WalletError> for YewError`).
 fn wallet_err(e: WalletError) -> JsValue {
-    let kind = match &e {
+    err(wallet_kind(&e), e)
+}
+
+fn wallet_kind(e: &WalletError) -> &'static str {
+    match e {
         WalletError::Gate(_) => "gate",
         WalletError::Net(_) => "network",
         WalletError::Store(_) => "store",
@@ -85,8 +89,142 @@ fn wallet_err(e: WalletError) -> JsValue {
         | WalletError::Transfer(_)
         | WalletError::Mint(_)
         | WalletError::Other(_) => "build",
+    }
+}
+
+/// [`confirm_pq`] after `e`, the broadcast's error for the post-quantum preview `p` it took
+/// (`api.rs`'s `pq_send_refused`, `build::pq_send::answer_refusal`). Only the node's own refusal
+/// of a shared signature is answered: the send is built again with one signature per input, at
+/// `tip` under `branch_id`, and kept under the same id as a rebuilt send, which only
+/// [`confirm_rebuilt`] sends; the error is `rebuilt: <notice>`. Where it cannot be built again the
+/// error says so beside the server's words. Any other error passes unchanged and nothing is kept.
+fn pq_send_refused(
+    wallet: &Wallet,
+    previews: &mut HashMap<String, Preview>,
+    preview_id: String,
+    p: &yew_core::build::pq_send::PqSendPreview,
+    e: WalletError,
+    tip: u64,
+    branch_id: u32,
+) -> JsValue {
+    use yew_core::build::pq_send::{self, RefusalAnswer};
+    let side = match p.path {
+        yew_core::gate::Path::PqToSapling(_) => pq_send::SaplingSide::loaded(wallet).ok(),
+        _ => None,
     };
-    err(kind, e)
+    match pq_send::answer_refusal(wallet, side.as_ref(), p, e, tip, branch_id) {
+        RefusalAnswer::Stands(e) => wallet_err(e),
+        RefusalAnswer::Rebuilt(r) => {
+            let refusal = err("rebuilt", r.notice());
+            previews.insert(preview_id, Preview::PqRebuilt(r));
+            refusal
+        }
+        RefusalAnswer::NotRebuilt { refusal, message } => err(wallet_kind(&refusal), message),
+    }
+}
+
+/// The post-quantum preview under `preview_id`, taken out for its broadcast. `fee_zat` `None` is
+/// [`confirm`]: it never takes a rebuilt send (`rebuilt: <notice>`, the send stays).
+/// `Some` is [`confirm_rebuilt`]: the fee the user confirmed must be the rebuilt send's own. An
+/// unusual fee needs the acknowledgement of the send that is taken, never another's.
+fn take_pq(
+    previews: &mut HashMap<String, Preview>,
+    preview_id: &str,
+    fee_zat: Option<i64>,
+    accept_unusual_fee: Option<&str>,
+) -> Result<yew_core::build::pq_send::PqSendPreview, JsValue> {
+    use yew_core::build::{pq_send, terms};
+    let gone = || err("invalid", "This preview is no longer valid. Start again.");
+    match (previews.get(preview_id), fee_zat) {
+        (Some(Preview::Pq(p)), None) => {
+            terms::require_ack(&p.fee_guard, accept_unusual_fee).map_err(wallet_err)?
+        }
+        (Some(Preview::PqRebuilt(r)), None) => return Err(err("rebuilt", r.notice())),
+        (Some(Preview::PqRebuilt(r)), Some(_)) => {
+            pq_send::require_rebuilt_fee(r, fee_zat).map_err(|e| err("rebuilt", e))?;
+            terms::require_ack(&r.preview.fee_guard, accept_unusual_fee).map_err(wallet_err)?
+        }
+        _ => return Err(gone()),
+    }
+    match previews.remove(preview_id) {
+        Some(Preview::Pq(p)) => Ok(*p),
+        Some(Preview::PqRebuilt(r)) => Ok(r.preview),
+        _ => Err(gone()),
+    }
+}
+
+/// The rebuilt send kept under `preview_id`, as [`pq_send_rebuilt`] returns it.
+fn rebuilt_info(previews: &HashMap<String, Preview>, preview_id: &str) -> Result<JsValue, JsValue> {
+    match previews.get(preview_id) {
+        Some(Preview::PqRebuilt(r)) => to_js(&dto::pq_send_rebuilt(preview_id.to_string(), r)),
+        _ => Err(err(
+            "invalid",
+            "This preview is no longer valid. Start again.",
+        )),
+    }
+}
+
+/// The browser's handling of post-quantum previews around a broadcast ([`take_pq`],
+/// [`pq_send_refused`], [`rebuilt_info`]) over a preview map of its own, for the tests that run
+/// in the browser (`tests/shared.rs`). Not exported to the page.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct PqPreviewsForTest {
+    previews: HashMap<String, Preview>,
+}
+
+#[doc(hidden)]
+impl PqPreviewsForTest {
+    /// Keep `p` under `id`, as a preview call does.
+    pub fn hold(&mut self, id: &str, p: yew_core::build::pq_send::PqSendPreview) {
+        self.previews
+            .insert(id.to_string(), Preview::Pq(Box::new(p)));
+    }
+
+    /// [`take_pq`].
+    pub fn take(
+        &mut self,
+        id: &str,
+        fee_zat: Option<i64>,
+        accept_unusual_fee: Option<&str>,
+    ) -> Result<yew_core::build::pq_send::PqSendPreview, JsValue> {
+        take_pq(&mut self.previews, id, fee_zat, accept_unusual_fee)
+    }
+
+    /// [`pq_send_refused`].
+    pub fn refused(
+        &mut self,
+        wallet: &Wallet,
+        id: &str,
+        p: &yew_core::build::pq_send::PqSendPreview,
+        e: WalletError,
+        tip: u64,
+        branch_id: u32,
+    ) -> JsValue {
+        pq_send_refused(
+            wallet,
+            &mut self.previews,
+            id.to_string(),
+            p,
+            e,
+            tip,
+            branch_id,
+        )
+    }
+
+    /// [`rebuilt_info`].
+    pub fn rebuilt(&self, id: &str) -> Result<JsValue, JsValue> {
+        rebuilt_info(&self.previews, id)
+    }
+
+    /// What is kept under `id`: `"pq"`, `"rebuilt"` or nothing.
+    pub fn kept(&self, id: &str) -> Option<&'static str> {
+        match self.previews.get(id) {
+            Some(Preview::Pq(_)) => Some("pq"),
+            Some(Preview::PqRebuilt(_)) => Some("rebuilt"),
+            _ => None,
+        }
+    }
 }
 
 fn store_err(e: yew_core::store::StoreError) -> JsValue {
@@ -155,6 +293,9 @@ enum Preview {
     Release(ReleaseBuild),
     /// A send from one of the wallet's post-quantum addresses (`api::pq_send_preview`).
     Pq(Box<yew_core::build::pq_send::PqSendPreview>),
+    /// A refused shared send signed again (`build::pq_send::answer_refusal`), under the id of
+    /// the refused one: sent only by [`confirm_rebuilt`].
+    PqRebuilt(Box<yew_core::build::pq_send::Rebuilt>),
     /// `mint_start`: the carrier is funded and broadcast at confirm (the core's `mint_start`).
     MintStart {
         cents: u64,
@@ -1828,12 +1969,86 @@ pub async fn claim_preview(vault_txid: String) -> Result<JsValue, JsValue> {
 // Confirm
 // ---------------------------------------------------------------------------------------------
 
+/// The rebuilt send kept under `preview_id` after [`confirm`] answered `rebuilt: …`
+/// (`api::pq_send_rebuilt`): the send as it is now, the notice, the server's words and what the
+/// first preview showed. Show it before [`confirm_rebuilt`].
+#[wasm_bindgen]
+pub async fn pq_send_rebuilt(preview_id: String) -> Result<JsValue, JsValue> {
+    with_session(|s| Box::pin(async move { rebuilt_info(&s.previews, &preview_id) })).await
+}
+
+/// The second confirmation of a send that was signed again (`api::pq_send_confirm_rebuilt`),
+/// under the same `preview_id`. `fee_zat` is the fee the user confirmed: it must be the rebuilt
+/// send's own, else the call refuses with the notice and the send stays. An unusual fee needs
+/// the rebuilt send's own acknowledgement. A refusal of this send is final.
+#[wasm_bindgen]
+pub async fn confirm_rebuilt(
+    preview_id: String,
+    fee_zat: JsValue,
+    accept_unusual_fee: Option<String>,
+) -> Result<JsValue, JsValue> {
+    let fee_zat = amount_arg(&fee_zat, "fee_zat")?;
+    with_session(|s| {
+        Box::pin(async move { confirm_pq(s, preview_id, Some(fee_zat), accept_unusual_fee).await })
+    })
+    .await
+}
+
+/// [`confirm`] (`fee_zat` `None`) and [`confirm_rebuilt`] for a post-quantum send: the one place
+/// that broadcasts one.
+async fn confirm_pq(
+    s: &mut Session,
+    preview_id: String,
+    fee_zat: Option<i64>,
+    accept_unusual_fee: Option<String>,
+) -> Result<JsValue, JsValue> {
+    let p = take_pq(
+        &mut s.previews,
+        &preview_id,
+        fee_zat,
+        accept_unusual_fee.as_deref(),
+    )?;
+    s.ensure_conn().await?;
+    let Session {
+        wallet,
+        conn,
+        previews,
+        ..
+    } = &mut *s;
+    let conn = conn.as_mut().expect("connected");
+    let sent = yew_core::build::pq_send::broadcast(
+        wallet,
+        &mut conn.compact,
+        &mut conn.validator,
+        &p,
+        accept_unusual_fee.as_deref(),
+    )
+    .await;
+    let (txid, v) = match sent {
+        Ok(sent) => sent,
+        Err(e) => {
+            // the tip as the connection last knew it: the rebuild's expiry counts from it
+            let (tip, branch_id) = (conn.tip, conn.branch_id);
+            return Err(pq_send_refused(
+                wallet, previews, preview_id, &p, e, tip, branch_id,
+            ));
+        }
+    };
+    to_js(&dto::SendResult {
+        txid,
+        verdict: v.map(|v| v.verdict).unwrap_or_default(),
+        mint_id: None,
+    })
+}
+
 /// Broadcast a preview (`api::*_confirm`): the only path that signs (a private send or shield is
 /// proved here, seconds) and broadcasts, through both gate layers (`gate.rs`, D-W-5). A preview
 /// is consumed, except when the proving parameters are missing (`params: …`): run
 /// [`fetch_params`], then confirm again. A preview whose fee is flagged (`unusualFeeAck`) is
 /// confirmed only with that acknowledgement as `accept_unusual_fee` (review YEW-REVIEW-4 M2);
-/// without it the call refuses and the preview stays.
+/// without it the call refuses and the preview stays. A post-quantum send the server refuses
+/// because it shares one signature is signed again and kept, not sent (`rebuilt: <notice>`); this
+/// call never sends such a rebuild: [`confirm_rebuilt`] does.
 #[wasm_bindgen]
 pub async fn confirm(
     preview_id: String,
@@ -1841,10 +2056,15 @@ pub async fn confirm(
 ) -> Result<JsValue, JsValue> {
     with_session(|s| {
         Box::pin(async move {
+            if matches!(
+                s.previews.get(&preview_id),
+                Some(Preview::Pq(_) | Preview::PqRebuilt(_))
+            ) {
+                return confirm_pq(s, preview_id, None, accept_unusual_fee).await;
+            }
             let guard = match s.previews.get(&preview_id) {
                 Some(Preview::Yed(p)) => Some(&p.fee_guard),
                 Some(Preview::Release(p)) => Some(&p.fee_guard),
-                Some(Preview::Pq(p)) => Some(&p.fee_guard),
                 _ => None,
             };
             if let Some(g) = guard {
@@ -1903,24 +2123,12 @@ pub async fn confirm(
                         mint_id: None,
                     }
                 }
-                Preview::Pq(p) => {
-                    s.ensure_conn().await?;
-                    let Session { wallet, conn, .. } = &mut *s;
-                    let conn = conn.as_mut().expect("connected");
-                    let (txid, v) = yew_core::build::pq_send::broadcast(
-                        wallet,
-                        &mut conn.compact,
-                        &mut conn.validator,
-                        &p,
-                        accept_unusual_fee.as_deref(),
-                    )
-                    .await
-                    .map_err(wallet_err)?;
-                    dto::SendResult {
-                        txid,
-                        verdict: v.map(|v| v.verdict).unwrap_or_default(),
-                        mint_id: None,
-                    }
+                // taken above ([`confirm_pq`])
+                Preview::Pq(_) | Preview::PqRebuilt(_) => {
+                    return Err(err(
+                        "invalid",
+                        "This preview is no longer valid. Start again.",
+                    ))
                 }
                 Preview::Redeem(p) => {
                     s.ensure_conn().await?;

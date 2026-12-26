@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1021819802;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 405387963;
 
 // Section: executor
 
@@ -1080,6 +1080,45 @@ fn wire__crate__api__pq_send_confirm_impl(
         },
     )
 }
+fn wire__crate__api__pq_send_confirm_rebuilt_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "pq_send_confirm_rebuilt",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_preview_id = <String>::sse_decode(&mut deserializer);
+            let api_fee_zat = <i64>::sse_decode(&mut deserializer);
+            let api_accept_unusual_fee = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::api::YewError>((move || {
+                    let output_ok = crate::api::pq_send_confirm_rebuilt(
+                        api_preview_id,
+                        api_fee_zat,
+                        api_accept_unusual_fee,
+                    )?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__pq_send_preview_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1109,6 +1148,39 @@ fn wire__crate__api__pq_send_preview_impl(
             move |context| {
                 transform_result_sse::<_, crate::api::YewError>((move || {
                     let output_ok = crate::api::pq_send_preview(api_from, api_to, api_zat)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__pq_send_rebuilt_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "pq_send_rebuilt",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_preview_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::api::YewError>((move || {
+                    let output_ok = crate::api::pq_send_rebuilt(api_preview_id)?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -2187,6 +2259,7 @@ impl SseDecode for crate::api::ErrorKind {
             13 => crate::api::ErrorKind::Other,
             14 => crate::api::ErrorKind::NoteLookupNeeded,
             15 => crate::api::ErrorKind::AddressLinkingNeeded,
+            16 => crate::api::ErrorKind::SendRebuilt,
             _ => unreachable!("Invalid variant for ErrorKind: {}", inner),
         };
     }
@@ -2740,6 +2813,28 @@ impl SseDecode for crate::api::PqSendPreviewInfo {
             expiry_height: var_expiryHeight,
             txid: var_txid,
             from_private: var_fromPrivate,
+        };
+    }
+}
+
+impl SseDecode for crate::api::PqSendRebuiltInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_preview = <crate::api::PqSendPreviewInfo>::sse_decode(deserializer);
+        let mut var_notice = <String>::sse_decode(deserializer);
+        let mut var_refusal = <String>::sse_decode(deserializer);
+        let mut var_firstFeeZat = <i64>::sse_decode(deserializer);
+        let mut var_firstAmountZat = <i64>::sse_decode(deserializer);
+        let mut var_firstChangeZat = <i64>::sse_decode(deserializer);
+        let mut var_firstInputs = <u32>::sse_decode(deserializer);
+        return crate::api::PqSendRebuiltInfo {
+            preview: var_preview,
+            notice: var_notice,
+            refusal: var_refusal,
+            first_fee_zat: var_firstFeeZat,
+            first_amount_zat: var_firstAmountZat,
+            first_change_zat: var_firstChangeZat,
+            first_inputs: var_firstInputs,
         };
     }
 }
@@ -3333,27 +3428,29 @@ fn pde_ffi_dispatcher_primary_impl(
         29 => wire__crate__api__new_shielded_address_impl(port, ptr, rust_vec_len, data_len),
         30 => wire__crate__api__params_status_impl(port, ptr, rust_vec_len, data_len),
         31 => wire__crate__api__pq_send_confirm_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__pq_sources_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__private_pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__probe_server_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__receive_address_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__redeem_confirm_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__redeem_preview_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__release_confirm_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__release_preview_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__reset_fee_reference_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__reward_move_preview_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__reward_shield_preview_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__send_yec_confirm_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__send_yec_preview_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__send_yed_confirm_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__send_yed_preview_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__set_server_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__status_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__sync_now_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__unlock_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__vaults_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__pq_send_confirm_rebuilt_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__pq_send_rebuilt_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__pq_sources_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__private_pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__probe_server_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__receive_address_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__redeem_confirm_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__redeem_preview_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__release_confirm_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__release_preview_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__reset_fee_reference_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__reward_move_preview_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__reward_shield_preview_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__send_yec_confirm_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__send_yec_preview_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__send_yed_confirm_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__send_yed_preview_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__set_server_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__status_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__sync_now_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__unlock_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__vaults_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3371,8 +3468,8 @@ fn pde_ffi_dispatcher_sync_impl(
         10 => wire__crate__api__default_servers_impl(ptr, rust_vec_len, data_len),
         13 => wire__crate__api__generate_seed_words_impl(ptr, rust_vec_len, data_len),
         17 => wire__crate__api__is_unlocked_impl(ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__pq_unindexed_note_impl(ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__validate_address_impl(ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__pq_unindexed_note_impl(ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__validate_address_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3614,6 +3711,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::ErrorKind {
             Self::Other => 13.into_dart(),
             Self::NoteLookupNeeded => 14.into_dart(),
             Self::AddressLinkingNeeded => 15.into_dart(),
+            Self::SendRebuilt => 16.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -3920,6 +4018,29 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::PqSendPreviewInfo>
     for crate::api::PqSendPreviewInfo
 {
     fn into_into_dart(self) -> crate::api::PqSendPreviewInfo {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::PqSendRebuiltInfo {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.preview.into_into_dart().into_dart(),
+            self.notice.into_into_dart().into_dart(),
+            self.refusal.into_into_dart().into_dart(),
+            self.first_fee_zat.into_into_dart().into_dart(),
+            self.first_amount_zat.into_into_dart().into_dart(),
+            self.first_change_zat.into_into_dart().into_dart(),
+            self.first_inputs.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::PqSendRebuiltInfo {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::PqSendRebuiltInfo>
+    for crate::api::PqSendRebuiltInfo
+{
+    fn into_into_dart(self) -> crate::api::PqSendRebuiltInfo {
         self
     }
 }
@@ -4583,6 +4704,7 @@ impl SseEncode for crate::api::ErrorKind {
                 crate::api::ErrorKind::Other => 13,
                 crate::api::ErrorKind::NoteLookupNeeded => 14,
                 crate::api::ErrorKind::AddressLinkingNeeded => 15,
+                crate::api::ErrorKind::SendRebuilt => 16,
                 _ => {
                     unimplemented!("");
                 }
@@ -4978,6 +5100,19 @@ impl SseEncode for crate::api::PqSendPreviewInfo {
         <u32>::sse_encode(self.expiry_height, serializer);
         <String>::sse_encode(self.txid, serializer);
         <bool>::sse_encode(self.from_private, serializer);
+    }
+}
+
+impl SseEncode for crate::api::PqSendRebuiltInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <crate::api::PqSendPreviewInfo>::sse_encode(self.preview, serializer);
+        <String>::sse_encode(self.notice, serializer);
+        <String>::sse_encode(self.refusal, serializer);
+        <i64>::sse_encode(self.first_fee_zat, serializer);
+        <i64>::sse_encode(self.first_amount_zat, serializer);
+        <i64>::sse_encode(self.first_change_zat, serializer);
+        <u32>::sse_encode(self.first_inputs, serializer);
     }
 }
 

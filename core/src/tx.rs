@@ -48,6 +48,12 @@ pub enum TxError {
     /// 9,000 bytes for a post-quantum spend, 1,650 for every other input (quantum spec §2.3).
     #[error("scriptsig-size: input {0}'s scriptSig is {1} bytes, over the relay limit {2}")]
     ScriptSigSize(usize, usize, usize),
+    /// An input has no signature of its own and no shared one covers it ([`crate::pq_shared`]).
+    #[error("input {0} has an empty scriptSig and is in no shared signature group")]
+    EmptyScriptSig(usize),
+    /// A shared post-quantum signature could not be made or does not hold.
+    #[error("shared post-quantum signature, input {0}: {1}")]
+    SharedSignature(usize, &'static str),
 }
 
 /// The largest P2PKH scriptSig: `<DER sig (≤ 72) ‖ hashtype>` and `<33-byte key>`, each pushed
@@ -150,7 +156,29 @@ pub struct ShieldedSummary {
     pub value_balance: i64,
     /// A Yugen v4 transaction (group `YUGEN_VERSION_GROUP_ID`): its Yugen field was skipped.
     pub yugen: bool,
+    /// What a shared signature commits to of these parts.
+    pub hashes: ShieldedHashes,
 }
+
+/// The hashes of the parts besides the transparent one, as the node's signature messages have
+/// them (`PrecomputedTransactionData`, `src/script/interpreter.cpp`); zero for a part that is not
+/// there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShieldedHashes {
+    /// `hashJoinSplits`.
+    pub joinsplits: [u8; 32],
+    /// `hashShieldedSpends`: every spend without its authorization signature.
+    pub spends: [u8; 32],
+    /// `hashShieldedOutputs`.
+    pub outputs: [u8; 32],
+    /// The hash of the Yugen transfer (without the proofs).
+    pub yugen: [u8; 32],
+}
+
+/// The personalization of [`ShieldedHashes::spends`].
+pub(crate) const SPENDS_HASH_PERSON: &[u8; 16] = b"ZcashSSpendsHash";
+/// The personalization of [`ShieldedHashes::outputs`].
+pub(crate) const OUTPUTS_HASH_PERSON: &[u8; 16] = b"ZcashSOutputHash";
 
 impl ShieldedSummary {
     /// True when any shielded component is present.
@@ -188,6 +216,7 @@ impl Default for Transaction {
 /// Sizes of the shielded structures, for skipping them
 /// (`ycash-dd/src/primitives/transaction.h:78-152`, `src/zcash/Zcash.h`).
 const SPEND_DESCRIPTION_SIZE: usize = 32 + 32 + 32 + 32 + 192 + 64; // 384
+const SPEND_AUTH_SIG_SIZE: usize = 64;
 const OUTPUT_DESCRIPTION_SIZE: usize = 32 + 32 + 32 + 580 + 80 + 192; // 948
 const JOINSPLIT_GROTH_SIZE: usize = 1698;
 const JOINSPLIT_PHGR_SIZE: usize = 1802;
@@ -351,19 +380,30 @@ impl Transaction {
             // Counts come from the wire: a crafted transaction must end in a parse error, never
             // in an overflow (audit G-6).
             shielded.spends = r.compact_size()? as usize;
-            r.take(
+            let spends = r.take(
                 shielded
                     .spends
                     .checked_mul(SPEND_DESCRIPTION_SIZE)
                     .ok_or(TxError::Truncated(r.pos))?,
             )?;
+            if shielded.spends > 0 {
+                let unsigned: Vec<u8> = spends
+                    .chunks_exact(SPEND_DESCRIPTION_SIZE)
+                    .flat_map(|s| &s[..SPEND_DESCRIPTION_SIZE - SPEND_AUTH_SIG_SIZE])
+                    .copied()
+                    .collect();
+                shielded.hashes.spends = blake2b_256(SPENDS_HASH_PERSON, &unsigned);
+            }
             shielded.outputs = r.compact_size()? as usize;
-            r.take(
+            let outputs = r.take(
                 shielded
                     .outputs
                     .checked_mul(OUTPUT_DESCRIPTION_SIZE)
                     .ok_or(TxError::Truncated(r.pos))?,
             )?;
+            if shielded.outputs > 0 {
+                shielded.hashes.outputs = blake2b_256(OUTPUTS_HASH_PERSON, outputs);
+            }
         }
         if version >= 2 {
             shielded.joinsplits = r.compact_size()? as usize;
@@ -372,6 +412,7 @@ impl Transaction {
             } else {
                 JOINSPLIT_PHGR_SIZE
             };
+            let start = r.pos;
             r.take(
                 shielded
                     .joinsplits
@@ -379,7 +420,9 @@ impl Transaction {
                     .ok_or(TxError::Truncated(r.pos))?,
             )?;
             if shielded.joinsplits > 0 {
-                r.take(JOINSPLIT_PUBKEY_SIZE + JOINSPLIT_SIG_SIZE)?;
+                r.take(JOINSPLIT_PUBKEY_SIZE)?;
+                shielded.hashes.joinsplits = blake2b_256(b"ZcashJSplitsHash", &bytes[start..r.pos]);
+                r.take(JOINSPLIT_SIG_SIZE)?;
             }
         }
         if is_sapling_v4 && (shielded.spends > 0 || shielded.outputs > 0) {
@@ -391,7 +434,7 @@ impl Transaction {
                 return Err(TxError::Version(header, version_group_id)); // W-TX: no Sapling parts
             }
             shielded.yugen = true;
-            r.var_bytes()?; // transfer
+            shielded.hashes.yugen = blake2b_256(b"ZcashYugenTxHash", &r.var_bytes()?); // transfer
             let transfer_end = r.pos;
             r.var_bytes()?; // proof A
             r.var_bytes()?; // proof B
@@ -416,6 +459,34 @@ impl Transaction {
             used,
             body_end,
         ))
+    }
+
+    /// `hashPrevouts` (ZIP-243).
+    pub(crate) fn hash_prevouts(&self) -> [u8; 32] {
+        let mut b = Vec::with_capacity(36 * self.vin.len());
+        for i in &self.vin {
+            b.extend_from_slice(&i.prevout.txid);
+            b.extend_from_slice(&i.prevout.n.to_le_bytes());
+        }
+        blake2b_256(b"ZcashPrevoutHash", &b)
+    }
+
+    /// `hashSequence` (ZIP-243).
+    pub(crate) fn hash_sequence(&self) -> [u8; 32] {
+        let mut b = Vec::with_capacity(4 * self.vin.len());
+        for i in &self.vin {
+            b.extend_from_slice(&i.sequence.to_le_bytes());
+        }
+        blake2b_256(b"ZcashSequencHash", &b)
+    }
+
+    /// `hashOutputs` (ZIP-243).
+    pub(crate) fn hash_outputs(&self) -> [u8; 32] {
+        let mut b = Vec::new();
+        for o in &self.vout {
+            write_txout(&mut b, o);
+        }
+        blake2b_256(b"ZcashOutputsHash", &b)
     }
 
     /// The ZIP-243 signature hash of input `index` with `hash_type`, over `script_code` (the
@@ -443,30 +514,17 @@ impl Transaction {
         let zero = [0u8; 32];
 
         let hash_prevouts = if hash_type & ANYONECANPAY == 0 {
-            let mut b = Vec::with_capacity(36 * self.vin.len());
-            for i in &self.vin {
-                b.extend_from_slice(&i.prevout.txid);
-                b.extend_from_slice(&i.prevout.n.to_le_bytes());
-            }
-            blake2b_256(b"ZcashPrevoutHash", &b)
+            self.hash_prevouts()
         } else {
             zero
         };
         let hash_sequence = if hash_type & ANYONECANPAY == 0 && base != SINGLE && base != NONE {
-            let mut b = Vec::with_capacity(4 * self.vin.len());
-            for i in &self.vin {
-                b.extend_from_slice(&i.sequence.to_le_bytes());
-            }
-            blake2b_256(b"ZcashSequencHash", &b)
+            self.hash_sequence()
         } else {
             zero
         };
         let hash_outputs = if base != SINGLE && base != NONE {
-            let mut b = Vec::new();
-            for o in &self.vout {
-                write_txout(&mut b, o);
-            }
-            blake2b_256(b"ZcashOutputsHash", &b)
+            self.hash_outputs()
         } else if base == SINGLE && index < self.vout.len() {
             let mut b = Vec::new();
             write_txout(&mut b, &self.vout[index]);
@@ -606,9 +664,21 @@ impl Transaction {
     /// §2.3): an input whose scriptSig is a post-quantum spend (it parses as the chunked
     /// `<sig…> <s> <pk…> <p>`, optionally followed by a template selector) may use up to
     /// [`crate::pq::MAX_STANDARD_PQ_SCRIPTSIG`]; every other input [`MAX_STANDARD_SCRIPT_SIG`].
+    /// An empty scriptSig is refused: every input carries its own signature here.
     pub fn check_script_sig_sizes(&self) -> Result<(), TxError> {
+        self.check_shared_script_sig_sizes(&[])
+    }
+
+    /// [`Transaction::check_script_sig_sizes`] of a transaction that may share signatures:
+    /// `spent` is the coin of each input, and an empty scriptSig is accepted only for a member
+    /// of a group ([`crate::pq_shared::compute`]).
+    pub fn check_shared_script_sig_sizes(&self, spent: &[TxOut]) -> Result<(), TxError> {
+        let shared = crate::pq_shared::compute(self, spent)?;
         for (n, i) in self.vin.iter().enumerate() {
             let len = i.script_sig.len();
+            if len == 0 && !shared.as_ref().is_some_and(|s| s.is_member(n)) {
+                return Err(TxError::EmptyScriptSig(n));
+            }
             if len <= MAX_STANDARD_SCRIPT_SIG {
                 continue;
             }
@@ -665,7 +735,7 @@ fn write_txin(w: &mut Vec<u8>, i: &TxIn) {
     w.extend_from_slice(&i.sequence.to_le_bytes());
 }
 
-fn write_txout(w: &mut Vec<u8>, o: &TxOut) {
+pub(crate) fn write_txout(w: &mut Vec<u8>, o: &TxOut) {
     w.extend_from_slice(&(o.value as u64).to_le_bytes());
     write_compact_size(w, o.script_pubkey.len() as u64);
     w.extend_from_slice(&o.script_pubkey);
@@ -858,7 +928,11 @@ mod tests {
                 outputs: 1,
                 joinsplits: 0,
                 value_balance: -7,
-                yugen: false
+                yugen: false,
+                hashes: ShieldedHashes {
+                    outputs: blake2b_256(OUTPUTS_HASH_PERSON, &[0xab; OUTPUT_DESCRIPTION_SIZE]),
+                    ..ShieldedHashes::default()
+                },
             }
         );
         assert_eq!(t.serialize(), Err(TxError::Shielded));

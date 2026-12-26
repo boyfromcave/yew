@@ -1297,23 +1297,30 @@ fn multisig_address_and_cosigner_vectors() {
 }
 
 /// `pq_shared_vectors.json` and `pq_combined_vectors.json`: the core reads every transaction and
-/// recognises the coins of a group. The roles, digests and signatures wait for
-/// `yew_core::pq_shared`.
+/// gives every input the role the node gives it (`ComputePQShared`). A member spends the plain
+/// post-quantum script of a lower leader and has an empty scriptSig; a multisig, P2SH or P2PKH
+/// coin has no role.
 #[test]
 fn shared_and_combined_vectors_are_read() {
-    use yew_core::{pq, pq_shared, script};
-    for (file, format, count) in [
-        ("pq_shared_vectors.json", "ycash-pq-shared-vectors-1", 207),
+    use yew_core::pq_shared::{self, PqShareRole};
+    use yew_core::{pq, script};
+    // (cases, leaders, members, inputs without a role)
+    for (file, format, want) in [
+        (
+            "pq_shared_vectors.json",
+            "ycash-pq-shared-vectors-1",
+            [207, 160, 182, 168],
+        ),
         (
             "pq_combined_vectors.json",
             "ycash-pq-combined-vectors-1",
-            124,
+            [124, 140, 205, 187],
         ),
     ] {
         let v = load(file);
         assert_eq!(v["format"], format);
-        assert_eq!(rows(&v, "cases").len(), count);
-        let (mut members, mut multisig, mut bonsai, mut leaders) = (0, 0, 0, 0);
+        let mut seen = [rows(&v, "cases").len(), 0, 0, 0];
+        let (mut multisig, mut bonsai, mut marked) = (0, 0, 0);
         for c in rows(&v, "cases") {
             let name = c["name"].as_str().unwrap();
             let (tx, _) = Transaction::parse(&hex_field(c, "tx")).unwrap();
@@ -1324,32 +1331,51 @@ fn shared_and_combined_vectors_are_read() {
                     script_pubkey: hex_field(o, "script"),
                 })
                 .collect();
-            assert_eq!(
-                pq_shared::compute(&tx, &spent),
-                Err(pq::PqError::NotInBuild("shared post-quantum signatures")),
-                "{name}: check the roles here once shared signatures are in the build"
-            );
+            let shared = pq_shared::compute(&tx, &spent).unwrap();
+            let roles = shared.map_or(vec![PqShareRole::None; tx.vin.len()], |s| s.roles);
+            assert_eq!(roles.len(), rows(c, "roles").len(), "{name}");
+            let mut leader_of: Vec<(&[u8], usize)> = Vec::new();
             for (i, role) in rows(c, "roles").iter().enumerate() {
-                let spk = &spent[i].script_pubkey;
-                multisig += usize::from(script::pq_multisig_hash(spk).is_some());
+                let want = match role.as_str().unwrap() {
+                    "LEADER" => PqShareRole::Leader,
+                    "MEMBER" => PqShareRole::Member,
+                    "NONE" => PqShareRole::None,
+                    other => panic!("{name}: role {other}"),
+                };
+                assert_eq!(roles[i], want, "{name}: input {i}");
+                let spk = spent[i].script_pubkey.as_slice();
+                let is_multisig = script::pq_multisig_hash(spk).is_some();
+                multisig += usize::from(is_multisig);
                 let coin = pq::pq_coin_of(spk);
                 bonsai += usize::from(coin.is_some_and(|id| id.scheme == pq::SCHEME_BONSAI));
-                if role != "NONE" {
-                    assert!(coin.is_some(), "{name}: input {i}");
-                    let member = role == "MEMBER";
-                    assert_eq!(tx.vin[i].script_sig.is_empty(), member, "{name}: input {i}");
-                    members += usize::from(member);
-                    // the byte after a leader's signature, but for scriptSigs no signer makes
-                    let pushed = pq::parse_pqpkh_script_sig(&tx.vin[i].script_sig);
-                    if let (true, Some((sig, _))) = (role == "LEADER" && c["valid"] == true, pushed)
-                    {
-                        assert_eq!(sig.last(), Some(&pq_shared::SIGHASH_PQ_SHARED), "{name}");
-                        leaders += 1;
+                let empty = tx.vin[i].script_sig.is_empty();
+                match want {
+                    PqShareRole::Leader => {
+                        assert!(coin.is_some() && !empty, "{name}: input {i}");
+                        leader_of.push((spk, i));
+                        seen[1] += 1;
+                        // the byte after a leader's signature, but for scriptSigs no signer makes
+                        let pushed = pq::parse_pqpkh_script_sig(&tx.vin[i].script_sig);
+                        if let (true, Some((sig, _))) = (c["valid"] == true, pushed) {
+                            assert_eq!(sig.last(), Some(&pq_shared::SIGHASH_PQ_SHARED), "{name}");
+                            marked += 1;
+                        }
+                    }
+                    PqShareRole::Member => {
+                        assert!(coin.is_some() && empty, "{name}: input {i}");
+                        let leader = leader_of.iter().find(|(s, _)| *s == spk);
+                        assert!(leader.is_some_and(|(_, l)| *l < i), "{name}: input {i}");
+                        seen[2] += 1;
+                    }
+                    PqShareRole::None => {
+                        assert!(!is_multisig || coin.is_none(), "{name}: input {i}");
+                        seen[3] += 1;
                     }
                 }
             }
         }
-        assert!(members > 0 && leaders > 0, "{file}");
+        assert_eq!(seen, want, "{file}");
+        assert!(marked > 0, "{file}");
         assert_eq!(multisig > 0, file == "pq_combined_vectors.json", "{file}");
         assert!(bonsai > 0, "{file}");
     }

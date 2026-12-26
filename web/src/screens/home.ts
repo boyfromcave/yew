@@ -2,6 +2,7 @@ import { mount } from "../dom";
 import { clear, go, h } from "../dom";
 import { formatPriceLine, formatYec, formatYed } from "../format";
 import { rewardFeeZat } from "../core";
+import type { PqSendRebuilt } from "../core";
 import { HomeVm } from "../vm/home";
 import { errorCard, progressBar } from "../widgets";
 import { localize } from "../prefixes";
@@ -11,13 +12,23 @@ export function termsRefusedText(why: string): string {
   return `The FN-DSA-512 and YED balances cannot be computed: this server's fee terms were refused (${why}). Use another server.`;
 }
 
+/** A reward move the core signed again after the server refused its shared signature: the core's notice, the
+ *  new amount and fee against the first, and a button of its own. Nothing was sent. */
+function rewardRebuilt(vm: HomeVm, r: PqSendRebuilt): HTMLElement {
+  const p = r.preview;
+  return h("div", { "data-reward": "rebuilt", role: "alert" }, h("p", { class: "warn", "data-reward": "rebuilt-notice" }, r.notice),
+    h("p", { "data-reward": "rebuilt-text" }, `Moves ${formatYec(p.amountZat)} YEC (was ${formatYec(r.firstAmountZat)} YEC) at a fee of ${formatYec(p.feeZat)} YEC (was ${formatYec(r.firstFeeZat)} YEC).`),
+    p.feeNote ? h("p", { class: "small pending", "data-reward": "rebuilt-fee-note" }, p.feeNote) : null,
+    h("div", { class: "actions" }, h("button", { "data-reward": "confirm-rebuilt", on: { click: () => vm.confirmRewardRebuilt() } }, "Move at the new fee"), h("button", { class: "secondary", "data-reward": "cancel-rebuilt", on: { click: () => vm.cancelReward() } }, "Cancel")));
+}
+
 /** beta4: the mining rewards, apart from every balance: immature ones with the blocks left; the mature ones of
  *  one address moved to Sapling at the exact amount, from a public or a post-quantum address (the latter proved
  *  in this browser with the cached parameters, offered for download when missing). */
 function rewardsCard(vm: HomeVm): HTMLElement | null {
   const s = vm.state;
   // the card stays while a move is previewed or its result shown (the last reward's move empties the list)
-  if (!s.rewards.length && !s.rewardPreview && !s.rewardNote && !s.rewardParamsFor) return null;
+  if (!s.rewards.length && !s.rewardPreview && !s.rewardRebuilt && !s.rewardNote && !s.rewardParamsFor) return null;
   const by = new Map<string, { pq: boolean; mature: bigint; immature: { zat: string; n: number }[] }>();
   for (const r of s.rewards) {
     const g = by.get(r.address) ?? { pq: r.postQuantum, mature: 0n, immature: [] };
@@ -35,6 +46,7 @@ function rewardsCard(vm: HomeVm): HTMLElement | null {
     p ? h("div", { "data-reward": "preview" }, h("p", null, `Moves exactly ${formatYec(p.amountZat)} YEC into your private balance (the reward less the fee of ${formatYec(rewardFeeZat(p))} YEC), with no change.`),
       "feeNote" in p && p.feeNote ? h("p", { class: "small pending", "data-reward": "fee-note" }, p.feeNote) : null,
       h("div", { class: "actions" }, h("button", { "data-reward": "confirm", on: { click: () => vm.confirmReward() } }, "Move"), h("button", { class: "secondary", on: { click: () => vm.cancelReward() } }, "Cancel"))) : null,
+    s.rewardRebuilt ? rewardRebuilt(vm, s.rewardRebuilt) : null,
     s.rewardNote ? h("p", { class: "small", "data-reward": "note" }, s.rewardNote) : null,
     s.rewardParamsFor && !s.rewardFetching ? h("div", { class: "actions" }, h("button", { class: "secondary", "data-reward": "fetch-params", on: { click: () => vm.fetchParamsForReward() } }, "Download the proving parameters (52 MB, once) and continue")) : null,
     s.rewardFetching ? h("p", { class: "small", "data-reward": "fetching" }, `Downloading ${s.rewardFetching.name}: ${Math.floor((s.rewardFetching.bytesDone * 100) / Math.max(1, s.rewardFetching.bytesTotal))} %`) : null);

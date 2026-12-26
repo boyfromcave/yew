@@ -117,6 +117,18 @@ export interface MiningReward { address: string; postQuantum: boolean; outpoint:
 export type RewardPreview = MovePreview | PqSendPreview;
 /** The fee of a reward move, whichever its shape. */
 export function rewardFeeZat(p: RewardPreview): string { return "feeZat" in p ? p.feeZat : p.fee; }
+/** A post-quantum send the server refused for its shared signature, signed again with one signature per coin
+ *  and waiting for its own confirmation (`api::PqSendRebuiltInfo`). Nothing was sent. */
+export interface PqSendRebuilt {
+  /** The send as it is now: the same `previewId`, its own fee, amount, change, size and, when its fee is
+   *  unusual, its own `feeNote` and `unusualFeeAck`. */
+  preview: PqSendPreview;
+  /** The text to show: the server's words, the new fee against the first, every amount that changed. */
+  notice: string;
+  /** The server's own words for the refusal. */
+  refusal: string;
+  firstFeeZat: string; firstAmountZat: string; firstChangeZat: string; firstInputs: number;
+}
 /** A send from a post-quantum address before confirmation (`api::PqSendPreviewInfo`). */
 export interface PqSendPreview {
   previewId: string; from: string; schemeName: string; to: string; amountZat: string; amountBumped: boolean;
@@ -192,6 +204,11 @@ export interface Core {
   /** The ONLY path that signs and broadcasts; passes gate.rs. A preview with `unusualFeeAck`
    *  needs it back as `acceptUnusualFee` after a separate confirmation; without it the core refuses. */
   confirm(previewId: string, acceptUnusualFee?: string): Promise<Confirmed>;
+  /** The rebuilt send kept under `previewId` after `confirm` answered `rebuilt: …`: show it before `confirm_rebuilt`. */
+  pq_send_rebuilt(previewId: string): Promise<PqSendRebuilt>;
+  /** The second confirmation of a rebuilt send, under the same id. `feeZat` is the fee the user confirmed: the
+   *  core sends only when it is the rebuilt send's own. An unusual fee needs the rebuilt send's own acknowledgement. */
+  confirm_rebuilt(previewId: string, feeZat: string, acceptUnusualFee?: string): Promise<Confirmed>;
   export_wif(address: string): Promise<string>;
   import_wif(wif: string, birthday?: number): Promise<AddressPair>;
   /** The open wallet's network, or `network` when none is open. */
@@ -283,6 +300,8 @@ export class CoreClient implements Core {
   claimable() { return this.call<ClaimableItem[]>("claimable"); }
   claim_preview(vaultTxid: string) { return this.call<ClaimPreview>("claim_preview", vaultTxid); }
   confirm(previewId: string, acceptUnusualFee?: string) { return this.call<Confirmed>("confirm", previewId, acceptUnusualFee); }
+  pq_send_rebuilt(previewId: string) { return this.call<PqSendRebuilt>("pq_send_rebuilt", previewId); }
+  confirm_rebuilt(previewId: string, feeZat: string, acceptUnusualFee?: string) { return this.call<Confirmed>("confirm_rebuilt", previewId, feeZat, acceptUnusualFee); }
   export_wif(address: string) { return this.call<string>("export_wif", address); }
   import_wif(wif: string, birthday?: number) { return this.call<AddressPair>("import_wif", wif, birthday === undefined ? undefined : BigInt(birthday)); }
   validate_address(s: string, network?: string) { return this.call<AddressCheck>("validate_address", s, network); }

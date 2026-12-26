@@ -1061,6 +1061,41 @@ pub fn pq_send_preview(id: String, p: &yew_core::build::pq_send::PqSendPreview) 
     }
 }
 
+/// A post-quantum send the server refused for its shared signature, signed again with one
+/// signature per coin and waiting for its own confirmation (`api::PqSendRebuiltInfo`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PqSendRebuilt {
+    /// The send as it is now: the same `previewId`, its own fee, amount, change, size, txid and,
+    /// when its fee is unusual, its own `feeNote` and `unusualFeeAck`.
+    pub preview: PqSendPreview,
+    /// The text to show: the server's words, the new fee against the first, every amount that
+    /// changed.
+    pub notice: String,
+    /// The server's own words for the refusal.
+    pub refusal: String,
+    /// The fee the first preview showed, zat.
+    pub first_fee_zat: String,
+    /// The amount the first preview showed, zat.
+    pub first_amount_zat: String,
+    /// The change the first preview showed, zat.
+    pub first_change_zat: String,
+    /// The number of coins the first preview spent.
+    pub first_inputs: u32,
+}
+
+pub fn pq_send_rebuilt(id: String, r: &yew_core::build::pq_send::Rebuilt) -> PqSendRebuilt {
+    PqSendRebuilt {
+        preview: pq_send_preview(id, &r.preview),
+        notice: r.notice(),
+        refusal: r.refusal.clone(),
+        first_fee_zat: amt(r.first.fee),
+        first_amount_zat: amt(r.first.amount),
+        first_change_zat: amt(r.first.change),
+        first_inputs: r.first.inputs as u32,
+    }
+}
+
 /// A shape the app supports that this build cannot run (beta2 D-8), and why.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

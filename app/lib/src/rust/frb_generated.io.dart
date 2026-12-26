@@ -171,6 +171,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PqSendPreviewInfo dco_decode_pq_send_preview_info(dynamic raw);
 
   @protected
+  PqSendRebuiltInfo dco_decode_pq_send_rebuilt_info(dynamic raw);
+
+  @protected
   PqSource dco_decode_pq_source(dynamic raw);
 
   @protected
@@ -397,6 +400,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PqSendPreviewInfo sse_decode_pq_send_preview_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PqSendRebuiltInfo sse_decode_pq_send_rebuilt_info(
     SseDeserializer deserializer,
   );
 
@@ -679,6 +687,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_pq_send_preview_info(
     PqSendPreviewInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_pq_send_rebuilt_info(
+    PqSendRebuiltInfo self,
     SseSerializer serializer,
   );
 

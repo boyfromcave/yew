@@ -135,6 +135,13 @@ class RustWalletApi implements WalletApi {
       rust.pqSendConfirm(previewId: previewId, acceptUnusualFee: acceptUnusualFee);
 
   @override
+  Future<PqSendRebuiltInfo> pqSendRebuilt({required String previewId}) => rust.pqSendRebuilt(previewId: previewId);
+
+  @override
+  Future<SendResult> pqSendConfirmRebuilt({required String previewId, required int feeZat, String? acceptUnusualFee}) =>
+      rust.pqSendConfirmRebuilt(previewId: previewId, feeZat: feeZat, acceptUnusualFee: acceptUnusualFee);
+
+  @override
   Future<List<MiningReward>> miningRewards() => rust.miningRewards();
 
   @override
