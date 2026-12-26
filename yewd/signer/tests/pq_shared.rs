@@ -436,39 +436,47 @@ fn bonsai_signatures_are_counted_and_never_reuse_a_count_across_restart() {
     assert_eq!(refused(ask(&m, r)).0, refuse::KEY_MISMATCH);
 }
 
-/// beta7: an imported Bonsai key (`z_importpqkey 3:<60-byte seed>`) is signed through yew-core's
-/// counter under its own id, the count never repeats across a restart of the signer, and the dump
-/// writes its `pqseed=3:` line, which an import reads back as the same key.
+/// beta7, ycash6's Bonsai key format: an imported key (`3:<mode>:<index>:<seed>`, ycash6
+/// `src/pqkey.cpp:188`, with a dump's `pqsigcount=`) is counted from above the line's count plus
+/// the restore margin, never below; its count continues across a restart of the signer; the dump
+/// writes ycash6's `pqbonsai=` line (`src/wallet/pqbonsai.cpp:387`) with the current count, and a
+/// fresh signer importing that line resumes above it. The old `3:<seed>` form is refused.
 #[test]
 fn an_imported_bonsai_key_is_counted_and_dumped() {
     let d = dir("bonsai-imported");
     let seed = [0x5au8; yew_core::bonsai::SEED_SIZE];
     let key = yew_core::bonsai::BonsaiKey::from_seed(&seed, yew_core::bonsai::BonsaiMode::Regular);
     let script = yew_core::pq::pqpkh_script(&key.id()).unwrap();
-    let used = || {
+    let used = |d: &std::path::Path| {
         let store =
             yew_core::store::Store::open(&d.join("bonsai.sqlite").to_string_lossy()).unwrap();
         store.pq_sig_counter(&key.id()).unwrap().unwrap().used
     };
+    let margin = yew_core::wallet::BONSAI_RESTORE_MARGIN;
+    let given = 300_000u64;
     let c = core(&d);
-    // a 48-byte seed is not a Bonsai seed
+    let req = |sigcount| yewd_proto::PqImportRequest {
+        scheme: yew_core::pq::SCHEME_BONSAI,
+        index: None,
+        seed: hex::encode(seed),
+        mode: 0,
+        sigcount,
+    };
+    // the old "3:<seed>" form (no mode, no count) through a dump line is refused
     assert!(c
         .import_pq(&yewd_proto::PqImportRequest {
-            scheme: yew_core::pq::SCHEME_BONSAI,
-            index: None,
             seed: hex::encode([0x5au8; 48]),
+            ..req(None)
         })
         .is_err());
-    let q = c
-        .import_pq(&yewd_proto::PqImportRequest {
-            scheme: yew_core::pq::SCHEME_BONSAI,
-            index: None,
-            seed: hex::encode(seed),
-        })
-        .unwrap();
+    let q = c.import_pq(&req(Some(given))).unwrap();
     assert!(q.added && !q.own);
     assert_eq!(q.index, yewd_proto::IMPORTED_PQ_BASE);
     assert_eq!(q.pk, hex::encode(key.public_key()));
+    assert_eq!(used(&d), given + margin, "started above the line's count");
+    // a second import with a lower count never lowers it
+    c.import_pq(&req(Some(1))).unwrap();
+    assert_eq!(used(&d), given + margin);
     let kref = KeyRef::Pq {
         scheme: yew_core::pq::SCHEME_BONSAI,
         index: q.index,
@@ -488,33 +496,36 @@ fn an_imported_bonsai_key_is_counted_and_dumped() {
         )
         .unwrap();
     assert_eq!(yew_core::bonsai::verify(&pk, sig, &digest), Ok(true));
-    let start = yew_core::wallet::BONSAI_RESTORE_MARGIN;
-    assert_eq!(used(), start + 1);
+    assert_eq!(used(&d), given + margin + 1);
     drop(c);
     // a restart: the imported key is still held and its count continues
     let c = core(&d);
     let (tx, inputs, own) = bonsai_payment_of(kref, script.clone(), 2, 0x62);
-    let again = signed_tx(ask(&c, request(&tx, inputs, own, false)));
-    assert_eq!(used(), start + 3);
-    assert_ne!(again.vin[0].script_sig, signed.vin[0].script_sig);
-    // the dump writes the 60-byte seed; a fresh signer imports it back as the same key
+    signed_tx(ask(&c, request(&tx, inputs, own, false)));
+    let now = given + margin + 3;
+    assert_eq!(used(&d), now);
+    // the dump writes ycash6's line with the current count
     let path = d.join("dump.txt");
     c.dump(&yewd_proto::DumpRequest {
         path: path.display().to_string(),
-        lines: vec![yewd_proto::DumpLine::PqSeed {
-            scheme: yew_core::pq::SCHEME_BONSAI,
+        lines: vec![yewd_proto::DumpLine::PqBonsai {
             index: q.index,
-            index_text: u32::MAX.to_string(),
-            rest: "0".into(),
+            time: "2026-12-26T00:00:00Z".into(),
+            comment: format!("# owner=03{}", hex::encode(key.id().hash)),
         }],
         passphrase: None,
     })
     .unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        text.contains(&format!("pqseed=3:4294967295:{} 0", hex::encode(seed))),
-        "{text}"
+    assert_eq!(
+        text,
+        format!(
+            "pqbonsai=3:0:-1:{} 2026-12-26T00:00:00Z pqsigcount={now}:0 # owner=03{}\n",
+            hex::encode(seed),
+            hex::encode(key.id().hash)
+        )
     );
+    // a fresh signer reads it back and resumes above the dumped count
     let d2 = dir("bonsai-imported-2");
     let c2 = core(&d2);
     let back = c2
@@ -525,10 +536,60 @@ fn an_imported_bonsai_key_is_counted_and_dumped() {
         })
         .unwrap();
     assert_eq!(back.pq.len(), 1, "{text}");
-    assert_eq!(back.pq[0].scheme, yew_core::pq::SCHEME_BONSAI);
     assert_eq!(back.pq[0].pk, q.pk);
+    // above the dumped count by the margin, at most the key's limit (never below it)
+    let limit = yew_core::bonsai::BonsaiMode::Regular.signature_limit();
+    assert_eq!(used(&d2), (now + margin).min(limit));
+    assert!(used(&d2) > now);
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&d2);
+}
+
+/// A dump line ycashd writes (ycash6 `PQBonsaiDumpLine`, src/wallet/pqbonsai.cpp:387, key text by
+/// `EncodePQBonsaiKeyText`, src/pqkey.cpp:173: mode 0, index -1, the seed in lower-case hex) is
+/// imported by `importwallet` with its count; a `pqseed=3:` line (the old form) is refused.
+#[test]
+fn a_ycashd_bonsai_dump_line_is_imported_with_its_count() {
+    let d = dir("bonsai-ycashd-line");
+    let seed = [0x3du8; yew_core::bonsai::SEED_SIZE];
+    let key = yew_core::bonsai::BonsaiKey::from_seed(&seed, yew_core::bonsai::BonsaiMode::Regular);
+    let owner = format!("03{}", hex::encode(key.id().hash));
+    let line = format!(
+        "pqbonsai=3:0:-1:{} 2026-12-20T10:00:00Z pqsigcount=4096:0 # owner={owner}\n",
+        hex::encode(seed)
+    );
+    let path = d.join("ycashd-dump.txt");
+    std::fs::write(&path, line).unwrap();
+    let c = core(&d);
+    // the old form is not a Bonsai line: refused
+    let old = d.join("old-dump.txt");
+    std::fs::write(
+        &old,
+        format!("pqseed=3:4294967295:{} 0\n", hex::encode([0x3eu8; 60])),
+    )
+    .unwrap();
+    assert!(c
+        .import_dump(&yewd_proto::ImportDumpRequest {
+            path: old.display().to_string(),
+            zkeys: false,
+            members: None,
+        })
+        .is_err());
+    let back = c
+        .import_dump(&yewd_proto::ImportDumpRequest {
+            path: path.display().to_string(),
+            zkeys: false,
+            members: None,
+        })
+        .unwrap();
+    assert_eq!(back.pq.len(), 1);
+    assert_eq!(back.pq[0].pk, hex::encode(key.public_key()));
+    let store = yew_core::store::Store::open(&d.join("bonsai.sqlite").to_string_lossy()).unwrap();
+    assert_eq!(
+        store.pq_sig_counter(&key.id()).unwrap().unwrap().used,
+        4096 + yew_core::wallet::BONSAI_RESTORE_MARGIN
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Review of #96: below `pqfeatures.bonsai.useheight` (`bonsai_usable` false) a Bonsai input is

@@ -924,8 +924,9 @@ async fn z_validateaddress_answers_a_multisig_address() {
     }
 }
 
-/// beta7: `z_importpqkey "3:<60-byte seed>"` imports a Bonsai key: the address of the key the seed
-/// makes is the wallet's, a 48-byte seed under scheme 3 is refused.
+/// beta7, ycash6's form (src/wallet/rpcdump.cpp:471-486): `z_importpqkey "3:<mode>:<index>:<seed>"`
+/// imports a Bonsai key, also as a whole ycashd dump line (`pqbonsai=`, time, `pqsigcount=`,
+/// `# owner=`); the old `3:<seed>` form and a line whose owner is another key are refused.
 #[tokio::test]
 async fn z_importpqkey_imports_a_bonsai_key() {
     let node = MockNode::default();
@@ -935,28 +936,42 @@ async fn z_importpqkey_imports_a_bonsai_key() {
     let seed = [0x6bu8; yew_core::bonsai::SEED_SIZE];
     let id =
         yew_core::bonsai::BonsaiKey::from_seed(&seed, yew_core::bonsai::BonsaiMode::Regular).id();
-    let e = w
-        .call(
-            &node,
-            "z_importpqkey",
-            &[
-                json!(format!("3:{}", hex::encode([0x6bu8; 48]))),
-                json!(false),
-            ],
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(e.message, "the seed must be 60 bytes of hex");
-    let r = call_json(
-        &mut w,
-        &node,
-        "z_importpqkey",
-        &[json!(format!("3:{}", hex::encode(seed))), json!(false)],
-    )
-    .await;
+    let owner = hex::encode(id.to_bytes());
+    let refused = [
+        format!("3:{}", hex::encode(seed)),
+        format!("3:-1:{}", hex::encode(seed)),
+        format!("3:2:-1:{}", hex::encode(seed)),
+        format!(
+            "pqbonsai=3:0:-1:{} # owner=03{}",
+            hex::encode(seed),
+            "00".repeat(32)
+        ),
+    ];
+    for l in &refused {
+        let e = w
+            .call(&node, "z_importpqkey", &[json!(l), json!(false)])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.message, "invalid Bonsai key: \"3:<mode>:<index>:<120 hex>\"",
+            "{l}"
+        );
+    }
+    let line = format!(
+        "pqbonsai=3:0:-1:{} 2026-12-20T10:00:00Z pqsigcount=4096:0 # owner={owner}",
+        hex::encode(seed)
+    );
+    let r = call_json(&mut w, &node, "z_importpqkey", &[json!(line), json!(false)]).await;
     let yec = yew_core::keys::encode_pq_yec(Network::Regtest, &id).unwrap();
     assert_eq!(r["scheme"], 3, "{r}");
     assert_eq!(r["address"], yec.as_str(), "{r}");
     assert!(w.st.book.contains_key(&yec));
     assert!(w.book.pq_by_id(&id).is_some());
+    let store =
+        yew_core::store::Store::open(&d.join("signer").join("bonsai.sqlite").to_string_lossy())
+            .unwrap();
+    assert_eq!(
+        store.pq_sig_counter(&id).unwrap().unwrap().used,
+        4096 + yew_core::wallet::BONSAI_RESTORE_MARGIN
+    );
 }

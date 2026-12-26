@@ -3138,3 +3138,65 @@ async fn z_shieldcoinbase_shares_one_signature_per_address() {
     let spent = spent_of(&f, &tx);
     yew_core::pq_shared::verify(&tx, &spent, VAULT_BRANCH).unwrap();
 }
+
+/// Review A of #96: mainnet has no Bonsai (`bonsai_next` is false on mainnet whatever the node
+/// lists): a mainnet wallet whose node lists a Bonsai use height below the tip is refused
+/// `getnewaddress "pqbonsai"` (`pqbonsai-not-active`) and a payment to a Bonsai address (mainnet
+/// reads no Bonsai address, so that refusal is the address's).
+#[tokio::test]
+async fn mainnet_has_no_bonsai_whatever_the_use_height() {
+    let node = MockNode::default();
+    node.0.lock().unwrap().vault_height = Some(1);
+    genesis(&node);
+    for _ in 0..60 {
+        let h = node.0.lock().unwrap().blocks.len() as u32;
+        node.mine(vec![coinbase(h, vec![0x51], 0)], 0);
+    }
+    let tip = node.0.lock().unwrap().blocks.len() as u64 - 1;
+    node.0.lock().unwrap().bonsai_height = Some(tip - 50);
+    let d = dir("mainnet-bonsai");
+    let mut w = Wallet::open(
+        &d,
+        Network::Mainnet,
+        Box::new(TestSigner(yewd_signer::Keystore::from_mnemonic(
+            Network::Mainnet,
+            PHRASE,
+        ))),
+        0,
+    )
+    .unwrap();
+    w.sync(&node).await.unwrap();
+    assert_eq!(w.chain.bonsai_use, Some(tip as u32), "the node lists it");
+    let e = w
+        .call(&node, "getnewaddress", &[json!("pqbonsai")])
+        .await
+        .unwrap_err();
+    assert!(e.message.starts_with("pqbonsai-not-active"), "{e:?}");
+    let id = yew_core::pq::PqKeyId {
+        scheme: yew_core::pq::SCHEME_BONSAI,
+        hash: [0x44; 32],
+    };
+    let to = yew_core::keys::pq_yec_form(Network::Mainnet, &id).unwrap();
+    let from = w
+        .call(&node, "getnewaddress", &[])
+        .await
+        .unwrap()
+        .text()
+        .trim_matches('"')
+        .to_string();
+    let e = w
+        .call(
+            &node,
+            "z_sendmany",
+            &[json!(from), json!([{"address": to, "amount": 1.0}])],
+        )
+        .await
+        .unwrap_err();
+    // mainnet makes no Bonsai address, so the payment stops at the address, before the use height
+    assert!(
+        e.message.contains("unknown address format")
+            || e.message.starts_with("pqbonsai-not-active"),
+        "{e:?}"
+    );
+    assert!(node.0.lock().unwrap().sent.is_empty());
+}

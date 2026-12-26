@@ -545,6 +545,14 @@ pub enum DumpLine {
         index_text: String,
         rest: String,
     },
+    /// A Bonsai key, ycash6's line (`src/wallet/pqbonsai.cpp:387` `PQBonsaiDumpLine`):
+    /// `pqbonsai=3:<mode>:<index>:<seed hex> <time> pqsigcount=<used>:<exact> <comment>`, the key
+    /// text and the count filled in by the signer (`index` is the key reference's index).
+    PqBonsai {
+        index: u32,
+        time: String,
+        comment: String,
+    },
     /// `<the Sapling account's extended spending key> <rest>`.
     Sapling { rest: String },
     /// `# - recovery_phrase="<phrase>"`.
@@ -857,6 +865,70 @@ pub struct PqImportRequest {
     pub index: Option<u32>,
     /// 48 bytes (60 for a Bonsai key, scheme 3), hex.
     pub seed: String,
+    /// A Bonsai key's mode (0 regular, 1 custody; ycash6 `DecodePQBonsaiKeyText`).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub mode: u8,
+    /// A Bonsai key's signatures used, as the line gives it (`pqsigcount=<used>:…`): the counter
+    /// starts above it and above any count the signer already holds, never lower.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigcount: Option<u64>,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// ycash6's `EncodePQBonsaiKeyText` (`src/pqkey.cpp:173`): `3:<mode>:<index>:<seed hex>`, the
+/// index `-1` for a key that is not this wallet's own derivation.
+pub fn encode_bonsai_key_text(mode: u8, index: Option<u32>, seed: &[u8]) -> String {
+    let i = index.map_or("-1".to_string(), |i| i.to_string());
+    format!("3:{mode}:{i}:{}", hex::encode(seed))
+}
+
+/// A Bonsai key text, ycash6's `DecodePQBonsaiKeyText` (`src/pqkey.cpp:188`).
+pub struct BonsaiKeyText {
+    pub mode: u8,
+    pub index: Option<u32>,
+    pub seed: Vec<u8>,
+}
+
+impl Drop for BonsaiKeyText {
+    fn drop(&mut self) {
+        for b in self.seed.iter_mut() {
+            // SAFETY: `b` is a valid, exclusively borrowed `u8`.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+    }
+}
+
+/// Parse `3:<mode>:<index>:<seed hex>` (ycash6 `src/pqkey.cpp:188`): its error texts.
+pub fn decode_bonsai_key_text(text: &str) -> Result<BonsaiKeyText, &'static str> {
+    let f: Vec<&str> = text.split(':').collect();
+    if f.len() != 4 {
+        return Err("a Bonsai key must be \"3:<mode>:<index>:<seed hex>\"");
+    }
+    if f[0] != "3" {
+        return Err("not a Bonsai key: the scheme must be 3");
+    }
+    let mode = match f[1] {
+        "0" => 0,
+        "1" => 1,
+        _ => return Err("the Bonsai mode must be 0 (regular) or 1 (custody)"),
+    };
+    let index = if f[2] == "-1" {
+        None
+    } else {
+        let ok = !f[2].is_empty() && f[2].bytes().all(|c| c.is_ascii_digit());
+        match f[2].parse::<u64>() {
+            Ok(i) if ok && i < u64::from(u32::MAX) => Some(i as u32),
+            _ => return Err("the Bonsai key index must be -1 or a number from 0 to 4294967294"),
+        }
+    };
+    if f[3].len() != 120 {
+        return Err("the Bonsai seed must be 60 bytes of hex");
+    }
+    let seed = hex::decode(f[3]).map_err(|_| "the Bonsai seed must be 60 bytes of hex")?;
+    Ok(BonsaiKeyText { mode, index, seed })
 }
 
 /// An imported post-quantum key.

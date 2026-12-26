@@ -619,7 +619,7 @@ impl SignerCore {
                         hex::decode(&e.seed)
                             .map_err(|_| (refuse::FAILED, "an imported seed".to_string()))?,
                     );
-                    let key = crate::pqimported::bonsai_of(&seed)
+                    let key = crate::pqimported::bonsai_of(&seed, e.mode)
                         .map_err(|err| (refuse::FAILED, format!("imported key {index}: {err}")))?;
                     return Ok(Some(Derived::Bonsai(key)));
                 }
@@ -661,6 +661,63 @@ impl SignerCore {
         }
     }
 
+    /// yew-core's store of the Bonsai signature counters (`bonsai.sqlite`), opened at first use.
+    pub(crate) fn bonsai_store(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<yew_core::store::Store>>, Refused> {
+        let mut guard = self
+            .bonsai_counter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let path = self.dir.join("bonsai.sqlite");
+            let store = yew_core::store::Store::open(&path.to_string_lossy())
+                .map_err(|e| (refuse::FAILED, format!("the Bonsai counter: {e}")))?;
+            *guard = Some(store);
+        }
+        Ok(guard)
+    }
+
+    /// ycash6's `RestorePQBonsaiCount` (`src/wallet/pqbonsai.cpp:372`): the counter of `id` is
+    /// started if it has none, then lifted to `given` (a dump's `pqsigcount=`) plus the restore
+    /// margin, never lowered. Returns the counter.
+    pub(crate) fn restore_bonsai_count(
+        &self,
+        id: &yew_core::pq::PqKeyId,
+        given: Option<u64>,
+        limit: u64,
+    ) -> Result<yew_core::store::PqSigCounter, Refused> {
+        let guard = self.bonsai_store()?;
+        let store = guard.as_ref().expect("opened");
+        let fail = |e: String| (refuse::FAILED, format!("the Bonsai counter: {e}"));
+        yew_core::wallet::start_bonsai_counter_in(store, id).map_err(|e| fail(e.to_string()))?;
+        if let Some(g) = given {
+            let floor = g
+                .saturating_add(yew_core::wallet::BONSAI_RESTORE_MARGIN)
+                .min(limit);
+            store
+                .note_pq_signatures(id, &[], |_| floor)
+                .map_err(|e| fail(e.to_string()))?;
+        }
+        store
+            .pq_sig_counter(id)
+            .map_err(|e| fail(e.to_string()))?
+            .ok_or_else(|| fail("no counter".into()))
+    }
+
+    /// The counter of `id`, if it has one.
+    pub(crate) fn bonsai_count(
+        &self,
+        id: &yew_core::pq::PqKeyId,
+    ) -> Result<Option<yew_core::store::PqSigCounter>, Refused> {
+        let guard = self.bonsai_store()?;
+        guard
+            .as_ref()
+            .expect("opened")
+            .pq_sig_counter(id)
+            .map_err(|e| (refuse::FAILED, format!("the Bonsai counter: {e}")))
+    }
+
     /// The Bonsai counter store, opened and checked when `derived` has a Bonsai key: the next block
     /// has post-quantum signatures (`branch_id`), and every Bonsai key has a counter (started as
     /// yew-core starts one) with a signature left for each of its inputs. `None` without one.
@@ -693,16 +750,7 @@ impl SignerCore {
                 "pqbonsai-not-active: Bonsai is not usable at the next block (below its use height)",
             );
         }
-        let mut guard = self
-            .bonsai_counter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            let path = self.dir.join("bonsai.sqlite");
-            let store = yew_core::store::Store::open(&path.to_string_lossy())
-                .map_err(|e| (refuse::FAILED, format!("the Bonsai counter: {e}")))?;
-            *guard = Some(store);
-        }
+        let guard = self.bonsai_store()?;
         let store = guard.as_ref().expect("opened");
         for (id, n) in wanted.values() {
             yew_core::wallet::start_bonsai_counter_in(store, id)
