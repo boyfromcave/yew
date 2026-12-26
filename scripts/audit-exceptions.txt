@@ -1,2 +1,0 @@
-# Advisories whose patched version cannot be reached because a pinned upstream holds the crate back.
-# One per line: <RUSTSEC id> <reason>. Each is analysed in docs/security-review.md ("Dependency audit").
