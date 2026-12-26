@@ -293,24 +293,24 @@ pub fn conventional_fee_bytes(
 /// The transparent value of a wallet split by address type and post-quantum scheme (beta2 item
 /// 15: ycashd's `GetWalletBalanceSplit`, `z_gettotalbalance`'s `transparent_ecc`/`transparent_pq`/
 /// `pq_by_scheme`). Add each counted coin with [`TypeSplit::add`]; ECC is the total less the
-/// post-quantum part.
+/// post-quantum part. The rule of ycash6's `PQSchemeOfScript` (`src/wallet/rpcwallet.cpp`, beta7
+/// at `5d38e8e71`): a Falcon multisig coin counts under scheme 2, a Bonsai coin under scheme 3.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypeSplit {
     /// Every coin added, zat.
     pub transparent: i64,
-    /// The `TX_PQPKH` part by scheme number (index 1 SLH-DSA, 2 FN-DSA-512; 0 unused).
+    /// The schemes 1 and 2 part by scheme number (index 1 SLH-DSA, 2 FN-DSA-512 with Falcon
+    /// multisig; 0 unused).
     pub pq: [i64; 3],
-    /// The Bonsai (scheme 3) part, counted as ECC (as the node).
+    /// The Bonsai (scheme 3) part, post-quantum.
     pub bonsai: i64,
-    /// The Falcon multisig part.
+    /// The Falcon multisig part, also in `pq[2]`.
     pub multisig: i64,
 }
 
 impl TypeSplit {
-    /// Count a coin of `value` zat paying `script`. A scheme 3 coin goes to [`TypeSplit::bonsai`],
-    /// which stays out of [`TypeSplit::pq_total`]: the node's `PQSchemeOfScript` (ycash6
-    /// `src/wallet/rpcwallet.cpp`) matches `OP_1`/`OP_2` only, so `GetWalletBalanceSplit` counts a
-    /// Bonsai coin as ECC, with or without Bonsai built.
+    /// Count a coin of `value` zat paying `script`: `TX_PQPKH` under its scheme (Bonsai in
+    /// [`TypeSplit::bonsai`]), Falcon multisig under scheme 2, any other script as ECC.
     pub fn add(&mut self, script: &[u8], value: i64) {
         self.transparent += value;
         if let Some(id) = pq::pq_coin_of(script) {
@@ -321,22 +321,21 @@ impl TypeSplit {
             }
         } else if crate::script::pq_multisig_hash(script).is_some() {
             self.multisig += value;
+            self.pq[pq::SCHEME_FN_DSA_512 as usize] += value;
         }
     }
 
-    /// The post-quantum part: schemes 1 and 2 and Falcon multisig, which is post-quantum (the
-    /// rule this wallet follows; Bonsai is not counted, as the node's `PQSchemeOfScript` reads
-    /// `OP_1`/`OP_2` only).
+    /// The post-quantum part: schemes 1 to 3, Falcon multisig in scheme 2.
     pub fn pq_total(&self) -> i64 {
-        self.pq[1] + self.pq[2] + self.multisig
+        self.pq[1] + self.pq[2] + self.bonsai
     }
 
-    /// The ECC part: P2PKH, any other non-post-quantum script and Bonsai.
+    /// The ECC part: P2PKH and any other non-post-quantum script.
     pub fn ecc(&self) -> i64 {
         self.transparent - self.pq_total()
     }
 
-    /// The part of `scheme` (0 outside the registry); multisig coins are in none.
+    /// The part of `scheme` (0 outside the registry); Falcon multisig is in scheme 2.
     pub fn scheme(&self, scheme: u8) -> i64 {
         if scheme == pq::SCHEME_BONSAI {
             return self.bonsai;
@@ -926,17 +925,21 @@ mod tests {
         s.add(&pq_script(2, 2), 9);
         assert_eq!((s.transparent, s.ecc(), s.pq_total()), (579, 500, 79));
         assert_eq!((s.scheme(1), s.scheme(2), s.scheme(9)), (70, 9, 0));
-        // ycash6 `PQSchemeOfScript`: OP_1 and OP_2 only, the rest of the total is ECC
+        // ycash6 `PQSchemeOfScript` (beta7): Bonsai is scheme 3, post-quantum
         s.add(&pq_script(3, 3), 1_000);
-        assert_eq!((s.transparent, s.ecc(), s.pq), (1_579, 1_500, [0, 70, 9]));
-        // Falcon multisig is post-quantum, not ECC
+        assert_eq!((s.transparent, s.ecc(), s.pq_total()), (1_579, 500, 1_079));
+        assert_eq!((s.pq, s.scheme(3)), ([0, 70, 9], 1_000));
+        // Falcon multisig is post-quantum and counts under scheme 2
         s.add(&multisig_script(), 20_000);
         assert_eq!(
             (s.transparent, s.ecc(), s.pq_total()),
-            (21_579, 1_500, 20_079)
+            (21_579, 500, 21_079)
         );
-        assert_eq!((s.scheme(3), s.multisig), (1_000, 20_000));
-        assert_eq!((s.scheme(1), s.scheme(2)), (70, 9));
+        assert_eq!(
+            (s.scheme(2), s.multisig, s.scheme(3)),
+            (20_009, 20_000, 1_000)
+        );
+        assert_eq!(s.scheme(1), 70);
     }
 
     /// The shared shape: one full input per address; the signature checks are counted per input all

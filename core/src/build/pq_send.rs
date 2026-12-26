@@ -585,9 +585,10 @@ fn build(
         .collect();
     let (rate, cap) = (terms.fee_rate_zat_per_kb, terms.max_fee_zat);
     // PQREADY is checked above;
-    // the node's IsPQFeatureUsable at the next block; a Bonsai key signs each input on its own,
-    // through its signature counter (`sign_own_coin`)
-    let share = matches!(key, CoinKey::Pq(_)) && share_from.is_some_and(|h| tip + 1 >= h);
+    // the node's IsPQFeatureUsable at the next block; a Bonsai group also needs PQ_BONSAI (shared
+    // signatures spec §2: schemes 1 to 3), and its one signature is counted like any other
+    let share = share_from.is_some_and(|h| tip + 1 >= h)
+        && (matches!(key, CoinKey::Pq(_)) || wallet.bonsai_usable_after(tip).is_ok());
     let mut p = if reward {
         if coins.is_empty() {
             return Err(other(
@@ -669,11 +670,17 @@ fn build(
     }
     let spent = spent_outs(&p.selected);
     if shared {
-        // `share` is never set for a Bonsai key (above)
-        let CoinKey::Pq(pq_key) = &key else {
-            return Err(other("a Bonsai address signs each input on its own"));
-        };
-        pq_shared::sign_group(&mut tx, &spent, pq_key, branch_id)?;
+        match &key {
+            CoinKey::Pq(pq_key) => pq_shared::sign_group(&mut tx, &spent, pq_key, branch_id)?,
+            CoinKey::Bonsai => {
+                let script =
+                    crate::pq::pqpkh_script(&id).ok_or_else(|| other("not a Bonsai coin"))?;
+                pq_shared::sign_group_with(&mut tx, &spent, &script, branch_id, |d| {
+                    let s = wallet.sign_bonsai_digest(&id, d, tip)?;
+                    Ok::<_, WalletError>((s.signature, s.public_key.to_vec()))
+                })?;
+            }
+        }
         // A second line: `sign_group` has verified its own signature, and nothing changes `tx`
         // between here and the bytes.
         pq_shared::verify(&tx, &spent, branch_id)?;
@@ -1268,20 +1275,89 @@ mod tests {
         assert_eq!(paid, Some(w.bonsai_key_id(1).unwrap()));
     }
 
-    /// A Bonsai key never shares a signature, even where shared signatures are usable: each input
-    /// is signed on its own through the key's counter.
+    /// Ten Bonsai coins share one signature where shared signatures and Bonsai are both usable
+    /// (shared signatures spec §2: schemes 1 to 3): one leader signature, nine empty members, one
+    /// signature counted, and the size and fee of the shared-fee rule.
     #[test]
-    fn a_bonsai_key_never_shares_a_signature() {
+    fn ten_bonsai_coins_share_one_signature() {
         let branch = params::PQREADY_BRANCH_ID;
-        let values = [3_000_000, 2_000_000];
+        let values = [1_000_000i64; 10];
         let (w, id, from) = bonsai_wallet(&values);
         w.start_bonsai_counter(&id, &[]).unwrap();
         let start = signatures(&w, &id).unwrap();
         w.set_share_from_for_test(Some(0));
-        let p = build_pq_send(&w, &from, &ecc_to(), 4_000_000, 100, branch).unwrap();
-        assert!(!p.shared);
-        assert_eq!(signatures(&w, &id), Some(start + 2), "one an input");
-        check_bonsai_inputs(&p.raw, &id, &values, branch);
+        let p = build_pq_send(&w, &from, &ecc_to(), 9_000_000, 100, branch).unwrap();
+        assert!(p.shared && p.inputs.len() == 10);
+        assert_eq!(
+            signatures(&w, &id),
+            Some(start + 1),
+            "one signature for the group"
+        );
+        let (tx, _) = Transaction::parse(&p.raw).unwrap();
+        let script = crate::pq::pqpkh_script(&id).unwrap();
+        assert_eq!(tx.vin[0].script_sig.len(), 7_902);
+        assert!(
+            tx.vin[1..].iter().all(|i| i.script_sig.is_empty()),
+            "nine empty members"
+        );
+        let spent: Vec<TxOut> = values
+            .iter()
+            .map(|v| TxOut {
+                value: *v,
+                script_pubkey: script.clone(),
+            })
+            .collect();
+        pq_shared::verify(&tx, &spent, branch).unwrap();
+        assert_eq!(tx.vout[1].script_pubkey, script, "change to the source");
+        assert_eq!(p.amount + p.fee + p.change, 10_000_000);
+        // the leader's 7,945 bytes, 41 a member, 78 of outputs, 29 around them
+        let size = 7_945 + 9 * 41 + 34 + 44 + 29;
+        assert_eq!(p.raw.len(), size);
+        let sizes: Vec<usize> = tx.vin.iter().map(|i| i.script_sig.len()).collect();
+        let conventional = tx.zip317_conventional_fee(&sizes).unwrap();
+        assert_eq!(p.fee, w.pq_terms().fee(size).max(conventional));
+    }
+
+    /// `verify_leader` checks a Bonsai (scheme 3) leader: the group's own signature holds, one
+    /// changed byte of it does not.
+    #[test]
+    fn verify_leader_checks_a_bonsai_leader() {
+        let branch = params::PQREADY_BRANCH_ID;
+        let values = [1_000_000i64; 3];
+        let (w, id, from) = bonsai_wallet(&values);
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        w.set_share_from_for_test(Some(0));
+        let p = build_pq_send(&w, &from, &ecc_to(), 2_500_000, 100, branch).unwrap();
+        assert!(p.shared);
+        let (mut tx, _) = Transaction::parse(&p.raw).unwrap();
+        let script = crate::pq::pqpkh_script(&id).unwrap();
+        let spent: Vec<TxOut> = values
+            .iter()
+            .map(|v| TxOut {
+                value: *v,
+                script_pubkey: script.clone(),
+            })
+            .collect();
+        let shared = pq_shared::compute(&tx, &spent).unwrap().unwrap();
+        pq_shared::verify_leader(&tx, &shared, 0, &script, branch).unwrap();
+        tx.vin[0].script_sig[10] ^= 1;
+        let e = pq_shared::verify_leader(&tx, &shared, 0, &script, branch).unwrap_err();
+        assert!(e.to_string().contains("does not verify"), "{e}");
+    }
+
+    /// Below the Bonsai height no Bonsai group is built and no signature is counted, even where
+    /// shared signatures are usable: PQ_BONSAI is not active there.
+    #[test]
+    fn no_bonsai_group_below_the_bonsai_height() {
+        let branch = params::PQREADY_BRANCH_ID;
+        let (w, id, from) = bonsai_wallet(&[1_000_000; 10]);
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        let start = signatures(&w, &id).unwrap();
+        w.set_regtest_bonsai_height(Some(200)).unwrap();
+        w.set_share_from_for_test(Some(0));
+        let e = build_pq_send(&w, &from, &ecc_to(), 9_000_000, 100, branch).unwrap_err();
+        assert!(e.to_string().contains("pqbonsai-not-active"), "{e}");
+        assert_eq!(signatures(&w, &id), Some(start), "none was used");
     }
 
     /// A send of two inputs from a key with one signature left is refused before the first input
