@@ -72,6 +72,13 @@ pub struct Balances {
     /// above cannot be trusted while this is set (real-stack run WEB-REAL LOW-5): the screens
     /// show the reason, never 0.
     pub terms_refused: Option<String>,
+    /// [`Balances::pq_zat`] at Bonsai keys (beta7, test networks only).
+    pub pq_bonsai_zat: String,
+    /// YEC at the Falcon multisig addresses the wallet follows (`api::Balances::yec_multisig_zat`):
+    /// post-quantum, in no spendable total.
+    pub multisig_zat: String,
+    /// SLH-DSA + FN-DSA-512 + Falcon multisig: every post-quantum YEC shown (Bonsai apart).
+    pub pq_total_zat: String,
 }
 
 pub fn balances(
@@ -81,8 +88,16 @@ pub fn balances(
     sync_height: u64,
     staged_for_mint_zat: i64,
     terms_refused: Option<String>,
+    multisig_zat: i64,
 ) -> Balances {
+    let slh = b
+        .yec_pq_by_scheme
+        .scheme(yew_core::pq::SCHEME_SLH_DSA_SHA2_128S);
+    let falcon = b.yec_pq_by_scheme.scheme(yew_core::pq::SCHEME_FN_DSA_512);
     Balances {
+        pq_bonsai_zat: amt(b.yec_pq_by_scheme.scheme(yew_core::pq::SCHEME_BONSAI)),
+        multisig_zat: amt(multisig_zat),
+        pq_total_zat: amt(slh + falcon + multisig_zat),
         yec_zat: amt(b.yec_zat),
         yec_reserved_zat: amt(b.yec_reserved_zat),
         yec_pending_zat: amt(b.yec_pending_zat),
@@ -1104,4 +1119,146 @@ pub struct Unavailable {
     pub shape: &'static str,
     /// One line for the screen.
     pub reason: &'static str,
+}
+
+// ---------------------------------------------------------------------------------------------
+// beta7 (CL-14): feature states, Bonsai keys, Falcon multisig (`api.rs`'s types of the same names)
+
+/// One post-quantum feature: `state` is `unavailable`, `off`, `scheduled` or `active`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureInfo {
+    pub name: String,
+    pub state: String,
+    pub height: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PqFeatures {
+    pub next_height: u64,
+    pub shared_signatures: FeatureInfo,
+    pub multisig: FeatureInfo,
+    pub bonsai: FeatureInfo,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BonsaiKeyInfo {
+    pub index: u32,
+    pub address: String,
+    pub signatures_used: String,
+    pub signatures_left: String,
+    pub signature_limit: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CosignerKeyInfo {
+    pub index: u32,
+    pub address: String,
+}
+
+/// A shared address; `address` is empty until its account file was saved.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultisigAccountInfo {
+    pub id: String,
+    pub address: String,
+    pub saved: bool,
+    pub k: u32,
+    pub n: u32,
+    pub label: String,
+    pub key_addresses: Vec<String>,
+    pub own_key: Option<u32>,
+    pub balance_zat: String,
+    pub locked_zat: String,
+    pub coins: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultisigInput {
+    pub outpoint: String,
+    pub amount_zat: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultisigOutput {
+    pub address: String,
+    pub amount_zat: String,
+    pub change: bool,
+}
+
+/// A multisig payment as computed from its transaction; `text` is the payment file.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultisigDraftInfo {
+    pub id: String,
+    pub text: String,
+    pub from: String,
+    pub inputs: Vec<MultisigInput>,
+    pub outputs: Vec<MultisigOutput>,
+    pub fee_zat: String,
+    pub expiry_height: u32,
+    pub signed: u32,
+    pub needed: u32,
+    pub signers: Vec<String>,
+    pub invalid_signers: Vec<String>,
+    pub checked: bool,
+    pub complete: bool,
+    pub notes: Vec<String>,
+    pub unusual_fee_ack: Option<String>,
+    pub fee_note: Option<String>,
+}
+
+pub fn multisig_draft(
+    network: Network,
+    d: &yew_core::multisig_send::MultisigDraft,
+    checked: bool,
+    guard: Option<yew_core::build::terms::FeeGuard>,
+) -> MultisigDraftInfo {
+    let v = d.view();
+    let names = |places: &[usize]| -> Vec<String> {
+        places
+            .iter()
+            .map(|i| v.policy.key_address(network, *i))
+            .collect()
+    };
+    let mut notes: Vec<String> = v.send_refusal().into_iter().collect();
+    notes.extend(v.relay_refusals.iter().cloned());
+    MultisigDraftInfo {
+        id: keys::hex(&d.id()),
+        text: d.to_text(),
+        from: v.policy.address(network),
+        inputs: v
+            .inputs
+            .iter()
+            .map(|(op, a)| MultisigInput {
+                outpoint: format!("{}:{}", txid_hex(&op.txid), op.n),
+                amount_zat: amt(*a),
+            })
+            .collect(),
+        outputs: v
+            .outputs
+            .iter()
+            .map(|o| MultisigOutput {
+                address: yew_core::multisig_send::output_address(network, &o.script_pubkey),
+                amount_zat: amt(o.value),
+                change: v.is_change(o),
+            })
+            .collect(),
+        fee_zat: amt(v.fee),
+        expiry_height: v.expiry_height,
+        signed: v.signers.len() as u32,
+        needed: v.policy.k() as u32,
+        signers: names(&v.signers),
+        invalid_signers: names(&v.invalid_signers),
+        checked,
+        complete: v.complete(),
+        notes,
+        unusual_fee_ack: guard.as_ref().and_then(|g| g.ack.clone()),
+        fee_note: guard.and_then(|g| g.note),
+    }
 }

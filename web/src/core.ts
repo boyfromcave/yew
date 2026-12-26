@@ -9,7 +9,7 @@ import { PARAMS_CANCELLED } from "./plain";
 
 /** `pq_falcon` / `pq_slh`: the plain-YEC post-quantum forms paired with the receive key (beta2 D-8, D-9):
  *  `sqf…` FN-DSA-512, `sqs…` SLH-DSA-SHA2-128s (testnet `tq…`, regtest `rq…`). */
-export type AddressKind = "shielded" | "transparent" | "yed" | "pq_falcon" | "pq_slh";
+export type AddressKind = "shielded" | "transparent" | "yed" | "pq_falcon" | "pq_slh" | "pq_bonsai" | "multisig";
 export type MoveDirection = "to_private" | "to_public";
 
 export interface Status { version: string; server: string | null; network: string | null; tip: number | null; yellowbackUsable: boolean | null; branchId: string | null }
@@ -36,6 +36,29 @@ export interface Balances {
   stagedForMintZat: string;
   /** Why the server's fee terms were refused; while set, the FN-DSA-512 and YED balances cannot be computed (WEB-REAL LOW-5). */
   termsRefused?: string | null;
+  /** beta7: YEC at Bonsai keys (test networks only); at the Falcon multisig addresses the wallet follows (post-quantum,
+   *  in no spendable total); SLH-DSA + FN-DSA-512 + multisig, every post-quantum YEC shown. */
+  pqBonsaiZat: string; multisigZat: string; pqTotalZat: string;
+}
+/** beta7 (CL-14): a post-quantum feature for the block after the last sync. */
+export type FeatureState = "unavailable" | "off" | "scheduled" | "active";
+export interface FeatureInfo { name: string; state: FeatureState; height: number | null }
+export interface PqFeatures { nextHeight: number; sharedSignatures: FeatureInfo; multisig: FeatureInfo; bonsai: FeatureInfo }
+/** An own Bonsai key and its signature counter (counts as strings). */
+export interface BonsaiKeyInfo { index: number; address: string; signaturesUsed: string; signaturesLeft: string; signatureLimit: string }
+export interface CosignerKeyInfo { index: number; address: string }
+/** A shared address the wallet follows; `address` is "" until its account file was saved. */
+export interface MultisigAccountInfo {
+  id: string; address: string; saved: boolean; k: number; n: number; label: string; keyAddresses: string[];
+  ownKey: number | null; balanceZat: string; lockedZat: string; coins: number;
+}
+/** A multisig payment as the core computed it from the transaction; `text` is the payment file (no secret). */
+export interface MultisigDraftInfo {
+  id: string; text: string; from: string; inputs: { outpoint: string; amountZat: string }[];
+  outputs: { address: string; amountZat: string; change: boolean }[]; feeZat: string; expiryHeight: number;
+  signed: number; needed: number; signers: string[]; invalidSigners: string[];
+  /** The coins were compared with the chain: only then may it be signed. */
+  checked: boolean; complete: boolean; notes: string[]; unusualFeeAck: string | null; feeNote: string | null;
 }
 export interface HistoryRow {
   txid: string; height: number; pending: boolean; yecDelta: string; yedDelta: string;
@@ -216,6 +239,20 @@ export interface Core {
   import_wif(wif: string, birthday?: number): Promise<AddressPair>;
   /** The open wallet's network, or `network` when none is open. */
   validate_address(s: string, network?: string): Promise<AddressCheck>;
+  // ---- beta7 (CL-14): feature states, Bonsai keys, Falcon multisig. Files are read by the core only.
+  pq_features(): Promise<PqFeatures>;
+  bonsai_keys(): Promise<BonsaiKeyInfo[]>;
+  multisig_new_key(): Promise<CosignerKeyInfo>;
+  multisig_create(k: number, keys: string[], label: string): Promise<MultisigAccountInfo>;
+  multisig_join(record: string, label: string, watchOnly: boolean): Promise<MultisigAccountInfo>;
+  multisig_accounts(): Promise<MultisigAccountInfo[]>;
+  multisig_export(id: string): Promise<string>;
+  multisig_file_saved(id: string): Promise<MultisigAccountInfo>;
+  multisig_draft_new(id: string, to: string, zat: string, subtractFee: boolean, expiryDelta?: number): Promise<MultisigDraftInfo>;
+  multisig_describe(text: string): Promise<MultisigDraftInfo>;
+  multisig_sign(text: string, acceptUnusualFee?: string): Promise<MultisigDraftInfo>;
+  multisig_combine(texts: string[]): Promise<MultisigDraftInfo>;
+  multisig_send(text: string, acceptUnusualFee?: string): Promise<Confirmed>;
 }
 
 /** The text to show for any core error: the message verbatim (a gate refusal is the node's verdict). */
@@ -309,6 +346,19 @@ export class CoreClient implements Core {
   export_wif(address: string) { return this.call<string>("export_wif", address); }
   import_wif(wif: string, birthday?: number) { return this.call<AddressPair>("import_wif", wif, birthday === undefined ? undefined : BigInt(birthday)); }
   validate_address(s: string, network?: string) { return this.call<AddressCheck>("validate_address", s, network); }
+  pq_features() { return this.call<PqFeatures>("pq_features"); }
+  bonsai_keys() { return this.call<BonsaiKeyInfo[]>("bonsai_keys"); }
+  multisig_new_key() { return this.call<CosignerKeyInfo>("multisig_new_key"); }
+  multisig_create(k: number, keys: string[], label: string) { return this.call<MultisigAccountInfo>("multisig_create", k, keys, label); }
+  multisig_join(record: string, label: string, watchOnly: boolean) { return this.call<MultisigAccountInfo>("multisig_join", record, label, watchOnly); }
+  multisig_accounts() { return this.call<MultisigAccountInfo[]>("multisig_accounts"); }
+  multisig_export(id: string) { return this.call<string>("multisig_export", id); }
+  multisig_file_saved(id: string) { return this.call<MultisigAccountInfo>("multisig_file_saved", id); }
+  multisig_draft_new(id: string, to: string, zat: string, subtractFee: boolean, expiryDelta?: number) { return this.call<MultisigDraftInfo>("multisig_draft_new", id, to, zat, subtractFee, expiryDelta); }
+  multisig_describe(text: string) { return this.call<MultisigDraftInfo>("multisig_describe", text); }
+  multisig_sign(text: string, acceptUnusualFee?: string) { return this.call<MultisigDraftInfo>("multisig_sign", text, acceptUnusualFee); }
+  multisig_combine(texts: string[]) { return this.call<MultisigDraftInfo>("multisig_combine", texts); }
+  multisig_send(text: string, acceptUnusualFee?: string) { return this.call<Confirmed>("multisig_send", text, acceptUnusualFee); }
 }
 
 /** One call at a time: the core rejects a second call while one is in progress ("busy"), and

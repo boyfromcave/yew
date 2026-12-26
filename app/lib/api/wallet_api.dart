@@ -12,6 +12,15 @@ export '../src/rust/api.dart'
         AddressCheck,
         AddressPair,
         Balances,
+        BonsaiKeyInfo,
+        CosignerKeyInfo,
+        FeatureInfo,
+        FeatureState,
+        MultisigAccountInfo,
+        MultisigDraftInfo,
+        MultisigInput,
+        MultisigOutput,
+        PqFeatures,
         ClaimableItem,
         ClaimIntent,
         ClaimTerms,
@@ -248,6 +257,44 @@ abstract class WalletApi {
   AddressCheck validateAddress({required NetworkId network, required String address});
 
   String coreVersion();
+
+  // ---- beta7 (CL-14): feature states, Bonsai keys, Falcon multisig. Every file text is parsed
+  // by the core only; nothing here carries a secret.
+
+  /// The three post-quantum features for the block after the last sync (no network).
+  Future<PqFeatures> pqFeatures();
+
+  /// The own Bonsai keys with their signature counters (empty on mainnet).
+  Future<List<BonsaiKeyInfo>> bonsaiKeys();
+
+  /// A new co-signer key: give its `sqf…` address to the other key holders.
+  Future<CosignerKeyInfo> multisigNewKey();
+
+  /// Make a k-of-n shared address from `sqf…` keys (one of them the wallet's own) and follow it.
+  Future<MultisigAccountInfo> multisigCreate({required int k, required List<String> keys, required String label});
+
+  /// Follow the shared address of an account file.
+  Future<MultisigAccountInfo> multisigJoin({required String record, required String label, required bool watchOnly});
+
+  Future<List<MultisigAccountInfo>> multisigAccounts();
+
+  /// The account file of [id], to save or share.
+  Future<String> multisigExport({required String id});
+
+  /// The account file of [id] was saved: its address may be shown from now on.
+  Future<MultisigAccountInfo> multisigFileSaved({required String id});
+
+  /// A new unsigned payment from the shared address [id].
+  Future<MultisigDraftInfo> multisigDraftNew({required String id, required String to, required int zat, required bool subtractFee, int? expiryDelta});
+
+  /// A payment file, its coins compared with the chain; a changed coin is refused.
+  Future<MultisigDraftInfo> multisigDescribe({required String text});
+
+  Future<MultisigDraftInfo> multisigSign({required String text, String? acceptUnusualFee});
+
+  Future<MultisigDraftInfo> multisigCombine({required List<String> texts});
+
+  Future<SendResult> multisigSend({required String text, String? acceptUnusualFee});
 
   /// The line shown while the last sync's `pqUnindexed` is set: the server cannot look up
   /// post-quantum addresses, so their balance is unknown, not 0 (yew#38 review).

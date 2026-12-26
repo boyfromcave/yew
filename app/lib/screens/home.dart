@@ -5,8 +5,12 @@
 // Home (plan §1.1, §5.1): YED balance (large; "+ pending" when any), one YEC total split into
 // Private (shielded) and Public (transparent, with the "reserved for fees" sub-line;
 // yew-shielded plan §3) with "Move…" between the two (S4), the price line, a sync indicator,
-// Receive / Send.
+// Receive / Send. beta7: the Falcon multisig balance counts as post-quantum (in the total and on
+// its own line), Bonsai on its own line; entries to Shared addresses and Bonsai keys only where
+// the feature is in use or an account or key exists (never Bonsai on mainnet).
 import 'package:flutter/material.dart';
+
+import '../api/wallet_api.dart';
 
 import '../format.dart';
 import '../state/app_scope.dart';
@@ -16,6 +20,8 @@ import '../widgets/balance_card.dart';
 import '../widgets/claim_warning.dart';
 import '../widgets/mining_rewards.dart';
 import '../widgets/move_sheet.dart';
+import 'keys.dart';
+import 'multisig/multisig_screen.dart';
 import 'receive.dart';
 import 'release.dart';
 import 'send.dart';
@@ -29,6 +35,11 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  PqFeatures? _features;
+  List<MultisigAccountInfo> _accounts = const [];
+  List<BonsaiKeyInfo> _bonsaiKeys = const [];
+  int? _loadedAt;
+
   @override
   void initState() {
     super.initState();
@@ -38,12 +49,33 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  /// The feature states, shared addresses and Bonsai keys, read again after each sync.
+  Future<void> _loadBeta7(int height) async {
+    _loadedAt = height;
+    final api = AppScope.read(context).api;
+    try {
+      final f = await api.pqFeatures();
+      final a = await api.multisigAccounts();
+      final k = await api.bonsaiKeys();
+      if (mounted) setState(() { _features = f; _accounts = a; _bonsaiKeys = k; });
+    } catch (_) {
+      // locked or not synced yet: the entries stay hidden
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final b = app.balances;
     final c = yewColors(context);
     final t = Theme.of(context).textTheme;
+    if (app.unlocked && _loadedAt != b.syncHeight) {
+      final h = b.syncHeight;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _loadBeta7(h));
+    }
+    final mainnet = app.settings.network == NetworkId.mainnet;
+    final showShared = _features?.multisig.state == FeatureState.active || _accounts.isNotEmpty;
+    final showBonsai = !mainnet && (_features?.bonsai.state == FeatureState.active || _bonsaiKeys.isNotEmpty);
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -98,13 +130,13 @@ class _HomeScreenState extends State<HomeScreen> {
             BalanceCard(
               key: const Key('yec-card'),
               title: 'Ycash',
-              amount: formatYec(app.totalYecZat),
+              amount: formatYec(app.totalYecZat + b.yecMultisigZat),
               unit: 'YEC',
               accent: c.yec,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _YecSplit(app: app),
+                  _YecSplit(app: app, shared: _accounts.isNotEmpty),
                   Align(
                     alignment: Alignment.centerRight,
                     child: TextButton.icon(
@@ -117,6 +149,31 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ),
+            if (showShared || showBonsai) ...[
+              const SizedBox(height: 12),
+              Card(
+                child: Column(
+                  children: [
+                    if (showShared)
+                      ListTile(
+                        key: const Key('shared-addresses'),
+                        leading: const Icon(Icons.groups_outlined),
+                        title: const Text('Shared addresses'),
+                        subtitle: Text(_accounts.isEmpty ? 'k of the n key holders must sign' : '${_accounts.length} followed'),
+                        onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const MultisigScreen())),
+                      ),
+                    if (showBonsai)
+                      ListTile(
+                        key: const Key('bonsai-keys'),
+                        leading: const Icon(Icons.park_outlined),
+                        title: const Text('Bonsai (test networks only)'),
+                        subtitle: Text(_bonsaiKeys.isEmpty ? 'no Bonsai key has signed yet' : '${_bonsaiKeys.length} key${_bonsaiKeys.length == 1 ? '' : 's'} · signatures left'),
+                        onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const BonsaiKeysScreen())),
+                      ),
+                  ],
+                ),
+              ),
+            ],
             if (app.miningRewards.isNotEmpty) ...[
               const SizedBox(height: 12),
               MiningRewardsCard(rewards: app.miningRewards),
@@ -208,8 +265,10 @@ class _HomeScreenState extends State<HomeScreen> {
 /// The two lines under the YEC total: Private (shielded) and Public (transparent). Plain words
 /// for a non-expert; YED and fees always use the public part (yew-shielded plan §4).
 class _YecSplit extends StatelessWidget {
-  const _YecSplit({required this.app});
+  const _YecSplit({required this.app, required this.shared});
   final AppState app;
+  /// The wallet follows a shared address: its line shows also at 0.
+  final bool shared;
 
   @override
   Widget build(BuildContext context) {
@@ -276,6 +335,20 @@ class _YecSplit extends StatelessWidget {
             b.yecPqFalconZat,
           ),
         ],
+        if (shared || b.yecMultisigZat > 0)
+          line(
+            const Key('yec-pq-multisig'),
+            Icons.groups_outlined,
+            'PQ · Shared address',
+            b.yecMultisigZat,
+          ),
+        if (b.yecPqBonsaiZat > 0)
+          line(
+            const Key('yec-pq-bonsai'),
+            Icons.park_outlined,
+            'Bonsai (test networks only)',
+            b.yecPqBonsaiZat,
+          ),
         if (app.pqUnindexed) note(app.api.pqUnindexedNote(), const Key('pq-unindexed')),
         if (app.behindNote.isNotEmpty) note(app.behindNote, const Key('server-behind')),
         if (app.historyNote.isNotEmpty) note(app.historyNote, const Key('history-unchecked')),

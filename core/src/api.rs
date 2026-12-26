@@ -379,6 +379,15 @@ pub struct Balances {
     /// mint row until the MINT spends it or the row lapses or fails. In no balance and never in a
     /// spendable total; shown on its own row.
     pub yec_staged_for_mint_zat: i64,
+    /// [`Balances::yec_pq_zat`] at Bonsai keys (`tqb…`/`rqb…`, scheme 3; test networks only), zat.
+    pub yec_pq_bonsai_zat: i64,
+    /// YEC at the Falcon multisig addresses the wallet follows (`sqk…`), confirmed, zat. Spent only
+    /// through [`multisig_draft_new`]; never in a spendable total.
+    pub yec_multisig_zat: i64,
+    /// Every post-quantum YEC the wallet shows: SLH-DSA, FN-DSA-512 and Falcon multisig, zat (a
+    /// multisig coin counts as post-quantum, the lead architect's ruling for beta7). Bonsai, which
+    /// the node counts as ECC, is apart in [`Balances::yec_pq_bonsai_zat`].
+    pub yec_pq_total_zat: i64,
 }
 
 /// Which receive address [`receive_address`] returns.
@@ -397,6 +406,13 @@ pub enum ReceiveKind {
     /// (`sqs…` / `tqs…` / `rqs…`, the key's vault owner; beta2 D-8, D-9). Plain YEC only; each
     /// spend from it carries a ~7.9 KB signature, so its fees are the largest.
     PqSlh,
+    /// The Bonsai address paired with the transparent receive key (`tqb…` / `rqb…`, scheme 3):
+    /// test networks only, and only from its first-use height ([`pq_features`]); refused on
+    /// mainnet and before that height. Plain YEC only.
+    PqBonsai,
+    /// The Falcon multisig address saved last ([`multisig_accounts`]): refused while no account's
+    /// file was saved ([`multisig_file_saved`]).
+    Multisig,
 }
 
 /// A receive address: `address` is the one of `kind`; for the transparent kinds `ye` and `s`
@@ -1981,6 +1997,9 @@ pub fn balances() -> Result<Balances, YewError> {
                 .scheme(crate::pq::SCHEME_SLH_DSA_SHA2_128S),
             yec_pq_falcon_zat: b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_FN_DSA_512),
             yec_staged_for_mint_zat: crate::build::mint::staged_for_mint_zat(&o.wallet)?,
+            yec_pq_bonsai_zat: b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_BONSAI),
+            yec_multisig_zat: multisig_total(&o.wallet)?,
+            yec_pq_total_zat: pq_total_zat(&o.wallet, &b)?,
         })
     })
 }
@@ -1998,6 +2017,36 @@ pub fn receive_address(kind: ReceiveKind, fresh: bool) -> Result<AddressPair, Ye
                 .meta_u64("sapling_diversifier")
                 .map_err(store_err)?;
             shielded_pair(o, index)
+        }
+        ReceiveKind::PqBonsai => {
+            o.wallet
+                .bonsai_usable_after(synced_tip(o)?)
+                .map_err(refusal)?;
+            let row = o.wallet.receive_address(fresh)?;
+            Ok(AddressPair {
+                ye: String::new(),
+                s: row.address_s.clone(),
+                path: format!("m/44'/347'/0'/{}/{} (Bonsai)", row.chain, row.index),
+                covered_by_seed: true,
+                address: o.wallet.bonsai_address(row.index).map_err(refusal)?,
+                kind,
+            })
+        }
+        ReceiveKind::Multisig => {
+            let saved = multisig_infos(&o.wallet)?
+                .into_iter()
+                .rfind(|a| a.saved)
+                .ok_or_else(|| {
+                    YewError::new(ErrorKind::Refused, MULTISIG_SAVE_FIRST.to_string())
+                })?;
+            Ok(AddressPair {
+                ye: String::new(),
+                s: String::new(),
+                path: format!("shared address ({} of {})", saved.k, saved.n),
+                covered_by_seed: false,
+                address: saved.address,
+                kind,
+            })
         }
         ReceiveKind::PqFalcon | ReceiveKind::PqSlh => {
             let row = o.wallet.receive_address(fresh)?;
@@ -4311,6 +4360,633 @@ fn format_yec(zat: i64) -> String {
     format!("{}.{:08}", zat / 100_000_000, (zat % 100_000_000).abs())
 }
 
+// ---------------------------------------------------------------------------------------------
+// beta7 (CL-14): the post-quantum features, Bonsai keys and Falcon multisig
+// ---------------------------------------------------------------------------------------------
+
+/// Where a post-quantum feature of node 6.25.0-beta7 stands for the next block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeatureState {
+    /// Never on this network (Bonsai on mainnet).
+    Unavailable,
+    /// This build knows no first-use height for it: not used.
+    Off,
+    /// A first-use height is known and not reached.
+    Scheduled,
+    /// The next block may use it.
+    Active,
+}
+
+/// One feature's state and its first-use height.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeatureInfo {
+    /// Its key in `getblockchaininfo.pqfeatures` (`sharedsignatures`, `multisig`, `bonsai`).
+    pub name: String,
+    /// The state for [`PqFeatures::next_height`].
+    pub state: FeatureState,
+    /// The first block that may use it; `None` when none is known.
+    pub height: Option<i64>,
+}
+
+/// [`pq_features`]: the three features of beta7, judged for the block after the last sync.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqFeatures {
+    /// The block after the last sync.
+    pub next_height: i64,
+    /// One signature for the coins of one address (only the lower fee is shown, §2.3).
+    pub shared_signatures: FeatureInfo,
+    /// Falcon k-of-n multisig: "Shared address (k of n)".
+    pub multisig: FeatureInfo,
+    /// Bonsai: "Bonsai (test networks only)".
+    pub bonsai: FeatureInfo,
+}
+
+/// The feature states for the block after the last sync (no network call). The heights are this
+/// build's table (`params::Network::pq_first_use_height`); regtest's Bonsai height is the one the
+/// wallet was told. Screens offer a feature only when it is [`FeatureState::Active`] (multisig
+/// also while an account exists).
+pub fn pq_features() -> Result<PqFeatures, YewError> {
+    with_open(|o| Ok(pq_features_of(&o.wallet, synced_tip(o)?)))
+}
+
+/// A feature with first-use height `height` is active for block `next` from that height on.
+fn active_from(next: u64, height: Option<u64>) -> bool {
+    height.is_some_and(|h| next >= h)
+}
+
+fn pq_features_of(w: &Wallet, tip: u64) -> PqFeatures {
+    use crate::params::PqFeature;
+    let next = tip.saturating_add(1);
+    let info = |f: PqFeature, height: Option<u64>, active: bool| FeatureInfo {
+        name: f.rpc_name().to_string(),
+        state: match height {
+            None => FeatureState::Off,
+            Some(_) if active => FeatureState::Active,
+            Some(_) => FeatureState::Scheduled,
+        },
+        height: height.map(|h| h as i64),
+    };
+    let shared = w.network.pq_first_use_height(PqFeature::SharedSignatures);
+    let multisig = w.network.pq_first_use_height(PqFeature::Multisig);
+    let multisig_active = crate::multisig_send::NextBlock::of(w, None)
+        .map(|n| n.multisig)
+        .unwrap_or(false);
+    let bonsai = if w.network == Network::Mainnet {
+        FeatureInfo {
+            name: PqFeature::Bonsai.rpc_name().to_string(),
+            state: FeatureState::Unavailable,
+            height: None,
+        }
+    } else {
+        let h = w.bonsai_first_use_height();
+        info(PqFeature::Bonsai, h, w.bonsai_usable_after(tip).is_ok())
+    };
+    PqFeatures {
+        next_height: next as i64,
+        shared_signatures: info(
+            PqFeature::SharedSignatures,
+            shared,
+            active_from(next, shared),
+        ),
+        multisig: info(PqFeature::Multisig, multisig, multisig_active),
+        bonsai,
+    }
+}
+
+/// The fixed text shown for each refusal of a multisig or Bonsai call, by the node's error name:
+/// the message table of `docs/address-types.md` §7 (a test compares the two). The web wallet
+/// keeps the same table (`web/src/plain.ts`).
+pub(crate) const REFUSAL_TEXTS: &[(&str, &str)] = &[
+    ("pqmultisig-amount-mismatch", "A coin in this file is not what the chain says. Do not sign it."),
+    ("pqmultisig-amounts-unknown", "The coins of this file could not be compared with the chain. Nothing was signed; try again when the server answers."),
+    ("pqmultisig-signature-invalid", "A signature in this file does not verify. Ask that key holder to sign again."),
+    ("pqmultisig-container-mismatch", "These files are of different payments."),
+    ("pqmultisig-container-malformed", "This file is not a valid payment file."),
+    ("pqmultisig-container-shape", "This payment file is not one this wallet can sign."),
+    ("pqmultisig-container-version", "This payment file is of a version this wallet does not know."),
+    ("pqmultisig-container-network", "This file is for another network."),
+    ("pqmultisig-incomplete", "Not enough key holders have signed yet."),
+    ("pqmultisig-expired", "This payment has expired. Make a new one."),
+    ("pqmultisig-branch-changed", "A network upgrade made these signatures worthless. Make a new payment."),
+    ("pqmultisig-no-key", "This wallet holds none of the keys of this shared address."),
+    ("pqmultisig-unknown-policy", "This wallet does not follow that shared address. Join it with its account file first."),
+    ("pqmultisig-not-active", "Shared addresses cannot be used on this network yet."),
+    ("pqmultisig-duplicate-key", "The same key is listed twice."),
+    ("pqmultisig-key-scheme", "Only FN-DSA-512 (sqf…) addresses can be keys of a shared address."),
+    ("pqmultisig-key-invalid", "One of the keys is not a valid address for this network."),
+    ("pqmultisig-n-out-of-range", "A shared address has 2 to 16 keys."),
+    ("pqmultisig-k-out-of-range", "At least one key and at most every key must sign."),
+    ("pqmultisig-k-not-relayable", "At most 5 key holders can be asked to sign."),
+    ("pqmultisig-record-mismatch", "This account file is damaged or was changed."),
+    ("pqmultisig-mining-reward", "A mining reward cannot be paid to a shared address."),
+    ("pqmultisig-too-many-inputs", "This payment spends too many coins. Send a smaller amount."),
+    ("pqmultisig-expirydelta-out-of-range", "The expiry must be 4 to 34,560 blocks."),
+    ("pqbonsai-not-active", "Bonsai addresses cannot be used on this network yet."),
+    ("pq-signature-limit", "This Bonsai key has no signatures left. Move its coins with another key."),
+];
+
+/// Shown before a multisig address, and in place of it until its account file is saved (§2.3).
+pub(crate) const MULTISIG_SAVE_FIRST: &str =
+    "Save the account file. Your recovery phrase alone cannot restore this address.";
+
+/// The node's error name a refusal starts with (`pqmultisig-…: detail`), mapped to its fixed text.
+pub(crate) fn refusal_text(message: &str) -> Option<&'static str> {
+    if message.starts_with("this post-quantum key may not sign") {
+        return refusal_text("pq-signature-limit");
+    }
+    let code = message.split(": ").next().unwrap_or_default().trim();
+    REFUSAL_TEXTS
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, t)| *t)
+}
+
+/// A core error of a multisig or Bonsai call: [`ErrorKind::Refused`] with the fixed text when the
+/// table has its name, else as [`YewError::from`].
+fn refusal(e: WalletError) -> YewError {
+    match refusal_text(&e.to_string()) {
+        Some(text) => YewError::new(ErrorKind::Refused, text),
+        None => YewError::from(e),
+    }
+}
+
+/// An own Bonsai key with its signature counter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BonsaiKeyInfo {
+    /// The external key index it is paired with.
+    pub index: u32,
+    /// Its `tqb…` / `rqb…` address.
+    pub address: String,
+    /// Signatures made or begun (a lower bound after a restore).
+    pub signatures_used: i64,
+    /// Signatures left before the key refuses to sign.
+    pub signatures_left: i64,
+    /// The key's limit.
+    pub signature_limit: i64,
+}
+
+/// The own Bonsai keys that have a signature counter, by index. Empty on mainnet.
+pub fn bonsai_keys() -> Result<Vec<BonsaiKeyInfo>, YewError> {
+    with_open(|o| {
+        if o.wallet.network == Network::Mainnet {
+            return Ok(Vec::new());
+        }
+        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+        let mut out = Vec::new();
+        let mut keys: Vec<(crate::pq::PqKeyId, u32)> = o
+            .wallet
+            .own_bonsai_keys()
+            .map_err(refusal)?
+            .into_iter()
+            .collect();
+        keys.sort_by_key(|(_, i)| *i);
+        for (id, index) in keys {
+            if let Some(c) = o.wallet.store.pq_sig_counter(&id).map_err(store_err)? {
+                out.push(BonsaiKeyInfo {
+                    index,
+                    address: o.wallet.bonsai_address(index).map_err(refusal)?,
+                    signatures_used: c.used as i64,
+                    signatures_left: limit.saturating_sub(c.used) as i64,
+                    signature_limit: limit as i64,
+                });
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// A new co-signer key ([`multisig_new_key`]): give `address` to the other key holders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CosignerKeyInfo {
+    /// Its count among the wallet's co-signer keys.
+    pub index: u32,
+    /// Its `sqf…` address (53 characters: fits one QR code).
+    pub address: String,
+}
+
+/// A shared address the wallet follows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultisigAccountInfo {
+    /// Its id: the policy hash, hex.
+    pub id: String,
+    /// Its `sqk…` address; empty until the account file was saved ([`multisig_file_saved`]).
+    pub address: String,
+    /// The account file was saved: the address may be shown.
+    pub saved: bool,
+    /// Signatures needed.
+    pub k: u32,
+    /// Keys in the set.
+    pub n: u32,
+    /// The user's name for it.
+    pub label: String,
+    /// The `sqf…` addresses of its keys, in the policy's order.
+    pub key_addresses: Vec<String>,
+    /// This wallet's own key in it; `None`: watch-only.
+    pub own_key: Option<u32>,
+    /// Its confirmed coins, zat (post-quantum; in no spendable total).
+    pub balance_zat: i64,
+    /// The part a payment under way spends, zat.
+    pub locked_zat: i64,
+    /// The number of its coins.
+    pub coins: u32,
+}
+
+/// One coin a multisig payment spends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultisigInput {
+    /// `txid:n`.
+    pub outpoint: String,
+    /// Its amount, zat (the file's word until [`MultisigDraftInfo::checked`]).
+    pub amount_zat: i64,
+}
+
+/// One output of a multisig payment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultisigOutput {
+    /// Where it pays.
+    pub address: String,
+    /// Zat.
+    pub amount_zat: i64,
+    /// It pays back to the shared address.
+    pub change: bool,
+}
+
+/// A multisig payment, computed from its transaction (rule 2 of §2.4): what a co-signer sees.
+/// `text` is the payment file; it carries signatures but no secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultisigDraftInfo {
+    /// The payment's id, hex.
+    pub id: String,
+    /// The payment file, to save or share.
+    pub text: String,
+    /// The shared address it spends from.
+    pub from: String,
+    /// The coins it spends.
+    pub inputs: Vec<MultisigInput>,
+    /// Every output, change included.
+    pub outputs: Vec<MultisigOutput>,
+    /// The fee, zat.
+    pub fee_zat: i64,
+    /// Its expiry height (0: never expires).
+    pub expiry_height: i64,
+    /// Signatures that verify.
+    pub signed: u32,
+    /// Signatures needed.
+    pub needed: u32,
+    /// The `sqf…` addresses that signed.
+    pub signers: Vec<String>,
+    /// The `sqf…` addresses whose signature does not verify.
+    pub invalid_signers: Vec<String>,
+    /// The coins were compared with the chain: only then may it be signed.
+    pub checked: bool,
+    /// Enough keys signed: it may be sent.
+    pub complete: bool,
+    /// The payment as lines, as the CLI shows it.
+    pub lines: Vec<String>,
+    /// Notes to show before signing (an output that looks like a YED token, relay refusals).
+    pub notes: Vec<String>,
+    /// Set when the fee is unusual: its acknowledgement for sign and send.
+    pub unusual_fee_ack: Option<String>,
+    /// The note that goes with it.
+    pub fee_note: Option<String>,
+}
+
+/// The post-quantum total: SLH-DSA and Falcon coins plus the Falcon multisig accounts' coins.
+fn pq_total_zat(w: &Wallet, b: &crate::wallet::Balances) -> Result<i64, YewError> {
+    Ok(b.yec_pq_by_scheme
+        .scheme(crate::pq::SCHEME_SLH_DSA_SHA2_128S)
+        + b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_FN_DSA_512)
+        + multisig_total(w)?)
+}
+
+fn multisig_total(w: &Wallet) -> Result<i64, YewError> {
+    Ok(crate::multisig_send::accounts(w)?
+        .iter()
+        .map(|a| a.balance)
+        .sum())
+}
+
+fn saved_key(id: &str) -> String {
+    format!("multisig_saved:{id}")
+}
+
+fn multisig_infos(w: &Wallet) -> Result<Vec<MultisigAccountInfo>, YewError> {
+    let mut out = Vec::new();
+    for a in crate::multisig_send::accounts(w)? {
+        let id = keys::hex(&a.policy.hash());
+        let saved = w.store.meta(&saved_key(&id)).map_err(store_err)?.is_some();
+        out.push(MultisigAccountInfo {
+            address: if saved {
+                a.address.clone()
+            } else {
+                String::new()
+            },
+            saved,
+            k: a.policy.k() as u32,
+            n: a.policy.n() as u32,
+            label: a.label.clone(),
+            key_addresses: (0..a.policy.n())
+                .map(|i| a.policy.key_address(w.network, i))
+                .collect(),
+            own_key: a.own_key.map(|k| k.index()),
+            balance_zat: a.balance,
+            locked_zat: a.locked,
+            coins: a.coins as u32,
+            id,
+        });
+    }
+    Ok(out)
+}
+
+fn account_by_id(w: &Wallet, id: &str) -> Result<crate::multisig_send::MultisigAccount, YewError> {
+    let hash: [u8; 32] = keys::unhex(id)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| YewError::new(ErrorKind::Input, "not a shared address id"))?;
+    crate::multisig_send::account(w, &hash).map_err(refusal)
+}
+
+/// A new co-signer key: a Falcon key of its own label, never a receive or YED key (§2.4 rule 1).
+pub fn multisig_new_key() -> Result<CosignerKeyInfo, YewError> {
+    with_open(|o| {
+        let (key, address) = crate::multisig_send::new_cosigner_key(&o.wallet).map_err(refusal)?;
+        Ok(CosignerKeyInfo {
+            index: key.index(),
+            address,
+        })
+    })
+}
+
+/// Make the account file of a `k` of `keys.len()` shared address and follow it. The wallet's own
+/// key must be one of `keys`. The address stays hidden until the file was saved
+/// ([`multisig_export`], then [`multisig_file_saved`]).
+pub fn multisig_create(
+    k: u32,
+    keys: Vec<String>,
+    label: String,
+) -> Result<MultisigAccountInfo, YewError> {
+    with_open(|o| {
+        let policy = crate::multisig::MultisigPolicy::create(o.wallet.network, i64::from(k), &keys)
+            .map_err(|e| refusal(e.into()))?;
+        let record = policy.to_record(o.wallet.network);
+        join_record(o, &record, label, false)
+    })
+}
+
+/// Follow the shared address of an account file. Refused when none of its keys is the wallet's,
+/// unless `watch_only`. The text is parsed by the core only.
+pub fn multisig_join(
+    record: String,
+    label: String,
+    watch_only: bool,
+) -> Result<MultisigAccountInfo, YewError> {
+    with_open(|o| join_record(o, &record, label, watch_only))
+}
+
+fn join_record(
+    o: &mut Open,
+    record: &str,
+    label: String,
+    watch_only: bool,
+) -> Result<MultisigAccountInfo, YewError> {
+    if record.len() > crate::multisig::MAX_RECORD_SIZE {
+        return Err(YewError::new(
+            ErrorKind::Refused,
+            refusal_text("pqmultisig-record-mismatch").unwrap_or_default(),
+        ));
+    }
+    let options = crate::multisig_send::ImportOptions {
+        label,
+        watch_only,
+        ..Default::default()
+    };
+    let a = crate::multisig_send::import_account(&o.wallet, record.trim(), &options)
+        .map_err(refusal)?;
+    let id = keys::hex(&a.policy.hash());
+    multisig_infos(&o.wallet)?
+        .into_iter()
+        .find(|i| i.id == id)
+        .ok_or_else(|| YewError::new(ErrorKind::Other, "the account was not kept"))
+}
+
+/// The shared addresses the wallet follows, as of the last sync.
+pub fn multisig_accounts() -> Result<Vec<MultisigAccountInfo>, YewError> {
+    with_open(|o| multisig_infos(&o.wallet))
+}
+
+/// The account file of `id`, to save or share (public: keys' hashes and k).
+pub fn multisig_export(id: String) -> Result<String, YewError> {
+    with_open(|o| {
+        let a = account_by_id(&o.wallet, &id)?;
+        Ok(a.policy.to_record(o.wallet.network))
+    })
+}
+
+/// The user saved or shared the account file of `id`: its address may be shown from now on.
+pub fn multisig_file_saved(id: String) -> Result<MultisigAccountInfo, YewError> {
+    with_open(|o| {
+        account_by_id(&o.wallet, &id)?;
+        o.wallet
+            .store
+            .set_meta(&saved_key(&id), "1")
+            .map_err(store_err)?;
+        multisig_infos(&o.wallet)?
+            .into_iter()
+            .find(|i| i.id == id)
+            .ok_or_else(|| YewError::new(ErrorKind::Other, "the account was not kept"))
+    })
+}
+
+fn draft_info(
+    w: &Wallet,
+    d: &crate::multisig_send::MultisigDraft,
+    checked: bool,
+) -> Result<MultisigDraftInfo, YewError> {
+    let network = w.network;
+    let v = d.view();
+    let names = |places: &[usize]| -> Vec<String> {
+        places
+            .iter()
+            .map(|i| v.policy.key_address(network, *i))
+            .collect()
+    };
+    let guard = crate::multisig_send::guard(w, d).ok();
+    let mut notes: Vec<String> = v.send_refusal().into_iter().collect();
+    notes.extend(v.relay_refusals.iter().cloned());
+    Ok(MultisigDraftInfo {
+        id: keys::hex(&d.id()),
+        text: d.to_text(),
+        from: v.policy.address(network),
+        inputs: v
+            .inputs
+            .iter()
+            .map(|(op, amount)| MultisigInput {
+                outpoint: format!("{}:{}", txid_hex(&op.txid), op.n),
+                amount_zat: *amount,
+            })
+            .collect(),
+        outputs: v
+            .outputs
+            .iter()
+            .map(|out| MultisigOutput {
+                address: crate::multisig_send::output_address(network, &out.script_pubkey),
+                amount_zat: out.value,
+                change: v.is_change(out),
+            })
+            .collect(),
+        fee_zat: v.fee,
+        expiry_height: i64::from(v.expiry_height),
+        signed: v.signers.len() as u32,
+        needed: v.policy.k() as u32,
+        signers: names(&v.signers),
+        invalid_signers: names(&v.invalid_signers),
+        checked,
+        complete: v.complete(),
+        lines: v.lines(network, checked),
+        notes,
+        unusual_fee_ack: guard.as_ref().and_then(|g| g.ack.clone()),
+        fee_note: guard.and_then(|g| g.note),
+    })
+}
+
+fn parse_draft(w: &Wallet, text: &str) -> Result<crate::multisig_send::MultisigDraft, YewError> {
+    if text.len() > crate::multisig_send::MAX_CONTAINER_TEXT + 2 {
+        return Err(YewError::new(
+            ErrorKind::Refused,
+            refusal_text("pqmultisig-container-malformed").unwrap_or_default(),
+        ));
+    }
+    crate::multisig_send::MultisigDraft::from_text(w.network, text.trim_end())
+        .map_err(|e| refusal(e.into()))
+}
+
+/// A new payment from the shared address `id` to `to`, unsigned; its coins are locked to it. The
+/// file goes to each co-signer. `expiry_delta`: blocks until it expires, 4 to 34,560 (default
+/// 1,152). Judged against the last sync.
+pub fn multisig_draft_new(
+    id: String,
+    to: String,
+    zat: i64,
+    subtract_fee: bool,
+    expiry_delta: Option<u32>,
+) -> Result<MultisigDraftInfo, YewError> {
+    with_open(|o| {
+        let a = account_by_id(&o.wallet, &id)?;
+        let next = crate::multisig_send::NextBlock::of(&o.wallet, None).map_err(refusal)?;
+        let options = crate::multisig_send::SpendOptions {
+            subtract_fee,
+            expiry_delta,
+            ..Default::default()
+        };
+        let p = crate::multisig_send::build_spend(
+            &o.wallet,
+            &a.policy.hash(),
+            &[(to, zat)],
+            &options,
+            &next,
+        )
+        .map_err(refusal)?;
+        crate::multisig_send::keep_spend(&o.wallet, &p).map_err(refusal)?;
+        draft_info(&o.wallet, &p.draft, false)
+    })
+}
+
+/// A payment file as the core reads it, its coins compared with the chain (connects). A coin that
+/// differs from the chain is refused here, before anything can be signed.
+pub fn multisig_describe(text: String) -> Result<MultisigDraftInfo, YewError> {
+    with_open_async(|o| {
+        Box::pin(async move {
+            let d = parse_draft(&o.wallet, &text)?;
+            ensure_conn(o).await?;
+            let conn = o.conn.as_mut().expect("connected");
+            d.check_amounts(&conn.compact)
+                .await
+                .map_err(|e| refusal(e.into()))?;
+            draft_info(&o.wallet, &d, true)
+        })
+    })
+}
+
+/// Sign a payment file with this wallet's keys, after its coins were compared with the chain
+/// again. Returns the file with the new signatures (kept in the wallet too).
+pub fn multisig_sign(
+    text: String,
+    accept_unusual_fee: Option<String>,
+) -> Result<MultisigDraftInfo, YewError> {
+    with_open_async(|o| {
+        Box::pin(async move {
+            let mut d = parse_draft(&o.wallet, &text)?;
+            let next = crate::multisig_send::NextBlock::of(&o.wallet, None).map_err(refusal)?;
+            ensure_conn(o).await?;
+            let conn = o.conn.as_mut().expect("connected");
+            let checked = d
+                .check_amounts(&conn.compact)
+                .await
+                .map_err(|e| refusal(e.into()))?;
+            crate::multisig_send::sign_checked(
+                &o.wallet,
+                &mut d,
+                &checked,
+                &next,
+                accept_unusual_fee.as_deref(),
+            )
+            .map_err(refusal)?;
+            let kept = crate::multisig_send::keep_draft(&o.wallet, &d).map_err(refusal)?;
+            draft_info(&o.wallet, &kept, true)
+        })
+    })
+}
+
+/// Join copies of one payment signed by different key holders. Files of different payments are
+/// refused.
+pub fn multisig_combine(texts: Vec<String>) -> Result<MultisigDraftInfo, YewError> {
+    with_open(|o| {
+        let drafts = texts
+            .iter()
+            .map(|t| parse_draft(&o.wallet, t))
+            .collect::<Result<Vec<_>, _>>()?;
+        let d = crate::multisig_send::MultisigDraft::combine_all(&drafts)
+            .map_err(|e| refusal(e.into()))?;
+        draft_info(&o.wallet, &d, false)
+    })
+}
+
+/// Send a payment with enough signatures: coins compared again, then both gate layers. Fewer than
+/// k signatures, an expired payment and a changed coin are refused.
+pub fn multisig_send(
+    text: String,
+    accept_unusual_fee: Option<String>,
+) -> Result<SendResult, YewError> {
+    with_open_async(|o| {
+        Box::pin(async move {
+            let d = parse_draft(&o.wallet, &text)?;
+            let next = crate::multisig_send::NextBlock::of(&o.wallet, None).map_err(refusal)?;
+            ensure_conn(o).await?;
+            let Open { wallet, conn, .. } = o;
+            let conn = conn.as_mut().expect("connected");
+            let checked = d
+                .check_amounts(&conn.compact)
+                .await
+                .map_err(|e| refusal(e.into()))?;
+            let (txid, validation) = crate::multisig_send::send_checked(
+                wallet,
+                &mut conn.compact,
+                &mut conn.validator,
+                &d,
+                &checked,
+                &next,
+                accept_unusual_fee.as_deref(),
+            )
+            .await
+            .map_err(refusal)?;
+            Ok(SendResult {
+                txid,
+                verdict: validation.map(|v| v.verdict).unwrap_or_default(),
+            })
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5541,5 +6217,171 @@ mod tests {
         let sent = pq_confirm(&mut o, id, which, Some(own_ack)).await.unwrap();
         assert_eq!(sent.txid, q.txid);
         assert_eq!(lwd.lock().unwrap().sent.len(), 2);
+    }
+    // ---- beta7 (CL-14)
+
+    /// The refusal texts are the message table of `docs/address-types.md` §7, row for row.
+    #[test]
+    fn refusal_texts_are_the_docs_table() {
+        let doc = include_str!("../../docs/address-types.md");
+        let sec = &doc[doc.find("## 7. Shared addresses and Bonsai").unwrap()..];
+        let rows: Vec<(String, String)> = sec
+            .lines()
+            .filter_map(|l| {
+                let l = l.strip_prefix("| `")?;
+                let (code, rest) = l.split_once("` | ")?;
+                Some((code.to_string(), rest.trim_end_matches(" |").to_string()))
+            })
+            .collect();
+        let want: Vec<(String, String)> = REFUSAL_TEXTS
+            .iter()
+            .map(|(c, t)| (c.to_string(), t.to_string()))
+            .collect();
+        assert_eq!(rows, want);
+        // the core's own refusals map to them
+        assert_eq!(
+            refusal_text("pqmultisig-amount-mismatch: the coin ab:0 is not what the file says"),
+            Some("A coin in this file is not what the chain says. Do not sign it.")
+        );
+        let limit = crate::store::StoreError::SignatureLimit("none left").to_string();
+        assert!(refusal_text(&limit).unwrap().contains("no signatures left"));
+        assert_eq!(refusal_text("something else"), None);
+    }
+
+    fn plain_wallet(network: Network, n: u8) -> Wallet {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        Wallet::from_parts(store, network, &[n; 64], None).unwrap()
+    }
+
+    /// Mainnet offers no Bonsai; no network has a first-use height in this build, so every feature
+    /// is off on the test networks, and a Bonsai receive is refused with its fixed text.
+    #[test]
+    fn feature_states_follow_the_height_table() {
+        let main = pq_features_of(&plain_wallet(Network::Mainnet, 1), 100);
+        assert_eq!(main.bonsai.state, FeatureState::Unavailable);
+        assert_eq!(main.multisig.state, FeatureState::Off);
+        assert_eq!(main.next_height, 101);
+        let test = plain_wallet(Network::Testnet, 1);
+        let f = pq_features_of(&test, 100);
+        assert_eq!(f.bonsai.state, FeatureState::Off);
+        assert_eq!(f.shared_signatures.state, FeatureState::Off);
+        assert_eq!(f.bonsai.name, "bonsai");
+        let e = refusal(test.bonsai_usable_after(100).unwrap_err());
+        assert_eq!(e.kind, ErrorKind::Refused);
+        assert_eq!(
+            e.message,
+            "Bonsai addresses cannot be used on this network yet."
+        );
+        let reg = plain_wallet(Network::Regtest, 1);
+        reg.set_regtest_bonsai_height(Some(150)).unwrap();
+        assert_eq!(
+            pq_features_of(&reg, 100).bonsai.state,
+            FeatureState::Scheduled
+        );
+        assert_eq!(pq_features_of(&reg, 149).bonsai.state, FeatureState::Active);
+        assert_eq!(pq_features_of(&reg, 149).bonsai.height, Some(150));
+    }
+
+    /// Falcon multisig coins count in the post-quantum total.
+    #[test]
+    fn multisig_coins_count_as_post_quantum() {
+        let mut w = plain_wallet(Network::Regtest, 1);
+        let own = w
+            .cosigner_key(crate::wallet::CosignerKeyRef::new(0))
+            .id()
+            .hash;
+        let policy = crate::multisig::MultisigPolicy::new(2, &[own, [2; 32]]).unwrap();
+        let record = policy.to_record(Network::Regtest);
+        crate::multisig_send::import_account(&w, &record, &Default::default()).unwrap();
+        let coin = crate::coins::Utxo {
+            outpoint: crate::tx::OutPoint {
+                txid: [7; 32],
+                n: 0,
+            },
+            address: policy.address(Network::Regtest),
+            script: policy.script(),
+            value: 4_000_000,
+            height: 10,
+            class: crate::coins::UtxoClass::PqMultisig,
+            cents: 0,
+        };
+        w.store.replace_utxos(&[coin]).unwrap();
+        let b = w.balances().unwrap();
+        assert_eq!(pq_total_zat(&w, &b).unwrap(), 4_000_000);
+    }
+
+    /// A feature is active exactly at its first-use height, not one block before.
+    #[test]
+    fn shared_signatures_active_from_their_height() {
+        assert!(active_from(200, Some(200)));
+        assert!(!active_from(199, Some(200)));
+        assert!(!active_from(200, None));
+    }
+
+    /// A shared address made here shows its address only after the account file was saved; a file
+    /// for another network and one without an own key are refused with their fixed texts.
+    #[test]
+    fn multisig_address_hidden_until_the_file_is_saved() {
+        let ws: Vec<Wallet> = (1..=3).map(|n| plain_wallet(Network::Regtest, n)).collect();
+        let keys: Vec<String> = ws
+            .iter()
+            .map(|w| crate::multisig_send::new_cosigner_key(w).unwrap().1)
+            .collect();
+        let policy = crate::multisig::MultisigPolicy::create(Network::Regtest, 2, &keys).unwrap();
+        let record = policy.to_record(Network::Regtest);
+        let w = &ws[0];
+        crate::multisig_send::import_account(w, &record, &Default::default()).unwrap();
+        let a = &multisig_infos(w).unwrap()[0];
+        assert!(!a.saved && a.address.is_empty());
+        assert_eq!((a.k, a.n, a.own_key), (2, 3, Some(0)));
+        assert_eq!(a.key_addresses.len(), 3);
+        w.store.set_meta(&saved_key(&a.id), "1").unwrap();
+        let a = &multisig_infos(w).unwrap()[0];
+        assert!(a.saved);
+        assert_eq!(a.address, policy.address(Network::Regtest));
+        assert!(a.address.starts_with("rqk"));
+        // a fourth wallet holds none of the keys
+        let other = plain_wallet(Network::Regtest, 9);
+        let e = refusal(
+            crate::multisig_send::import_account(&other, &record, &Default::default()).unwrap_err(),
+        );
+        assert_eq!(e.kind, ErrorKind::Refused);
+        assert!(
+            e.message.starts_with("This wallet holds none of the keys"),
+            "{}",
+            e.message
+        );
+        let test = plain_wallet(Network::Testnet, 1);
+        let e = refusal(
+            crate::multisig_send::import_account(&test, &record, &Default::default()).unwrap_err(),
+        );
+        assert_eq!(e.kind, ErrorKind::Refused, "{}", e.message);
+    }
+
+    /// No secret crosses the bridge in the beta7 surface: no field or argument there holds a key,
+    /// a seed or a WIF.
+    #[test]
+    fn beta7_surface_carries_no_secret() {
+        let src = include_str!("api.rs");
+        let start = src
+            .find("// beta7 (CL-14): the post-quantum features")
+            .unwrap();
+        let end = start + src[start..].find("#[cfg(test)]").unwrap();
+        let surface = &src[start..end];
+        for word in [
+            "SecretString",
+            "PqKey,",
+            "PqKey>",
+            "PqKey)",
+            "seed",
+            "wif",
+            "secret_key",
+        ] {
+            let hits: Vec<&str> = surface
+                .lines()
+                .filter(|l| l.trim_start().starts_with("pub ") && l.contains(word))
+                .collect();
+            assert!(hits.is_empty(), "{word}: {hits:?}");
+        }
     }
 }

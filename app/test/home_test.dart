@@ -23,7 +23,7 @@ void main() {
       syncHeight: 484,
       yedSendMinZat: 21000, yecShieldedZat: 0, yecShieldedSpendableZat: 0, yecShieldedPendingZat: 0, shieldedScannedHeight: 0, shieldedSendable: false,
       yecPqZat: 0,
-      yecPqSlhZat: 0, yecPqFalconZat: 0, yecStagedForMintZat: 0, pqCoins: [],
+      yecPqSlhZat: 0, yecPqFalconZat: 0, yecStagedForMintZat: 0, yecPqBonsaiZat: 0, yecMultisigZat: 0, yecPqTotalZat: 0, pqCoins: [],
     );
     await h.pump(tester);
     // nothing staged for a mint: no row
@@ -61,7 +61,7 @@ void main() {
       syncHeight: 484,
       yedSendMinZat: 21000, yecShieldedZat: 0, yecShieldedSpendableZat: 0, yecShieldedPendingZat: 0, shieldedScannedHeight: 0, shieldedSendable: false,
       yecPqZat: 0,
-      yecPqSlhZat: 0, yecPqFalconZat: 0, yecStagedForMintZat: 250000000, pqCoins: [],
+      yecPqSlhZat: 0, yecPqFalconZat: 0, yecStagedForMintZat: 250000000, yecPqBonsaiZat: 0, yecMultisigZat: 0, yecPqTotalZat: 0, pqCoins: [],
     );
     await h.pump(tester);
     expect(
@@ -119,7 +119,7 @@ void main() {
       syncHeight: 484,
       yedSendMinZat: 21000, yecShieldedZat: 0, yecShieldedSpendableZat: 0, yecShieldedPendingZat: 0, shieldedScannedHeight: 0, shieldedSendable: false,
       yecPqZat: 150000000,
-      yecPqSlhZat: 150000000, yecPqFalconZat: 0, yecStagedForMintZat: 0, pqCoins: [coin],
+      yecPqSlhZat: 150000000, yecPqFalconZat: 0, yecStagedForMintZat: 0, yecPqBonsaiZat: 0, yecMultisigZat: 0, yecPqTotalZat: 0, pqCoins: [coin],
     );
     await h.pump(tester);
     // Not in the public balance: no P2PKH path spends it.

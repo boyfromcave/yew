@@ -6,6 +6,7 @@ import type {
   AddressCheck, AddressKind, AddressPair, Balances, ClaimPreview, ClaimableItem, Confirmed, Core, HistoryRow,
   MiningReward, MintAvailability, MintEstimate, MintStart, MintStatus, MintStep, MintStartAcks, MoveDirection, MovePreview, ParamsProgress, ParamsStatus,
   PqSendPreview, PqSendRebuilt, PqSource, Progress, ProgressEvent, RedeemPreview, ShieldedBalance, Status, SyncResult, Unavailable, Vault, YecPreview, YedPreview,
+  BonsaiKeyInfo, CosignerKeyInfo, FeatureInfo, MultisigAccountInfo, MultisigDraftInfo, PqFeatures,
 } from "./core";
 
 export const MOCK_SEED = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -16,6 +17,19 @@ const TRANSPARENT = "smMockTransparentAddress000000000000";
 const YED = "yrfMockYedAddress00000000000000000000000000000000000";
 const PQ_FALCON = "rqf1MockFalconAddress000000000000000000000000000000000";
 const PQ_SLH = "rqs1MockSlhAddress000000000000000000000000000000000000";
+/** beta7: the receive key's Bonsai address, the mock's own co-signer key, the other key holders, the shared address. */
+export const MOCK_BONSAI = "rqb1MockBonsaiAddress000000000000000000000000000000000";
+export const MOCK_COSIGNER = "rqf1MockCosignerKey00000000000000000000000000000000000";
+export const MOCK_OTHER_KEYS = ["rqf1MockOtherKeyOne000000000000000000000000000000000", "rqf1MockOtherKeyTwo000000000000000000000000000000000"];
+export const MOCK_MULTISIG = "rqk1MockSharedAddress0000000000000000000000000000000000";
+const ACCOUNT_FILE = "yew-mock-account:";
+const PAYMENT_FILE = "yew-mock-payment:";
+/** The regtest answers of core/tests/fixtures/beta7_blockchaininfo.json (-pqbonsaiheight=220; the mock takes 220 for all three). */
+function mockFeatures(tip: number, height: number | null): PqFeatures {
+  const f = (name: string): FeatureInfo => ({ name, state: height === null ? "off" : tip + 1 >= height ? "active" : "scheduled", height });
+  return { nextHeight: tip + 1, sharedSignatures: f("sharedsignatures"), multisig: f("multisig"), bonsai: f("bonsai") };
+}
+interface MockPayment { id: string; from: string; to: string; inputs: { outpoint: string; amountZat: string }[]; amountZat: string; changeZat: string; feeZat: string; expiryHeight: number; signers: string[] }
 const NO_HYBRID = "Not available in the browser: this send needs the wallet's combined private and post-quantum builder, which only the app has. Use the app.";
 /** The node's fee for a plain send (yew-core `any_to_any::node_fee`, beta3 item 10): 1,000 zat. */
 const FEE = "1000";
@@ -41,6 +55,7 @@ export class MockCore implements Core {
     priceCents: "52", priceMicroUsd: "520000", heldCount: 1, syncHeight: 1200, yedSendMinZat: "21000",
     shieldedZat: "150000000", shieldedSpendableZat: "150000000", shieldedPendingZat: "0", shieldedScannedHeight: 1200, shieldedSendable: true,
     pqZat: "80000000", pqSlhZat: "30000000", pqFalconZat: "50000000", stagedForMintZat: "0",
+    pqBonsaiZat: "0", multisigZat: "0", pqTotalZat: "80000000",
   };
   /** The post-quantum sources (largest first, as the core lists them). */
   pqSourceRows: PqSource[] = [
@@ -128,7 +143,16 @@ export class MockCore implements Core {
   }
   progress() { return this.step(() => ({ scanned_height: this.tip, tip_height: this.tip, percent: 100, enhancing: false } as Progress)); }
   shielded_balance() { return this.step(() => ({ total_zat: this.bal.shieldedZat, spendable_zat: this.bal.shieldedSpendableZat, pending_incoming_zat: "0" } as ShieldedBalance)); }
-  receive_address(kind: AddressKind) { return this.step(() => { this.need(); return kind === "shielded" ? SHIELDED : kind === "yed" ? YED : kind === "pq_falcon" ? PQ_FALCON : kind === "pq_slh" ? PQ_SLH : TRANSPARENT; }); }
+  receive_address(kind: AddressKind) { return this.step(() => { this.need(); return kind === "shielded" ? SHIELDED : kind === "yed" ? YED : kind === "pq_falcon" ? PQ_FALCON : kind === "pq_slh" ? PQ_SLH : kind === "pq_bonsai" ? this.bonsaiAddress() : kind === "multisig" ? this.sharedAddress() : TRANSPARENT; }); }
+  private bonsaiAddress(): string {
+    if (this.featureHeight === null || this.tip + 1 < this.featureHeight) throw new Error("build: pqbonsai-not-active: Bonsai addresses cannot be used on this network yet");
+    return MOCK_BONSAI;
+  }
+  private sharedAddress(): string {
+    const a = this.accountRows.find((x) => x.saved);
+    if (!a) throw new Error("invalid: Save the account file. Your recovery phrase alone cannot restore this address.");
+    return a.address;
+  }
   new_shielded_address() { return this.step(() => { this.need(); return SHIELDED.replace("0000qq", `${++this.seq}`.padStart(4, "0") + "qq"); }); }
   network() { return this.step(() => "regtest"); }
   close() { return this.step(() => { this.isOpen = false; }); }
@@ -395,6 +419,120 @@ export class MockCore implements Core {
     return this.step(() => {
       if (!wif.startsWith("c") && !wif.startsWith("L") && !wif.startsWith("K")) throw new Error("invalid: not a WIF");
       return { ye: YED, s: TRANSPARENT, path: "imported", coveredBySeed: false, address: TRANSPARENT, kind: "transparent" } as AddressPair;
+    });
+  }
+  // ---- beta7 (CL-14): feature states, Bonsai keys, Falcon multisig. The files are text the mock reads back,
+  // and it refuses them as the core does (`build: <node's error name>: …`): a coin whose amount differs from
+  // the chain's, files of different payments, too few signatures, an expired payment.
+  /** The first-use height of the three features (null: none, every feature off). */
+  featureHeight: number | null = 220;
+  bonsaiKeyRows: BonsaiKeyInfo[] = [{ index: 0, address: MOCK_BONSAI, signaturesUsed: "12", signaturesLeft: "2097140", signatureLimit: "2097152" }];
+  accountRows: MultisigAccountInfo[] = [];
+  /** The coins of the shared address on the chain: outpoint -> zat. */
+  chainCoins = new Map<string, string>([["aa".repeat(32) + ":0", "300000000"]]);
+  private savedFiles = new Set<string>();
+  private ms(code: string, detail: string): Error { return new Error(`build: ${code}: ${detail}`); }
+  private accountInfo(saved: boolean, label: string): MultisigAccountInfo {
+    return { id: "ab".repeat(32), address: saved ? MOCK_MULTISIG : "", saved, k: 2, n: 3, label, keyAddresses: [MOCK_COSIGNER, ...MOCK_OTHER_KEYS], ownKey: 0, balanceZat: "300000000", lockedZat: "0", coins: 1 };
+  }
+  private draftOf(p: MockPayment, checked: boolean): MultisigDraftInfo {
+    return {
+      id: p.id, text: PAYMENT_FILE + JSON.stringify(p), from: p.from, inputs: p.inputs.map((x) => ({ ...x })),
+      outputs: [{ address: p.to, amountZat: p.amountZat, change: false }, ...(p.changeZat !== "0" ? [{ address: p.from, amountZat: p.changeZat, change: true }] : [])],
+      feeZat: p.feeZat, expiryHeight: p.expiryHeight, signed: p.signers.length, needed: 2, signers: [...p.signers], invalidSigners: [],
+      checked, complete: p.signers.length >= 2, notes: [], unusualFeeAck: null, feeNote: null,
+    };
+  }
+  private readPayment(text: string): MockPayment {
+    const t = text.trim();
+    if (!t.startsWith(PAYMENT_FILE)) throw this.ms("pqmultisig-container-malformed", "not a payment file");
+    let p: MockPayment;
+    try { p = JSON.parse(t.slice(PAYMENT_FILE.length)) as MockPayment; } catch { throw this.ms("pqmultisig-container-malformed", "not a payment file"); }
+    if (p.from !== MOCK_MULTISIG) throw this.ms("pqmultisig-unknown-policy", "this wallet does not follow that address");
+    return p;
+  }
+  /** The coins compared with the chain (`MultisigDraft::check_amounts`). */
+  private check(p: MockPayment) {
+    this.net();
+    for (const i of p.inputs) {
+      if (this.chainCoins.get(i.outpoint) !== i.amountZat) throw this.ms("pqmultisig-amount-mismatch", `the coin ${i.outpoint} is not what the file says`);
+    }
+    if (p.expiryHeight !== 0 && p.expiryHeight <= this.tip) throw this.ms("pqmultisig-expired", "");
+  }
+  pq_features() { return this.step(() => { this.need(); return mockFeatures(this.tip, this.featureHeight); }); }
+  bonsai_keys() { return this.step(() => { this.need(); return this.bonsaiKeyRows.map((k) => ({ ...k })); }); }
+  multisig_new_key() { return this.step((): CosignerKeyInfo => { this.need(); return { index: 0, address: MOCK_COSIGNER }; }); }
+  multisig_create(k: number, keys: string[], label: string) {
+    return this.step(() => {
+      this.need();
+      if (keys.length < 2 || keys.length > 16) throw this.ms("pqmultisig-n-out-of-range", "a shared address has 2 to 16 keys");
+      if (k < 1 || k > keys.length) throw this.ms("pqmultisig-k-out-of-range", "at least 1 key and at most every key must sign");
+      if (new Set(keys).size !== keys.length) throw this.ms("pqmultisig-duplicate-key", "");
+      const bad = keys.findIndex((x) => !/^rqf/.test(x));
+      if (bad >= 0) throw this.ms("pqmultisig-key-scheme", `key ${bad + 1} is not an FN-DSA-512 key`);
+      if (!keys.includes(MOCK_COSIGNER)) throw this.ms("pqmultisig-no-key", "this wallet has none of the keys");
+      const a = this.accountInfo(false, label); this.accountRows = [a]; return { ...a };
+    });
+  }
+  multisig_join(record: string, label: string, watchOnly: boolean) {
+    return this.step(() => {
+      this.need();
+      if (!record.trim().startsWith(ACCOUNT_FILE)) throw this.ms("pqmultisig-record-mismatch", "not an account file");
+      if (!record.includes(MOCK_COSIGNER) && !watchOnly) throw this.ms("pqmultisig-no-key", "this wallet has none of the keys");
+      const a = { ...this.accountInfo(this.savedFiles.has("ab".repeat(32)), label), ownKey: record.includes(MOCK_COSIGNER) ? 0 : null };
+      this.accountRows = [a]; return { ...a };
+    });
+  }
+  multisig_accounts() { return this.step(() => { this.need(); return this.accountRows.map((a) => ({ ...a })); }); }
+  multisig_export(id: string) { return this.step(() => { this.need(); if (!this.accountRows.some((a) => a.id === id)) throw this.ms("pqmultisig-unknown-policy", ""); return ACCOUNT_FILE + JSON.stringify({ k: 2, keys: [MOCK_COSIGNER, ...MOCK_OTHER_KEYS] }); }); }
+  multisig_file_saved(id: string) {
+    return this.step(() => {
+      this.need();
+      const a = this.accountRows.find((x) => x.id === id);
+      if (!a) throw this.ms("pqmultisig-unknown-policy", "");
+      this.savedFiles.add(id); Object.assign(a, { saved: true, address: MOCK_MULTISIG }); return { ...a };
+    });
+  }
+  multisig_draft_new(id: string, to: string, zat: string, _subtractFee: boolean, expiryDelta?: number) {
+    return this.step(() => {
+      this.need();
+      if (!this.accountRows.some((a) => a.id === id)) throw this.ms("pqmultisig-unknown-policy", "");
+      const delta = expiryDelta ?? 1152;
+      if (delta < 4 || delta > 34560) throw this.ms("pqmultisig-expirydelta-out-of-range", "from 4 to 34560 blocks");
+      const [outpoint, coin] = [...this.chainCoins.entries()][0];
+      const fee = "10000", change = BigInt(coin) - BigInt(zat) - BigInt(fee);
+      if (change < 0n) throw new Error("build: insufficient funds at the shared address");
+      const p: MockPayment = { id: "cd".repeat(32), from: MOCK_MULTISIG, to, inputs: [{ outpoint, amountZat: coin }], amountZat: zat, changeZat: change.toString(), feeZat: fee, expiryHeight: this.tip + delta, signers: [] };
+      return this.draftOf(p, false);
+    });
+  }
+  multisig_describe(text: string) { return this.step(() => { this.need(); const p = this.readPayment(text); this.check(p); return this.draftOf(p, true); }); }
+  multisig_sign(text: string, _ack?: string) {
+    return this.step(() => {
+      this.need(); const p = this.readPayment(text); this.check(p);
+      if (!p.signers.includes(MOCK_COSIGNER)) p.signers.push(MOCK_COSIGNER);
+      return this.draftOf(p, true);
+    });
+  }
+  multisig_combine(texts: string[]) {
+    return this.step(() => {
+      this.need();
+      const all = texts.map((t) => this.readPayment(t));
+      if (!all.length) throw this.ms("pqmultisig-container-malformed", "no file");
+      const first = all[0];
+      for (const q of all) {
+        const { signers: _a, ...x } = q, { signers: _b, ...y } = first;
+        if (JSON.stringify(x) !== JSON.stringify(y)) throw this.ms("pqmultisig-container-mismatch", "the files are of different transactions");
+      }
+      const signers = [...new Set(all.flatMap((q) => q.signers))];
+      return this.draftOf({ ...first, signers }, false);
+    });
+  }
+  multisig_send(text: string, _ack?: string) {
+    return this.step((): Confirmed => {
+      this.need(); const p = this.readPayment(text); this.check(p);
+      if (p.signers.length < 2) throw this.ms("pqmultisig-incomplete", `${p.signers.length} of 2 signatures`);
+      const txid = "ms".repeat(32); this.broadcasts.push(txid); return { txid, verdict: "", mintId: null };
     });
   }
   validate_address(s: string, _n?: string) { return this.step(() => checkAddress(s)); }
