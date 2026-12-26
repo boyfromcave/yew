@@ -1268,6 +1268,22 @@ mod tests {
         assert_eq!(paid, Some(w.bonsai_key_id(1).unwrap()));
     }
 
+    /// A Bonsai key never shares a signature, even where shared signatures are usable: each input
+    /// is signed on its own through the key's counter.
+    #[test]
+    fn a_bonsai_key_never_shares_a_signature() {
+        let branch = params::PQREADY_BRANCH_ID;
+        let values = [3_000_000, 2_000_000];
+        let (w, id, from) = bonsai_wallet(&values);
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        let start = signatures(&w, &id).unwrap();
+        w.set_share_from_for_test(Some(0));
+        let p = build_pq_send(&w, &from, &ecc_to(), 4_000_000, 100, branch).unwrap();
+        assert!(!p.shared);
+        assert_eq!(signatures(&w, &id), Some(start + 2), "one an input");
+        check_bonsai_inputs(&p.raw, &id, &values, branch);
+    }
+
     /// A send of two inputs from a key with one signature left is refused before the first input
     /// is signed: the last signature is not used up for a transaction that is never made.
     #[test]

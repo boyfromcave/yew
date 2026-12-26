@@ -324,13 +324,14 @@ impl TypeSplit {
         }
     }
 
-    /// The post-quantum part as the node's wallet split counts it: schemes 1 and 2 and Falcon
-    /// multisig (Bonsai not).
+    /// The post-quantum part: schemes 1 and 2 and Falcon multisig, which is post-quantum (the
+    /// rule this wallet follows; Bonsai is not counted, as the node's `PQSchemeOfScript` reads
+    /// `OP_1`/`OP_2` only).
     pub fn pq_total(&self) -> i64 {
         self.pq[1] + self.pq[2] + self.multisig
     }
 
-    /// The ECC part as the node counts it: P2PKH, any other non-PQ script and Bonsai.
+    /// The ECC part: P2PKH, any other non-post-quantum script and Bonsai.
     pub fn ecc(&self) -> i64 {
         self.transparent - self.pq_total()
     }
@@ -928,7 +929,7 @@ mod tests {
         // ycash6 `PQSchemeOfScript`: OP_1 and OP_2 only, the rest of the total is ECC
         s.add(&pq_script(3, 3), 1_000);
         assert_eq!((s.transparent, s.ecc(), s.pq), (1_579, 1_500, [0, 70, 9]));
-        // multisig is post-quantum, not ECC
+        // Falcon multisig is post-quantum, not ECC
         s.add(&multisig_script(), 20_000);
         assert_eq!(
             (s.transparent, s.ecc(), s.pq_total()),
