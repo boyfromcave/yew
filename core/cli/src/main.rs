@@ -17,7 +17,17 @@
 //!           | vaults | redeem <vaultTxid> | claimable | claim <vaultTxid>
 //!           | intents | release <txid:n>
 //!           | pq-address [--slh] | pq-send <from> <to> <zat> | rewards | reward-move <from>
+//!           | multisig-key | multisig-create <k> <key> <key> ... | multisig-import <file> [--watch-only] [--label L]
+//!           | multisig-list | multisig-new <address> <to> <zat> <file> [--subtract-fee] | multisig-show <file>
+//!           | multisig-sign <file> [--accept ACK] [--yes] | multisig-combine <out> <file> ... | multisig-send <file> [--accept ACK]
 //! ```
+//!
+//! Falcon multisig: each co-signer gives the address of `multisig-key`; `multisig-create` prints the
+//! account file, which everyone imports. A payment is a text file: `multisig-new` writes it, each
+//! co-signer looks at it (`multisig-show`) and signs it in place, `multisig-combine` joins the copies.
+//! `multisig-sign` compares the coins with the chain, shows the payment and asks before it signs
+//! (`--yes` answers for a script). Until that comparison the amounts and the fee are marked unchecked.
+//! Multisig is used from the height this build knows; on regtest `--multisig-height H` gives it.
 //!
 //! W4: `mint-start` funds the carrier and prints the mint id; after one block, `sync` (or any
 //! syncing command) advances the row to CARRIER_CONFIRMED and `mint-finish <id>` sends the
@@ -42,6 +52,8 @@ use yew_core::build::yec_private::{self, Funding};
 use yew_core::build::yed_transfer;
 use yew_core::coins::{Utxo, UtxoClass};
 use yew_core::gate::Validator;
+use yew_core::multisig::MultisigPolicy;
+use yew_core::multisig_send::{self as ms, MultisigDraft};
 use yew_core::net::{Availability, CompactClient, Server, YellowbackClient};
 use yew_core::params::Network;
 use yew_core::store::{MintRow, MintState};
@@ -59,6 +71,7 @@ struct Opts {
     passphrase: Option<String>,
     birthday: Option<u64>,
     params: Option<String>,
+    multisig_height: Option<u64>,
     rest: Vec<String>,
 }
 
@@ -76,6 +89,10 @@ fn usage() -> ! {
          \x20         | intents | release <txid:n>\n\
          \x20         | pq-address [--slh] | pq-send <from> <to> <zat> [--rebuilt-fee ZAT] | rewards\n\
          \x20         | reward-move <from> [--rebuilt-fee ZAT]\n\
+         \x20         | multisig-key | multisig-create <k> <key> <key> ... | multisig-import <file> [--watch-only] [--label L]\n\
+         \x20         | multisig-list | multisig-new <address> <to> <zat> <file> [--subtract-fee] | multisig-show <file>\n\
+         \x20         | multisig-sign <file> [--accept ACK] [--yes] | multisig-combine <out> <file> ... | multisig-send <file> [--accept ACK]\n\
+         regtest only: --multisig-height H (the first block that may hold a multisig payment)\n\
          seed: --seed-file or the YEW_SEED environment variable (a BIP39 mnemonic);\n\
          passphrase: --passphrase or YEW_PASSPHRASE (default empty)."
     );
@@ -93,6 +110,7 @@ fn parse_opts() -> Opts {
         passphrase: None,
         birthday: None,
         params: None,
+        multisig_height: None,
         rest: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -127,12 +145,23 @@ fn parse_opts() -> Opts {
             "--birthday" => {
                 o.birthday = Some(value("--birthday").parse().unwrap_or_else(|_| usage()))
             }
+            "--multisig-height" => {
+                o.multisig_height = Some(
+                    value("--multisig-height")
+                        .parse()
+                        .unwrap_or_else(|_| usage()),
+                )
+            }
             "-h" | "--help" => usage(),
             _ => o.rest.push(a),
         }
     }
     if o.plain && o.network != Network::Regtest {
         eprintln!("--plain is refused outside regtest (plan §3.5: TLS required outside regtest)");
+        exit(2);
+    }
+    if o.multisig_height.is_some() && o.network != Network::Regtest {
+        eprintln!("--multisig-height is refused outside regtest");
         exit(2);
     }
     o
@@ -469,6 +498,91 @@ fn print_pq_preview(out: &mut impl std::io::Write, p: &PqSendPreview) {
         tx.as_ref().map(|t| t.vout.len()).unwrap_or(usize::MAX),
         txid_hex(&p.txid)
     );
+}
+
+/// The text of a file of at most `limit` bytes. The limit holds while it is read, so also for a
+/// pipe or a device, which state no size.
+fn read_within(path: &str, limit: usize) -> String {
+    let file = fail(std::fs::File::open(path));
+    match fail(yew_core::multisig::read_text_within(file, limit)) {
+        Some(text) => text,
+        None => fail(Err(format!("{path} is too large, or is not text"))),
+    }
+}
+
+/// A container file, read for this network. A file longer than any container is not read.
+fn read_draft(network: Network, path: &str) -> MultisigDraft {
+    let text = read_within(path, ms::MAX_CONTAINER_TEXT + 2);
+    fail(MultisigDraft::from_text(network, text.trim_end()))
+}
+
+/// Show a payment with its coins compared with the chain. When they cannot be, or differ, it is
+/// shown as the file says it, and the command ends with the reason.
+/// Returns the proof of the comparison, so that the core does not fetch the coins a second time.
+async fn show_checked(
+    network: Network,
+    client: &CompactClient,
+    d: &MultisigDraft,
+    next: &ms::NextBlock,
+) -> ms::CheckedAmounts {
+    let checked = d.check_amounts(client).await;
+    print_draft(network, d, checked.is_ok());
+    if let Some(why) = d.view().expiring_soon(next.height) {
+        println!("note      {why}");
+    }
+    fail(checked)
+}
+
+/// Whether the line typed at a question confirms it: `yes` alone. No input, `y` and `no` do not.
+fn confirms(answer: &str) -> bool {
+    answer.trim() == "yes"
+}
+
+/// Ask on the terminal; anything but `yes` ends the command.
+fn confirm(question: &str) {
+    use std::io::Write;
+    print!("{question} Type yes: ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if !confirms(&answer) {
+        fail::<()>(Err("not confirmed; nothing was signed"));
+    }
+}
+
+fn write_draft(path: &str, d: &MultisigDraft) {
+    fail(std::fs::write(path, format!("{}\n", d.to_text())));
+}
+
+/// Everything a co-signer must see before signing. `checked`: the coins were compared with the
+/// chain; else the amounts and the fee are marked as the file's word.
+fn print_draft(network: Network, d: &MultisigDraft, checked: bool) {
+    let v = d.view();
+    for line in v.lines(network, checked) {
+        println!("{line}");
+    }
+    let names = |places: &[usize]| {
+        let all: Vec<String> = places
+            .iter()
+            .map(|i| v.policy.key_address(network, *i))
+            .collect();
+        all.join(" ")
+    };
+    println!(
+        "signed    {} of {} {}",
+        v.signers.len(),
+        v.policy.k(),
+        names(&v.signers)
+    );
+    if !v.invalid_signers.is_empty() {
+        println!("INVALID   {}", names(&v.invalid_signers));
+    }
+}
+
+/// The value of `--name` behind the command.
+fn option_after<'a>(o: &'a Opts, name: &str) -> Option<&'a str> {
+    let at = o.rest.iter().position(|a| a == name)?;
+    Some(o.rest.get(at + 1).unwrap_or_else(|| usage()))
 }
 
 fn mint_line(m: &MintRow) -> String {
@@ -1417,6 +1531,144 @@ async fn main() {
                 val.verdict, val.valid, val.tx_type
             );
         }
+        "multisig-key" => {
+            let (key, address) = fail(ms::new_cosigner_key(&open_wallet(&o)));
+            println!("{address}");
+            println!("co-signer key {}", key.index());
+        }
+        // the account file, on standard output
+        "multisig-create" => {
+            let k = parse_id(o.rest.get(1));
+            let keys = o.rest.get(2..).unwrap_or_default();
+            let policy = fail(MultisigPolicy::create(o.network, k, keys));
+            println!("{}", policy.to_record(o.network));
+        }
+        "multisig-import" => {
+            let path = o.rest.get(1).unwrap_or_else(|| usage());
+            // bounded while it is read; `from_record` bounds its nesting before it is parsed
+            let record = read_within(path, yew_core::multisig::MAX_RECORD_SIZE);
+            let options = ms::ImportOptions {
+                label: option_after(&o, "--label").unwrap_or_default().to_string(),
+                birthday: o.birthday,
+                watch_only: o.rest.iter().any(|a| a == "--watch-only"),
+                ..Default::default()
+            };
+            let a = fail(ms::import_account(&open_wallet(&o), &record, &options));
+            println!(
+                "{} {} of {} {}",
+                a.address,
+                a.policy.k(),
+                a.policy.n(),
+                a.own_key
+                    .map_or("watch-only".into(), |k| format!("own key {}", k.index()))
+            );
+        }
+        "multisig-list" => {
+            let (w, _, _, r) = synced(&o).await;
+            if r.pq_unindexed {
+                println!("{}", sync::PQ_UNINDEXED_NOTE);
+            }
+            for a in fail(ms::accounts(&w)) {
+                println!(
+                    "{} {} of {} {} in {} coins, {} in payments under way {}",
+                    a.address,
+                    a.policy.k(),
+                    a.policy.n(),
+                    yec(a.balance),
+                    a.coins,
+                    yec(a.locked),
+                    a.label
+                );
+                println!("{}", a.policy.to_record(w.network));
+            }
+            // coins paid to a co-signer key itself: a plain post-quantum balance (pq-send)
+            for k in fail(ms::cosigner_key_balances(&w)) {
+                println!(
+                    "co-signer key {} {} {} in {} coins, a plain post-quantum balance",
+                    k.key.index(),
+                    k.address,
+                    yec(k.balance),
+                    k.coins
+                );
+            }
+        }
+        "multisig-new" => {
+            let (from, to, zat, path) =
+                match (o.rest.get(1), o.rest.get(2), o.rest.get(3), o.rest.get(4)) {
+                    (Some(f), Some(t), Some(z), Some(p)) => {
+                        (f, t, z.parse::<i64>().unwrap_or_else(|_| usage()), p)
+                    }
+                    _ => usage(),
+                };
+            let (w, _, _, _) = synced(&o).await;
+            let next = fail(ms::NextBlock::of(&w, o.multisig_height));
+            let policy = fail(yew_core::keys::parse_pq_multisig_address(w.network, from));
+            let options = ms::SpendOptions {
+                subtract_fee: o.rest.iter().any(|a| a == "--subtract-fee"),
+                ..Default::default()
+            };
+            let p = fail(ms::build_spend(
+                &w,
+                &policy,
+                &[(to.clone(), zat)],
+                &options,
+                &next,
+            ));
+            print_draft(w.network, &p.draft, false);
+            fail(ms::keep_spend(&w, &p));
+            write_draft(path, &p.draft);
+            println!("wrote {path}");
+        }
+        "multisig-show" => {
+            let path = o.rest.get(1).unwrap_or_else(|| usage());
+            print_draft(o.network, &read_draft(o.network, path), false);
+        }
+        "multisig-sign" => {
+            let path = o.rest.get(1).unwrap_or_else(|| usage());
+            let mut d = read_draft(o.network, path);
+            let (w, c, _, _) = synced(&o).await;
+            let next = fail(ms::NextBlock::of(&w, o.multisig_height));
+            let checked = show_checked(w.network, &c, &d, &next).await;
+            let guard = fail(ms::guard(&w, &d));
+            if let (Some(note), Some(ack)) = (guard.note, guard.ack) {
+                println!("{note}\nto accept it: --accept {ack}");
+            }
+            // nothing is signed before the payment was shown and the answer is yes
+            if !o.rest.iter().any(|a| a == "--yes") {
+                confirm("sign this payment with the keys of this wallet?");
+            }
+            let accept = option_after(&o, "--accept");
+            let added = fail(ms::sign_checked(&w, &mut d, &checked, &next, accept));
+            write_draft(path, &d);
+            let v = d.view();
+            println!(
+                "signed with {added} key(s): {} of {}",
+                v.signers.len(),
+                v.policy.k()
+            );
+        }
+        "multisig-combine" => {
+            let (out, files) = match o.rest.get(1..) {
+                Some([out, files @ ..]) if !files.is_empty() => (out, files),
+                _ => usage(),
+            };
+            let drafts: Vec<MultisigDraft> =
+                files.iter().map(|f| read_draft(o.network, f)).collect();
+            let d = fail(MultisigDraft::combine_all(&drafts));
+            write_draft(out, &d);
+            print_draft(o.network, &d, false);
+        }
+        "multisig-send" => {
+            let path = o.rest.get(1).unwrap_or_else(|| usage());
+            let d = read_draft(o.network, path);
+            let (w, mut c, mut v, _) = synced(&o).await;
+            let next = fail(ms::NextBlock::of(&w, o.multisig_height));
+            let checked = show_checked(w.network, &c, &d, &next).await;
+            let accept = option_after(&o, "--accept");
+            let sent = ms::send_checked(&w, &mut c, &mut v, &d, &checked, &next, accept).await;
+            let (txid, _) = fail(sent);
+            println!("sent {txid}");
+        }
         other => {
             eprintln!("unknown command `{other}`");
             usage()
@@ -1823,5 +2075,16 @@ mod tests {
         assert!(at("loop {") < at("let ack = p.fee_guard.ack.clone();"));
         assert!(at("let ack = p.fee_guard.ack.clone();") < at("send(&p, ack.as_deref()).await"));
         assert_eq!(body.matches("fee_guard.ack").count(), 1);
+    }
+
+    /// `multisig-sign` signs after `yes` only.
+    #[test]
+    fn only_yes_confirms() {
+        for yes in ["yes", "yes\n", " yes \r\n"] {
+            assert!(confirms(yes), "{yes:?}");
+        }
+        for no in ["", "\n", "y", "no", "Yes", "YES", "yes please", "yes\nyes"] {
+            assert!(!confirms(no), "{no:?}");
+        }
     }
 }

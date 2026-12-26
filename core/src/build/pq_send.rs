@@ -512,7 +512,12 @@ fn build(
             "an FN-DSA-512 (scheme 2) post-quantum address can be spent from only once Falcon is active at the next block",
         ));
     }
-    let key = own_pq_key(wallet, &id)?.ok_or_else(|| {
+    // a multisig co-signer key's own address holds plain coins too (multisig specification 4.1)
+    let key = match own_pq_key(wallet, &id)? {
+        Some(key) => Some(key),
+        None => crate::multisig_send::cosigner_key_for(wallet, &id)?,
+    };
+    let key = key.ok_or_else(|| {
         other("From address does not belong to this node, post-quantum key not found.")
     })?;
     let to_sapling = crate::shielded_keys::is_sapling_address(wallet.network, to);

@@ -1479,6 +1479,16 @@ impl Store {
         Ok(())
     }
 
+    /// Whether an own output paid to `hash160` was ever seen.
+    pub fn has_own_output_at(&self, hash160: &[u8; 20]) -> Result<bool, StoreError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM own_outputs WHERE hash160 = ?1 LIMIT 1)",
+            params![hash160.as_slice()],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// Remember that a server listed `txid` under an own P2PKH address.
     pub fn insert_p2pkh_listed(&self, txid: &[u8; 32]) -> Result<(), StoreError> {
         self.conn
