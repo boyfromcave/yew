@@ -102,6 +102,7 @@ fn request(tx: &Transaction, inputs: Vec<SignInput>, own: Vec<OwnOutput>, cap: i
         preview,
         sapling: None,
         share_pq: false,
+        bonsai_usable: true,
     }
 }
 

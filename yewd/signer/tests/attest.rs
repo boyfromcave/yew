@@ -538,6 +538,7 @@ fn the_bond_is_spent_on_its_cltv_path() {
             preview: yewd_proto::preview::compute(Network::Regtest, &tx, &prevouts, &signed, &owns),
             sapling: None,
             share_pq: false,
+            bonsai_usable: true,
         }
     };
     // the wrong locktime does not own the script

@@ -213,6 +213,11 @@ pub struct SignRequest {
     /// group is this wallet's key of that script; the bytes must carry empty scriptSigs there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_pq: bool,
+    /// Bonsai (scheme 3) is usable at the next block (ycashd's `IsPQFeatureUsable(BONSAI, next)`,
+    /// `getblockchaininfo.pqfeatures.bonsai.useheight`): without it a Bonsai input is refused
+    /// before its signature count is reserved, so a transaction the node would refuse uses none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bonsai_usable: bool,
 }
 
 /// The fee of a leaf transfer: `BASE_FEE + LEAF_PROOF_FEE` (yugen-spec 0.5.2 §2, §16.1; ycashd

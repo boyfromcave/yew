@@ -118,6 +118,7 @@ fn request(
         outflow_cap_zat: i64::MAX,
         sapling: None,
         share_pq: share,
+        bonsai_usable: true,
     }
 }
 
@@ -528,4 +529,26 @@ fn an_imported_bonsai_key_is_counted_and_dumped() {
     assert_eq!(back.pq[0].pk, q.pk);
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&d2);
+}
+
+/// Review of #96: below `pqfeatures.bonsai.useheight` (`bonsai_usable` false) a Bonsai input is
+/// refused before its count is reserved, so the count is unchanged; at the use height it signs.
+#[test]
+fn bonsai_below_the_use_height_is_refused_and_uses_no_count() {
+    let d = dir("bonsai-useheight");
+    let c = core(&d);
+    let (tx, inputs, own) = bonsai_payment(1, 0x71);
+    signed_tx(ask(&c, request(&tx, inputs, own, false)));
+    let before = bonsai_used(&d);
+    let (tx, inputs, own) = bonsai_payment(1, 0x72);
+    let mut r = request(&tx, inputs, own, false);
+    r.bonsai_usable = false;
+    let (code, reason) = refused(ask(&c, r.clone()));
+    assert_eq!(code, refuse::GATE, "{reason}");
+    assert!(reason.starts_with("pqbonsai-not-active"), "{reason}");
+    assert_eq!(bonsai_used(&d), before, "a refusal uses no count");
+    r.bonsai_usable = true;
+    signed_tx(ask(&c, r));
+    assert_eq!(bonsai_used(&d), before + 1);
+    let _ = std::fs::remove_dir_all(&d);
 }

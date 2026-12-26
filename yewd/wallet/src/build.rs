@@ -778,6 +778,7 @@ impl Wallet {
             preview,
             sapling,
             share_pq,
+            bonsai_usable: self.bonsai_next(),
         };
         match self.signer.request(Request::Sign(req)) {
             Ok(Response::Signed(s)) => Ok(s.tx),

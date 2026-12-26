@@ -668,6 +668,7 @@ impl SignerCore {
         &self,
         derived: &[Option<Derived>],
         branch_id: u32,
+        bonsai_usable: bool,
     ) -> Result<Option<std::sync::MutexGuard<'_, Option<yew_core::store::Store>>>, Refused> {
         let mut wanted: std::collections::BTreeMap<[u8; 32], (PqKeyId, usize)> = Default::default();
         for d in derived.iter().flatten() {
@@ -683,6 +684,13 @@ impl SignerCore {
             return no(
                 refuse::GATE,
                 "pqbonsai-not-active: the next block has no post-quantum signatures",
+            );
+        }
+        if !bonsai_usable {
+            // below `pqfeatures.bonsai.useheight`: refused before any count is reserved
+            return no(
+                refuse::GATE,
+                "pqbonsai-not-active: Bonsai is not usable at the next block (below its use height)",
             );
         }
         let mut guard = self
@@ -889,7 +897,7 @@ impl SignerCore {
         let in_group = |i: usize| groups.iter().any(|g| g.contains(&i));
         // Bonsai inputs: every key's counter has a signature for each of its inputs before the
         // first is made (a refusal later would have used up the earlier ones)
-        let counter = self.bonsai_counter_for(&derived, r.branch_id)?;
+        let counter = self.bonsai_counter_for(&derived, r.branch_id, r.bonsai_usable)?;
         let mut group_keys: std::collections::BTreeMap<usize, PqKey> = Default::default();
         let mut group_bonsai: std::collections::BTreeMap<usize, yew_core::bonsai::BonsaiKey> =
             Default::default();
