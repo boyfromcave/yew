@@ -907,25 +907,31 @@ impl Wallet {
         } else {
             None
         };
-        if !(0..=255).contains(&scheme) || !yew_core::pq::is_known_scheme(scheme as u8) {
+        let bonsai = scheme == yew_core::pq::SCHEME_BONSAI as i64;
+        if !(0..=255).contains(&scheme) || !(bonsai || yew_core::pq::is_known_scheme(scheme as u8))
+        {
             return Err(invalid(
-                "unknown post-quantum scheme (1 = SLH-DSA-SHA2-128s, 2 = FN-DSA-512)",
+                "unknown post-quantum scheme (1 = SLH-DSA-SHA2-128s, 2 = FN-DSA-512, 3 = Bonsai)",
             ));
+        }
+        if bonsai && self.network == yew_core::params::Network::Mainnet {
+            return Err(invalid("mainnet has no Bonsai key"));
         }
         let scheme = scheme as u8;
         let hexs = f[f.len() - 1];
-        let size = yew_core::pq::SEED_SIZE;
+        let size = if bonsai {
+            yew_core::bonsai::SEED_SIZE
+        } else {
+            yew_core::pq::SEED_SIZE
+        };
         if hexs.len() != 2 * size || !hexs.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(invalid(format!("the seed must be {size} bytes of hex")));
         }
         if !expect.is_empty() {
             // the line's fields must name the key its seed makes (the seed is in this process
             // already: it is the RPC argument; the key made from it is dropped here)
-            let mut seed = hex::decode(hexs).unwrap_or_default();
-            let probe = yew_core::pq::PqKey::from_seed(scheme, &seed)
-                .map_err(|_| invalid("invalid post-quantum key seed or index"));
-            yew_core::keys::wipe(&mut seed);
-            let id = probe?.id();
+            let id = seed_key_id(scheme, hexs)
+                .ok_or_else(|| invalid("invalid post-quantum key seed or index"))?;
             let have: BTreeMap<&str, String> = [
                 ("owner", pqkeyid_hex(&id)),
                 (
@@ -978,11 +984,8 @@ impl Wallet {
         // ImportPQKeySeed: a seed of a key this wallet already holds (its own chain, the
         // lookahead included) keeps that key's index and adds nothing
         let index = index.or_else(|| {
-            let mut seed = hex::decode(hexs).ok()?;
-            let key = yew_core::pq::PqKey::from_seed(scheme, &seed).ok();
-            yew_core::keys::wipe(&mut seed);
             self.book
-                .pq_by_id(&key?.id())
+                .pq_by_id(&seed_key_id(scheme, hexs)?)
                 .map(|k| k.index)
                 .filter(|i| *i < yewd_proto::IMPORTED_PQ_BASE)
         });
@@ -1254,6 +1257,29 @@ impl Wallet {
             None => (-1, -1, 0),
         }
     }
+}
+
+/// The key id a keygen seed (hex) of `scheme` makes: 48 bytes for schemes 1 and 2, 60 for Bonsai.
+fn seed_key_id(scheme: u8, hexs: &str) -> Option<yew_core::pq::PqKeyId> {
+    let mut seed = hex::decode(hexs).ok()?;
+    let id = if scheme == yew_core::pq::SCHEME_BONSAI {
+        let mut s = [0u8; yew_core::bonsai::SEED_SIZE];
+        let ok = seed.len() == s.len();
+        if ok {
+            s.copy_from_slice(&seed);
+        }
+        let id = ok.then(|| {
+            yew_core::bonsai::BonsaiKey::from_seed(&s, yew_core::bonsai::BonsaiMode::Regular).id()
+        });
+        yew_core::keys::wipe(&mut s);
+        id
+    } else {
+        yew_core::pq::PqKey::from_seed(scheme, &seed)
+            .ok()
+            .map(|k| k.id())
+    };
+    yew_core::keys::wipe(&mut seed);
+    id
 }
 
 #[cfg(test)]

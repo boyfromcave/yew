@@ -17,7 +17,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use yew_core::keys;
-use yew_core::pq::{PqKey, SEED_SIZE};
+use yew_core::pq::SEED_SIZE;
 use yew_core::shielded_keys::SaplingAccount;
 use yewd_proto::{
     refuse, BackupRequest, DumpLine, DumpRequest, ImportDumpRequest, ImportDumpResult, ImportedKey,
@@ -138,13 +138,24 @@ fn read_dump(file: &Path, confined: bool) -> std::io::Result<String> {
 }
 
 /// `PqSeedRoot::derive` returns the keygen seed of `(scheme, index)`.
-fn own_seed(core: &SignerCore, scheme: u8, index: u32) -> Result<[u8; SEED_SIZE], Refused> {
+fn own_seed(
+    core: &SignerCore,
+    scheme: u8,
+    index: u32,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, Refused> {
     let keys = core.keys()?;
-    Ok(keys
-        .as_ref()
-        .expect("checked")
-        .pq_root
-        .derive(scheme, index))
+    let root = &keys.as_ref().expect("checked").pq_root;
+    if scheme == yew_core::pq::SCHEME_BONSAI {
+        let mut s = yew_core::bonsai::derive_seed(root, index)
+            .map_err(|e| (refuse::FAILED, e.to_string()))?;
+        let out = zeroize::Zeroizing::new(s.to_vec());
+        keys::wipe(&mut s);
+        return Ok(out);
+    }
+    let mut s: [u8; SEED_SIZE] = root.derive(scheme, index);
+    let out = zeroize::Zeroizing::new(s.to_vec());
+    keys::wipe(&mut s);
+    Ok(out)
 }
 
 impl SignerCore {
@@ -164,7 +175,7 @@ impl SignerCore {
     }
 
     /// The keygen seed of a post-quantum key reference (own or imported).
-    fn pq_seed_of(&self, scheme: u8, index: u32) -> Result<[u8; SEED_SIZE], Refused> {
+    fn pq_seed_of(&self, scheme: u8, index: u32) -> Result<zeroize::Zeroizing<Vec<u8>>, Refused> {
         if index >= IMPORTED_PQ_BASE {
             drop(self.keys()?);
             let store = self.pq_imported.lock().unwrap_or_else(|e| e.into_inner());
@@ -172,9 +183,16 @@ impl SignerCore {
                 .keys
                 .get((index - IMPORTED_PQ_BASE) as usize)
                 .ok_or_else(|| (refuse::KEY_NOT_HELD, format!("no imported key {index}")))?;
+            if e.scheme != scheme {
+                return no(
+                    refuse::KEY_MISMATCH,
+                    "the imported key is of another scheme",
+                );
+            }
             return hex::decode(&e.seed)
                 .ok()
-                .and_then(|b| b.try_into().ok())
+                .filter(|b| b.len() == crate::pqimported::seed_size(scheme))
+                .map(zeroize::Zeroizing::new)
                 .ok_or_else(|| (refuse::FAILED, "an imported seed".to_string()));
         }
         own_seed(self, scheme, index)
@@ -197,12 +215,9 @@ impl SignerCore {
                     index_text,
                     rest,
                 } => {
-                    let mut seed = self.pq_seed_of(*scheme, *index)?;
-                    out.push_str(&format!(
-                        "pqseed={scheme}:{index_text}:{} {rest}",
-                        hex::encode(seed)
-                    ));
-                    keys::wipe(&mut seed);
+                    let seed = self.pq_seed_of(*scheme, *index)?;
+                    let h = zeroize::Zeroizing::new(hex::encode(&*seed));
+                    out.push_str(&format!("pqseed={scheme}:{index_text}:{} {rest}", *h));
                 }
                 DumpLine::Sapling { rest } => {
                     let ks = self.keystore();
@@ -230,24 +245,22 @@ impl SignerCore {
     /// One post-quantum key from its seed (`ImportPQKeySeed`): this seed's own key at `index`
     /// keeps its index; any other is stored as imported.
     fn add_pq(&self, scheme: u8, index: Option<u32>, seed: &[u8]) -> Result<PqImported, Refused> {
-        if seed.len() != SEED_SIZE {
+        let size = crate::pqimported::seed_size(scheme);
+        if seed.len() != size {
             return no(
                 refuse::MALFORMED,
-                format!("the seed must be {SEED_SIZE} bytes of hex"),
+                format!("the seed must be {size} bytes of hex"),
             );
         }
-        let key = PqKey::from_seed(scheme, seed).map_err(|_| {
+        let pk = hex::encode(crate::pqimported::public_of(scheme, seed).map_err(|_| {
             (
                 refuse::MALFORMED,
                 "invalid post-quantum key seed or index".to_string(),
             )
-        })?;
-        let pk = hex::encode(key.public_key());
+        })?);
         if let Some(i) = index.filter(|i| *i < IMPORTED_PQ_BASE) {
-            let mut own = own_seed(self, scheme, i)?;
-            let same = own[..] == seed[..];
-            keys::wipe(&mut own);
-            if same {
+            let own = own_seed(self, scheme, i)?;
+            if own[..] == seed[..] {
                 return Ok(PqImported {
                     scheme,
                     index: i,
@@ -283,7 +296,10 @@ impl SignerCore {
         let mut seed = hex::decode(&r.seed).map_err(|_| {
             (
                 refuse::MALFORMED,
-                format!("the seed must be {SEED_SIZE} bytes of hex"),
+                format!(
+                    "the seed must be {} bytes of hex",
+                    crate::pqimported::seed_size(r.scheme)
+                ),
             )
         })?;
         let out = self.add_pq(r.scheme, r.index, &seed);

@@ -304,6 +304,16 @@ fn bonsai_payment(n: u8, salt: u8) -> (Transaction, Vec<SignInput>, Vec<OwnOutpu
         scheme: yew_core::pq::SCHEME_BONSAI,
         index: 0,
     };
+    bonsai_payment_of(key, script, n, salt)
+}
+
+/// As [`bonsai_payment`], for the key `key` with the `TX_PQPKH` script `script`.
+fn bonsai_payment_of(
+    key: KeyRef,
+    script: Vec<u8>,
+    n: u8,
+    salt: u8,
+) -> (Transaction, Vec<SignInput>, Vec<OwnOutput>) {
     let mut tx = Transaction::new_v4();
     let mut inputs = Vec::new();
     for i in 1..=n {
@@ -423,4 +433,99 @@ fn bonsai_signatures_are_counted_and_never_reuse_a_count_across_restart() {
         &BTreeSet::from([1]),
     );
     assert_eq!(refused(ask(&m, r)).0, refuse::KEY_MISMATCH);
+}
+
+/// beta7: an imported Bonsai key (`z_importpqkey 3:<60-byte seed>`) is signed through yew-core's
+/// counter under its own id, the count never repeats across a restart of the signer, and the dump
+/// writes its `pqseed=3:` line, which an import reads back as the same key.
+#[test]
+fn an_imported_bonsai_key_is_counted_and_dumped() {
+    let d = dir("bonsai-imported");
+    let seed = [0x5au8; yew_core::bonsai::SEED_SIZE];
+    let key = yew_core::bonsai::BonsaiKey::from_seed(&seed, yew_core::bonsai::BonsaiMode::Regular);
+    let script = yew_core::pq::pqpkh_script(&key.id()).unwrap();
+    let used = || {
+        let store =
+            yew_core::store::Store::open(&d.join("bonsai.sqlite").to_string_lossy()).unwrap();
+        store.pq_sig_counter(&key.id()).unwrap().unwrap().used
+    };
+    let c = core(&d);
+    // a 48-byte seed is not a Bonsai seed
+    assert!(c
+        .import_pq(&yewd_proto::PqImportRequest {
+            scheme: yew_core::pq::SCHEME_BONSAI,
+            index: None,
+            seed: hex::encode([0x5au8; 48]),
+        })
+        .is_err());
+    let q = c
+        .import_pq(&yewd_proto::PqImportRequest {
+            scheme: yew_core::pq::SCHEME_BONSAI,
+            index: None,
+            seed: hex::encode(seed),
+        })
+        .unwrap();
+    assert!(q.added && !q.own);
+    assert_eq!(q.index, yewd_proto::IMPORTED_PQ_BASE);
+    assert_eq!(q.pk, hex::encode(key.public_key()));
+    let kref = KeyRef::Pq {
+        scheme: yew_core::pq::SCHEME_BONSAI,
+        index: q.index,
+    };
+    let (tx, inputs, own) = bonsai_payment_of(kref, script.clone(), 1, 0x61);
+    let signed = signed_tx(ask(&c, request(&tx, inputs, own, false)));
+    let (sig, pk) = yew_core::pq::parse_pqpkh_script_sig(&signed.vin[0].script_sig).unwrap();
+    assert_eq!(pk, key.public_key().to_vec());
+    let (_, sig) = sig.split_last().unwrap();
+    let digest = signed
+        .sighash(
+            0,
+            &script,
+            200_000_000,
+            yew_core::params::SIGHASH_ALL,
+            BRANCH,
+        )
+        .unwrap();
+    assert_eq!(yew_core::bonsai::verify(&pk, sig, &digest), Ok(true));
+    let start = yew_core::wallet::BONSAI_RESTORE_MARGIN;
+    assert_eq!(used(), start + 1);
+    drop(c);
+    // a restart: the imported key is still held and its count continues
+    let c = core(&d);
+    let (tx, inputs, own) = bonsai_payment_of(kref, script.clone(), 2, 0x62);
+    let again = signed_tx(ask(&c, request(&tx, inputs, own, false)));
+    assert_eq!(used(), start + 3);
+    assert_ne!(again.vin[0].script_sig, signed.vin[0].script_sig);
+    // the dump writes the 60-byte seed; a fresh signer imports it back as the same key
+    let path = d.join("dump.txt");
+    c.dump(&yewd_proto::DumpRequest {
+        path: path.display().to_string(),
+        lines: vec![yewd_proto::DumpLine::PqSeed {
+            scheme: yew_core::pq::SCHEME_BONSAI,
+            index: q.index,
+            index_text: u32::MAX.to_string(),
+            rest: "0".into(),
+        }],
+        passphrase: None,
+    })
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains(&format!("pqseed=3:4294967295:{} 0", hex::encode(seed))),
+        "{text}"
+    );
+    let d2 = dir("bonsai-imported-2");
+    let c2 = core(&d2);
+    let back = c2
+        .import_dump(&yewd_proto::ImportDumpRequest {
+            path: path.display().to_string(),
+            zkeys: false,
+            members: None,
+        })
+        .unwrap();
+    assert_eq!(back.pq.len(), 1, "{text}");
+    assert_eq!(back.pq[0].scheme, yew_core::pq::SCHEME_BONSAI);
+    assert_eq!(back.pq[0].pk, q.pk);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&d2);
 }

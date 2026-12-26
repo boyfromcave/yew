@@ -3066,3 +3066,75 @@ async fn signrawtransaction_shares_only_when_asked() {
         e.message
     );
 }
+
+/// beta7 (bonsai.md §4.4): `getnewaddress "pqbonsai"` is refused while the node's
+/// `pqfeatures.bonsai.useheight` is above the tip, and makes a Bonsai address once it is at the tip.
+#[tokio::test]
+async fn getnewaddress_pqbonsai_follows_the_use_height() {
+    let mut f = fixture("pqbonsai-useheight").await;
+    for _ in 0..60 {
+        f.mine();
+    }
+    f.w.sync(&f.node).await.unwrap();
+    // the mock lists useheight = height + 50; the wallet reads it at a sync over a new block
+    let tip = f.w.tip_height() as u64 + 1;
+    f.node.0.lock().unwrap().bonsai_height = Some(tip + 2 - 50);
+    f.mine_sync().await;
+    assert_eq!(f.w.chain.bonsai_use, Some((tip + 2) as u32));
+    let e =
+        f.w.call(&f.node, "getnewaddress", &[json!("pqbonsai")])
+            .await
+            .unwrap_err();
+    assert!(e.message.starts_with("pqbonsai-not-active"), "{e:?}");
+    let tip = tip + 1;
+    f.node.0.lock().unwrap().bonsai_height = Some(tip - 50);
+    f.mine_sync().await;
+    assert_eq!(f.w.tip_height() as u64, tip, "useheight is the tip");
+    let a =
+        f.w.call(&f.node, "getnewaddress", &[json!("pqbonsai")])
+            .await
+            .unwrap()
+            .text()
+            .trim_matches('"')
+            .to_string();
+    let id = yew_core::keys::parse_pq_yec_address(Network::Regtest, &a).unwrap();
+    assert_eq!(id.scheme, yew_core::pq::SCHEME_BONSAI, "{a}");
+}
+
+/// N-5: `z_shieldcoinbase` of three mature rewards at one Falcon address shares one signature when
+/// the next block takes it: the leader signs, the members are empty, the group verifies.
+#[tokio::test]
+async fn z_shieldcoinbase_shares_one_signature_per_address() {
+    let mut f = fixture("shield-shared").await;
+    f.node.0.lock().unwrap().shared_signatures = true;
+    let zaddr = f.zaddr.clone();
+    let fn_ = f.fn_.clone();
+    for _ in 0..3 {
+        let h = f.node.0.lock().unwrap().blocks.len() as u32;
+        f.node
+            .mine(vec![coinbase(h, addr_script(&fn_), 5 * COIN)], 0);
+    }
+    for _ in 0..101 {
+        f.mine();
+    }
+    f.w.sync(&f.node).await.unwrap();
+    let r = call_json(
+        &mut f.w,
+        &f.node,
+        "z_shieldcoinbase",
+        &[json!(fn_), json!(zaddr)],
+    )
+    .await;
+    let opid = r["opid"].as_str().unwrap().to_string();
+    let st = call_json(&mut f.w, &f.node, "z_getoperationresult", &[json!([opid])]).await;
+    assert_eq!(st[0]["status"], "success", "{st}");
+    let (tx, _) = f.last_sent();
+    assert_eq!(tx.vin.len(), 3);
+    assert!(!tx.vin[0].script_sig.is_empty(), "the leader signs");
+    assert!(
+        tx.vin[1..].iter().all(|i| i.script_sig.is_empty()),
+        "members empty"
+    );
+    let spent = spent_of(&f, &tx);
+    yew_core::pq_shared::verify(&tx, &spent, VAULT_BRANCH).unwrap();
+}

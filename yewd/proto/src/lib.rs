@@ -850,7 +850,7 @@ pub struct PqImportRequest {
     pub scheme: u8,
     /// The HD index the caller claims (`<scheme>:<index>:<seed>`), if any.
     pub index: Option<u32>,
-    /// 48 bytes, hex.
+    /// 48 bytes (60 for a Bonsai key, scheme 3), hex.
     pub seed: String,
 }
 

@@ -604,16 +604,29 @@ impl SignerCore {
                             format!("no imported post-quantum key {index}"),
                         )
                     })?;
-                let mut seed: [u8; 48] = hex::decode(&e.seed)
-                    .ok()
-                    .and_then(|b| b.try_into().ok())
-                    .ok_or_else(|| (refuse::FAILED, "an imported seed".to_string()))?;
                 if e.scheme != scheme {
                     return no(
                         refuse::KEY_MISMATCH,
                         "the imported key is of another scheme",
                     );
                 }
+                if scheme == yew_core::pq::SCHEME_BONSAI {
+                    // an imported Bonsai key: signed only through yew-core's counter, by its id
+                    if self.network == Network::Mainnet {
+                        return no(refuse::KEY_MISMATCH, "mainnet has no Bonsai key");
+                    }
+                    let seed = zeroize::Zeroizing::new(
+                        hex::decode(&e.seed)
+                            .map_err(|_| (refuse::FAILED, "an imported seed".to_string()))?,
+                    );
+                    let key = crate::pqimported::bonsai_of(&seed)
+                        .map_err(|err| (refuse::FAILED, format!("imported key {index}: {err}")))?;
+                    return Ok(Some(Derived::Bonsai(key)));
+                }
+                let mut seed: [u8; 48] = hex::decode(&e.seed)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| (refuse::FAILED, "an imported seed".to_string()))?;
                 let key = PqKey::from_seed(scheme, &seed)
                     .map_err(|err| (refuse::KEY_MISMATCH, format!("imported key {index}: {err}")));
                 keys::wipe(&mut seed);
