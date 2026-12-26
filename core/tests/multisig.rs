@@ -314,10 +314,10 @@ impl Three {
     }
 
     /// A transaction that pays each of `values` to the shared address.
-    fn funding(&self, salt: u8, values: &[i64]) -> Transaction {
+    fn funding(&self, fill: u8, values: &[i64]) -> Transaction {
         let mut t = Transaction::new_v4();
         t.vin.push(TxIn::new(OutPoint {
-            txid: [salt; 32],
+            txid: [fill; 32],
             n: 0,
         }));
         t.vout = (values.iter())
@@ -1613,12 +1613,12 @@ async fn sign_looks_twenty_keys_ahead() {
         multisig: true,
     };
     let mut drafts = Vec::new();
-    for (salt, index) in [(1u8, 19u32), (2, 20)] {
+    for (fill, index) in [(1u8, 19u32), (2, 20)] {
         let all = [own.clone(), key_address(index), third.clone()];
         let policy = MultisigPolicy::create(NET, 2, &all).unwrap();
         ms::import_account(&builder, &policy.to_record(NET), &ImportOptions::default()).unwrap();
         let prevout = OutPoint {
-            txid: [salt; 32],
+            txid: [fill; 32],
             n: 0,
         };
         chain
