@@ -207,6 +207,12 @@ pub struct SignRequest {
     /// transparent digest covers it (ZIP-243's `hashShieldedSpends` / `hashShieldedOutputs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sapling: Option<SaplingPart>,
+    /// Shared post-quantum signatures (beta7 SS §2, ycash6 `src/script/pqshared.cpp`): the inputs
+    /// that spend one `TX_PQPKH` script are signed as one group, one signature for all of them.
+    /// The signer forms the groups again from the prevouts and signs only when every input of a
+    /// group is this wallet's key of that script; the bytes must carry empty scriptSigs there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_pq: bool,
 }
 
 /// The fee of a leaf transfer: `BASE_FEE + LEAF_PROOF_FEE` (yugen-spec 0.5.2 §2, §16.1; ycashd

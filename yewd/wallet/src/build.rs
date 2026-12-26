@@ -749,6 +749,7 @@ impl Wallet {
             outflow_cap_zat: cap,
             preview,
             sapling,
+            share_pq: false,
         };
         match self.signer.request(Request::Sign(req)) {
             Ok(Response::Signed(s)) => Ok(s.tx),

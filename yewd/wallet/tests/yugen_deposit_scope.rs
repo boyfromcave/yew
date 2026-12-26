@@ -86,3 +86,38 @@ async fn a_stopped_deposit_releases_its_coins_at_the_next_open() {
     assert!(w.st.locks.is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Beta7 CL-18 step 4: a bundled deposit from a multisig or a Bonsai address is refused with
+/// its reason, before any coin is chosen or locked.
+#[tokio::test]
+async fn a_bonsai_or_multisig_coin_is_refused_for_a_bundled_deposit() {
+    let (node, _d, mut w) = funded("ydbonsai").await;
+    let ms = yew_core::keys::encode_pq_multisig(Network::Regtest, &[3u8; 32]);
+    let e = w
+        .yugen_deposit_plan(&node, &ms, None, COIN, 1)
+        .await
+        .unwrap_err();
+    assert!(
+        e.message.contains("does not spend a multisig coin"),
+        "{}",
+        e.message
+    );
+    let id = yew_core::pq::PqKeyId {
+        scheme: yew_core::pq::SCHEME_BONSAI,
+        hash: [4u8; 32],
+    };
+    let bonsai = yew_core::keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+    let e = w
+        .yugen_deposit_plan(&node, &bonsai, None, COIN, 1)
+        .await
+        .unwrap_err();
+    assert!(
+        e.message.contains("does not spend a Bonsai coin"),
+        "{}",
+        e.message
+    );
+    // the coins stay free: a plan from the P2PKH coins still covers the amount
+    w.yugen_deposit_plan(&node, "ANY_TADDR", None, COIN, 1)
+        .await
+        .unwrap();
+}

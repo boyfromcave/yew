@@ -244,6 +244,14 @@ pub fn insufficient_message(have: i64, need: i64, coinbase: i64) -> String {
     m
 }
 
+/// A Bonsai coin is not spent by a bundled Yugen deposit (beta7 CL-18 step 4).
+fn bonsai_refused() -> RpcError {
+    RpcError::new(
+        code::INVALID_ADDRESS_OR_KEY,
+        "A Yugen deposit does not spend a Bonsai coin: a Bonsai key signs a limited number of times; send the coins to a Falcon or Sapling address first",
+    )
+}
+
 impl Wallet {
     /// Step 1: the coins of `from` (a P2PKH or post-quantum address of this wallet, or
     /// `ANY_TADDR` for any of its P2PKH coins) with at least `minconf` confirmations (0: the
@@ -271,10 +279,24 @@ impl Wallet {
                 "A Yugen send spends from a P2PKH, post-quantum or Sapling address",
             )
         };
+        // beta7 CL-18 step 4: a bundled deposit spends P2PKH and Falcon or SLH-DSA coins only
+        if yew_core::keys::parse_pq_multisig_address(self.network, from).is_ok() {
+            return Err(RpcError::new(
+                code::INVALID_ADDRESS_OR_KEY,
+                "A Yugen deposit does not spend a multisig coin: its co-signers sign a partial transaction (pqmultisig_*); send the coins to a single-key address first",
+            ));
+        }
+        let bonsai = |id: &yew_core::pq::PqKeyId| id.scheme == yew_core::pq::SCHEME_BONSAI;
+        if yew_core::keys::parse_pq_yec_address(self.network, from).is_ok_and(|id| bonsai(&id)) {
+            return Err(bonsai_refused());
+        }
         let src = if from == "ANY_TADDR" {
             From::Any
         } else {
             let script = crate::rpc::parse_taddr_script(self.network, from).ok_or_else(wrong)?;
+            if yew_core::pq::pq_coin_of(&script).is_some_and(|id| bonsai(&id)) {
+                return Err(bonsai_refused());
+            }
             if let Some(id) = yew_core::pq::pqpkh_of(&script) {
                 self.ensure_pq_spendable(&id)?;
             } else if yew_core::script::p2pkh_hash(&script).is_none() {

@@ -9,6 +9,9 @@ description = "yewd's Yugen wallet: keys, transfer builder, both wallet provers,
 [features]
 default = ["provers"]
 # The two mode-0 wallet provers and their verifiers (yugen-proof-a, yugen-proof-b2).
+# ycashd's engine (CL-9): `-seedfd=N` opens the account on its seed and the engine signs its own
+# transfers. Off by default: yewd's engine takes viewing keys only and refuses -seedfd.
+node-seed = []
 provers = ["dep:yugen-proof-a", "dep:yugen-proof-b2", "dep:verifier_e2", "dep:binius-core", "dep:binius-frontend"]
 
 [dependencies]

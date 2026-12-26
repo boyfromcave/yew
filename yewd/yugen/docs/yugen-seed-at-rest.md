@@ -17,6 +17,11 @@ inherited pipe (`-keysfd=3`) and relays its signing requests to the signer (`-re
 `-seedfd` and `-seed` are refused by the engine binary, and a state file that still holds a
 seed is refused until the façade has moved the seed into the signer and rewritten the file.
 
+**ycashd's engine (2026-12-26, beta7 CL-9):** ycashd still passes the seed (`-seedfd=3`,
+`ycash6/src/wallet/yugenaccount.cpp`). The engine built with the cargo feature `node-seed` takes it
+again, as item 2 says: one hex line on the inherited descriptor, read into wiped buffers, never
+`-seed=` (refused in every build). The default build, which yewd runs, still refuses `-seedfd`.
+
 ## Problem
 
 `yewd-yugen` kept the Yugen account seed in `<datadir>/wallet.json` in hex, written with default
