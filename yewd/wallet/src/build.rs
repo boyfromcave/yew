@@ -1247,6 +1247,19 @@ impl Wallet {
         }
     }
 
+    /// `FundScope::Kept` (ycash6 src/rpc/vault.cpp:817, used at :2530 and :2649, review LOW-2): a
+    /// build rebuilt after this wallet signed is not remembered, yet its fee coins stay locked as
+    /// every build's do, so the end of the call does not release them.
+    pub fn keep_fund_inputs(&mut self, tx: &Transaction) {
+        for i in &tx.vin {
+            let o = op_str(&i.prevout);
+            if let Some(scope) = self.fund_scope.as_mut() {
+                scope.remove(&o);
+            }
+            self.st.fund_scope.remove(&o);
+        }
+    }
+
     /// `RememberBuild`: the unsigned build of `templ` (the template input's scriptSig cleared).
     pub fn remember_build(&mut self, templ: &OutPoint, tx: &Transaction) -> Result<(), RpcError> {
         let mut t = tx.clone();
@@ -1350,5 +1363,65 @@ impl Wallet {
             all.extend(self.st.fund_scope.iter().cloned());
             self.end_fund_scope(all);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Pub(yewd_signer::Keystore);
+
+    impl crate::Signer for Pub {
+        fn public(
+            &self,
+            req: &yewd_proto::PublicRequest,
+        ) -> Result<yewd_proto::PublicBundle, String> {
+            self.0.public(req).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Review LOW-2 (ycash6 src/rpc/vault.cpp:2646-2649): the fee coins of a build rebuilt after
+    /// this wallet signed (not remembered) stay locked at the end of the call; any other coin the
+    /// call locked is released.
+    #[test]
+    fn a_kept_build_keeps_its_fee_coins_locked() {
+        let d = std::env::temp_dir().join(format!("yewd-kept-fee-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let net = yew_core::params::Network::Regtest;
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let mut w = Wallet::open(
+            &d,
+            net,
+            Box::new(Pub(yewd_signer::Keystore::from_mnemonic(net, phrase))),
+            0,
+        )
+        .unwrap();
+        let fee = OutPoint {
+            txid: [1; 32],
+            n: 0,
+        };
+        let other = OutPoint {
+            txid: [2; 32],
+            n: 1,
+        };
+        let mut tx = Transaction::new_v4();
+        tx.vin.push(TxIn::new(OutPoint {
+            txid: [3; 32],
+            n: 0,
+        }));
+        tx.vin.push(TxIn::new(fee));
+        {
+            let s = FundScope::open(&mut w);
+            for o in [fee, other] {
+                s.w.lock_coin(&o);
+                s.w.fund_scope.as_mut().unwrap().insert(op_str(&o));
+                s.w.st.fund_scope.insert(op_str(&o));
+            }
+            s.w.keep_fund_inputs(&tx);
+        }
+        assert!(w.st.locks.contains(&op_str(&fee)), "the kept fee coin");
+        assert!(!w.st.locks.contains(&op_str(&other)), "released");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
