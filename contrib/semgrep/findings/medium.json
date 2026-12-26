@@ -278,7 +278,7 @@
    "fingerprint": "7e320c7ad845ba19-13",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4036,
+   "line": 4206,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -286,7 +286,7 @@
    "fingerprint": "7e320c7ad845ba19-14",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4060,
+   "line": 4230,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -294,7 +294,7 @@
    "fingerprint": "7e320c7ad845ba19-15",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4120,
+   "line": 4290,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -374,7 +374,7 @@
    "fingerprint": "eb383301ca6697e5-13",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "web/core-wasm/src/lib.rs",
-   "line": 2051,
+   "line": 2259,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -673,6 +673,46 @@
    "line": 1,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
+  },
+  {
+   "fingerprint": "bdc1a9fc4e0353c7",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/src/api.rs",
+   "line": 5058,
+   "first_seen": "2026-12-26",
+   "due": "2027-03-26"
+  },
+  {
+   "fingerprint": "11aae5fd11e72b2b",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/src/api.rs",
+   "line": 5061,
+   "first_seen": "2026-12-26",
+   "due": "2027-03-26"
+  },
+  {
+   "fingerprint": "dd845252874764d2",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/src/api.rs",
+   "line": 5072,
+   "first_seen": "2026-12-26",
+   "due": "2027-03-26"
+  },
+  {
+   "fingerprint": "effd0c7a0744e6a8",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/src/api.rs",
+   "line": 5073,
+   "first_seen": "2026-12-26",
+   "due": "2027-03-26"
+  },
+  {
+   "fingerprint": "4ef8ce234f47705b",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/src/pq_shared.rs",
+   "line": 76,
+   "first_seen": "2026-12-26",
+   "due": "2027-03-26"
   }
  ]
 }
