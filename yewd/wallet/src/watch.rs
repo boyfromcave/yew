@@ -303,9 +303,46 @@ impl Wallet {
 
     /// After an import: the wallet's transactions read again (one may pay the new script), and
     /// with `rescan` the whole chain from genesis (ycashd `ScanForWalletTransactions(Genesis)`).
-    async fn after_import(&mut self, node: &dyn Node, rescan: bool) -> Result<(), RpcError> {
+    pub(crate) async fn after_import(
+        &mut self,
+        node: &dyn Node,
+        rescan: bool,
+    ) -> Result<(), RpcError> {
+        self.after_import_from(node, rescan, 0).await
+    }
+
+    /// [`Wallet::after_import`] with the scan starting at `start` (`pqmultisig_import`'s
+    /// startheight, ycash6 `ScanForWalletTransactions(chainActive[start])`): above 0 the blocks
+    /// `start..=tip` are read again as a re-pass, the wallet's rows below `start` stay.
+    pub(crate) async fn after_import_from(
+        &mut self,
+        node: &dyn Node,
+        rescan: bool,
+        start: u32,
+    ) -> Result<(), RpcError> {
         self.load_watched();
         self.rebuild();
+        if rescan && start > 0 && self.st.tip.is_some() {
+            let m = match self.st.scan.take() {
+                Some(m) => crate::state::ScanMark {
+                    from: m.from.min(start),
+                    pass: m.pass.max(2),
+                    next: m.next.min(start),
+                    grew: m.grew,
+                },
+                None => crate::state::ScanMark {
+                    from: start,
+                    pass: 2,
+                    next: start,
+                    grew: false,
+                },
+            };
+            self.st.scan = Some(m);
+            self.save()
+                .map_err(|e| RpcError::new(code::WALLET_ERROR, e))?;
+            self.sync(node).await?;
+            return Ok(());
+        }
         if rescan {
             self.st.birthday = 0;
             self.rewind(None);

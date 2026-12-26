@@ -100,6 +100,11 @@ pub const IMPORTED_CHAIN: u32 = 2;
 /// `index - IMPORTED_PQ_BASE` (`z_importpqkey`, a dump's `pqseed=` lines; S4), never a derivation.
 pub const IMPORTED_PQ_BASE: u32 = 0x8000_0000;
 
+/// A [`KeyRef::Pq`] index in `COSIGNER_PQ_BASE..IMPORTED_PQ_BASE` names the Falcon co-signer key
+/// `index - COSIGNER_PQ_BASE` (`pqmultisig_newkey`, MS 4.3): coins paid to its own `sqf…` address
+/// are the wallet's and spend as any post-quantum coin (ycash6 `PQKEY2_ROLE_COSIGNER`).
+pub const COSIGNER_PQ_BASE: u32 = 0x4000_0000;
+
 /// One transaction input as the signer sees it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignInput {
@@ -1127,6 +1132,48 @@ pub enum Request {
     /// (not the signing core) with [`Response::Channel`]. A signer started with an inherited
     /// channel (`-channelfd`) refuses it on every socket connection.
     OpenChannel(OpenChannel),
+    /// `pqmultisig_newkey` and the key search of `pqmultisig_import` (beta7 CL-19, MS §4.4): the
+    /// public keys (hex) of the Falcon co-signer keys `from .. from + count`; answered with
+    /// [`Response::CosignerKeys`].
+    CosignerKeys(CosignerKeysRequest),
+    /// `pqmultisig_sign` (beta7 CL-19): the signer reads the container itself, checks its amounts
+    /// against the parents, refuses `preview-mismatch` when its own lines differ from `preview`,
+    /// and signs with its co-signer keys at `keys`; answered with [`Response::MultisigSigned`].
+    SignMultisig(MultisigSignRequest),
+}
+
+/// [`Request::CosignerKeys`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CosignerKeysRequest {
+    pub from: u32,
+    pub count: u32,
+}
+
+/// The most co-signer keys one [`Request::CosignerKeys`] derives.
+pub const MAX_COSIGNER_KEYS: u32 = 10_100;
+
+/// [`Request::SignMultisig`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultisigSignRequest {
+    /// The container, base64.
+    pub container: String,
+    /// The raw transactions (hex) that made the container's coins.
+    pub parents: Vec<String>,
+    /// The next block: height, branch ID, whether multisig is usable in it.
+    pub next_height: u64,
+    pub branch_id: u32,
+    pub multisig: bool,
+    /// The co-signer key indexes to sign with.
+    pub keys: Vec<u32>,
+    /// The lines the façade shows (`MultisigDraftView::lines`, amounts checked).
+    pub preview: Vec<String>,
+}
+
+/// [`Response::MultisigSigned`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultisigSigned {
+    pub container: String,
+    pub added: u32,
 }
 
 /// [`Request::OpenChannel`].
@@ -1212,6 +1259,9 @@ pub enum Response {
     YugenRecipientKey(YugenRecipient),
     /// [`Request::OpenChannel`] was granted.
     Channel(ChannelOpened),
+    /// [`Request::CosignerKeys`]: the public keys, hex, in index order.
+    CosignerKeys(Vec<String>),
+    MultisigSigned(MultisigSigned),
     Refused(Refusal),
 }
 

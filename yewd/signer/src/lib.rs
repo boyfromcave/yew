@@ -15,6 +15,7 @@
 
 pub mod attest;
 pub mod imported;
+pub mod multisig;
 pub mod operator;
 pub mod pqimported;
 pub mod sapling;

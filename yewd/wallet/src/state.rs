@@ -144,6 +144,48 @@ pub struct State {
     /// `restorescan` marker). Absent in older wallet files: false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restore_pending: bool,
+    /// The Falcon multisig policies this wallet follows (`pqmultisig_import`), by policy hash
+    /// (hex); their scripts are watched (beta7 CL-19).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pqmultisig: BTreeMap<String, MultisigRec>,
+    /// The co-signer keys handed out (`pqmultisig_newkey`, an import's seats) and the key hashes
+    /// (hex) the signer gave, by index.
+    #[serde(default, skip_serializing_if = "Cosigners::is_empty")]
+    pub cosigners: Cosigners,
+    /// The coins `pqmultisig_newtx` locked (`txid:n`, also in `locks`) -> the expiry height of
+    /// the spend; released once it is spent, expired or unlocked (ycash6 `g_locks`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pqmultisig_locks: BTreeMap<String, u32>,
+}
+
+/// A followed multisig policy: its bytes (hex), label and first block.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultisigRec {
+    pub policy: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub start: u32,
+}
+
+/// [`State::cosigners`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cosigners {
+    /// The next index `pqmultisig_newkey` hands out.
+    #[serde(default)]
+    pub next: u32,
+    #[serde(default)]
+    pub hashes: BTreeMap<u32, String>,
+    /// The public keys (hex) of the keys handed out, by index: the wallet follows the coins of
+    /// their own `sqf…` addresses (MS 4.3, "Someone pays the `sqf…` address of a co-signer key").
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pks: BTreeMap<u32, String>,
+}
+
+impl Cosigners {
+    pub fn is_empty(&self) -> bool {
+        self.next == 0 && self.hashes.is_empty() && self.pks.is_empty()
+    }
 }
 
 /// A watched script (`importaddress` / `importpubkey`): the public key behind a P2PKH script when
@@ -277,6 +319,9 @@ impl State {
             watch: BTreeMap::new(),
             scan: None,
             restore_pending: false,
+            pqmultisig: BTreeMap::new(),
+            cosigners: Cosigners::default(),
+            pqmultisig_locks: BTreeMap::new(),
         }
     }
 

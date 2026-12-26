@@ -82,6 +82,7 @@ pub fn served(method: &str) -> bool {
         || crate::merge::SERVED.contains(&method)
         || crate::bytype::SERVED.contains(&method)
         || crate::watch::SERVED.contains(&method)
+        || crate::multisig::SERVED.contains(&method)
 }
 
 /// Every served wallet method, S1's reads and S2's builders.
@@ -100,6 +101,7 @@ pub fn all_served() -> Vec<&'static str> {
         .chain(crate::merge::SERVED)
         .chain(crate::bytype::SERVED)
         .chain(crate::watch::SERVED)
+        .chain(crate::multisig::SERVED)
         .copied()
         .collect()
 }
@@ -499,6 +501,7 @@ impl Wallet {
             m if crate::legacy::SERVED.contains(&m) => self.legacy_call(node, m, p).await,
             m if crate::bytype::SERVED.contains(&m) => self.bytype_call(node, m, p).await,
             m if crate::watch::SERVED.contains(&m) => self.watch_call(node, m, p).await,
+            m if crate::multisig::SERVED.contains(&m) => self.multisig_call(node, m, p).await,
             _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "Method not found")),
         }
     }
