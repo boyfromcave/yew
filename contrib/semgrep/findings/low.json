@@ -1,0 +1,1710 @@
+{
+ "bucket": "low",
+ "sla_days": 180,
+ "findings": [
+  {
+   "fingerprint": "b82a9aca63d74d2b",
+   "rule": "python.lang.security.audit.dynamic-urllib-use-detected",
+   "path": "scripts/kogany-rig.py",
+   "line": 76,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "cf5001df36dd2444",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/facade/src/auth.rs",
+   "line": 124,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "47475337afab197b",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/lib.rs",
+   "line": 185,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "4230a26431e1c33a",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/facade/src/lib.rs",
+   "line": 203,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "6adb22594edcb593",
+   "rule": "rust.lang.security.args",
+   "path": "yewd/facade/src/main.rs",
+   "line": 60,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "672bc8d2a4599c13",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/wallet.rs",
+   "line": 295,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "170ceb4194c5900a",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/wallet.rs",
+   "line": 300,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "f858280d4cf96571",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/facade/src/wallet.rs",
+   "line": 1084,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "2b71fb71dc4bfb9b",
+   "rule": "python.lang.security.audit.non-literal-import",
+   "path": "yewd/qa/s3_roles.py",
+   "line": 165,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "9f3aa603e714a3ac",
+   "rule": "python.lang.security.audit.non-literal-import",
+   "path": "yewd/qa/s4_contract.py",
+   "line": 100,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "4c40016139278a59",
+   "rule": "python.lang.security.audit.non-literal-import",
+   "path": "yewd/qa/s4_contract.py",
+   "line": 108,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "14ec0087c99f3695",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/signer/src/attest.rs",
+   "line": 153,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "b28e76635f6ede0f",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/signer/src/lib.rs",
+   "line": 553,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "0917f9516ebca2a9",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/signer/src/lib.rs",
+   "line": 597,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "bfb01d5bb17dc138",
+   "rule": "rust.lang.security.args",
+   "path": "yewd/signer/src/main.rs",
+   "line": 97,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "d24d530ef9634ffd",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/server.rs",
+   "line": 59,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "ff73c77ef5eb33ef",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/server.rs",
+   "line": 111,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "cf95c7f2a77d44dc",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/server.rs",
+   "line": 188,
+   "first_seen": "2026-11-03",
+   "due": "2027-05-02"
+  },
+  {
+   "fingerprint": "621dd7a77213bd3e",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/tests/sqlite_upgrade.rs",
+   "line": 50,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "a8b115d4d3aaf9aa",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/testnet_profiles.rs",
+   "line": 209,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "74804401568c8326",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/testnet_profiles.rs",
+   "line": 210,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "031f5ca06169edf1",
+   "rule": "python.lang.security.audit.dangerous-subprocess-use-audit",
+   "path": "scripts/real-run/web/drive.py",
+   "line": 32,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "70045387220f3aa8",
+   "rule": "python.lang.security.dangerous-globals-use",
+   "path": "scripts/real-run/web/drive.py",
+   "line": 290,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "44cc915cfafc6232",
+   "rule": "python.lang.security.audit.dynamic-urllib-use-detected",
+   "path": "scripts/real-run/web/lying_proxy.py",
+   "line": 149,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "d73abafecd5fba44",
+   "rule": "python.lang.security.audit.dynamic-urllib-use-detected",
+   "path": "scripts/real-run/web/wd.py",
+   "line": 36,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "be698d4fb1bf94b5",
+   "rule": "python.lang.security.audit.dangerous-subprocess-use-audit",
+   "path": "scripts/real-run/web/web_real_stack.py",
+   "line": 84,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "29b1a9b15d9558a0",
+   "rule": "python.lang.security.audit.dangerous-subprocess-use-audit",
+   "path": "scripts/real-run/web/web_real_walk.py",
+   "line": 199,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "3e1d3b338c1f46ab",
+   "rule": "python.lang.security.dangerous-globals-use",
+   "path": "scripts/real-run/web/web_real_walk.py",
+   "line": 325,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "4ccef6c02958b042",
+   "rule": "python.lang.security.audit.dangerous-subprocess-use-audit",
+   "path": "scripts/real-run/yew_real_light.py",
+   "line": 75,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "35c1f56a5ceeb746",
+   "rule": "python.lang.security.audit.dangerous-subprocess-use-audit",
+   "path": "scripts/real-run/yew_real_precanopy.py",
+   "line": 177,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "99b454d8ed92d91a",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/facade/src/config.rs",
+   "line": 643,
+   "first_seen": "2026-11-12",
+   "due": "2027-05-11"
+  },
+  {
+   "fingerprint": "15cafb5d0f357172",
+   "rule": "yaml.github-actions.security.audit.unsafe-add-mask-workflow-command",
+   "path": ".github/workflows/web-wallet-deploy.yml",
+   "line": 193,
+   "first_seen": "2026-11-16",
+   "due": "2027-05-15"
+  },
+  {
+   "fingerprint": "4e17d1de4ffd3d3b",
+   "rule": "yaml.github-actions.security.audit.unsafe-add-mask-workflow-command",
+   "path": ".github/workflows/web-wallet-deploy.yml",
+   "line": 194,
+   "first_seen": "2026-11-16",
+   "due": "2027-05-15"
+  },
+  {
+   "fingerprint": "9fb711058ecf95df",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/src/sync.rs",
+   "line": 3393,
+   "first_seen": "2026-11-16",
+   "due": "2027-05-15"
+  },
+  {
+   "fingerprint": "6229b543afec780a",
+   "rule": "python.lang.security.audit.dynamic-urllib-use-detected",
+   "path": "web/scripts/smoke-fastnet.py",
+   "line": 27,
+   "first_seen": "2026-11-16",
+   "due": "2027-05-15"
+  },
+  {
+   "fingerprint": "3aa0269f0a1295c7",
+   "rule": "rust.lang.security.args",
+   "path": "attestor/src/main.rs",
+   "line": 777,
+   "first_seen": "2026-11-19",
+   "due": "2027-05-18"
+  },
+  {
+   "fingerprint": "fc90418420118348",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "attestor/src/main.rs",
+   "line": 835,
+   "first_seen": "2026-11-19",
+   "due": "2027-05-18"
+  },
+  {
+   "fingerprint": "92cadc5ff5dc18f4",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/src/sync.rs",
+   "line": 3279,
+   "first_seen": "2026-11-19",
+   "due": "2027-05-18"
+  },
+  {
+   "fingerprint": "dc3d3251b1bffe0a",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/argv.rs",
+   "line": 68,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "ab8694f1a9e8eb95",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/argv.rs",
+   "line": 93,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "a94aade3f3c9924f",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/main.rs",
+   "line": 45,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "8395daf2c69586ee",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/main.rs",
+   "line": 50,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "c7f567591006619e",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/wallet.rs",
+   "line": 173,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "bf9710ca2e83377c",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 82,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "f75e1ddc8938f19e",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 776,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "c6d6e53226f8d6b5",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3399,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "73de5cff2c3361d4",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3402,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "1f05863886e9f3a9",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3407,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "44974b2cbe8129d4",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3416,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "1f60db3cd175ecf2",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3475,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "66f14426baac10d7",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3524,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "d2529b9c7180c26e",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3531,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "6fc28faa2d2fd17b",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3542,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "55ae90a08782009e",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3549,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "9d08058816ca07e4",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3577,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "08e776a12cadb911",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3607,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "6f22e247724d2493",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3696,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "44974b2cbe8129d4-1",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3702,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "d8df1744781c581e",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 3734,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "d564bad87b16e1b6",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 5191,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "7eb5348f3e2775ae",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 5257,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "f3f472b7f7f0fa30",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 5554,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "7110b1832c589cd8",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 5683,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "d4fe30a3b48c77fa",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 6143,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "ef89b4c187cf43a0",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 8422,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "b3566e842d62ce05",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 8423,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "57ac67797535fe80",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 8424,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "73de5cff2c3361d4-1",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 8437,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "234199d89bbf16f8",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 8448,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "3b4668b76ad229a5",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/facade/src/yugen.rs",
+   "line": 8510,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "2cfc4609f7dd71f9",
+   "rule": "rust.lang.security.args",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 22,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "71bc5984784595f8",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 53,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "daebc24ba1907a0a",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 85,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "4fb4dd33bde8edde",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 101,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "3613be539032b68d",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 114,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "d0176ba6f8a9f986",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 127,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "0c93f966d0fa8180",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 133,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "65a81f61cbd6d33e",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 151,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "5e49e9ae6fe8d0d1",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 173,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "198f91efe60b2376",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 209,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "1169c327a751861f",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 231,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "4ed026fb51671e8e",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 251,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "24c2be7bbd2f1699",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 270,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "ee279567a1c262c0",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 310,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "abf6261e877c3810",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 330,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "0cf3722390381763",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 340,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "dc8dfe06274c272d",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 351,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "3e56863b3fcc9823",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 375,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "6df62764d49ee10b",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 466,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "6c8d38522c35b325",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 550,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "64c951771df438a1",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 605,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "af3ffa8fd0cdacd7",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 615,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "af3ffa8fd0cdacd7-1",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 751,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "af3ffa8fd0cdacd7-2",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 818,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "af3ffa8fd0cdacd7-3",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 848,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "af3ffa8fd0cdacd7-4",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 871,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "af3ffa8fd0cdacd7-5",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/yugen/sandbox_tests.rs",
+   "line": 901,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "10cb06033c2f08bc",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 50,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "7127b260e7f257be",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 53,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "6057aee2cb8f7b18",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 75,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "dfa4c27b2abef096",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 77,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "8eb528c08b2e8a57",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 80,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "fa48245d60b32bfa",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 99,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "6057aee2cb8f7b18-1",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 135,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "6057aee2cb8f7b18-2",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 210,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "50d77f2a7dbc6e1a",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 311,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "41ba008c9f716266",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 326,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "e5e30f61bfc4f205",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 331,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "6876554fc9262157",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 341,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "0a6510e8e0ede5c9",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 350,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "64e94f6c100be9b1",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 364,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "b417ac0403ab8908",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 365,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "65d1d4775ec4b6a1",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 401,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "7a80a2ce269cbfe9",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 485,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "f9e7e2769e043503",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 650,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "dc5a52b6cd5781d4",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/tests/isolation.rs",
+   "line": 73,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "3b7e759df0687388",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/tests/isolation.rs",
+   "line": 102,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "dc5a52b6cd5781d4-1",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/tests/isolation.rs",
+   "line": 129,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "12285d526b7ff697",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/tests/isolation.rs",
+   "line": 145,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "0c9cc04837428747",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/facade/tests/isolation.rs",
+   "line": 155,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "aa6739e078979415",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/proto/src/argv.rs",
+   "line": 25,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "8d6d46a25aecfd38",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/proto/src/argv.rs",
+   "line": 136,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "60e2dfcc75eb09c9",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/proto/src/argv.rs",
+   "line": 158,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "dd63dab1a12992a5",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/proto/src/client.rs",
+   "line": 63,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "36ddf7ef211909ff",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/proto/src/client.rs",
+   "line": 68,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "fee8fad9fc89487d",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/proto/src/client.rs",
+   "line": 340,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "d9857e25aec9773e",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/signer/src/lib.rs",
+   "line": 583,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "435d66494fc6e552",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/main.rs",
+   "line": 262,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "eaf5e0bbd1890acb",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/main.rs",
+   "line": 266,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "b97b4f96c99dac2f",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 36,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "5a80df8587b4bb88",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 70,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "b0befb5c8981770f",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 73,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "5a80df8587b4bb88-1",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 87,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "f385ed21a2c0069a",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 91,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "98f6582185eeadf8",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 114,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "a9fefb57cdba2d3f",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 116,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "f3127b8e850e3ea8",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 123,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "a4dff9daee42571f",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 131,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "dedb420eabbd1a38",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 135,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "a916a94bceec0f53",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 140,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "a88c08fd3fd29223",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 143,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "6a6b9e9ea637fbb7",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 148,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "74c5b4292d4f75ee",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 152,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "98cde1125f382938",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 155,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "08385e7766f4dabf",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 158,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "f440901a8b11779d",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 351,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "023863872df1e068",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/signer/src/operator.rs",
+   "line": 575,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "94ec380153a06de8",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/server.rs",
+   "line": 74,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "6eed042ccd4f9926",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/server.rs",
+   "line": 91,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "ff73c77ef5eb33ef-1",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/server.rs",
+   "line": 152,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "573b53bdd9c484d6",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/server.rs",
+   "line": 175,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "2901611b9b5a0fd4",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/server.rs",
+   "line": 180,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "2eb61f44d778985a",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/signer/src/server.rs",
+   "line": 628,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "3722f4ced0172d2e",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/src/server.rs",
+   "line": 660,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "5d4063a24eb46678",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/signer/src/yugenotag.rs",
+   "line": 401,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "2bbf63653e608978",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/signer/src/yugenotag.rs",
+   "line": 483,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "6911089ee32ac4f9",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "yewd/signer/src/yugenotag.rs",
+   "line": 543,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "3217271c992524a5",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/tests/mnemonic_argv.rs",
+   "line": 83,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "33152be6960ba6cd",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/tests/roles.rs",
+   "line": 486,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "cdaa784641b62288",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/tests/roles.rs",
+   "line": 663,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "ca017e081a2f9ce6",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/tests/roles.rs",
+   "line": 676,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "7bd1bb5fa7e58213",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/tests/roles.rs",
+   "line": 705,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "b620a2acd4f10810",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/tests/roles.rs",
+   "line": 715,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "7ae2b89aab41a3b5",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/tests/roles.rs",
+   "line": 723,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "bcc929d5bdfc8a7d",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/signer/tests/roles.rs",
+   "line": 726,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "af7416e386644ae1",
+   "rule": "generic.secrets.gitleaks.private-key",
+   "path": "yewd/yugen/bundler-client/tests/tls/leaf.key",
+   "line": 1,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "e035fa64090f919b",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/yugen/wallet/src/account.rs",
+   "line": 118,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "f6057bb41d5ed106",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/yugen/wallet/src/account.rs",
+   "line": 120,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "ebfa4e6b5456144e",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/yugen/wallet/src/engine.rs",
+   "line": 178,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "2510ad1ed22d0ce1",
+   "rule": "rust.lang.security.args",
+   "path": "yewd/yugen/wallet/src/main.rs",
+   "line": 85,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "ca455dc63c568a18",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/yugen/wallet/src/store.rs",
+   "line": 545,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "82a101aae9cb060c",
+   "rule": "generic.secrets.gitleaks.private-key",
+   "path": "yewd/yugen/wallet/tests/data/tls/localhost.key",
+   "line": 1,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "05515edae698f3fd",
+   "rule": "generic.secrets.gitleaks.private-key",
+   "path": "yewd/yugen/wallet/tests/data/tls/selfsigned.key",
+   "line": 1,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "94475dc30f2d3a53",
+   "rule": "generic.secrets.gitleaks.private-key",
+   "path": "yewd/yugen/wallet/tests/data/tls/wronghost.key",
+   "line": 1,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "0fe5317521be00eb",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/yugen/wallet/tests/seed_at_rest.rs",
+   "line": 258,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "cdce843be0be41a7",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/yugen/wallet/tests/seed_at_rest.rs",
+   "line": 261,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "0fe5317521be00eb-1",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/yugen/wallet/tests/seed_at_rest.rs",
+   "line": 262,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "ba35d47fbcff5ccc",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/yugen/wallet/tests/seed_at_rest.rs",
+   "line": 267,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "0fe5317521be00eb-2",
+   "rule": "rust.lang.security.unsafe-usage",
+   "path": "yewd/yugen/wallet/tests/seed_at_rest.rs",
+   "line": 268,
+   "first_seen": "2026-12-21",
+   "due": "2027-06-19"
+  },
+  {
+   "fingerprint": "a4eae4faba16c05e",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/src/store.rs",
+   "line": 3024,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "78941936174c986b",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/src/store.rs",
+   "line": 3286,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "fb28e0d78acad3b7",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/src/store.rs",
+   "line": 3439,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "90ff52dd067d4578",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/index_height.rs",
+   "line": 158,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "142ec5bd9e628978",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/index_height.rs",
+   "line": 179,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "721724b1bbb7991e",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/index_height.rs",
+   "line": 182,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "f6810d4ee35cae9a",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/index_height.rs",
+   "line": 188,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "283bbdd34bd58aaf",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/index_height.rs",
+   "line": 189,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "10488ae4c00e70ef",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/index_height.rs",
+   "line": 190,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "10488ae4c00e70ef-1",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/index_height.rs",
+   "line": 190,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "68cba094dca3d185",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/index_height.rs",
+   "line": 227,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "b499570b22ef7cd9",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/index_height.rs",
+   "line": 244,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "22b7a481024a7dce",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/index_height.rs",
+   "line": 265,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "17ceed5853723a9b",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/tests/index_height.rs",
+   "line": 373,
+   "first_seen": "2026-12-25",
+   "due": "2027-06-23"
+  },
+  {
+   "fingerprint": "1f35d9c2e77326a3",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/cli/src/main.rs",
+   "line": 1887,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "7088c3e921aa7968",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/cli/tests/multisig.rs",
+   "line": 16,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "5a0e3003d579d4bb",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/src/api.rs",
+   "line": 5421,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "da3f8b6bfa9cf396",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/src/store.rs",
+   "line": 3396,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "8a7b71215ff3f389",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/src/wallet.rs",
+   "line": 1835,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "2ffe3f9ae9ab04e8",
+   "rule": "rust.lang.security.temp-dir",
+   "path": "core/tests/bonsai.rs",
+   "line": 84,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "248b635c98962797",
+   "rule": "rust.lang.security.current-exe",
+   "path": "core/tests/bonsai.rs",
+   "line": 395,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "8770165d00629e76",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 105,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "b2d4fe215f78bf78",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 106,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "bda1848e7b08c4df",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 118,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "be6e2a1137b74673",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 123,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "7d5033ea736a10e6",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 129,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "2d4ebb164d3259db",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 130,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "2d4ebb164d3259db-1",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 130,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "1f95f862e09cd2ac",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 144,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "25f7bd49315acfb7",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 158,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "e80f1f7c1b45e2df",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 177,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "b1a71c9e44b0baff",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 178,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "d55ef834874bdf00",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/tests/multisig.rs",
+   "line": 374,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  },
+  {
+   "fingerprint": "a07beb5415adf4c5",
+   "rule": "rust.lang.security.current-exe",
+   "path": "yewd/facade/src/yugen/strays.rs",
+   "line": 659,
+   "first_seen": "2026-12-26",
+   "due": "2027-06-24"
+  }
+ ]
+}
