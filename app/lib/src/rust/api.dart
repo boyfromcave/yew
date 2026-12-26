@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `claim_intent_of`, `connect`, `download_params_inner`, `download_params_to`, `ensure_conn`, `format_yec`, `from_network`, `gate_message`, `height_time`, `hex_or_empty`, `history_item`, `locked`, `merge_shielded`, `mint_source_of`, `mint_status_of`, `new`, `now_secs`, `open_wallet`, `params_dir_of`, `params_status_of`, `parse_outpoint`, `parse_server`, `parse_txid`, `pq_preview_info`, `price_opt`, `renew_lock_blocks`, `row_status`, `runtime`, `shielded_pair`, `store_err`, `sync_shielded`, `sync_with`, `sync`, `synced_tip`, `to_network`, `vault_summary`, `wallet_id`, `with_open_async`, `with_open`, `with_pending_spend`, `yec_preview_of`, `yellowback_refusal`, `yellowback_status`, `yellowback_usable`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Conn`, `Open`, `Preview`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
+// These functions are ignored because they are not marked as `pub`: `claim_intent_of`, `connect`, `download_params_inner`, `download_params_to`, `ensure_conn`, `format_yec`, `from_network`, `gate_message`, `height_time`, `hex_or_empty`, `history_item`, `locked`, `merge_shielded`, `mint_source_of`, `mint_status_of`, `new`, `now_secs`, `open_wallet`, `params_dir_of`, `params_status_of`, `parse_outpoint`, `parse_server`, `parse_txid`, `pq_confirm`, `pq_info`, `pq_preview_info`, `pq_rebuilt_info`, `pq_send_refused`, `price_opt`, `renew_lock_blocks`, `row_status`, `runtime`, `shielded_pair`, `store_err`, `sync_shielded`, `sync_with`, `sync`, `synced_tip`, `to_network`, `vault_summary`, `wallet_id`, `with_open_async`, `with_open`, `with_pending_spend`, `yec_preview_of`, `yellowback_refusal`, `yellowback_status`, `yellowback_usable`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Conn`, `Open`, `PqConfirm`, `Preview`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
 
 /// The line a shell shows while [`SyncEvent::pq_unindexed`] is set
 /// ([`crate::sync::PQ_UNINDEXED_NOTE`]; the web wallet shows the same text, `web/core-wasm`
@@ -206,6 +206,12 @@ Future<PqSendPreviewInfo> pqSendPreview({
   required PlatformInt64 zat,
 }) => RustLib.instance.api.crateApiPqSendPreview(from: from, to: to, zat: zat);
 
+/// The rebuilt send kept under `preview_id` after [`pq_send_confirm`] answered
+/// [`ErrorKind::SendRebuilt`]: what to show before the second confirmation
+/// ([`pq_send_confirm_rebuilt`]). [`ErrorKind::PreviewExpired`] when there is none.
+Future<PqSendRebuiltInfo> pqSendRebuilt({required String previewId}) =>
+    RustLib.instance.api.crateApiPqSendRebuilt(previewId: previewId);
+
 /// The wallet's mining rewards, oldest first, as of the last sync (beta4). A reward being moved
 /// (an input of an own unconfirmed transaction) is left out.
 Future<List<MiningReward>> miningRewards() =>
@@ -249,12 +255,30 @@ Future<PqSendPreviewInfo> privatePqSendPreview({
 /// then empty). A send whose outcome is unknown says
 /// `…; status unknown, txid <txid>: check before sending again`. A flagged fee
 /// ([`PqSendPreviewInfo::unusual_fee_ack`]) needs that acknowledgement as `accept_unusual_fee`;
-/// without it the call refuses and the preview stays.
+/// without it the call refuses and the preview stays. A send the server refuses because it
+/// shares one signature is signed again and kept, not sent ([`ErrorKind::SendRebuilt`]); this
+/// call never sends such a rebuild: [`pq_send_confirm_rebuilt`] does.
 Future<SendResult> pqSendConfirm({
   required String previewId,
   String? acceptUnusualFee,
 }) => RustLib.instance.api.crateApiPqSendConfirm(
   previewId: previewId,
+  acceptUnusualFee: acceptUnusualFee,
+);
+
+/// The second confirmation of a send that was signed again ([`ErrorKind::SendRebuilt`],
+/// [`pq_send_rebuilt`]), under the same `preview_id`. `fee_zat` is the fee the user confirmed: it
+/// must be the rebuilt send's own ([`PqSendRebuiltInfo::preview`]'s `fee_zat`), else the call
+/// refuses with the notice and the preview stays. An unusual fee needs the rebuilt send's own
+/// acknowledgement as `accept_unusual_fee`; the first preview's is never taken over. A refusal
+/// of this send is final.
+Future<SendResult> pqSendConfirmRebuilt({
+  required String previewId,
+  required PlatformInt64 feeZat,
+  String? acceptUnusualFee,
+}) => RustLib.instance.api.crateApiPqSendConfirmRebuilt(
+  previewId: previewId,
+  feeZat: feeZat,
   acceptUnusualFee: acceptUnusualFee,
 );
 
@@ -1179,6 +1203,13 @@ enum ErrorKind {
   /// says so in plain words. Repeat the call with the go-ahead (`allow_linking`) after the
   /// user agreed.
   addressLinkingNeeded,
+
+  /// The server refused a post-quantum send because it shares one signature, and the send was
+  /// signed again with one signature per coin. Nothing was sent. `message` is the notice: the
+  /// server's words, the new fee against the first and every amount that changed. The new
+  /// preview is kept under the same id: read it with [`pq_send_rebuilt`], show it, and send it
+  /// with [`pq_send_confirm_rebuilt`] only after the user confirmed the new fee.
+  sendRebuilt,
 }
 
 /// One history row.
@@ -2119,6 +2150,66 @@ class PqSendPreviewInfo {
           expiryHeight == other.expiryHeight &&
           txid == other.txid &&
           fromPrivate == other.fromPrivate;
+}
+
+/// A post-quantum send the server refused for its shared signature, signed again with one
+/// signature per coin and waiting for its own confirmation ([`ErrorKind::SendRebuilt`]).
+class PqSendRebuiltInfo {
+  /// The send as it is now: the same `preview_id`, its own fee, amount, change, size, txid
+  /// and, when its fee is unusual, its own `fee_note` and `unusual_fee_ack`.
+  final PqSendPreviewInfo preview;
+
+  /// The text to show: the server's words, the new fee against the first, every amount that
+  /// changed.
+  final String notice;
+
+  /// The server's own words for the refusal.
+  final String refusal;
+
+  /// The fee the first preview showed, zat.
+  final PlatformInt64 firstFeeZat;
+
+  /// The amount the first preview showed, zat.
+  final PlatformInt64 firstAmountZat;
+
+  /// The change the first preview showed, zat.
+  final PlatformInt64 firstChangeZat;
+
+  /// The number of coins the first preview spent.
+  final int firstInputs;
+
+  const PqSendRebuiltInfo({
+    required this.preview,
+    required this.notice,
+    required this.refusal,
+    required this.firstFeeZat,
+    required this.firstAmountZat,
+    required this.firstChangeZat,
+    required this.firstInputs,
+  });
+
+  @override
+  int get hashCode =>
+      preview.hashCode ^
+      notice.hashCode ^
+      refusal.hashCode ^
+      firstFeeZat.hashCode ^
+      firstAmountZat.hashCode ^
+      firstChangeZat.hashCode ^
+      firstInputs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PqSendRebuiltInfo &&
+          runtimeType == other.runtimeType &&
+          preview == other.preview &&
+          notice == other.notice &&
+          refusal == other.refusal &&
+          firstFeeZat == other.firstFeeZat &&
+          firstAmountZat == other.firstAmountZat &&
+          firstChangeZat == other.firstChangeZat &&
+          firstInputs == other.firstInputs;
 }
 
 /// One of the wallet's own post-quantum addresses holding plain YEC (a send source, beta2 D-8).

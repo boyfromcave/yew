@@ -28,6 +28,9 @@ serde-wasm-bindgen = "=0.6.5"
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
+# tests/shared.rs shares a signature at a first-use height of its own (no network has one); the
+# page's build (`[dependencies]`) never has this feature.
+yew-core = { path = "../../core", features = ["share-for-test"] }
 # tests/pq.rs reads the node's golden vectors; the version yew-core pins.
 serde_json = "=1.0.157"
 # The test imports a foreign key (W1a); the version yew-core pins.

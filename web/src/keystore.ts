@@ -16,6 +16,8 @@ export interface WalletMeta {
   birthday: number; serverUrl: string; network: string; createdAt: number;
   /** The core's store directory when it is not the network's default (a restore beside an older store; W0.6). */
   storeDir?: string;
+  /** The mirror the private sending files are fetched from (Settings' Source); none = the page's own site. */
+  paramsMirror?: string;
 }
 /** The core's store directory for a wallet: `meta.storeDir`, else the network's default `yew/<network>`. */
 export function storeDirOf(meta: WalletMeta | null, network: string): string { return meta?.storeDir ?? `yew/${meta?.network || network}`; }
@@ -147,8 +149,14 @@ export async function unlockSeed(unlock: Unlock): Promise<{ seedWords: string; m
   } catch { throw new Error("invalid: wrong passphrase or passkey"); }
 }
 
+/** Read and written in one transaction: a wallet forgotten meanwhile stays forgotten. */
 export async function updateMeta(patch: Partial<WalletMeta>): Promise<void> {
-  const r = await get(); if (!r) return; await put({ ...r, meta: { ...r.meta, ...patch } });
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const t = db.transaction(STORE, "readwrite"), s = t.objectStore(STORE), q = s.get(KEY);
+    q.onsuccess = () => { const r = q.result as Record_ | undefined; if (r) s.put({ ...r, meta: { ...r.meta, ...patch } }, KEY); };
+    t.oncomplete = () => res(); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+  });
 }
 /** Remove the seed from this browser. Only the written phrase restores it. */
 export async function forget(): Promise<void> { await put(null); }

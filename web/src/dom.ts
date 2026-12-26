@@ -25,6 +25,27 @@ function append(el: Node, children: Child[]) {
 }
 export function clear(el: Element) { while (el.firstChild) el.removeChild(el.firstChild); }
 
+
+/** Redraws `root`, the keyboard's focus kept: on the control of the same `data-focus` name, else on the
+ *  download's button, else on the line that says it is done. Never on another control: the key that
+ *  is still down would act on it. */
+export function keepingFocus(root: HTMLElement, draw: () => void) {
+  const at = document.activeElement, name = at instanceof HTMLElement && root.contains(at) ? at.dataset.focus : undefined;
+  draw();
+  if (!name) return;
+  for (const n of [name, "params", "params-done"]) {
+    const el = root.querySelector<HTMLElement>(`[data-focus="${n}"]`);
+    if (el) { el.focus({ preventScroll: true }); return; }
+  }
+}
+/** Says `text` to a screen reader when it is free. The region stays in the page across redraws: one
+ *  that is drawn anew with its text is not read. */
+export function announce(text: string) {
+  let live = document.getElementById("announce");
+  if (!live) { live = h("div", { id: "announce", class: "unseen", role: "status", "aria-live": "polite" }); document.body.append(live); }
+  live.textContent = text;
+}
+
 export type Route = { name: string; arg: string };
 export function currentRoute(): Route {
   const [name = "home", arg = ""] = location.hash.replace(/^#\/?/, "").split("/");

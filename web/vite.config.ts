@@ -23,6 +23,7 @@ const isolation = {
 //
 // VITE_NETWORK and VITE_DEFAULT_SERVER are build inputs like the sources: a hosted build names
 // them (the web-wallet-deploy workflow), and two builds with the same values are identical.
+// VITE_BUILD_COMMIT (Settings, About) is one too: the yew commit being built, "unknown" when unset.
 // With VITE_DEFAULT_SERVER set, the <meta> policy's connect-src is that origin (hosted-csp.ts).
 function hostedCspPlugin(): Plugin {
   let server: string | undefined;

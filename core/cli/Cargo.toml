@@ -13,3 +13,7 @@ path = "src/main.rs"
 [dependencies]
 yew-core = { path = ".." }
 tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+# The tests share a signature at a first-use height of their own (no network has one).
+yew-core = { path = "..", features = ["share-for-test"] }

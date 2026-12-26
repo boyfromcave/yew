@@ -137,6 +137,12 @@ pub struct Wallet {
     /// server's terms were accepted: a post-quantum send refuses with it rather than price itself
     /// on older terms (review YEW-REVIEW-3 M1).
     terms_refused: std::sync::Mutex<Option<String>>,
+    /// A server refused a shared post-quantum signature while this wallet was open
+    /// ([`Wallet::note_shared_refused`]).
+    shared_refused: std::sync::atomic::AtomicBool,
+    /// A first-use height of shared signatures for tests ([`Wallet::set_share_from_for_test`]).
+    #[cfg(any(test, feature = "share-for-test"))]
+    share_from_for_test: std::sync::Mutex<Option<u64>>,
     /// The Sapling side (`None` for a wallet over an in-memory store, as the unit tests use).
     pub shielded: Option<Shielded>,
 }
@@ -379,6 +385,9 @@ impl Wallet {
             terms_refused: std::sync::Mutex::new(None),
             regtest_bonsai_height: std::sync::Mutex::new(None),
             bonsai_checked: std::sync::Mutex::new(std::collections::HashSet::new()),
+            shared_refused: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "share-for-test"))]
+            share_from_for_test: std::sync::Mutex::new(None),
             shielded: None,
         };
         w.ensure_gap()?;
@@ -1090,16 +1099,52 @@ impl Wallet {
             .clone()
     }
 
-    /// Set the post-quantum terms directly (unit tests of the builders).
-    #[cfg(test)]
-    pub(crate) fn set_pq_terms_for_test(&self, t: crate::build::terms::PqTerms) {
+    /// A server refused a send because it shares one post-quantum signature
+    /// (`build::pq_send::answer_refusal`). Kept in memory while the wallet is open: no later
+    /// send shares, whatever the first-use height, so the next preview shows the fee the server
+    /// will take.
+    pub fn note_shared_refused(&self) {
+        self.shared_refused
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether [`Wallet::note_shared_refused`] was called on this open wallet.
+    pub fn shared_refused(&self) -> bool {
+        self.shared_refused
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Tests only (the crate's own, and the shells' through the `share-for-test` feature, which no
+    /// release build enables; so are the two setters below): take `height` as the first-use height
+    /// of shared signatures. No network has one.
+    #[cfg(any(test, feature = "share-for-test"))]
+    pub fn set_share_from_for_test(&self, height: Option<u64>) {
+        *self
+            .share_from_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = height;
+    }
+
+    #[cfg(any(test, feature = "share-for-test"))]
+    pub(crate) fn share_from_for_test(&self) -> Option<u64> {
+        *self
+            .share_from_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Set the post-quantum terms directly (unit tests of the builders, and of the shells through
+    /// the `share-for-test` feature).
+    #[cfg(any(test, feature = "share-for-test"))]
+    pub fn set_pq_terms_for_test(&self, t: crate::build::terms::PqTerms) {
         *self.pq_terms.lock().unwrap_or_else(|e| e.into_inner()) = t;
     }
 
     /// Set the fee guard's reference price directly, as an established one (unit tests of the
-    /// builders): `PRICE_MIN_OBSERVATIONS` days ending today at that price.
-    #[cfg(test)]
-    pub(crate) fn set_fee_reference_for_test(&self, price_micro_usd: i64) {
+    /// builders, and of the shells through the `share-for-test` feature): `PRICE_MIN_OBSERVATIONS`
+    /// days ending today at that price.
+    #[cfg(any(test, feature = "share-for-test"))]
+    pub fn set_fee_reference_for_test(&self, price_micro_usd: i64) {
         let today = unix_day();
         let mut o = crate::build::terms::PriceObservations::default();
         for d in 0..crate::build::terms::PRICE_MIN_OBSERVATIONS as i64 {
@@ -1645,6 +1690,26 @@ pub(crate) fn unix_day() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mainnet makes no Bonsai key and uses no Bonsai address, on its own guard
+    /// (`bonsai_allowed`), whatever height the network may carry.
+    #[test]
+    fn mainnet_refuses_bonsai_by_its_own_guard() {
+        let seed = crate::keys::seed_from_mnemonic(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "",
+        )
+        .unwrap();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let w = Wallet::from_parts(store, Network::Mainnet, &seed, None).unwrap();
+        for e in [
+            w.bonsai_allowed().unwrap_err(),
+            w.bonsai_key_id(0).unwrap_err(),
+            w.bonsai_usable_after(u64::MAX - 1).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("mainnet has no Bonsai"), "{e}");
+        }
+    }
 
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 

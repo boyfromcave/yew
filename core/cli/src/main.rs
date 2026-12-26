@@ -37,16 +37,17 @@
 
 use std::process::exit;
 
+use yew_core::build::pq_send::{FirstPreview, PqSendPreview, Rebuilt, SaplingSide};
 use yew_core::build::yec_private::{self, Funding};
 use yew_core::build::yed_transfer;
-use yew_core::coins::UtxoClass;
+use yew_core::coins::{Utxo, UtxoClass};
 use yew_core::gate::Validator;
 use yew_core::net::{Availability, CompactClient, Server, YellowbackClient};
 use yew_core::params::Network;
 use yew_core::store::{MintRow, MintState};
 use yew_core::sync;
 use yew_core::tx::{txid_from_hex, txid_hex};
-use yew_core::wallet::{dollars, Wallet};
+use yew_core::wallet::{dollars, Wallet, WalletError};
 
 struct Opts {
     server: String,
@@ -73,7 +74,8 @@ fn usage() -> ! {
          \x20         | mint-status [<id>] | mint-finish <id> | mint-sweep <id>\n\
          \x20         | vaults | redeem <vaultTxid> | claimable | claim <vaultTxid>\n\
          \x20         | intents | release <txid:n>\n\
-         \x20         | pq-address [--slh] | pq-send <from> <to> <zat> | rewards | reward-move <from>\n\
+         \x20         | pq-address [--slh] | pq-send <from> <to> <zat> [--rebuilt-fee ZAT] | rewards\n\
+         \x20         | reward-move <from> [--rebuilt-fee ZAT]\n\
          seed: --seed-file or the YEW_SEED environment variable (a BIP39 mnemonic);\n\
          passphrase: --passphrase or YEW_PASSPHRASE (default empty)."
     );
@@ -259,9 +261,199 @@ async fn synced_both(o: &Opts) -> (Wallet, CompactClient, Validator, sync::SyncR
     (w, c, v, r)
 }
 
-fn print_pq_preview(p: &yew_core::build::pq_send::PqSendPreview) {
+/// A post-quantum send built once more from the command's own arguments ([`send_loop`]).
+type Again<'a> = &'a dyn Fn() -> Result<PqSendPreview, WalletError>;
+
+/// Broadcast the post-quantum send `p`, built at `r`, through [`send_loop`]: the terminal's
+/// input and output, and the core's `broadcast` as the one way out.
+#[allow(clippy::too_many_arguments)]
+async fn send_pq(
+    w: &Wallet,
+    c: &mut CompactClient,
+    v: &mut Validator,
+    side: Option<&SaplingSide>,
+    p: PqSendPreview,
+    r: &sync::SyncReport,
+    rebuilt_fee: Option<i64>,
+    again: Again<'_>,
+) -> String {
+    let send = async |p: &PqSendPreview, ack: Option<&str>| {
+        yew_core::build::pq_send::broadcast(w, c, v, p, ack)
+            .await
+            .map(|(txid, _)| txid)
+    };
+    let (input, out) = (&mut std::io::stdin().lock(), &mut std::io::stdout());
+    let at = (r.tip, r.branch_id);
+    fail(send_loop(w, side, p, at, rebuilt_fee, again, input, out, send).await)
+}
+
+/// Send `p` with `send`; `at` is the tip and branch it was built at. A shared send the server
+/// refuses for its shared signature is signed again with one signature per input
+/// ([`pq_refused`]) and printed with what changed; it is sent only after a new confirmation
+/// ([`confirm_rebuilt`]): `yes` at the prompt, or `--rebuilt-fee` naming a fee that covers the
+/// new one. Where its own coins cannot be signed again, the send is built once more from all
+/// coins (`again`, [`built_anew`]) and confirmed the same way: this run is the only one that
+/// knows of the refusal. The second send's refusal ends the run.
+#[allow(clippy::too_many_arguments)]
+async fn send_loop(
+    w: &Wallet,
+    side: Option<&SaplingSide>,
+    mut p: PqSendPreview,
+    at: (u64, u32),
+    rebuilt_fee: Option<i64>,
+    again: Again<'_>,
+    input: &mut impl std::io::BufRead,
+    out: &mut impl std::io::Write,
+    mut send: impl AsyncFnMut(&PqSendPreview, Option<&str>) -> Result<String, WalletError>,
+) -> Result<String, WalletError> {
+    loop {
+        // the acknowledgement of the send in hand: a rebuild's is its own, given by the
+        // confirmation below, never the first send's
+        let ack = p.fee_guard.ack.clone();
+        let e = match send(&p, ack.as_deref()).await {
+            Ok(txid) => return Ok(txid),
+            Err(e) => e,
+        };
+        let rebuilt = pq_refused(w, side, &p, e, at, again, out)?;
+        print_pq_preview(out, &rebuilt.preview);
+        say(out, &rebuilt.notice());
+        confirm_rebuilt(&rebuilt, rebuilt_fee, input, out)?;
+        p = rebuilt.preview;
+    }
+}
+
+/// One line to the terminal. A closed output does not stop a send.
+fn say(out: &mut impl std::io::Write, line: &str) {
+    let _ = writeln!(out, "{line}");
+}
+
+/// The answer to `e`, the broadcast's error for `p` (`build::pq_send::answer_refusal`): a send
+/// the server refused for its shared signature, built again with one signature per input, not
+/// sent. Any other error, and the refusal of a send that shares nothing, is returned as it is.
+/// A refused send whose own coins cannot be signed again is built once more from all coins
+/// ([`built_anew`]).
+fn pq_refused(
+    w: &Wallet,
+    side: Option<&SaplingSide>,
+    p: &PqSendPreview,
+    e: WalletError,
+    at: (u64, u32),
+    again: Again<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<Rebuilt, WalletError> {
+    use yew_core::build::pq_send::RefusalAnswer;
+    match yew_core::build::pq_send::answer_refusal(w, side, p, e, at.0, at.1) {
+        RefusalAnswer::Rebuilt(r) => Ok(*r),
+        RefusalAnswer::Stands(e) => Err(e),
+        RefusalAnswer::NotRebuilt { refusal, .. } => built_anew(p, &refusal, again, out),
+    }
+}
+
+/// The send after a refusal of its shared signature (`refusal`) that the coins of the refused
+/// send `p` cannot answer (they do not cover the higher fee, …): built once more by `again`,
+/// from all coins. The wallet shares no more by now, so it has one signature per input. It is
+/// a new send to be confirmed like a rebuilt one, and it must spend a coin of the refused send,
+/// so a server that kept that one cannot have both mined. Printed first: what happened to the
+/// refused send and how many coins are new. No such send: an error that says what the server
+/// said, that nothing was sent and where the coins are.
+fn built_anew(
+    p: &PqSendPreview,
+    refusal: &WalletError,
+    again: Again<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<Rebuilt, WalletError> {
+    let stop = |why: String| {
+        WalletError::Other(format!(
+            "The server refused the send: {refusal}. It does not accept one signature for several coins of an address yet. Nothing was sent: the refused send was undone, its coins are not spent and not locked. With one signature per coin the send cannot be made: {why}"
+        ))
+    };
+    let q = again().map_err(|e| stop(e.to_string()))?;
+    let known = |u: &Utxo| p.inputs.iter().any(|v| v.outpoint == u.outpoint);
+    if q.shared || !q.inputs.iter().any(known) {
+        return Err(stop(
+            "built from all coins it would spend none of the refused send's coins, or share a signature again, so it is not offered.".into(),
+        ));
+    }
+    say(
+        out,
+        &format!(
+            "The refused send could not be signed again from its own {} coins, each coin by itself. It was undone: its coins are not spent and not locked. The send below was built from all coins of the address: {} coins, {} of them not in the refused send.",
+            p.inputs.len(),
+            q.inputs.len(),
+            q.inputs.iter().filter(|u| !known(u)).count()
+        ),
+    );
+    Ok(Rebuilt {
+        preview: q,
+        refusal: refusal.to_string(),
+        first: FirstPreview {
+            fee: p.fee,
+            amount: p.amount,
+            change: p.change,
+            inputs: p.inputs.len(),
+            expiry_height: p.expiry_height,
+        },
+    })
+}
+
+/// The new confirmation a rebuilt send needs before it is sent (its preview and notice are
+/// printed by then). `--rebuilt-fee <zat>` (`flag`) confirms it when it names at least the new
+/// fee, and refuses it when it names less; without the flag one line is read from `input` and
+/// only `yes` confirms. An unusual fee is shown with its note and confirmed the same way: no
+/// earlier acknowledgement counts.
+fn confirm_rebuilt(
+    r: &Rebuilt,
+    flag: Option<i64>,
+    input: &mut impl std::io::BufRead,
+    out: &mut impl std::io::Write,
+) -> Result<(), WalletError> {
+    let fee = r.preview.fee;
+    if let Some(note) = &r.preview.fee_note {
+        say(out, &format!("unusual fee: {note}"));
+    }
+    let named = match flag {
+        Some(max) if fee <= max => Some(fee),
+        Some(max) => {
+            say(
+                out,
+                &format!("--rebuilt-fee {max} does not cover the new fee of {fee} zat"),
+            );
+            None
+        }
+        None => {
+            say(
+                out,
+                &format!(
+                    "Send it at the new fee of {}? Type yes to send, anything else to stop:",
+                    yec(fee)
+                ),
+            );
+            let mut line = String::new();
+            let read = input.read_line(&mut line).is_ok();
+            (read && line.trim() == "yes").then_some(fee)
+        }
+    };
+    yew_core::build::pq_send::require_rebuilt_fee(r, named).map_err(|_| {
+        WalletError::Other(format!(
+            "not sent: the send was signed again at a fee of {fee} zat and that fee was not confirmed (run again, or pass --rebuilt-fee {fee})"
+        ))
+    })
+}
+
+/// `--rebuilt-fee <zat>` among `rest`: the highest fee at which a send that had to be signed
+/// again (the server refused its shared signature) is sent without asking.
+fn rebuilt_fee_flag(rest: &[String]) -> Option<i64> {
+    let at = rest.iter().position(|a| a == "--rebuilt-fee")?;
+    match rest.get(at + 1).and_then(|z| z.parse::<i64>().ok()) {
+        Some(zat) if zat > 0 => Some(zat),
+        _ => usage(),
+    }
+}
+
+fn print_pq_preview(out: &mut impl std::io::Write, p: &PqSendPreview) {
     let tx = yew_core::tx::Transaction::parse(&p.raw).map(|(t, _)| t);
-    println!(
+    let _ = writeln!(
+        out,
         "pq preview: from {} to {} amount {} fee {} change {} inputs {} ({}) transparent outputs {} txid {}",
         p.from,
         if matches!(p.path, yew_core::gate::Path::PqToSapling(_)) {
@@ -558,41 +750,31 @@ async fn main() {
                 _ => usage(),
             };
             let (w, mut c, mut v, r) = synced_both(&o).await;
-            let p = if yew_core::shielded_keys::is_sapling_address(w.network, &to) {
-                let side = fail(yew_core::build::pq_send::SaplingSide::of(
+            let side = yew_core::shielded_keys::is_sapling_address(w.network, &to).then(|| {
+                fail(yew_core::build::pq_send::SaplingSide::of(
                     &w,
                     &params_dir(&o),
-                ));
-                fail(yew_core::build::pq_send::build_pq_to_sapling(
+                ))
+            });
+            let build = || match &side {
+                Some(side) => yew_core::build::pq_send::build_pq_to_sapling(
                     &w,
-                    &side,
+                    side,
                     &from,
                     &to,
                     zat,
                     r.tip,
                     r.branch_id,
-                ))
-            } else {
-                fail(yew_core::build::pq_send::build_pq_send(
-                    &w,
-                    &from,
-                    &to,
-                    zat,
-                    r.tip,
-                    r.branch_id,
-                ))
+                ),
+                None => {
+                    yew_core::build::pq_send::build_pq_send(&w, &from, &to, zat, r.tip, r.branch_id)
+                }
             };
-            print_pq_preview(&p);
-            let (txid, _) = fail(
-                yew_core::build::pq_send::broadcast(
-                    &w,
-                    &mut c,
-                    &mut v,
-                    &p,
-                    p.fee_guard.ack.as_deref(),
-                )
-                .await,
-            );
+            let p = fail(build());
+            print_pq_preview(&mut std::io::stdout(), &p);
+            let rebuilt_fee = rebuilt_fee_flag(&o.rest);
+            let side = side.as_ref();
+            let txid = send_pq(&w, &mut c, &mut v, side, p, &r, rebuilt_fee, &build).await;
             println!("sent {txid}");
         }
         // beta4: move the mature mining rewards of an own address to the own Sapling address at
@@ -606,25 +788,21 @@ async fn main() {
                     &params_dir(&o),
                 ));
                 let to = fail(w.shielded()).default_address().1;
-                let p = fail(yew_core::build::pq_send::build_pq_reward_move(
-                    &w,
-                    &side,
-                    &from,
-                    &to,
-                    r.tip,
-                    r.branch_id,
-                ));
-                print_pq_preview(&p);
-                let (txid, _) = fail(
-                    yew_core::build::pq_send::broadcast(
+                let build = || {
+                    yew_core::build::pq_send::build_pq_reward_move(
                         &w,
-                        &mut c,
-                        &mut v,
-                        &p,
-                        p.fee_guard.ack.as_deref(),
+                        &side,
+                        &from,
+                        &to,
+                        r.tip,
+                        r.branch_id,
                     )
-                    .await,
-                );
+                };
+                let p = fail(build());
+                print_pq_preview(&mut std::io::stdout(), &p);
+                let rebuilt_fee = rebuilt_fee_flag(&o.rest);
+                let side = Some(&side);
+                let txid = send_pq(&w, &mut c, &mut v, side, p, &r, rebuilt_fee, &build).await;
                 println!("sent {txid}");
             } else {
                 let plan = fail(yew_core::build::yec_move::plan_reward_shield(
@@ -1243,5 +1421,407 @@ async fn main() {
             eprintln!("unknown command `{other}`");
             usage()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yew_core::build::pq_send;
+    use yew_core::net::NetError;
+
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const VAULT: u32 = yew_core::params::VAULT_BRANCH_ID;
+
+    fn wallet_with_two_coins() -> (Wallet, String, String) {
+        let seed = yew_core::keys::seed_from_mnemonic(PHRASE, "").unwrap();
+        let store = yew_core::store::Store::open_in_memory().unwrap();
+        let mut w = Wallet::from_parts(store, Network::Regtest, &seed, None).unwrap();
+        let id = *w.own_pq_owners().unwrap().keys().min().unwrap();
+        let from = yew_core::keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+        let utxos: Vec<Utxo> = (1u8..3)
+            .map(|i| Utxo {
+                outpoint: yew_core::tx::OutPoint {
+                    txid: [i; 32],
+                    n: 0,
+                },
+                address: from.clone(),
+                script: yew_core::pq::pqpkh_script(&id).unwrap(),
+                value: 30_000_000,
+                height: 10,
+                class: UtxoClass::PqOwned,
+                cents: 0,
+            })
+            .collect();
+        w.store.replace_utxos(&utxos).unwrap();
+        let to = yew_core::keys::encode_p2pkh(Network::Regtest, &[0x42; 20]);
+        (w, from, to)
+    }
+
+    fn refused(message: &str) -> WalletError {
+        WalletError::Net(NetError::SendRejected {
+            code: -26,
+            message: message.into(),
+        })
+    }
+
+    const NOT_YET: &str = "64: pq-shared-signature-not-yet";
+    const AT: (u64, u32) = (100, VAULT);
+
+    /// `pq-send` and `reward-move` after a refusal: a send the node refused for its shared
+    /// signature comes back signed again with one signature per input, over the same coins, and
+    /// is not rebuilt a second time; any other refusal, an unknown outcome and the refusal of a
+    /// send that shares nothing are returned as they are.
+    #[test]
+    fn a_refused_shared_send_is_rebuilt_once() {
+        let (w, from, to) = wallet_with_two_coins();
+        // no network shares: the send has one signature per input
+        let alone = pq_send::build_pq_send(&w, &from, &to, 40_000_000, 100, VAULT).unwrap();
+        assert!(!alone.shared && alone.inputs.len() == 2);
+        let never: Again = &|| panic!("nothing is built anew here");
+        let out = &mut Vec::new();
+        let e = pq_refused(&w, None, &alone, refused(NOT_YET), AT, never, out).unwrap_err();
+        assert_eq!(e.to_string(), refused(NOT_YET).to_string());
+        // a first-use height given by the test: the send shares
+        w.set_share_from_for_test(Some(0));
+        let shared = pq_send::build_pq_send(&w, &from, &to, 40_000_000, 100, VAULT).unwrap();
+        assert!(shared.shared && shared.fee < alone.fee);
+        // another refusal, and an unknown outcome, are no reason to sign again
+        for other in [
+            refused("18: bad-txns-inputs-spent"),
+            refused("tx-expiring-soon"),
+            WalletError::Other("server replied x for txid y".into()),
+        ] {
+            let text = other.to_string();
+            let e = pq_refused(&w, None, &shared, other, AT, never, out).unwrap_err();
+            assert_eq!(e.to_string(), text);
+        }
+        let r = pq_refused(&w, None, &shared, refused(NOT_YET), AT, never, out).unwrap();
+        let q = &r.preview;
+        assert!(!q.shared && q.inputs == shared.inputs && q.amount == shared.amount);
+        assert_eq!((q.fee, r.first.fee), (alone.fee, shared.fee));
+        assert!(pq_refused(&w, None, q, refused(NOT_YET), AT, never, out).is_err());
+        assert!(out.is_empty());
+    }
+
+    /// The rebuilt send is sent only after a new confirmation: `yes` at the prompt, or
+    /// `--rebuilt-fee` naming a fee that covers the new one. Anything else, a closed input and a
+    /// flag that names less (the first fee, say) stop the run.
+    #[test]
+    fn a_rebuilt_send_needs_a_new_confirmation() {
+        let (w, from, to) = wallet_with_two_coins();
+        w.set_share_from_for_test(Some(0));
+        let shared = pq_send::build_pq_send(&w, &from, &to, 40_000_000, 100, VAULT).unwrap();
+        let never: Again = &|| panic!("nothing is built anew here");
+        let r = pq_refused(
+            &w,
+            None,
+            &shared,
+            refused(NOT_YET),
+            AT,
+            never,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let fee = r.preview.fee;
+        assert!(fee > shared.fee);
+        let ask = |flag: Option<i64>, typed: &str| {
+            confirm_rebuilt(&r, flag, &mut typed.as_bytes(), &mut Vec::new())
+        };
+        // the prompt
+        assert!(ask(None, "yes\n").is_ok());
+        assert!(ask(None, " yes \n").is_ok());
+        for typed in ["", "\n", "y\n", "no\n", "YES\n", "yes please\n"] {
+            let e = ask(None, typed).unwrap_err().to_string();
+            assert!(
+                e.starts_with("not sent:") && e.contains(&format!("--rebuilt-fee {fee}")),
+                "{typed:?}: {e}"
+            );
+        }
+        // the flag: the prompt is not read
+        assert!(ask(Some(fee), "").is_ok());
+        assert!(ask(Some(fee + 1), "no\n").is_ok());
+        for less in [shared.fee, fee - 1, 1] {
+            assert!(ask(Some(less), "yes\n").is_err(), "{less}");
+        }
+        assert_eq!(rebuilt_fee_flag(&["pq-send".into(), "a".into()]), None);
+        let args: Vec<String> = ["pq-send", "a", "b", "5", "--rebuilt-fee", "250000"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(rebuilt_fee_flag(&args), Some(250_000));
+    }
+
+    /// The note of an unusual fee is printed before the rebuilt send is asked for, at the prompt
+    /// and under `--rebuilt-fee` alike.
+    #[test]
+    fn the_unusual_fee_note_is_printed_before_the_question() {
+        let (w, from, to) = wallet_with_two_coins();
+        w.set_share_from_for_test(Some(0));
+        let shared = pq_send::build_pq_send(&w, &from, &to, 40_000_000, 100, VAULT).unwrap();
+        let never: Again = &|| panic!("nothing is built anew here");
+        let mut r = pq_refused(
+            &w,
+            None,
+            &shared,
+            refused(NOT_YET),
+            AT,
+            never,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let printed = |r: &Rebuilt, flag: Option<i64>| {
+            let mut out = Vec::new();
+            confirm_rebuilt(r, flag, &mut "yes\n".as_bytes(), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(!printed(&r, None).contains("unusual fee"));
+        r.preview.fee_note = Some("NOTE-OF-THE-FEE".into());
+        let text = printed(&r, None);
+        let (note, question) = (
+            text.find("unusual fee: NOTE-OF-THE-FEE\n").expect(&text),
+            text.find("Send it at the new fee of").expect(&text),
+        );
+        assert!(note < question, "{text}");
+        assert!(printed(&r, Some(r.preview.fee)).contains("unusual fee: NOTE-OF-THE-FEE\n"));
+    }
+
+    /// One run of `pq-send <from> <to> <zat>` as `main` makes it, from the open wallet on: the
+    /// wallet file opened anew (a run remembers nothing of the one before), the preview built,
+    /// then [`send_loop`] over a server that refuses every shared signature with the node's
+    /// words and takes any other send. Returns the run's end, what it printed and every send
+    /// that reached the server.
+    fn run_pq_send(
+        wallet: &str,
+        (from, to, zat): (&str, &str, i64),
+        typed: &str,
+        flag: Option<i64>,
+    ) -> (Result<String, WalletError>, String, Vec<PqSendPreview>) {
+        let w = Wallet::open(wallet, Network::Regtest, PHRASE, "", None).unwrap();
+        assert!(!w.shared_refused(), "a new run knows of no refusal");
+        w.set_share_from_for_test(Some(0));
+        falcon_on(&w);
+        let build = || pq_send::build_pq_send(&w, from, to, zat, AT.0, AT.1);
+        let p = build().unwrap();
+        let mut reached = Vec::new();
+        let server = async |p: &PqSendPreview, _ack: Option<&str>| {
+            reached.push(p.clone());
+            if p.shared {
+                Err(refused(NOT_YET))
+            } else {
+                Ok(txid_hex(&p.txid))
+            }
+        };
+        let mut out = Vec::new();
+        let input = &mut typed.as_bytes();
+        let end = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(send_loop(
+                &w, None, p, AT, flag, &build, input, &mut out, server,
+            ));
+        (end, String::from_utf8(out).unwrap(), reached)
+    }
+
+    /// Falcon is active, as a synced wallet learns it from the server's terms.
+    fn falcon_on(w: &Wallet) {
+        let mut t = w.pq_terms();
+        t.falcon_active = true;
+        w.set_pq_terms_for_test(t);
+    }
+
+    /// A wallet file with `coins` FN-DSA-512 coins of 0.01 YEC at one address (Falcon signs fast
+    /// in a debug build): (path, from, to).
+    fn wallet_file(name: &str, coins: u8) -> (String, String, String) {
+        let dir = std::env::temp_dir().join(format!("yew-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wallet.sqlite").to_str().unwrap().to_string();
+        let mut w = Wallet::open(&path, Network::Regtest, PHRASE, "", None).unwrap();
+        falcon_on(&w);
+        let id = *w.own_falcon_holders().unwrap().keys().min().unwrap();
+        let from = yew_core::keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+        let utxos: Vec<Utxo> = (1..=coins)
+            .map(|i| Utxo {
+                outpoint: yew_core::tx::OutPoint {
+                    txid: [i; 32],
+                    n: 0,
+                },
+                address: from.clone(),
+                script: yew_core::pq::pqpkh_script(&id).unwrap(),
+                value: 1_000_000,
+                height: 10,
+                class: UtxoClass::PqOwned,
+                cents: 0,
+            })
+            .collect();
+        w.store.replace_utxos(&utxos).unwrap();
+        let to = yew_core::keys::encode_p2pkh(Network::Regtest, &[0x42; 20]);
+        (path, from, to)
+    }
+
+    /// Re-read C, finding 1. A refused shared send whose own coins do not cover the fee of one
+    /// signature per coin is no dead end in the CLI: the same run builds it again from all
+    /// coins, says so, and sends it only after its own confirmation. Every run starts with a
+    /// newly opened wallet, so every run is refused once and ends the same way: nothing a text
+    /// names depends on a run remembering the one before.
+    #[test]
+    fn a_refused_send_that_cannot_be_signed_again_is_built_anew_in_the_same_run() {
+        let (path, from, to) = wallet_file("anew", 10);
+        let send = (from.as_str(), to.as_str(), 2_990_000);
+        // run 1: the user reads the new send and says no
+        let (end, out, reached) = run_pq_send(&path, send, "no\n", None);
+        let [first] = &reached[..] else {
+            panic!("only the refused send reached the server: {reached:?}")
+        };
+        assert!(first.shared && first.inputs.len() == 3);
+        let (said, preview, notice, question) = (
+            out.find(
+                "The refused send could not be signed again from its own 3 coins, each coin by itself. It was undone: its coins are not spent and not locked. The send below was built from all coins of the address: 4 coins, 1 of them not in the refused send.\n",
+            )
+            .expect(&out),
+            out.find("pq preview: ").expect(&out),
+            out.find(&format!("The server refused the send: {}.", refused(NOT_YET)))
+                .expect(&out),
+            out.find("Send it at the new fee of").expect(&out),
+        );
+        assert!(
+            said < preview && preview < notice && notice < question,
+            "{out}"
+        );
+        assert!(out.contains("Coins spent: 4 instead of 3."), "{out}");
+        assert!(!out.contains("Start the send again"), "{out}");
+        let e = end.unwrap_err().to_string();
+        let fee: i64 = e
+            .rsplit_once("--rebuilt-fee ")
+            .and_then(|(_, z)| z.trim_end_matches(')').parse().ok())
+            .expect(&e);
+        assert!(e.starts_with("not sent:") && fee > first.fee, "{e}");
+        // run 2, the wallet opened anew: refused again, built again, and yes sends it
+        let (end, out2, reached) = run_pq_send(&path, send, "yes\n", None);
+        // (a Falcon signature is randomized, so only the txid differs)
+        let but_txid = |text: &str| {
+            let at = text.find(" txid ").expect(text) + 6;
+            [&text[..at], &text[at + 64..]].concat()
+        };
+        assert_eq!(but_txid(&out2), but_txid(&out), "every run says the same");
+        let [again, sent] = &reached[..] else {
+            panic!("the refused send, then the confirmed one: {reached:?}")
+        };
+        assert_eq!(again.inputs, first.inputs);
+        assert!(!sent.shared && sent.inputs.len() == 4 && sent.fee == fee);
+        assert_eq!(sent.amount, first.amount);
+        assert!(first.inputs.iter().all(|u| sent.inputs.contains(u)));
+        assert_eq!(end.unwrap(), txid_hex(&sent.txid));
+        // run 3: what the "not sent" text names works: --rebuilt-fee with that fee
+        let (end, _, reached) = run_pq_send(&path, send, "", Some(fee));
+        assert!(end.is_ok() && reached.len() == 2 && reached[1].fee == fee);
+        // and a flag that names less sends nothing more
+        let (end, _, reached) = run_pq_send(&path, send, "yes\n", Some(fee - 1));
+        assert!(end.is_err() && reached.len() == 1);
+    }
+
+    /// The same refusal in a wallet whose coins cannot pay for one signature per coin at all:
+    /// the run ends with the server's words, the real shortfall and where the coins are, and
+    /// names no step that cannot work.
+    #[test]
+    fn a_send_no_coins_can_carry_ends_with_true_text() {
+        let (path, from, to) = wallet_file("short", 3);
+        let send = (from.as_str(), to.as_str(), 2_990_000);
+        for _ in 0..2 {
+            let (end, out, reached) = run_pq_send(&path, send, "yes\n", None);
+            assert!(reached.len() == 1 && reached[0].shared);
+            assert_eq!(out, "", "nothing is offered");
+            let e = end.unwrap_err().to_string();
+            assert!(
+                e.starts_with(&format!(
+                    "The server refused the send: {}. It does not accept one signature for several coins of an address yet. Nothing was sent: the refused send was undone, its coins are not spent and not locked. With one signature per coin the send cannot be made: Insufficient",
+                    refused(NOT_YET)
+                )),
+                "{e}"
+            );
+            assert!(
+                !e.contains("Start the send again") && !e.contains("run again"),
+                "{e}"
+            );
+        }
+    }
+
+    /// What is built anew is offered only when it spends a coin of the refused send (a server
+    /// that kept that one cannot have both mined) and shares no signature.
+    #[test]
+    fn a_send_built_anew_spends_a_coin_of_the_refused_send() {
+        let (w, from, to) = wallet_with_two_coins();
+        w.set_share_from_for_test(Some(0));
+        let shared = pq_send::build_pq_send(&w, &from, &to, 40_000_000, 100, VAULT).unwrap();
+        w.set_share_from_for_test(None);
+        let alone = pq_send::build_pq_send(&w, &from, &to, 40_000_000, 100, VAULT).unwrap();
+        let anew = |q: &PqSendPreview| {
+            let out = &mut Vec::new();
+            built_anew(&shared, &refused(NOT_YET), &|| Ok(q.clone()), out).map(|r| r.preview)
+        };
+        assert_eq!(anew(&alone).unwrap(), alone);
+        let mut one = alone.clone();
+        one.inputs.truncate(1);
+        assert!(anew(&one).is_ok());
+        for bad in [
+            shared.clone(),
+            PqSendPreview {
+                inputs: Vec::new(),
+                ..alone.clone()
+            },
+            PqSendPreview {
+                inputs: alone
+                    .inputs
+                    .iter()
+                    .cloned()
+                    .map(|mut u| {
+                        u.outpoint.n = 7;
+                        u
+                    })
+                    .collect(),
+                ..alone.clone()
+            },
+        ] {
+            let e = anew(&bad).unwrap_err().to_string();
+            assert!(
+                e.contains("Nothing was sent") && e.contains("not offered"),
+                "{e}"
+            );
+        }
+    }
+
+    /// `send_loop` prints the rebuilt preview and its notice and asks before it sends again:
+    /// between the refusal and the next turn of the loop stand the print and the confirmation, in
+    /// that order, and the first send's acknowledgement is not carried over. The one broadcast
+    /// of this file is what `send_pq` hands to the loop.
+    #[test]
+    fn the_send_loop_asks_before_the_second_broadcast() {
+        let text = include_str!("main.rs");
+        let body_of = |name: &str| {
+            let body = &text[text.find(name).unwrap()..];
+            &body[..body.find("\n}\n").unwrap()]
+        };
+        // in two parts: the core's source test counts the places that name the call
+        let broadcast = ["pq_send::", "broadcast("].concat();
+        let outer = body_of("async fn send_pq(");
+        assert!(outer.find(&broadcast).unwrap() < outer.find("send_loop(").unwrap());
+        let body = body_of("async fn send_loop(");
+        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("{what}"));
+        let order = [
+            at("send(&p, ack.as_deref()).await"),
+            at("pq_refused("),
+            at("print_pq_preview(out, &rebuilt.preview)"),
+            at("rebuilt.notice()"),
+            at("confirm_rebuilt(&rebuilt, rebuilt_fee, input, out)?;"),
+            at("p = rebuilt.preview"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        assert_eq!(body.matches("p = ").count(), 1);
+        assert_eq!(body.matches("send(").count(), 1);
+        // the acknowledgement is read anew in every turn: the rebuilt send's own, never one kept
+        // from the first send
+        assert!(at("loop {") < at("let ack = p.fee_guard.ack.clone();"));
+        assert!(at("let ack = p.fee_guard.ack.clone();") < at("send(&p, ack.as_deref()).await"));
+        assert_eq!(body.matches("fee_guard.ack").count(), 1);
     }
 }

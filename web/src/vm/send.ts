@@ -7,11 +7,13 @@
 // (post-quantum to ys1…, private to post-quantum) are named by the core (`unavailable_shapes`)
 // and shown as one line instead of an option. A post-quantum preview shows the fee, the signed
 // size and the signing time ("not measured" here), and a flagged fee its separate confirmation.
-import type { Core, MoveDirection, PqSendPreview, PqSource, Unavailable, YecPreview, YedPreview } from "../core";
+import type { Core, MoveDirection, ParamsProgress, PqSendPreview, PqSendRebuilt, PqSource, Unavailable, YecPreview, YedPreview } from "../core";
 import { kindOf, messageOf } from "../core";
 import { parseYecZat, parseYedCents } from "../format";
 import { Vm } from "./base";
 import { localize } from "../prefixes";
+import { downloadSource } from "../plain";
+import { type DownloadResult, STARTING, downloadParamsFiles } from "./params";
 
 export type Asset = "yed" | "yec";
 export interface SendState {
@@ -26,10 +28,19 @@ export interface SendState {
   /** The shapes this build cannot run, with the core's one-line reason. */
   unavailable: Unavailable[];
   pq: PqSendPreview | null;
+  /** Set when the server refused `pq`'s shared signature and the core signed the send again (`rebuilt: …`):
+   *  `pq` is then the rebuilt send, shown with this notice, and the next slide is its own confirmation. */
+  rebuilt: PqSendRebuilt | null;
   /** The `yec` preview's recipient is private (ys1…), from that preview's own address check. */
   yecToPrivate: boolean;
   /** The direction `move` was previewed for (the Move screen shows only a preview of its own direction). */
   moveDirection: MoveDirection | null;
+  /** The private sending files are in the browser cache (asked with each preview that needs them). */
+  paramsReady: boolean;
+  /** Their download runs, and its last progress. */
+  downloading: boolean; fetching: ParamsProgress | null;
+  /** They were downloaded for the preview shown. */
+  downloaded: boolean;
 }
 
 /** Why a valid address of `kind` is not a destination for `asset` (app/lib/screens/send.dart
@@ -44,8 +55,10 @@ export class SendVm extends Vm<SendState> {
   /** Bumped by every change that makes an answer in flight stale (reset: the asset, the source, the
    *  direction, "Change"): a preview asked for before it is dropped, never shown (beta3). */
   private gen = 0;
-  constructor(private core: Core, asset: Asset = "yed") {
-    super({ asset, to: "", amount: "", memo: "", toKind: "", busy: false, error: "", errorKind: "", yec: null, yed: null, move: null, txid: "", feeAccepted: false, from: "", sources: [], unavailable: [], pq: null, moveDirection: null, yecToPrivate: false });
+  /** `hosted`: a hosted build, whose download errors must not name the mirror field it does not show.
+   *  `paramsSources`: where the download fetches from (Settings' Source; none = the core's). */
+  constructor(private core: Core, asset: Asset = "yed", private hosted = !!import.meta.env.VITE_DEFAULT_SERVER, private paramsSources: () => string[] = () => []) {
+    super({ asset, to: "", amount: "", memo: "", toKind: "", busy: false, error: "", errorKind: "", yec: null, yed: null, move: null, txid: "", feeAccepted: false, from: "", sources: [], unavailable: [], pq: null, rebuilt: null, moveDirection: null, yecToPrivate: false, paramsReady: false, downloading: false, fetching: null, downloaded: false });
   }
   /** `g`: the generation a preview was asked for in; its error is dropped, like its answer, once the
    *  user has left that selection (beta3 review). A confirm passes none: its error always shows. */
@@ -53,7 +66,7 @@ export class SendVm extends Vm<SendState> {
     this.set({ busy: true, error: "", errorKind: "" });
     try { await f(); } catch (e) { if (g === undefined || g === this.gen) this.set({ error: messageOf(e), errorKind: kindOf(e) }); } finally { this.set({ busy: false }); }
   }
-  reset() { this.gen++; this.set({ yec: null, yed: null, move: null, moveDirection: null, pq: null, error: "", errorKind: "", txid: "", feeAccepted: false }); }
+  reset() { this.gen++; this.set({ yec: null, yed: null, move: null, moveDirection: null, pq: null, rebuilt: null, error: "", errorKind: "", txid: "", feeAccepted: false, downloaded: false }); }
   setAsset(asset: Asset) { this.set({ asset }); this.reset(); }
   /** The From chooser's contents: the post-quantum sources and what this build cannot do. A source that
    *  dropped out of the list (spent, a refresh) falls back to Automatic (review YEW-REVIEW-3 L5). */
@@ -113,18 +126,47 @@ export class SendVm extends Vm<SendState> {
           return;
         }
         const yec = await this.core.send_yec_preview(to, zat.toString(), toPrivate && s.memo ? s.memo : undefined);
-        if (g === this.gen) this.set({ yec, yed: null, yecToPrivate: check.valid && check.kind === "sapling" });
+        const paramsReady = await this.paramsReadyFor(yec);
+        if (g === this.gen) this.set({ yec, paramsReady, yed: null, yecToPrivate: check.valid && check.kind === "sapling" });
       }
     }, g);
   }
+  /** The preview shown is proved at confirm and the private sending files are missing: no confirm yet. */
+  get paramsMissing(): boolean { return this.provesAtConfirm && !this.state.paramsReady; }
+  private get provesAtConfirm(): boolean { return !!(this.state.yec ?? this.state.move)?.paramsNeeded; }
+  /** Whether a preview can be proved: its `paramsNeeded` says only that no prover is loaded yet, and
+   *  confirm loads a cached one. A failed check counts as missing (the download reads the cache first). */
+  private async paramsReadyFor(p: YecPreview): Promise<boolean> {
+    return !p.paramsNeeded || this.core.params_status().then((s) => s.present, () => false);
+  }
+  /** Asks again on a visit: the files may have been fetched in Settings meanwhile. */
+  async recheckParams() {
+    const p = this.state.yec ?? this.state.move;
+    if (p && this.paramsMissing && !this.state.downloading && await this.paramsReadyFor(p)) this.set({ paramsReady: true });
+  }
+  /** The address a download would use. */
+  get paramsFrom(): string { return downloadSource(this.paramsSources); }
+  /** Download the private sending files (52 MB, once; the core checks them against its pins). It goes on
+   *  after "Change"; the form is then not redrawn under the user's typing, and an error is dropped. */
+  async downloadParams(): Promise<DownloadResult> {
+    if (this.state.downloading) return "failed";
+    const update = (patch: Partial<SendState>) => { if (this.provesAtConfirm) this.set(patch); else Object.assign(this.state, patch); };
+    this.set({ downloading: true, fetching: STARTING, error: "", errorKind: "" });
+    const { result, error } = await downloadParamsFiles(this.core, this.paramsSources, this.hosted, (fetching) => this.setProgress({ fetching }));
+    const ready = result === "ready";
+    update({ downloading: false, fetching: null, paramsReady: ready, downloaded: ready && this.provesAtConfirm, ...(this.provesAtConfirm ? { error, errorKind: "" } : {}) });
+    return result;
+  }
+  cancelDownload() { void this.core.cancel_params().catch(() => {}); }
   /** Move YEC between the own private and public balances. */
   movePreview(direction: MoveDirection, amount: string) {
     const g = this.gen;
     return this.run(async () => {
       const zat = parseYecZat(amount); if (zat === null || zat <= 0n) throw new Error("invalid: enter an amount in YEC");
       const move = await this.core.move_preview(direction, zat.toString());
+      const paramsReady = await this.paramsReadyFor(move);
       // the direction changed meanwhile (reset): this preview moves the other way, so it is not shown
-      if (g === this.gen) this.set({ move, moveDirection: direction });
+      if (g === this.gen) this.set({ move, paramsReady, moveDirection: direction });
     }, g);
   }
   get previewId(): string { const s = this.state; return s.yed?.previewId ?? s.pq?.previewId ?? s.yec?.previewId ?? s.move?.previewId ?? ""; }
@@ -134,6 +176,20 @@ export class SendVm extends Vm<SendState> {
   get feeAck(): string | null { return this.state.yed?.unusualFeeAck ?? this.state.pq?.unusualFeeAck ?? null; }
   /** The user's own confirmation of an unusual fee (the separate step; the slider stays off until then). */
   acceptFee() { this.set({ feeAccepted: true }); }
+  /** The broadcast of the preview `id`. A rebuilt send goes out only by its own confirmation, naming the fee the
+   *  card shows. A post-quantum send the core answers with `rebuilt: …` was not sent: the rebuilt one is fetched
+   *  and shown in its place (null), its unusual fee, if any, to be accepted anew; nothing else is done. */
+  private async send(id: string, ack: string | undefined) {
+    const rebuilt = this.state.rebuilt;
+    if (rebuilt) return this.core.confirm_rebuilt(id, rebuilt.preview.feeZat, ack);
+    try { return await this.core.confirm(id, ack); }
+    catch (e) {
+      if (kindOf(e) !== "rebuilt" || !this.state.pq) throw e;
+      const again = await this.core.pq_send_rebuilt(id);
+      this.set({ rebuilt: again, pq: again.preview, feeAccepted: false });
+      return null;
+    }
+  }
   /** The one path that signs and broadcasts. An unusual fee's acknowledgement goes back only after
    *  acceptFee(); without it the core refuses and nothing is sent. */
   confirm() {
@@ -141,9 +197,15 @@ export class SendVm extends Vm<SendState> {
       const id = this.previewId; if (!id) throw new Error("invalid: nothing to confirm");
       const ack = this.feeAck;
       if (ack && !this.state.feeAccepted) throw new Error("invalid: this fee is unusual; press \"Pay this fee\" first");
-      const r = await this.core.confirm(id, ack ?? undefined);
+      if (this.paramsMissing) throw new Error("invalid: download the private sending files first");
+      const r = await this.send(id, ack ?? undefined).catch((e) => {
+        // the browser dropped its cache since the preview: the card offers the download again
+        if (kindOf(e) === "params" && this.provesAtConfirm) Object.assign(this.state, { paramsReady: false, downloaded: false });
+        throw e;
+      });
+      if (!r) return;
       // a sent payment's form is done with: the next send starts empty (its message included)
-      this.set({ txid: r.txid, yec: null, yed: null, move: null, moveDirection: null, pq: null, feeAccepted: false, to: "", toKind: "", amount: "", memo: "" });
+      this.set({ txid: r.txid, yec: null, yed: null, move: null, moveDirection: null, pq: null, rebuilt: null, feeAccepted: false, downloaded: false, to: "", toKind: "", amount: "", memo: "" });
     });
   }
 }

@@ -12,8 +12,10 @@ import 'package:flutter/material.dart';
 import '../api/wallet_api.dart';
 import '../format.dart';
 import '../state/app_scope.dart';
+import '../state/app_state.dart';
 import '../theme.dart';
 import 'params_sheet.dart';
+import 'unusual_fee.dart';
 
 /// The rewards of one address.
 class _Group {
@@ -64,7 +66,7 @@ class _MiningRewardsCardState extends State<MiningRewardsCard> {
             p.previewId,
             p.amountZat,
             p.feeZat,
-            () => app.api.pqSendConfirm(previewId: p.previewId),
+            () => _confirmPq(app, p.previewId),
           );
         }
         final p = await app.api.rewardShieldPreview(from: g.address);
@@ -117,11 +119,80 @@ class _MiningRewardsCardState extends State<MiningRewardsCard> {
         SnackBar(content: Text('Moved to your private balance: ${r.txid}')),
       );
       await app.sync();
+    } on _NotMoved {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Nothing was moved.')),
+      );
+    } on UnusualFeeDeclined {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Nothing was moved.')),
+      );
     } catch (e) {
       messenger.showSnackBar(SnackBar(content: Text(messageOf(e))));
     } finally {
       if (mounted) setState(() => _busy = null);
     }
+  }
+
+  /// Confirm the post-quantum move [previewId]. When the server refuses its shared signature the
+  /// core signs it again and sends nothing (ErrorKind.sendRebuilt): the new amount and fee are
+  /// shown in a dialog of their own, and only its button sends the rebuilt move, naming its fee.
+  Future<SendResult> _confirmPq(AppState app, String previewId) async {
+    try {
+      return await app.api.pqSendConfirm(previewId: previewId);
+    } catch (e) {
+      if (kindOf(e) != ErrorKind.sendRebuilt) rethrow;
+    }
+    final r = await app.api.pqSendRebuilt(previewId: previewId);
+    if (!mounted) throw const _NotMoved();
+    final p = r.preview;
+    final ok = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        key: const Key('reward-rebuilt-dialog'),
+        title: const Text('Not moved — confirm the new fee'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(r.notice, key: const Key('reward-rebuilt-notice')),
+              const SizedBox(height: 12),
+              Text(
+                'Moves ${formatYec(p.amountZat)} YEC (was ${formatYec(r.firstAmountZat)} YEC) '
+                'at a fee of ${formatYec(p.feeZat)} YEC (was ${formatYec(r.firstFeeZat)} YEC).',
+                key: const Key('reward-rebuilt-text'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const Key('reward-rebuilt-cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('reward-rebuilt-confirm'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Move at the new fee'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) throw const _NotMoved();
+    // an unusual fee: its own confirmation, with the rebuilt move's own acknowledgement
+    final ack = await acceptUnusualFee(
+      context,
+      note: p.feeNote,
+      ack: p.unusualFeeAck,
+    );
+    return app.api.pqSendConfirmRebuilt(
+      previewId: previewId,
+      feeZat: p.feeZat,
+      acceptUnusualFee: ack,
+    );
   }
 
   @override
@@ -176,4 +247,9 @@ class _MiningRewardsCardState extends State<MiningRewardsCard> {
       ),
     );
   }
+}
+
+/// The user did not confirm the rebuilt move: nothing was sent.
+class _NotMoved implements Exception {
+  const _NotMoved();
 }

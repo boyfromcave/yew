@@ -856,13 +856,21 @@ impl Wallet {
                 None => {
                     bound = false;
                     keys.push(KeyRef::None);
+                    // as the node writes a coin it does not know (the null output, value -1):
+                    // then no input has a role in a shared signature
                     coins.push(NodeCoin {
-                        value: 0,
+                        value: -1,
                         script: vec![],
                         height: None,
                         coinbase: false,
                     });
                 }
+            }
+        }
+        // a member of a shared signature is signed already, by its leader: it stays empty
+        for (key, member) in keys.iter_mut().zip(shared_members(&tx, &coins, None)) {
+            if member {
+                *key = KeyRef::None;
             }
         }
         let mut out = tx.clone();
@@ -915,7 +923,12 @@ impl Wallet {
                     // answers only while Yellowback is live and once W7-b serves it (finding
                     // F-S5-2): the façade's own completeness (every input carries a scriptSig;
                     // the ones it signed are its signer's) stands in
-                    Err(NodeError::Rpc { .. }) => return Ok(local_completeness(&out, signed_hex)),
+                    Err(NodeError::Rpc { .. }) => {
+                        // yewd's word is final here: a leader's signature is verified, under
+                        // the next block's branch
+                        let branch = next_block(node).await?.branch;
+                        return Ok(local_completeness(&out, &coins, branch, signed_hex));
+                    }
                     Err(e) => return Err(e.into()),
                 };
                 // ycashd's signrawtransaction checks scripts, not sequence locks: an unaged
@@ -942,13 +955,55 @@ impl Wallet {
     }
 }
 
+/// The inputs of `tx` that are members of a shared post-quantum signature
+/// (`yew_core::pq_shared`): the input spends the same plain post-quantum script as a lower input,
+/// its leader, and its own scriptSig is empty. `coins` is the coin of each input, in order.
+/// With `verified_under` `None` the leader is known by its last signature byte,
+/// `SIGHASH_PQ_SHARED`, alone: enough to leave its members unsigned, since the node verifies the
+/// signature. With a branch id the leader's signature must hold under it
+/// (`pq_shared::verify_leader`): what [`local_completeness`] asks, where no node verifies.
+fn shared_members(tx: &Transaction, coins: &[NodeCoin], verified_under: Option<u32>) -> Vec<bool> {
+    use yew_core::pq_shared::{self, PqShareRole, SIGHASH_PQ_SHARED};
+    let spent: Vec<TxOut> = coins
+        .iter()
+        .map(|c| TxOut {
+            value: c.value,
+            script_pubkey: c.script.clone(),
+        })
+        .collect();
+    let shared = match pq_shared::compute(tx, &spent) {
+        Ok(Some(shared)) => shared,
+        _ => return vec![false; tx.vin.len()],
+    };
+    let roles = &shared.roles;
+    // the leaders whose signature is a shared one
+    let marked = |i: usize| {
+        roles[i] == PqShareRole::Leader
+            && match verified_under {
+                None => yew_core::pq::parse_pqpkh_script_sig(&tx.vin[i].script_sig)
+                    .is_some_and(|(sig, _)| sig.last() == Some(&SIGHASH_PQ_SHARED)),
+                Some(branch) => {
+                    pq_shared::verify_leader(tx, &shared, i, &coins[i].script, branch).is_ok()
+                }
+            }
+    };
+    (0..roles.len())
+        .map(|i| {
+            roles[i] == PqShareRole::Member
+                && (0..i).any(|l| marked(l) && coins[l].script == coins[i].script)
+        })
+        .collect()
+}
+
 /// `signrawtransaction`'s answer when the node has no verifier (F-S5-2): `complete` when every
-/// input carries a scriptSig, and ycashd's error object (`TxInErrorToJSON`) for each that does not,
-/// with the text ycashd's interpreter gives an empty scriptSig.
-fn local_completeness(tx: &Transaction, signed_hex: String) -> J {
+/// input carries a scriptSig or is a member of a shared signature whose leader's signature holds
+/// under `branch` ([`shared_members`]), and ycashd's error object (`TxInErrorToJSON`) for each
+/// other one, with the text ycashd's interpreter gives an empty scriptSig.
+fn local_completeness(tx: &Transaction, coins: &[NodeCoin], branch: u32, signed_hex: String) -> J {
+    let members = shared_members(tx, coins, Some(branch));
     let mut errors = Vec::new();
-    for i in &tx.vin {
-        if i.script_sig.is_empty() {
+    for (n, i) in tx.vin.iter().enumerate() {
+        if i.script_sig.is_empty() && !members[n] {
             errors.push(
                 J::obj()
                     .with("txid", yew_core::tx::txid_hex(&i.prevout.txid))
@@ -1529,5 +1584,179 @@ mod tests {
         // DisplayMoney: the amount and the unit
         assert_eq!(display_money(COIN), "1.00 YEC");
         assert_eq!(display_money(10_000), "0.0001 YEC");
+    }
+
+    /// Three inputs of one post-quantum address and one of another; input 0 has a signature that
+    /// ends in `last`, the rest are empty.
+    fn group_tx(last: u8) -> (Transaction, Vec<NodeCoin>) {
+        use yew_core::pq;
+        let script = |n: u8| {
+            pq::pqpkh_script(&pq::PqKeyId {
+                scheme: pq::SCHEME_FN_DSA_512,
+                hash: [n; 32],
+            })
+            .unwrap()
+        };
+        let mut tx = Transaction::new_v4();
+        let mut coins = Vec::new();
+        for (n, s) in [script(1), script(1), script(2), script(1)]
+            .into_iter()
+            .enumerate()
+        {
+            tx.vin.push(TxIn::new(OutPoint {
+                txid: [7; 32],
+                n: n as u32,
+            }));
+            coins.push(NodeCoin {
+                value: COIN,
+                script: s,
+                height: Some(1),
+                coinbase: false,
+            });
+        }
+        let mut sig = vec![0u8; pq::sig_size(pq::SCHEME_FN_DSA_512)];
+        sig.push(last);
+        let pk = vec![0u8; pq::pub_key_size(pq::SCHEME_FN_DSA_512)];
+        tx.vin[0].script_sig = pq::pqpkh_script_sig(&sig, &pk).unwrap();
+        (tx, coins)
+    }
+
+    const BRANCH: u32 = yew_core::params::VAULT_BRANCH_ID;
+
+    fn complete(tx: &Transaction, coins: &[NodeCoin]) -> (bool, Vec<i64>) {
+        let v: Value =
+            serde_json::from_str(&local_completeness(tx, coins, BRANCH, String::new()).text())
+                .unwrap();
+        let errors = v["errors"].as_array().cloned().unwrap_or_default();
+        (
+            v["complete"].as_bool().unwrap(),
+            errors.iter().map(|e| e["vout"].as_i64().unwrap()).collect(),
+        )
+    }
+
+    /// A member of a shared signature, as `signrawtransaction` leaves it alone: an empty input
+    /// with the plain post-quantum script of a lower input signed with `SIGHASH_PQ_SHARED`. Only
+    /// such an input is left empty; any other empty input is to be signed. The signature itself
+    /// is the node's to verify there.
+    #[test]
+    fn shared_members_are_left_unsigned() {
+        use yew_core::pq_shared::SIGHASH_PQ_SHARED;
+        let members = |tx: &Transaction, coins: &[NodeCoin]| shared_members(tx, coins, None);
+        let (tx, coins) = group_tx(SIGHASH_PQ_SHARED);
+        // input 2 is another address's coin: unsigned, though a group is in the transaction
+        assert_eq!(members(&tx, &coins), [false, true, false, true]);
+        // an ordinary signature (SIGHASH_ALL) makes no group: the empty inputs are unsigned
+        let (all, _) = group_tx(1);
+        assert_eq!(members(&all, &coins), [false; 4]);
+        assert_eq!(complete(&all, &coins), (false, vec![1, 2, 3]));
+        // nothing signed yet: no leader, no member
+        let mut none = tx.clone();
+        none.vin[0].script_sig.clear();
+        assert_eq!(members(&none, &coins), [false; 4]);
+        // one of the others signed by itself: the script's inputs are no group
+        let mut mixed = tx.clone();
+        mixed.vin[3].script_sig = all.vin[0].script_sig.clone();
+        assert_eq!(members(&mixed, &coins), [false; 4]);
+        assert_eq!(complete(&mixed, &coins), (false, vec![1, 2]));
+        // the coins decide, not the transaction: other scripts, no member
+        let mut other = coins.clone();
+        other[1].script = coins[2].script.clone();
+        other[3].script = vec![0x51];
+        assert_eq!(members(&tx, &other), [false; 4]);
+        // two addresses, one signed with a shared signature and one with an ordinary one: only
+        // the first has a member
+        let mut two = tx.clone();
+        two.vin[1].script_sig = all.vin[0].script_sig.clone();
+        let mut pairs = coins.clone();
+        pairs[1].script = coins[2].script.clone();
+        assert_eq!(members(&two, &pairs), [false, false, false, true]);
+        // a P2PKH coin with an empty scriptSig beside a whole group stays unsigned
+        let (tx, mut coins) = group_tx(SIGHASH_PQ_SHARED);
+        coins[2].script = yew_core::script::p2pkh_script(&[5; 20]);
+        assert_eq!(members(&tx, &coins), [false, true, false, true]);
+        // a coin nobody knows, written as the node writes it (value -1): no input has a role
+        let (tx, mut coins) = group_tx(SIGHASH_PQ_SHARED);
+        coins[2] = NodeCoin {
+            value: -1,
+            script: vec![],
+            height: None,
+            coinbase: false,
+        };
+        assert_eq!(members(&tx, &coins), [false; 4]);
+    }
+
+    /// Where no node verifies, `complete` is yewd's word: a member counts as signed only when its
+    /// leader's signature holds under the next block's branch. The last byte alone, a made-up
+    /// signature, a signature over other coins or under another branch do not make one.
+    #[test]
+    fn completeness_verifies_the_leader_of_a_shared_signature() {
+        use yew_core::pq::{self, PqKey};
+        use yew_core::pq_shared::{self, SIGHASH_PQ_SHARED};
+        let key = PqKey::from_seed(pq::SCHEME_FN_DSA_512, &[3u8; 48]).unwrap();
+        let script = pq::pqpkh_script(&key.id()).unwrap();
+        let mut tx = Transaction::new_v4();
+        let mut coins = Vec::new();
+        for n in 0..4u32 {
+            tx.vin.push(TxIn::new(OutPoint { txid: [7; 32], n }));
+            coins.push(NodeCoin {
+                value: COIN,
+                script: if n == 2 {
+                    yew_core::script::p2pkh_script(&[5; 20])
+                } else {
+                    script.clone()
+                },
+                height: Some(1),
+                coinbase: false,
+            });
+        }
+        let spent = |coins: &[NodeCoin]| -> Vec<TxOut> {
+            coins
+                .iter()
+                .map(|c| TxOut {
+                    value: c.value,
+                    script_pubkey: c.script.clone(),
+                })
+                .collect()
+        };
+        pq_shared::sign_group(&mut tx, &spent(&coins), &key, BRANCH).unwrap();
+        assert!(tx.vin[1].script_sig.is_empty() && tx.vin[3].script_sig.is_empty());
+        let verified =
+            |tx: &Transaction, coins: &[NodeCoin], branch| shared_members(tx, coins, Some(branch));
+        assert_eq!(verified(&tx, &coins, BRANCH), [false, true, false, true]);
+        // the P2PKH input is still unsigned
+        assert_eq!(complete(&tx, &coins), (false, vec![2]));
+        let mut whole = tx.clone();
+        whole.vin[2].script_sig = vec![0x51];
+        assert_eq!(complete(&whole, &coins), (true, vec![]));
+        // under another branch the signature does not hold
+        assert_eq!(verified(&whole, &coins, BRANCH ^ 1), [false; 4]);
+        // a coin of another value than the one signed over
+        let mut richer = coins.clone();
+        richer[3].value += 1;
+        assert_eq!(complete(&whole, &richer), (false, vec![1, 3]));
+        // one signature byte changed: still marked, no longer a leader
+        let mut bad = whole.clone();
+        bad.vin[0].script_sig[40] ^= 1;
+        assert_eq!(
+            shared_members(&bad, &coins, None),
+            [false, true, false, true]
+        );
+        assert_eq!(complete(&bad, &coins), (false, vec![1, 3]));
+        // a made-up signature that only ends in the shared byte
+        let (made_up, their) = group_tx(SIGHASH_PQ_SHARED);
+        assert_eq!(
+            shared_members(&made_up, &their, None),
+            [false, true, false, true]
+        );
+        assert_eq!(complete(&made_up, &their), (false, vec![1, 2, 3]));
+        // an input whose coin nobody knows, beside the group: no input has a role
+        let mut unknown = coins.clone();
+        unknown[2] = NodeCoin {
+            value: -1,
+            script: vec![],
+            height: None,
+            coinbase: false,
+        };
+        assert_eq!(complete(&whole, &unknown), (false, vec![1, 3]));
     }
 }

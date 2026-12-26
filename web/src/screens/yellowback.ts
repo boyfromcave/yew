@@ -3,7 +3,7 @@ import { clear, go, h } from "../dom";
 import { formatYec, formatYed, shorten } from "../format";
 import type { Balances, MintStatus, Vault } from "../core";
 import { YellowbackVm, claimStage } from "../vm/yellowback";
-import { errorCard, feeLine, previewCard, resultCard, slideToConfirm, unusualFeeCard } from "../widgets";
+import { errorCard, feeLine, resultCard, reviewCard, slideToConfirm, unusualFeeCard } from "../widgets";
 
 /** The owner's redeem: open at any height after the mint (in-term claims, D-IT-15); before the term ends it
  *  pays the early-redeem fee, so the label says which of the two a redeem now would be. */
@@ -83,15 +83,15 @@ export function renderMint(root: HTMLElement, vm: YellowbackVm, balances: () => 
       fromPrivate ? h("p", { class: "small", "data-shape": "mint_from_private" }, `Private: ${fromPrivate}`) : null,
       errorCard(s.error, s.errorKind),
       !e ? h("div", { class: "actions" }, h("button", { disabled: s.busy || halted, on: { click: () => vm.estimate(amount.value, Number(lock.value)) } }, s.busy ? "Asking the node…" : "Estimate")) : null,
-      e && !s.mint ? [previewCard(`Mint ${formatYed(e.cents)}`, [["Collateral to lock", `${formatYec(e.collateralZat)} YEC`], ["Term class", e.termClass], ["Redeem from height", String(e.lockHeight)], ["Claimable from height", String(e.claimHeight)], ["Enforcement fee", feeLine(e.feeZat)], ["Fee payee", e.payee || "none (FEE-0)"],
+      e && !s.mint ? [reviewCard(`Mint ${formatYed(e.cents)}`, [["Collateral to lock", `${formatYec(e.collateralZat)} YEC`], ["Term class", e.termClass], ["Redeem from height", String(e.lockHeight)], ["Claimable from height", String(e.claimHeight)], ["Enforcement fee", feeLine(e.feeZat)], ["Fee payee", e.payee || "none (FEE-0)"],
           ["Funded from", source(e.from)], ["Carrier fee", e.from ? `${feeLine(e.carrierFeeZat)} (priced on its signature size)` : feeLine(e.carrierFeeZat)], ["Network fees", `${feeLine(e.networkFeeZat)} (two transactions)`],
           [`Total from ${source(e.from)}`, `${formatYec(e.totalZat)} YEC`], ["Expires if not minted by", String(e.expiryHeight)]],
-          e.affordable ? undefined : `${e.from ? "This post-quantum address" : "Your public balance"} (${formatYec(e.availableZat)} YEC) does not cover it.`),
+          e.affordable ? undefined : `${e.from ? "This post-quantum address" : "Your public balance"} (${formatYec(e.availableZat)} YEC) does not cover it.`, e.payee ? ["Fee payee"] : []),
         unusualFeeCard(e.carrierFeeNote, s.carrierFeeAccepted, () => vm.acceptCarrierFee()),
         h("div", { class: "actions" }, h("button", { disabled: s.busy || !e.affordable || (!!e.unusualCarrierFeeAck && !s.carrierFeeAccepted), on: { click: () => vm.mintStart() } }, s.busy ? "Preparing…" : "Start: fund the carrier"), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change the amount"))] : null,
-      e && s.mint && s.mintId === null ? [previewCard("Step 1 of 2: the carrier", [["Carrier funds", `${formatYec(e.collateralZat)} YEC + fees`], ["Then", "the MINT locks the vault"]]),
+      e && s.mint && s.mintId === null ? [reviewCard("Step 1 of 2: the carrier", [["Carrier funds", `${formatYec(e.collateralZat)} YEC + fees`], ["Then", "the MINT locks the vault"]], undefined, []),
         unusualFeeCard(e.feeNote, s.feeAccepted, () => vm.acceptFee()),
-        slideToConfirm("Slide to fund the carrier", () => vm.mintConfirm(), s.busy || (!!e.unusualFeeAck && !s.feeAccepted))] : null,
+        slideToConfirm("Slide to fund the carrier", () => vm.mintConfirm(), s.busy || (!!e.unusualFeeAck && !s.feeAccepted), !!e.unusualFeeAck && !s.feeAccepted && "fee-why")] : null,
       s.finishFee ? [unusualFeeCard(s.finishFee.note, s.feeAccepted, () => vm.acceptFee()),
         s.feeAccepted ? slideToConfirm("Slide to mint at this fee", () => vm.acceptFinishFee(), s.busy) : null] : null,
       s.mintId !== null && s.mintStatus?.inProgress ? [h("div", { class: "card" }, h("h3", null, "Step 2 of 2: the mint"), h("p", { class: "small" }, `carrier ${shorten(s.mintStatus.carrierTxid || s.txid)} · ${s.mintStatus.state}${s.mintStatus.note ? ` · ${s.mintStatus.note}` : ""}`),
@@ -116,8 +116,8 @@ export function renderVault(root: HTMLElement, vm: YellowbackVm, vaultTxid: stri
       claimNotice(v),
       errorCard(s.error, s.errorKind),
       !redeem ? h("div", { class: "actions" }, h("button", { disabled: s.busy || !v.open, on: { click: () => vm.redeemPreview(v.vaultTxid) } }, s.busy ? "Preparing…" : "Preview the redeem"), v.open ? h("span", { class: "small pending" }, redeemLabel(v)) : null) : null,
-      redeem ? [previewCard(redeem.kind === "early" ? "Redeem early" : "Redeem", [["YED burned", formatYed(redeem.burnCents)], ["Collateral returned", `${formatYec(redeem.collateralZat)} YEC`], ["Enforcement fee", feeLine(redeem.feeZat)], ["Fee payee", redeem.payee || "none"]],
-          BigInt(redeem.earlyRedeemFeeZat || 0) > 0n ? `Before the lock: an early-redeem fee of ${formatYec(redeem.earlyRedeemFeeZat)} YEC is taken from the collateral.` : undefined),
+      redeem ? [reviewCard(redeem.kind === "early" ? "Redeem early" : "Redeem", [["YED burned", formatYed(redeem.burnCents)], ["Collateral returned", `${formatYec(redeem.collateralZat)} YEC`], ["Enforcement fee", feeLine(redeem.feeZat)], ["Fee payee", redeem.payee || "none"]],
+          BigInt(redeem.earlyRedeemFeeZat || 0) > 0n ? `Before the lock: an early-redeem fee of ${formatYec(redeem.earlyRedeemFeeZat)} YEC is taken from the collateral.` : undefined, redeem.payee ? ["Fee payee"] : []),
         slideToConfirm("Slide to redeem", () => vm.confirm(), s.busy), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Cancel")] : null);
   };
   if (vm.state.redeem && !vm.redeemFor(vaultTxid)) vm.set({ redeem: null });
@@ -162,9 +162,9 @@ export function renderClaimable(root: HTMLElement, vm: YellowbackVm) {
         h("span", null, h("div", null, `${formatYed(c.cents)} debt · ${formatYec(c.collateralZat)} YEC`), h("div", { class: "small" }, `claimable now${c.inTerm ? " (in term)" : ""} · you keep about ${formatYec(c.claimantZat)} YEC · clause ${c.claimPath} · ${shorten(c.ownerAddress, 8, 4)}`))))),
         later.length ? [h("h3", null, "Not claimable now"), h("ul", { class: "list", "data-claimable": "later" }, later.map((c) => h("li", { "aria-disabled": "true" },
           h("span", null, h("div", null, `${formatYed(c.cents)} debt · ${formatYec(c.collateralZat)} YEC`), h("div", { class: "small pending" }, `not claimable: above ${usd(c.underwaterAtMicroUsd)} · ${shorten(c.ownerAddress, 8, 4)}`)))))] : null] : null,
-      s.claim ? [previewCard("Claim", [["YED burned (at most)", formatYed(s.claim.maxBurnCents)], ["You receive (at least)", `${formatYec(s.claim.minOutZat)} YEC`], ["Enforcement fee", feeLine(s.claim.item.feeZat)], ["Clause", s.claim.item.claimPath], ["Then", "the carrier is sent now; the claim itself once it is confirmed"]]),
+      s.claim ? [reviewCard("Claim", [["YED burned (at most)", formatYed(s.claim.maxBurnCents)], ["You receive (at least)", `${formatYec(s.claim.minOutZat)} YEC`], ["Enforcement fee", feeLine(s.claim.item.feeZat)], ["Clause", s.claim.item.claimPath], ["Then", "the carrier is sent now; the claim itself once it is confirmed"]], undefined, []),
         unusualFeeCard(s.claim.feeNote, s.feeAccepted, () => vm.acceptFee()),
-        slideToConfirm("Slide to claim", () => vm.confirm(), s.busy || (!!s.claim.unusualFeeAck && !s.feeAccepted)), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Cancel")] : null);
+        slideToConfirm("Slide to claim", () => vm.confirm(), s.busy || (!!s.claim.unusualFeeAck && !s.feeAccepted), !!s.claim.unusualFeeAck && !s.feeAccepted && "fee-why"), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Cancel")] : null);
   };
   // load first (busy at once), so the first frame never reads "Nothing is claimable" before the node answered
   void vm.loadClaimable(); draw(); return vm.subscribe(draw);

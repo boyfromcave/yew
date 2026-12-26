@@ -38,3 +38,4 @@ self.onmessage = async (ev: MessageEvent) => {
     self.postMessage({ id, ok: false, error: e instanceof Error ? e.message : String(e) });
   }
 };
+export {};

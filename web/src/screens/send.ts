@@ -1,14 +1,14 @@
 import { mount } from "../dom";
-import { clear, go, h } from "../dom";
+import { clear, go, h, keepingFocus } from "../dom";
 import { formatSigning, formatYec, formatYed, shorten } from "../format";
-import type { PqSendPreview } from "../core";
+import type { PqSendPreview, PqSendRebuilt } from "../core";
 import { SendVm } from "../vm/send";
-import { errorCard, feeLine, previewCard, resultCard, slideToConfirm, unusualFeeCard } from "../widgets";
+import { errorCard, downloadControls, feeLine, resultCard, reviewCard, showDownload, slideToConfirm, unusualFeeCard } from "../widgets";
 import { localize } from "../prefixes";
 
 /** `behindNote`: Home's note while the server is behind the chain. */
 export function renderSend(root: HTMLElement, vm: SendVm, behindNote: () => string = () => "") {
-  const draw = () => {
+  const draw = () => keepingFocus(root, () => {
     clear(root);
     const s = vm.state;
     if (s.txid) { mount(root, resultCard("Sent", s.txid, () => { vm.reset(); go("home"); })); return; }
@@ -25,7 +25,8 @@ export function renderSend(root: HTMLElement, vm: SendVm, behindNote: () => stri
     const fromSelect = h("select", { disabled: !!previewing, "aria-label": "From", on: { change: () => vm.setFrom(fromSelect.value) } },
       h("option", { value: "", selected: s.from === "" }, "Automatic: private first, then public"),
       s.sources.map((x) => h("option", { value: x.address, selected: s.from === x.address }, `Post-quantum ${x.schemeName} · ${shorten(x.address, 6, 4)} · ${formatYec(x.balanceZat)} YEC`)));
-    const privateToPq = vm.unavailableReason("private_to_pq");
+    // only the automatic source could have paid it privately
+    const privateToPq = s.from ? null : vm.unavailableReason("private_to_pq");
     mount(root, h("h2", null, "Send"), h("div", { class: "seg" }, seg("yed", "YED"), seg("yec", "YEC")),
       behindNote() ? h("p", { class: "small pending", "data-sync": "behind" }, behindNote()) : null,
       s.asset === "yec" ? [h("label", null, "From"), fromSelect,
@@ -33,26 +34,48 @@ export function renderSend(root: HTMLElement, vm: SendVm, behindNote: () => stri
       h("label", null, "To"), to,
       vm.blockedReason ? h("p", { class: "warn", "data-shape": "pq_to_private" }, vm.blockedReason) : null, h("label", null, s.asset === "yed" ? "Amount, $" : "Amount, YEC"), amount,
       s.asset === "yec" && vm.toPrivate ? [h("label", null, `Message (${vm.memoBytes} / 512 bytes)`), memo] : null,
-      errorCard(s.error, s.errorKind),
+      errorCard(s.error, s.errorKind, vm.paramsMissing),
       !previewing ? h("div", { class: "actions" }, h("button", { disabled: s.busy || !!vm.blockedReason, on: { click: () => vm.preview() } }, s.busy ? "Asking the node…" : "Preview")) : null,
-      s.yed ? [previewCard(`Send ${formatYed(s.yed.cents)}`, [["To", s.yed.to], ["Fee", feeLine(s.yed.feeZat)], ["YED inputs", String(s.yed.inputs)], ["Node verdict", s.yed.verdict]]),
+      s.yed ? [reviewCard(`Send ${formatYed(s.yed.cents)}`, [["To", s.yed.to], ["Fee", feeLine(s.yed.feeZat)], ["YED inputs", String(s.yed.inputs)], ["Node verdict", s.yed.verdict]]),
         unusualFeeCard(s.yed.feeNote, s.feeAccepted, () => vm.acceptFee()),
-        slideToConfirm("Slide to send", () => vm.confirm(), s.busy || (!!s.yed.unusualFeeAck && !s.feeAccepted)), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null,
-      s.yec ? [previewCard(`Send ${formatYec(s.yec.amountZat)} YEC`, [["To", s.yec.to], ...(s.yec.memo ? [["Message", s.yec.memo] as [string, string]] : []), ["Fee", feeLine(s.yec.fee)], ["Change", `${formatYec(s.yec.change)} YEC`], ["Paid from", s.yec.funding === "shielded" ? "your private balance" : "your public balance"]],
+        slideToConfirm("Slide to send", () => vm.confirm(), s.busy || (!!s.yed.unusualFeeAck && !s.feeAccepted), !!s.yed.unusualFeeAck && !s.feeAccepted && "fee-why"), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null,
+      s.yec ? [reviewCard(`Send ${formatYec(s.yec.amountZat)} YEC`, [["To", s.yec.to], ...(s.yec.memo ? [["Message", s.yec.memo] as [string, string]] : []), ["Fee", feeLine(s.yec.fee)], ["Change", `${formatYec(s.yec.change)} YEC`], ["Paid from", s.yec.funding === "shielded" ? "your private balance" : "your public balance"]],
           s.yec.revealsShielded ? "This payment leaves your private balance for a public address: its amount will be visible on the chain."
             : s.yec.funding !== "shielded" && s.yecToPrivate ? publicToPrivateNote : undefined),
         s.yec.paramsNeeded ? h("p", { class: "small" }, "Proved in this browser at confirm (private spends take a while).") : null,
-        slideToConfirm("Slide to send", () => vm.confirm(), s.busy), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null,
-      s.pq ? [pqPreviewCard(s.pq),
+        paramsCard(vm), slideToConfirm("Slide to send", () => vm.confirm(), s.busy || vm.paramsMissing, vm.paramsMissing && "params-why"), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null,
+      s.pq ? [s.rebuilt ? pqRebuiltCard(s.rebuilt) : null, pqPreviewCard(s.pq),
         unusualFeeCard(s.pq.feeNote, s.feeAccepted, () => vm.acceptFee()),
-        slideToConfirm(`Slide to send ${formatYec(s.pq.amountZat)} YEC`, () => vm.confirm(), s.busy || (!!s.pq.unusualFeeAck && !s.feeAccepted)), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null);
-  };
+        slideToConfirm(s.rebuilt ? `Slide to send at the new fee of ${formatYec(s.pq.feeZat)} YEC` : `Slide to send ${formatYec(s.pq.amountZat)} YEC`, () => vm.confirm(), s.busy || (!!s.pq.unusualFeeAck && !s.feeAccepted), !!s.pq.unusualFeeAck && !s.feeAccepted && "fee-why"), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null);
+  });
   // the From chooser's balances change with every send and sync: read them again on every visit
-  draw(); vm.loadSources(); return vm.subscribe(draw);
+  draw(); vm.loadSources(); vm.recheckParams(); return vm.watch(draw, () => showDownload(root, vm.state.fetching));
+}
+
+/** The private sending files' download, while the preview shown waits for them (its slider is off). */
+function paramsCard(vm: SendVm): HTMLElement | null {
+  if (vm.state.downloaded) return h("p", { class: "small", tabindex: -1, "data-focus": "params-done" }, "Private sending files ready.");
+  if (!vm.paramsMissing) return null;
+  return h("div", { class: "card wrap", "data-params": "missing" },
+    h("p", { class: "small", id: "params-why" }, "A private payment needs the private sending files, downloaded once and kept in this browser."),
+    h("p", { class: "small", "data-params": "from" }, `Source: ${vm.paramsFrom}`),
+    downloadControls("Download the private sending files (52 MB)", vm.state.downloading ? vm.state.fetching : null, () => vm.downloadParams(), () => vm.cancelDownload()));
 }
 
 /** A private (ys1…) recipient paid from the public balance (WEB-REAL MEDIUM-4): what the chain shows. */
 export const publicToPrivateNote = "Paid from your public balance: the amount and the public address it comes from are visible on the chain; the recipient's address and the message are not.";
+
+/** Above the preview of a send the core signed again (`rebuilt: …`): the core's notice (the server's words,
+ *  that nothing was sent), then the new fee against the first and every amount that changed. */
+export function pqRebuiltCard(r: PqSendRebuilt): HTMLElement {
+  const p = r.preview;
+  const rows: [string, string][] = [["Fee", `${formatYec(p.feeZat)} YEC (was ${formatYec(r.firstFeeZat)} YEC)`]];
+  if (p.amountZat !== r.firstAmountZat) rows.push(["Amount", `${formatYec(p.amountZat)} YEC (was ${formatYec(r.firstAmountZat)} YEC)`]);
+  if (p.changeZat !== r.firstChangeZat) rows.push(["Change", `${formatYec(p.changeZat)} YEC (was ${formatYec(r.firstChangeZat)} YEC)`]);
+  if (p.inputs !== r.firstInputs) rows.push(["Coins", `${p.inputs} (was ${r.firstInputs})`]);
+  return h("div", { class: "card error", role: "alert", "data-card": "pq-rebuilt" }, h("h3", null, "Not sent — confirm the new fee"),
+    h("p", { "data-rebuilt": "notice" }, r.notice), rows.map(([k, v]) => h("div", { class: "row", "data-rebuilt": k.toLowerCase() }, h("span", null, k), h("span", null, v))));
+}
 
 /** A post-quantum send's preview (app/lib/widgets/preview_card.dart PqSendPreviewCard): the fee, the
  *  signed size and the signing time ("not measured" where the platform has no clock: the browser). */
@@ -66,25 +89,25 @@ export function pqPreviewCard(p: PqSendPreview): HTMLElement {
     [p.fromPrivate ? "Proving" : "Signing", signing]);
   if (BigInt(p.changeZat) > 0n) rows.push(["Change", p.fromPrivate ? `${formatYec(p.changeZat)} YEC back to your private balance` : `${formatYec(p.changeZat)} YEC back to the same address`]);
   rows.push(["Expires", `height ${p.expiryHeight}`]);
-  return previewCard(`Send ${formatYec(p.amountZat)} YEC`, rows,
+  return reviewCard(`Send ${formatYec(p.amountZat)} YEC`, rows,
     p.fromPrivate ? "This payment leaves your private balance for a public address: its amount will be visible on the chain." : undefined);
 }
 
 /** Move YEC between the own private and public balances (home.dart "Move…"). */
 export function renderMove(root: HTMLElement, vm: SendVm) {
   let direction: "to_private" | "to_public" = "to_private";
-  const draw = () => {
+  const draw = () => keepingFocus(root, () => {
     clear(root);
     const s = vm.state;
     if (s.txid) { mount(root, resultCard("Moved", s.txid, () => { vm.reset(); go("home"); })); return; }
     const amount = h("input", { type: "text", inputmode: "decimal", placeholder: "0.5", value: s.amount, disabled: s.busy || !!(s.move && s.moveDirection === direction), on: { input: () => (vm.state.amount = amount.value) } });
     const seg = (d: typeof direction, label: string) => h("button", { class: direction === d ? "on" : "", on: { click: () => { direction = d; vm.reset(); } } }, label);
     mount(root, h("h2", null, "Move YEC"), h("div", { class: "seg" }, seg("to_private", "Public → private"), seg("to_public", "Private → public")),
-      h("p", { class: "small" }, direction === "to_private" ? "Shield: public YEC becomes private. Needs the private sending files (Settings)." : "Unshield: private YEC becomes public; the amount is visible on the chain."),
-      h("label", null, "Amount, YEC"), amount, errorCard(s.error, s.errorKind),
+      h("p", { class: "small" }, direction === "to_private" ? "Shield: public YEC becomes private. Needs the private sending files (52 MB, downloaded once)." : "Unshield: private YEC becomes public; the amount is visible on the chain."),
+      h("label", null, "Amount, YEC"), amount, errorCard(s.error, s.errorKind, vm.paramsMissing),
       !(s.move && s.moveDirection === direction) ? h("div", { class: "actions" }, h("button", { disabled: s.busy, on: { click: () => vm.movePreview(direction, amount.value) } }, "Preview")) : null,
-      s.move && s.moveDirection === direction ? [previewCard(`Move ${formatYec(s.move.amountZat)} YEC`, [["Fee", feeLine(s.move.fee)], ["Change", `${formatYec(s.move.change)} YEC`], ["Paid from", s.move.funding === "shielded" ? "your private balance" : "your public balance"]]),
-        slideToConfirm("Slide to move", () => vm.confirm(), s.busy)] : null);
-  };
-  draw(); return vm.subscribe(draw);
+      s.move && s.moveDirection === direction ? [reviewCard(`Move ${formatYec(s.move.amountZat)} YEC`, [["Fee", feeLine(s.move.fee)], ["Change", `${formatYec(s.move.change)} YEC`], ["Paid from", s.move.funding === "shielded" ? "your private balance" : "your public balance"]]),
+        paramsCard(vm), slideToConfirm("Slide to move", () => vm.confirm(), s.busy || vm.paramsMissing, vm.paramsMissing && "params-why")] : null);
+  });
+  draw(); vm.recheckParams(); return vm.watch(draw, () => showDownload(root, vm.state.fetching));
 }

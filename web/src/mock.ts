@@ -5,7 +5,7 @@
 import type {
   AddressCheck, AddressKind, AddressPair, Balances, ClaimPreview, ClaimableItem, Confirmed, Core, HistoryRow,
   MiningReward, MintAvailability, MintEstimate, MintStart, MintStatus, MintStep, MintStartAcks, MoveDirection, MovePreview, ParamsProgress, ParamsStatus,
-  PqSendPreview, PqSource, Progress, ProgressEvent, RedeemPreview, ShieldedBalance, Status, SyncResult, Unavailable, Vault, YecPreview, YedPreview,
+  PqSendPreview, PqSendRebuilt, PqSource, Progress, ProgressEvent, RedeemPreview, ShieldedBalance, Status, SyncResult, Unavailable, Vault, YecPreview, YedPreview,
 } from "./core";
 
 export const MOCK_SEED = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -49,6 +49,13 @@ export class MockCore implements Core {
   ];
   /** When set, a post-quantum send's fee is flagged with this note, and confirm needs the ack. */
   unusualPqFee: string | null = null;
+  /** When set, the server refuses the shared signature of a post-quantum send: `confirm` sends nothing, keeps the
+   *  send signed again under the same id and answers `rebuilt: …`, as the real core does. */
+  refusesShared = false;
+  /** The ids whose shared send the server refused. */
+  refusedShared: string[] = [];
+  /** When set, the rebuilt send's own fee is flagged with this note, and `confirm_rebuilt` needs its own ack. */
+  unusualRebuiltFee: string | null = null;
   /** The estimates this core issued, by id (as the real core keeps them; review YEW-REVIEW-10 L2). */
   private issuedEstimates = new Map<string, MintEstimate>();
   /** The last mint_start: the stored estimate it took and the acknowledgements the screen passed. */
@@ -130,8 +137,12 @@ export class MockCore implements Core {
   balances() { return this.step(() => { this.need(); return { ...this.bal }; }); }
   history(page: number) { return this.step(() => { this.need(); return page === 0 ? [...this.rows] : []; }); }
   params_status() { return this.step(() => ({ ...this.params })); }
+  private cancelled = false;
+  async cancel_params() { this.cancelled = true; }
   async fetch_params(fn: (p: ParamsProgress) => void, _sources: string[] = []) {
+    this.cancelled = false;
     return this.step(() => {
+      if (this.cancelled) throw new Error("params: The download was cancelled.");
       this.net();
       for (const [name, total] of [["sapling-spend.params", 47_958_396], ["sapling-output.params", 3_592_860]] as const) {
         fn({ bytesDone: 0, bytesTotal: total, name }); fn({ bytesDone: total, bytesTotal: total, name });
@@ -168,12 +179,12 @@ export class MockCore implements Core {
       const total = rows.reduce((a, r) => a + BigInt(r.valueZat), 0n);
       if (rows[0].postQuantum) {
         // signed and proved at preview with the cached parameters (one Sapling output proof)
-        if (!this.params.present) throw new Error("params: Private sending needs a one-time download of 52 MB (the Sapling proving parameters): call fetch_params first.");
+        if (!this.params.present) throw new Error("params: Private sending needs a one-time download of 52 MB (the Sapling proving parameters).");
         const slh = from.startsWith("rqs"); const fee = slh ? 84000n : 20000n;
         const ack = this.unusualPqFee ? `accept-unusual-fee:${fee}:mock` : null;
-        return { previewId: this.preview("pq", { ack }), from, schemeName: slh ? "SLH-DSA-SHA2-128s" : "FN-DSA-512", to: SHIELDED, amountZat: (total - fee).toString(),
+        return this.pqPreview({ previewId: "", from, schemeName: slh ? "SLH-DSA-SHA2-128s" : "FN-DSA-512", to: SHIELDED, amountZat: (total - fee).toString(),
           amountBumped: false, feeZat: fee.toString(), changeZat: "0", inputs: rows.length, sizeBytes: slh ? 8300 : 1900, signMillis: null,
-          feeNote: this.unusualPqFee, unusualFeeAck: ack, feePriceMicroUsd: null, expiryHeight: this.tip + 40, txid: "", fromPrivate: false } as PqSendPreview;
+          feeNote: this.unusualPqFee, unusualFeeAck: ack, feePriceMicroUsd: null, expiryHeight: this.tip + 40, txid: "", fromPrivate: false } as PqSendPreview, true);
       }
       return yec(this.preview("reward"), SHIELDED, (total - BigInt(FEE)).toString(), "0", "transparent", false, null, this.tip) as MovePreview;
     });
@@ -195,9 +206,9 @@ export class MockCore implements Core {
       const slh = src.scheme === 1; const fee = slh ? 84000n : 20000n;
       if (BigInt(zat) + fee > BigInt(src.balanceZat)) throw new Error("build: Insufficient funds");
       const ack = this.unusualPqFee ? `accept-unusual-fee:${fee}:mock` : null;
-      return { previewId: this.preview("pq", { ack }), from, schemeName: src.schemeName, to, amountZat: zat, amountBumped: false, feeZat: fee.toString(),
+      return this.pqPreview({ previewId: "", from, schemeName: src.schemeName, to, amountZat: zat, amountBumped: false, feeZat: fee.toString(),
         changeZat: (BigInt(src.balanceZat) - BigInt(zat) - fee).toString(), inputs: 1, sizeBytes: slh ? 8300 : 1900, signMillis: null,
-        feeNote: this.unusualPqFee, unusualFeeAck: ack, feePriceMicroUsd: null, expiryHeight: this.tip + 40, txid: "", fromPrivate: false } as PqSendPreview;
+        feeNote: this.unusualPqFee, unusualFeeAck: ack, feePriceMicroUsd: null, expiryHeight: this.tip + 40, txid: "", fromPrivate: false } as PqSendPreview, false);
     });
   }
   /** Review YEW-REVIEW-5 L4: when set, a YED send's fee is flagged with this note, and confirm needs the ack. */
@@ -293,11 +304,56 @@ export class MockCore implements Core {
       return { previewId: this.preview("claim", { vaultTxid }), item: { ...c }, maxBurnCents: c.cents, minOutZat: c.claimantZat } as ClaimPreview;
     });
   }
+  /** Keep a post-quantum preview under a new id (`reward`: a reward move, whose amount is the coins less the fee). */
+  private pqPreview(p: PqSendPreview, reward: boolean): PqSendPreview {
+    const out = { ...p }; out.previewId = this.preview("pq", { ack: p.unusualFeeAck, pq: out, reward }); return out;
+  }
+  /** The rebuilt send the core keeps for `p` (five times the fee: one signature per coin), as `Rebuilt::notice` words it. */
+  private rebuild(p: PqSendPreview, reward: boolean): PqSendRebuilt {
+    const more = BigInt(p.feeZat) * 4n; const fee = BigInt(p.feeZat) + more;
+    const ack = this.unusualRebuiltFee ? `accept-unusual-fee:${fee}:rebuilt` : null;
+    const preview: PqSendPreview = { ...p, feeZat: fee.toString(), feeNote: this.unusualRebuiltFee, unusualFeeAck: ack, sizeBytes: p.sizeBytes * 2,
+      amountZat: reward ? (BigInt(p.amountZat) - more).toString() : p.amountZat, changeZat: reward ? "0" : (BigInt(p.changeZat) - more).toString() };
+    const refusal = "send rejected (-26): 64: pq-shared-signature-not-yet";
+    return { preview, refusal, firstFeeZat: p.feeZat, firstAmountZat: p.amountZat, firstChangeZat: p.changeZat, firstInputs: p.inputs,
+      notice: `The server refused the send: ${refusal}. It does not accept one signature for several coins of an address yet. The send was signed again, each coin by itself, and is not sent yet. Fee: ${fee} zat instead of ${p.feeZat} zat. Confirm the new fee to send it.` };
+  }
+  /** As the real core: the rebuilt send kept under `previewId`, or `invalid: …`. */
+  pq_send_rebuilt(previewId: string) {
+    return this.step(() => {
+      const p = this.previews.get(previewId) as { kind: string; rebuilt?: PqSendRebuilt } | undefined;
+      if (p?.kind !== "pqRebuilt" || !p.rebuilt) throw new Error("invalid: This preview is no longer valid. Start again.");
+      return { ...p.rebuilt, preview: { ...p.rebuilt.preview } };
+    });
+  }
+  /** As the real core: sends the rebuilt send only when `feeZat` is its own fee, and its own acknowledgement came. */
+  confirm_rebuilt(previewId: string, feeZat: string, acceptUnusualFee?: string) {
+    return this.step(() => {
+      const p = this.previews.get(previewId) as { kind: string; rebuilt?: PqSendRebuilt } | undefined;
+      if (p?.kind !== "pqRebuilt" || !p.rebuilt) throw new Error("invalid: This preview is no longer valid. Start again.");
+      const q = p.rebuilt.preview;
+      if (feeZat !== q.feeZat) throw new Error(`rebuilt: ${p.rebuilt.notice}`);
+      if (q.unusualFeeAck && acceptUnusualFee !== q.unusualFeeAck) throw new Error("unusual-fee: this fee needs its own confirmation.");
+      if (!q.unusualFeeAck && acceptUnusualFee) throw new Error("unusual-fee: the acknowledgement does not match this transaction's fee; start again");
+      this.previews.delete(previewId);
+      this.broadcasts.push(previewId);
+      return { txid: `${(this.seq++).toString(16).padStart(2, "0")}`.repeat(32), verdict: "", mintId: null } as Confirmed;
+    });
+  }
   confirm(previewId: string, acceptUnusualFee?: string) {
     return this.step(() => {
-      const p = this.previews.get(previewId) as { kind: string; mintId?: number; vaultTxid?: string; cents?: string; lockBlocks?: number; ack?: string | null } | undefined;
+      const p = this.previews.get(previewId) as { kind: string; mintId?: number; vaultTxid?: string; cents?: string; lockBlocks?: number; ack?: string | null; pq?: PqSendPreview; reward?: boolean; rebuilt?: PqSendRebuilt } | undefined;
       if (!p) throw new Error("gate: unknown or expired preview");
+      // the core's rule: this call never sends a rebuilt send
+      if (p.kind === "pqRebuilt") throw new Error(`rebuilt: ${p.rebuilt!.notice}`);
       if (p.ack && acceptUnusualFee !== p.ack) throw new Error("unusual-fee: this fee needs its own confirmation.");
+      if (p.kind === "pq" && this.refusesShared && p.pq) {
+        // the shared send went out and the server refused it: signed again, kept under the same id, not sent
+        const rebuilt = this.rebuild(p.pq, !!p.reward);
+        this.previews.set(previewId, { kind: "pqRebuilt", rebuilt } as { kind: string });
+        this.refusedShared.push(previewId);
+        throw new Error(`rebuilt: ${rebuilt.notice}`);
+      }
       if (p.kind === "finish" && this.finishFeeAck && acceptUnusualFee !== this.finishFeeAck) {
         this.previews.delete(previewId);
         throw new Error(`unusual-fee: the fee changed after you confirmed, so nothing was sent. It is now 0.5 YEC for 900 bytes. You accepted 0.1 YEC for 900 bytes at the start (0.1 YEC at this size). To pay it, confirm again with the acknowledgement ${this.finishFeeAck}; otherwise the carrier lapses at the end of its window and can then be swept back.`);

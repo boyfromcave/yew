@@ -1,14 +1,26 @@
 import { mount } from "../dom";
-import { clear, go, h } from "../dom";
+import { clear, go, h, keepingFocus } from "../dom";
 import { formatPriceLine, formatYec, formatYed } from "../format";
 import { rewardFeeZat } from "../core";
+import type { PqSendRebuilt } from "../core";
 import { HomeVm } from "../vm/home";
-import { errorCard, progressBar } from "../widgets";
+import { withoutLabel } from "../plain";
+import { downloadControls, errorCard, progressBar, showDownload } from "../widgets";
 import { localize } from "../prefixes";
 
 /** WEB-REAL LOW-5: a balance that could not be computed is never shown as 0. */
 export function termsRefusedText(why: string): string {
   return `The FN-DSA-512 and YED balances cannot be computed: this server's fee terms were refused (${why}). Use another server.`;
+}
+
+/** A reward move the core signed again after the server refused its shared signature: the core's notice, the
+ *  new amount and fee against the first, and a button of its own. Nothing was sent. */
+function rewardRebuilt(vm: HomeVm, r: PqSendRebuilt): HTMLElement {
+  const p = r.preview;
+  return h("div", { "data-reward": "rebuilt", role: "alert" }, h("p", { class: "warn", "data-reward": "rebuilt-notice" }, r.notice),
+    h("p", { "data-reward": "rebuilt-text" }, `Moves ${formatYec(p.amountZat)} YEC (was ${formatYec(r.firstAmountZat)} YEC) at a fee of ${formatYec(p.feeZat)} YEC (was ${formatYec(r.firstFeeZat)} YEC).`),
+    p.feeNote ? h("p", { class: "small pending", "data-reward": "rebuilt-fee-note" }, p.feeNote) : null,
+    h("div", { class: "actions" }, h("button", { "data-reward": "confirm-rebuilt", on: { click: () => vm.confirmRewardRebuilt() } }, "Move at the new fee"), h("button", { class: "secondary", "data-reward": "cancel-rebuilt", on: { click: () => vm.cancelReward() } }, "Cancel")));
 }
 
 /** beta4: the mining rewards, apart from every balance: immature ones with the blocks left; the mature ones of
@@ -17,7 +29,7 @@ export function termsRefusedText(why: string): string {
 function rewardsCard(vm: HomeVm): HTMLElement | null {
   const s = vm.state;
   // the card stays while a move is previewed or its result shown (the last reward's move empties the list)
-  if (!s.rewards.length && !s.rewardPreview && !s.rewardNote && !s.rewardParamsFor) return null;
+  if (!s.rewards.length && !s.rewardPreview && !s.rewardRebuilt && !s.rewardNote && !s.rewardParamsFor) return null;
   const by = new Map<string, { pq: boolean; mature: bigint; immature: { zat: string; n: number }[] }>();
   for (const r of s.rewards) {
     const g = by.get(r.address) ?? { pq: r.postQuantum, mature: 0n, immature: [] };
@@ -25,7 +37,7 @@ function rewardsCard(vm: HomeVm): HTMLElement | null {
     by.set(r.address, g);
   }
   const p = s.rewardPreview;
-  return h("div", { class: "card", "data-card": "mining-rewards" }, h("h3", null, "Mining reward — shield first"),
+  return h("div", { class: "card wrap", "data-card": "mining-rewards" }, h("h3", { tabindex: -1, "data-focus": "params-done" }, "Mining reward — shield first"),
     h("p", { class: "small" }, "A mining reward is in no balance: it can only be moved into your private balance, at the exact amount, after 101 confirmations."),
     ...[...by.entries()].map(([addr, g]) => h("div", null,
       h("div", { class: "small" }, `${g.pq ? "Post-quantum" : "Public"} · ${addr}`),
@@ -35,9 +47,10 @@ function rewardsCard(vm: HomeVm): HTMLElement | null {
     p ? h("div", { "data-reward": "preview" }, h("p", null, `Moves exactly ${formatYec(p.amountZat)} YEC into your private balance (the reward less the fee of ${formatYec(rewardFeeZat(p))} YEC), with no change.`),
       "feeNote" in p && p.feeNote ? h("p", { class: "small pending", "data-reward": "fee-note" }, p.feeNote) : null,
       h("div", { class: "actions" }, h("button", { "data-reward": "confirm", on: { click: () => vm.confirmReward() } }, "Move"), h("button", { class: "secondary", on: { click: () => vm.cancelReward() } }, "Cancel"))) : null,
-    s.rewardNote ? h("p", { class: "small", "data-reward": "note" }, s.rewardNote) : null,
-    s.rewardParamsFor && !s.rewardFetching ? h("div", { class: "actions" }, h("button", { class: "secondary", "data-reward": "fetch-params", on: { click: () => vm.fetchParamsForReward() } }, "Download the proving parameters (52 MB, once) and continue")) : null,
-    s.rewardFetching ? h("p", { class: "small", "data-reward": "fetching" }, `Downloading ${s.rewardFetching.name}: ${Math.floor((s.rewardFetching.bytesDone * 100) / Math.max(1, s.rewardFetching.bytesTotal))} %`) : null);
+    s.rewardRebuilt ? rewardRebuilt(vm, s.rewardRebuilt) : null,
+    s.rewardNote ? h("p", { class: "small", "data-reward": "note" }, withoutLabel(s.rewardNote)) : null,
+    s.rewardParamsFor ? [h("p", { class: "small", "data-params": "from" }, `Source: ${vm.paramsFrom}`),
+      downloadControls("Download the proving parameters (52 MB, once) and continue", s.rewardFetching, () => vm.fetchParamsForReward(), () => vm.cancelDownload(), () => vm.state.rewardNote, { class: "secondary", "data-reward": "fetch-params" })] : null);
 }
 
 /** "Synced 14:05 · block 512,017": when the last sync completed and the tip it reached. */
@@ -47,7 +60,7 @@ export function syncedLine(at: number, tip: number | null): string {
 }
 
 export function renderHome(root: HTMLElement, vm: HomeVm) {
-  const draw = () => {
+  const draw = () => keepingFocus(root, () => {
     clear(root);
     const s = vm.state; const b = s.balances;
     const p = s.progress;
@@ -74,13 +87,13 @@ export function renderHome(root: HTMLElement, vm: HomeVm) {
       s.behindNote ? h("p", { class: "small pending", "data-sync": "behind" }, s.behindNote)
         : s.lastSyncAt !== null ? h("p", { class: "small", "data-sync": "last" }, syncedLine(s.lastSyncAt, s.tip)) : null,
       s.historyNote ? h("p", { class: "small pending", "data-sync": "history" }, s.historyNote) : null,
-      p && s.syncing ? progressBar(p.pct, `${p.phase} · ${p.height} / ${p.tip}`) : null,
+      p && s.syncing ? progressBar(p.pct, `${p.phase} · ${p.height} / ${p.tip}`, "Sync") : null,
       errorCard(s.error),
       b?.termsRefused ? errorCard(termsRefusedText(b.termsRefused)) : null,
       h("div", { class: "actions" },
         h("button", { on: { click: () => go("receive") } }, "Receive"),
         h("button", { on: { click: () => go("send") } }, "Send"),
         h("button", { class: "secondary", disabled: s.syncing, on: { click: () => vm.sync() } }, s.syncing ? "Syncing…" : "Sync")));
-  };
-  draw(); return vm.subscribe(draw);
+  });
+  draw(); return vm.watch(draw, () => showDownload(root, vm.state.rewardFetching));
 }

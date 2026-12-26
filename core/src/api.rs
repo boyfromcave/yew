@@ -138,6 +138,12 @@ pub enum ErrorKind {
     /// says so in plain words. Repeat the call with the go-ahead (`allow_linking`) after the
     /// user agreed.
     AddressLinkingNeeded,
+    /// The server refused a post-quantum send because it shares one signature, and the send was
+    /// signed again with one signature per coin. Nothing was sent. `message` is the notice: the
+    /// server's words, the new fee against the first and every amount that changed. The new
+    /// preview is kept under the same id: read it with [`pq_send_rebuilt`], show it, and send it
+    /// with [`pq_send_confirm_rebuilt`] only after the user confirmed the new fee.
+    SendRebuilt,
 }
 
 /// The one error type of the surface. `message` is complete and showable as-is.
@@ -1353,6 +1359,9 @@ enum Preview {
     Redeem(crate::build::redeem::RedeemBuild),
     Release(crate::build::release::ReleaseBuild),
     Pq(Box<crate::build::pq_send::PqSendPreview>),
+    /// A refused shared send signed again (`build::pq_send::answer_refusal`), under the id of
+    /// the refused one: sent only by [`pq_send_confirm_rebuilt`].
+    PqRebuilt(Box<crate::build::pq_send::Rebuilt>),
     /// A send from the private balance to a post-quantum address (`build::sapling_pq`).
     SaplingPq(Box<crate::build::sapling_pq::SaplingPqPreview>),
 }
@@ -2517,9 +2526,16 @@ pub fn pq_send_preview(from: String, to: String, zat: i64) -> Result<PqSendPrevi
 
 /// The preview of a post-quantum send, kept under its id for [`pq_send_confirm`].
 fn pq_preview_info(o: &mut Open, p: crate::build::pq_send::PqSendPreview) -> PqSendPreviewInfo {
-    let txid = txid_hex(&p.txid);
-    let out = PqSendPreviewInfo {
-        preview_id: format!("q{txid}"),
+    let out = pq_info(format!("q{}", txid_hex(&p.txid)), &p);
+    o.previews
+        .insert(out.preview_id.clone(), Preview::Pq(Box::new(p)));
+    out
+}
+
+/// What the app shows of the post-quantum send `p`, kept under `preview_id`.
+fn pq_info(preview_id: String, p: &crate::build::pq_send::PqSendPreview) -> PqSendPreviewInfo {
+    PqSendPreviewInfo {
+        preview_id,
         from: p.from.clone(),
         scheme_name: keys::pq_scheme_name(p.scheme)
             .unwrap_or("unknown")
@@ -2536,12 +2552,56 @@ fn pq_preview_info(o: &mut Open, p: crate::build::pq_send::PqSendPreview) -> PqS
         unusual_fee_ack: p.fee_guard.ack.clone(),
         fee_price_micro_usd: price_opt(p.fee_guard.reported_price_micro_usd),
         expiry_height: p.expiry_height,
-        txid,
+        txid: txid_hex(&p.txid),
         from_private: false,
-    };
-    o.previews
-        .insert(out.preview_id.clone(), Preview::Pq(Box::new(p)));
-    out
+    }
+}
+
+/// A post-quantum send the server refused for its shared signature, signed again with one
+/// signature per coin and waiting for its own confirmation ([`ErrorKind::SendRebuilt`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqSendRebuiltInfo {
+    /// The send as it is now: the same `preview_id`, its own fee, amount, change, size, txid
+    /// and, when its fee is unusual, its own `fee_note` and `unusual_fee_ack`.
+    pub preview: PqSendPreviewInfo,
+    /// The text to show: the server's words, the new fee against the first, every amount that
+    /// changed.
+    pub notice: String,
+    /// The server's own words for the refusal.
+    pub refusal: String,
+    /// The fee the first preview showed, zat.
+    pub first_fee_zat: i64,
+    /// The amount the first preview showed, zat.
+    pub first_amount_zat: i64,
+    /// The change the first preview showed, zat.
+    pub first_change_zat: i64,
+    /// The number of coins the first preview spent.
+    pub first_inputs: u32,
+}
+
+/// The rebuilt send kept under `preview_id` after [`pq_send_confirm`] answered
+/// [`ErrorKind::SendRebuilt`]: what to show before the second confirmation
+/// ([`pq_send_confirm_rebuilt`]). [`ErrorKind::PreviewExpired`] when there is none.
+pub fn pq_send_rebuilt(preview_id: String) -> Result<PqSendRebuiltInfo, YewError> {
+    with_open(|o| match o.previews.get(&preview_id) {
+        Some(Preview::PqRebuilt(r)) => Ok(pq_rebuilt_info(preview_id, r)),
+        _ => Err(YewError::new(
+            ErrorKind::PreviewExpired,
+            "This preview is no longer valid. Start the send again.",
+        )),
+    })
+}
+
+fn pq_rebuilt_info(preview_id: String, r: &crate::build::pq_send::Rebuilt) -> PqSendRebuiltInfo {
+    PqSendRebuiltInfo {
+        preview: pq_info(preview_id, &r.preview),
+        notice: r.notice(),
+        refusal: r.refusal.clone(),
+        first_fee_zat: r.first.fee,
+        first_amount_zat: r.first.amount,
+        first_change_zat: r.first.change,
+        first_inputs: r.first.inputs as u32,
+    }
 }
 
 /// One mining reward (a coinbase output) at one of the wallet's own addresses (beta4). Consensus
@@ -2715,68 +2775,178 @@ pub fn private_pq_send_preview(
 /// then empty). A send whose outcome is unknown says
 /// `…; status unknown, txid <txid>: check before sending again`. A flagged fee
 /// ([`PqSendPreviewInfo::unusual_fee_ack`]) needs that acknowledgement as `accept_unusual_fee`;
-/// without it the call refuses and the preview stays.
+/// without it the call refuses and the preview stays. A send the server refuses because it
+/// shares one signature is signed again and kept, not sent ([`ErrorKind::SendRebuilt`]); this
+/// call never sends such a rebuild: [`pq_send_confirm_rebuilt`] does.
 pub fn pq_send_confirm(
     preview_id: String,
     accept_unusual_fee: Option<String>,
 ) -> Result<SendResult, YewError> {
     with_open_async(|o| {
-        Box::pin(async move {
-            match o.previews.get(&preview_id) {
-                Some(Preview::Pq(p)) => {
-                    crate::build::terms::require_ack(&p.fee_guard, accept_unusual_fee.as_deref())?
-                }
-                Some(Preview::SaplingPq(p)) => {
-                    crate::build::terms::require_ack(&p.fee_guard, accept_unusual_fee.as_deref())?
-                }
-                _ => {}
-            }
-            if let Some(Preview::SaplingPq(_)) = o.previews.get(&preview_id) {
-                let Some(Preview::SaplingPq(p)) = o.previews.remove(&preview_id) else {
-                    unreachable!("matched above")
-                };
-                ensure_conn(o).await?;
-                let Open { wallet, conn, .. } = o;
-                let conn = conn.as_mut().expect("connected");
-                let (txid, v) = crate::build::sapling_pq::broadcast(
-                    wallet,
-                    &mut conn.compact,
-                    &mut conn.validator,
-                    &p,
-                    accept_unusual_fee.as_deref(),
-                )
-                .await?;
-                return Ok(SendResult {
-                    txid,
-                    verdict: v.map(|v| v.verdict).unwrap_or_default(),
-                });
-            }
-            let p = match o.previews.remove(&preview_id) {
-                Some(Preview::Pq(p)) => p,
-                _ => {
-                    return Err(YewError::new(
-                        ErrorKind::PreviewExpired,
-                        "This preview is no longer valid. Start the send again.",
-                    ))
-                }
-            };
-            ensure_conn(o).await?;
-            let Open { wallet, conn, .. } = o;
-            let conn = conn.as_mut().expect("connected");
-            let (txid, v) = crate::build::pq_send::broadcast(
-                wallet,
-                &mut conn.compact,
-                &mut conn.validator,
-                &p,
-                accept_unusual_fee.as_deref(),
-            )
-            .await?;
-            Ok(SendResult {
-                txid,
-                verdict: v.map(|v| v.verdict).unwrap_or_default(),
-            })
-        })
+        Box::pin(pq_confirm(
+            o,
+            preview_id,
+            PqConfirm::First,
+            accept_unusual_fee,
+        ))
     })
+}
+
+/// The second confirmation of a send that was signed again ([`ErrorKind::SendRebuilt`],
+/// [`pq_send_rebuilt`]), under the same `preview_id`. `fee_zat` is the fee the user confirmed: it
+/// must be the rebuilt send's own ([`PqSendRebuiltInfo::preview`]'s `fee_zat`), else the call
+/// refuses with the notice and the preview stays. An unusual fee needs the rebuilt send's own
+/// acknowledgement as `accept_unusual_fee`; the first preview's is never taken over. A refusal
+/// of this send is final.
+pub fn pq_send_confirm_rebuilt(
+    preview_id: String,
+    fee_zat: i64,
+    accept_unusual_fee: Option<String>,
+) -> Result<SendResult, YewError> {
+    with_open_async(|o| {
+        Box::pin(pq_confirm(
+            o,
+            preview_id,
+            PqConfirm::Rebuilt { fee_zat },
+            accept_unusual_fee,
+        ))
+    })
+}
+
+/// Which confirmation [`pq_confirm`] runs.
+#[derive(Clone, Copy)]
+enum PqConfirm {
+    /// [`pq_send_confirm`].
+    First,
+    /// [`pq_send_confirm_rebuilt`], naming the fee.
+    Rebuilt { fee_zat: i64 },
+}
+
+/// [`pq_send_confirm`] and [`pq_send_confirm_rebuilt`] on the open wallet.
+async fn pq_confirm(
+    o: &mut Open,
+    preview_id: String,
+    which: PqConfirm,
+    accept_unusual_fee: Option<String>,
+) -> Result<SendResult, YewError> {
+    use crate::build::{pq_send, terms};
+    let expired = || {
+        YewError::new(
+            ErrorKind::PreviewExpired,
+            "This preview is no longer valid. Start the send again.",
+        )
+    };
+    match (o.previews.get(&preview_id), which) {
+        (Some(Preview::Pq(p)), PqConfirm::First) => {
+            terms::require_ack(&p.fee_guard, accept_unusual_fee.as_deref())?
+        }
+        (Some(Preview::SaplingPq(p)), PqConfirm::First) => {
+            terms::require_ack(&p.fee_guard, accept_unusual_fee.as_deref())?
+        }
+        // a rebuilt send is never sent by the first confirmation's call
+        (Some(Preview::PqRebuilt(r)), PqConfirm::First) => {
+            return Err(YewError::new(ErrorKind::SendRebuilt, r.notice()))
+        }
+        (Some(Preview::PqRebuilt(r)), PqConfirm::Rebuilt { fee_zat }) => {
+            pq_send::require_rebuilt_fee(r, Some(fee_zat))
+                .map_err(|e| YewError::new(ErrorKind::SendRebuilt, e.to_string()))?;
+            terms::require_ack(&r.preview.fee_guard, accept_unusual_fee.as_deref())?
+        }
+        _ => return Err(expired()),
+    }
+    if let Some(Preview::SaplingPq(_)) = o.previews.get(&preview_id) {
+        let Some(Preview::SaplingPq(p)) = o.previews.remove(&preview_id) else {
+            unreachable!("matched above")
+        };
+        ensure_conn(o).await?;
+        let Open { wallet, conn, .. } = o;
+        let conn = conn.as_mut().expect("connected");
+        let (txid, v) = crate::build::sapling_pq::broadcast(
+            wallet,
+            &mut conn.compact,
+            &mut conn.validator,
+            &p,
+            accept_unusual_fee.as_deref(),
+        )
+        .await?;
+        return Ok(SendResult {
+            txid,
+            verdict: v.map(|v| v.verdict).unwrap_or_default(),
+        });
+    }
+    let p = match o.previews.remove(&preview_id) {
+        Some(Preview::Pq(p)) => *p,
+        Some(Preview::PqRebuilt(r)) => r.preview,
+        _ => return Err(expired()),
+    };
+    ensure_conn(o).await?;
+    let Open {
+        wallet,
+        conn,
+        previews,
+        params_dir,
+        ..
+    } = o;
+    let conn = conn.as_mut().expect("connected");
+    let sent = pq_send::broadcast(
+        wallet,
+        &mut conn.compact,
+        &mut conn.validator,
+        &p,
+        accept_unusual_fee.as_deref(),
+    )
+    .await;
+    let (txid, v) = match sent {
+        Ok(sent) => sent,
+        Err(e) => {
+            // the tip as the connection last knew it (a sync's, or the server's word at
+            // connect): the rebuild's expiry counts from it
+            let at = (conn.tip, conn.branch_id);
+            return Err(pq_send_refused(
+                wallet, params_dir, previews, preview_id, &p, e, at,
+            ));
+        }
+    };
+    Ok(SendResult {
+        txid,
+        verdict: v.map(|v| v.verdict).unwrap_or_default(),
+    })
+}
+
+/// [`pq_confirm`] after `e`, the broadcast's error for the preview `p` it took
+/// (`build::pq_send::answer_refusal`). Only the node's own refusal of a shared signature is
+/// answered: the send is built again with one signature per input, at `at` (the tip and the next
+/// block's branch), and kept under the same id as a rebuilt send, which only
+/// [`pq_send_confirm_rebuilt`] sends; the error is [`ErrorKind::SendRebuilt`] with the notice.
+/// Where it cannot be built again the error says so beside the server's words. Any other error
+/// passes unchanged and nothing is kept.
+fn pq_send_refused(
+    wallet: &Wallet,
+    params_dir: &std::path::Path,
+    previews: &mut HashMap<String, Preview>,
+    preview_id: String,
+    p: &crate::build::pq_send::PqSendPreview,
+    e: WalletError,
+    at: (u64, u32),
+) -> YewError {
+    use crate::build::pq_send::{self, RefusalAnswer};
+    let side = match p.path {
+        crate::gate::Path::PqToSapling(_) => pq_send::SaplingSide::of(wallet, params_dir).ok(),
+        _ => None,
+    };
+    match pq_send::answer_refusal(wallet, side.as_ref(), p, e, at.0, at.1) {
+        RefusalAnswer::Stands(e) => YewError::from(e),
+        RefusalAnswer::Rebuilt(r) => {
+            let refusal = YewError::new(ErrorKind::SendRebuilt, r.notice());
+            previews.insert(preview_id, Preview::PqRebuilt(r));
+            refusal
+        }
+        RefusalAnswer::NotRebuilt { refusal, message } => {
+            let mut refusal = YewError::from(refusal);
+            refusal.message = message;
+            refusal
+        }
+    }
 }
 
 /// Broadcast a YEC preview through the gate (D-W-5). A private send is proved and signed
@@ -4144,6 +4314,7 @@ fn format_yec(zat: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tx::Transaction;
 
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
@@ -4879,5 +5050,496 @@ mod tests {
             .is_empty());
         assert_eq!(format_yec(21_000), "0.00021000");
         assert!(!core_version().is_empty());
+    }
+
+    /// A stand-in lightwalletd for the confirm path (HTTP/2, gRPC framing, trailers): it has no
+    /// Yellowback service, knows the transactions in `txs`, and answers `SendTransaction` from
+    /// `refusals`, front first; once that is empty it takes the transaction. Every transaction
+    /// sent to it is kept in `sent`.
+    #[derive(Default)]
+    struct Lwd {
+        tip: u64,
+        txs: Vec<Vec<u8>>,
+        refusals: Vec<(i32, String)>,
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl Lwd {
+        fn answer(&mut self, method: &str, body: &[u8]) -> Result<Vec<u8>, u32> {
+            use crate::net::rpc;
+            use prost::Message;
+            match method {
+                "GetLightdInfo" => Ok(rpc::LightdInfo {
+                    chain_name: "regtest".into(),
+                    taddr_support: true,
+                    consensus_branch_id: format!("{:08x}", params::VAULT_BRANCH_ID),
+                    block_height: self.tip,
+                    ..Default::default()
+                }
+                .encode_to_vec()),
+                "GetLatestBlock" => Ok(rpc::BlockId {
+                    height: self.tip,
+                    hash: vec![],
+                }
+                .encode_to_vec()),
+                "GetTransaction" => {
+                    let f = rpc::TxFilter::decode(body).unwrap();
+                    self.txs
+                        .iter()
+                        .find(|raw| Transaction::parse(raw).unwrap().1[..] == f.hash[..])
+                        .map(|raw| {
+                            rpc::RawTransaction {
+                                data: raw.clone(),
+                                height: 10,
+                            }
+                            .encode_to_vec()
+                        })
+                        .ok_or(5)
+                }
+                "SendTransaction" => {
+                    let raw = rpc::RawTransaction::decode(body).unwrap().data;
+                    let txid = txid_hex(&Transaction::parse(&raw).unwrap().1);
+                    self.sent.push(raw);
+                    let (error_code, error_message) = if self.refusals.is_empty() {
+                        (0, format!("\"{txid}\""))
+                    } else {
+                        self.refusals.remove(0)
+                    };
+                    Ok(rpc::SendResponse {
+                        error_code,
+                        error_message,
+                    }
+                    .encode_to_vec())
+                }
+                // no Yellowback service, and nothing else is asked on this path
+                _ => Err(12),
+            }
+        }
+    }
+
+    fn listen(lwd: std::sync::Arc<std::sync::Mutex<Lwd>>) -> Server {
+        use tonic::codegen::http;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let l = tokio::net::TcpListener::from_std(l).unwrap();
+            while let Ok((s, _)) = l.accept().await {
+                let lwd = lwd.clone();
+                tokio::spawn(async move {
+                    let mut c = h2::server::handshake(s).await.unwrap();
+                    while let Some(Ok((req, mut out))) = c.accept().await {
+                        let lwd = lwd.clone();
+                        tokio::spawn(async move {
+                            let method = req.uri().path().rsplit('/').next().unwrap().to_string();
+                            let mut body = Vec::new();
+                            let mut b = req.into_body();
+                            while let Some(Ok(d)) = b.data().await {
+                                let _ = b.flow_control().release_capacity(d.len());
+                                body.extend_from_slice(&d);
+                            }
+                            let answer = lwd.lock().unwrap().answer(&method, &body[5..]);
+                            let head = http::Response::builder()
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            let mut s = out.send_response(head, false).unwrap();
+                            let mut trailers = http::HeaderMap::new();
+                            let status = match answer {
+                                Ok(m) => {
+                                    let mut f = vec![0u8];
+                                    f.extend_from_slice(&(m.len() as u32).to_be_bytes());
+                                    f.extend_from_slice(&m);
+                                    let _ = s.send_data(f.into(), false);
+                                    0
+                                }
+                                Err(code) => code,
+                            };
+                            trailers.insert("grpc-status", status.to_string().parse().unwrap());
+                            let _ = s.send_trailers(trailers);
+                        });
+                    }
+                });
+            }
+        });
+        Server::parse(&format!("127.0.0.1:{port}"), true).unwrap()
+    }
+
+    /// An open wallet over an in-memory store whose first Falcon address holds three coins of
+    /// 10 YEC, the outputs of a transaction `lwd` knows, connected to nothing yet. Shared
+    /// signatures are taken as usable (no network has a first-use height).
+    fn open_with_pq_coins(lwd: &std::sync::Arc<std::sync::Mutex<Lwd>>) -> (Open, String, String) {
+        let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let mut w = Wallet::from_parts(store, Network::Regtest, &seed, None).unwrap();
+        let mut terms = w.pq_terms();
+        terms.falcon_active = true;
+        w.set_pq_terms_for_test(terms);
+        w.set_share_from_for_test(Some(0));
+        let id = *w.own_falcon_holders().unwrap().keys().min().unwrap();
+        let from = keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+        let script = crate::pq::pqpkh_script(&id).unwrap();
+        let mut funding = Transaction::new_v4();
+        funding.vin.push(crate::tx::TxIn::new(crate::tx::OutPoint {
+            txid: [7; 32],
+            n: 0,
+        }));
+        for _ in 0..3 {
+            funding.vout.push(crate::tx::TxOut {
+                value: 10 * params::COIN,
+                script_pubkey: script.clone(),
+            });
+        }
+        let txid = funding.txid().unwrap();
+        let utxos: Vec<crate::coins::Utxo> = (0..3)
+            .map(|n| crate::coins::Utxo {
+                outpoint: crate::tx::OutPoint { txid, n },
+                address: from.clone(),
+                script: script.clone(),
+                value: 10 * params::COIN,
+                height: 10,
+                class: UtxoClass::PqOwned,
+                cents: 0,
+            })
+            .collect();
+        w.store.replace_utxos(&utxos).unwrap();
+        lwd.lock().unwrap().txs.push(funding.serialize().unwrap());
+        let o = Open {
+            wallet: w,
+            server: listen(lwd.clone()),
+            conn: None,
+            previews: HashMap::new(),
+            mint_estimates: Default::default(),
+            params_dir: PathBuf::from("unused"),
+        };
+        let to = keys::encode_p2pkh(Network::Regtest, &[0x42; 20]);
+        (o, from, to)
+    }
+
+    fn not_yet() -> (i32, String) {
+        (-26, "64: pq-shared-signature-not-yet".to_string())
+    }
+
+    /// The app's two confirmations, end to end against a server: the first confirm broadcasts
+    /// the shared send; the server refuses it with the node's reason; nothing more is sent, the
+    /// send is signed again and kept under the same preview id; the first confirm's call, and a
+    /// second confirm that does not name the new fee, send nothing; the second confirm naming the
+    /// new fee broadcasts the rebuild, one signature per input, and the server takes it.
+    #[tokio::test]
+    async fn the_second_confirm_sends_the_rebuild_under_the_same_id() {
+        use crate::build::pq_send;
+        let lwd = std::sync::Arc::new(std::sync::Mutex::new(Lwd {
+            tip: 100,
+            refusals: vec![not_yet()],
+            ..Default::default()
+        }));
+        let (mut o, from, to) = open_with_pq_coins(&lwd);
+        let zat = 15 * params::COIN;
+        let p = pq_send::build_pq_send(&o.wallet, &from, &to, zat, 100, params::VAULT_BRANCH_ID)
+            .unwrap();
+        assert!(p.shared && p.fee_guard.ack.is_none());
+        let first = pq_preview_info(&mut o, p.clone());
+        let id = first.preview_id.clone();
+        // the chain moved on between the preview and the confirm
+        lwd.lock().unwrap().tip = 120;
+        let e = pq_confirm(&mut o, id.clone(), PqConfirm::First, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::SendRebuilt, "{e}");
+        assert_eq!(lwd.lock().unwrap().sent, vec![p.raw.clone()]);
+        // kept under the same id, with what changed
+        let Some(Preview::PqRebuilt(r)) = o.previews.get(&id) else {
+            panic!("the rebuild is not kept: {e}");
+        };
+        let info = pq_rebuilt_info(id.clone(), r);
+        assert_eq!(e.message, info.notice);
+        assert_eq!(info.preview.preview_id, id);
+        assert_eq!(
+            info.refusal,
+            "send rejected (-26): 64: pq-shared-signature-not-yet"
+        );
+        assert!(info.notice.contains(&info.refusal), "{}", info.notice);
+        assert_eq!(
+            (
+                info.first_fee_zat,
+                info.first_amount_zat,
+                info.first_change_zat,
+                info.first_inputs
+            ),
+            (
+                first.fee_zat,
+                first.amount_zat,
+                first.change_zat,
+                first.inputs
+            )
+        );
+        let q = info.preview.clone();
+        assert!(q.fee_zat > first.fee_zat && q.txid != first.txid);
+        assert_eq!((q.amount_zat, q.inputs, &q.to), (zat, 2, &to));
+        assert_eq!(q.change_zat, first.change_zat - (q.fee_zat - first.fee_zat));
+        // at the tip the connection knows, not the refused preview's
+        assert_eq!((first.expiry_height, q.expiry_height), (140, 160));
+        use crate::build::any_to_any::format_money;
+        assert!(info.notice.contains(&format!(
+            "Fee: {} YEC instead of {} YEC.",
+            format_money(q.fee_zat),
+            format_money(first.fee_zat)
+        )));
+        // the first confirmation's call never sends it, however often it is made
+        for _ in 0..2 {
+            let again = pq_confirm(&mut o, id.clone(), PqConfirm::First, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (again.kind, &again.message),
+                (ErrorKind::SendRebuilt, &info.notice)
+            );
+        }
+        // nor does a second confirmation that names another fee
+        for fee_zat in [first.fee_zat, q.fee_zat - 1, 0] {
+            let which = PqConfirm::Rebuilt { fee_zat };
+            let wrong = pq_confirm(&mut o, id.clone(), which, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (wrong.kind, &wrong.message),
+                (ErrorKind::SendRebuilt, &info.notice)
+            );
+        }
+        assert_eq!(lwd.lock().unwrap().sent.len(), 1);
+        assert!(matches!(o.previews.get(&id), Some(Preview::PqRebuilt(_))));
+        // the second confirmation, naming the new fee
+        let which = PqConfirm::Rebuilt { fee_zat: q.fee_zat };
+        let sent = pq_confirm(&mut o, id.clone(), which, None).await.unwrap();
+        assert_eq!(sent.txid, q.txid);
+        let all = lwd.lock().unwrap().sent.clone();
+        assert_eq!(all.len(), 2);
+        let (tx, txid) = Transaction::parse(&all[1]).unwrap();
+        assert_eq!(txid_hex(&txid), q.txid);
+        tx.check_script_sig_sizes().unwrap();
+        assert!(tx.vin.iter().all(|i| !i.script_sig.is_empty()));
+        let (refused, _) = Transaction::parse(&all[0]).unwrap();
+        assert!(refused.vin[1].script_sig.is_empty());
+        let prevouts = |t: &Transaction| t.vin.iter().map(|i| i.prevout).collect::<Vec<_>>();
+        assert_eq!(prevouts(&tx), prevouts(&refused));
+        assert_eq!(tx.vout[0].value, zat);
+        // done: the id is spent
+        assert!(o.previews.is_empty());
+        let gone = pq_confirm(&mut o, id.clone(), which, None)
+            .await
+            .unwrap_err();
+        assert_eq!(gone.kind, ErrorKind::PreviewExpired);
+        assert_eq!(lwd.lock().unwrap().sent.len(), 2);
+    }
+
+    /// Any other refusal is shown as the server gave it: nothing is signed again, nothing is
+    /// kept, and the wallet goes on sharing. A rebuild that the server refuses in its turn is
+    /// final. A second confirmation without a rebuild is no confirmation of anything.
+    #[tokio::test]
+    async fn another_refusal_is_shown_as_it_is_and_nothing_is_rebuilt() {
+        use crate::build::pq_send;
+        let spent = (-26, "18: bad-txns-inputs-spent".to_string());
+        let lwd = std::sync::Arc::new(std::sync::Mutex::new(Lwd {
+            tip: 100,
+            refusals: vec![spent.clone(), not_yet(), spent],
+            ..Default::default()
+        }));
+        let (mut o, from, to) = open_with_pq_coins(&lwd);
+        let build = |o: &mut Open| {
+            let p = pq_send::build_pq_send(
+                &o.wallet,
+                &from,
+                &to,
+                15 * params::COIN,
+                100,
+                params::VAULT_BRANCH_ID,
+            )
+            .unwrap();
+            assert!(p.shared);
+            pq_preview_info(o, p)
+        };
+        let first = build(&mut o);
+        let id = first.preview_id.clone();
+        // a rebuilt-send confirmation of a send that was not rebuilt
+        let which = PqConfirm::Rebuilt {
+            fee_zat: first.fee_zat,
+        };
+        let e = pq_confirm(&mut o, id.clone(), which, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PreviewExpired);
+        assert!(lwd.lock().unwrap().sent.is_empty() && o.previews.contains_key(&id));
+        let e = pq_confirm(&mut o, id.clone(), PqConfirm::First, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Network);
+        assert_eq!(e.message, "send rejected (-26): 18: bad-txns-inputs-spent");
+        assert!(o.previews.is_empty() && !o.wallet.shared_refused());
+        assert_eq!(lwd.lock().unwrap().sent.len(), 1);
+        // the node's own reason, then the rebuild refused for another: final
+        let first = build(&mut o);
+        let id = first.preview_id.clone();
+        let e = pq_confirm(&mut o, id.clone(), PqConfirm::First, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::SendRebuilt);
+        let fee_zat = pq_rebuilt_info(
+            id.clone(),
+            match o.previews.get(&id) {
+                Some(Preview::PqRebuilt(r)) => r,
+                _ => panic!("not kept"),
+            },
+        )
+        .preview
+        .fee_zat;
+        let e = pq_confirm(&mut o, id.clone(), PqConfirm::Rebuilt { fee_zat }, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Network);
+        assert_eq!(e.message, "send rejected (-26): 18: bad-txns-inputs-spent");
+        assert!(o.previews.is_empty());
+        assert_eq!(lwd.lock().unwrap().sent.len(), 3);
+        // remembered: the next preview is signed coin by coin
+        let next = pq_send::build_pq_send(
+            &o.wallet,
+            &from,
+            &to,
+            15 * params::COIN,
+            100,
+            params::VAULT_BRANCH_ID,
+        )
+        .unwrap();
+        assert!(!next.shared);
+    }
+
+    /// A refused send to Sapling is built again with the wallet's own Sapling side and the
+    /// proving parameters of the open wallet: it stays a send to Sapling of the same amount.
+    #[test]
+    fn a_refused_send_to_sapling_is_rebuilt_as_one() {
+        use crate::build::pq_send;
+        use crate::params::VAULT_BRANCH_ID;
+        let dir = std::env::temp_dir().join(format!("yew-api-rebuilt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.sqlite");
+        let mut w = Wallet::open(
+            path.to_str().unwrap(),
+            Network::Regtest,
+            PHRASE,
+            "",
+            Some(100),
+        )
+        .unwrap();
+        let mut terms = w.pq_terms();
+        terms.falcon_active = true;
+        w.set_pq_terms_for_test(terms);
+        w.set_share_from_for_test(Some(0));
+        let id = *w.own_falcon_holders().unwrap().keys().min().unwrap();
+        let from = keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+        let utxos: Vec<crate::coins::Utxo> = (1u8..4)
+            .map(|i| crate::coins::Utxo {
+                outpoint: crate::tx::OutPoint {
+                    txid: [i; 32],
+                    n: 0,
+                },
+                address: from.clone(),
+                script: crate::pq::pqpkh_script(&id).unwrap(),
+                value: 1_000_000,
+                height: 10,
+                class: UtxoClass::PqOwned,
+                cents: 0,
+            })
+            .collect();
+        w.store.replace_utxos(&utxos).unwrap();
+        let params_dir: PathBuf = match std::env::var("YEW_SAPLING_PARAMS") {
+            Ok(d) => d.into(),
+            Err(_) => format!(
+                "{}/.zcash-params",
+                std::env::var("HOME").unwrap_or_default()
+            )
+            .into(),
+        };
+        let side = pq_send::SaplingSide::of(&w, &params_dir).unwrap();
+        let to = w.shielded().unwrap().default_address().1;
+        let p =
+            pq_send::build_pq_to_sapling(&w, &side, &from, &to, 2_500_000, 100, VAULT_BRANCH_ID)
+                .unwrap();
+        assert!(p.shared && matches!(p.path, crate::gate::Path::PqToSapling(_)));
+        let refused = WalletError::Net(NetError::SendRejected {
+            code: not_yet().0,
+            message: not_yet().1,
+        });
+        let mut previews = HashMap::new();
+        let at = (100, VAULT_BRANCH_ID);
+        let y = pq_send_refused(&w, &params_dir, &mut previews, "q1".into(), &p, refused, at);
+        assert_eq!(y.kind, ErrorKind::SendRebuilt, "{y}");
+        let Some(Preview::PqRebuilt(r)) = previews.get("q1") else {
+            panic!("the rebuild is not kept: {y}");
+        };
+        let q = &r.preview;
+        assert!(!q.shared && q.fee > p.fee);
+        assert_eq!((q.path, q.amount, &q.to), (p.path, p.amount, &p.to));
+        let (tx, _) = Transaction::parse(&q.raw).unwrap();
+        assert_eq!(tx.shielded.value_balance, -p.amount);
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The unusual-fee acknowledgement of the first preview is never taken over by the rebuild:
+    /// a rebuild whose fee is flagged is kept, and sent only with the new fee named and its own
+    /// acknowledgement.
+    #[tokio::test]
+    async fn a_flagged_rebuild_needs_its_own_acknowledgement() {
+        use crate::build::pq_send;
+        let lwd = std::sync::Arc::new(std::sync::Mutex::new(Lwd {
+            tip: 100,
+            refusals: vec![not_yet()],
+            ..Default::default()
+        }));
+        let (mut o, from, to) = open_with_pq_coins(&lwd);
+        let mut t = o.wallet.pq_terms();
+        t.fee_rate_zat_per_kb = params::MAX_PLAIN_FEE_RATE_ZAT_PER_KB;
+        o.wallet.set_pq_terms_for_test(t);
+        o.wallet.set_fee_reference_for_test(50_000);
+        let p = pq_send::build_pq_send(
+            &o.wallet,
+            &from,
+            &to,
+            11 * params::COIN,
+            100,
+            params::VAULT_BRANCH_ID,
+        )
+        .unwrap();
+        assert!(p.shared);
+        let first = pq_preview_info(&mut o, p);
+        let id = first.preview_id.clone();
+        let first_ack = first.unusual_fee_ack.clone().expect("a flagged fee");
+        let e = pq_confirm(
+            &mut o,
+            id.clone(),
+            PqConfirm::First,
+            Some(first_ack.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::SendRebuilt, "{e}");
+        let Some(Preview::PqRebuilt(r)) = o.previews.get(&id) else {
+            panic!("a flagged rebuild is kept");
+        };
+        let q = pq_rebuilt_info(id.clone(), r).preview;
+        let own_ack = q.unusual_fee_ack.clone().expect("flagged too");
+        assert!(q.fee_note.is_some() && own_ack != first_ack);
+        let which = PqConfirm::Rebuilt { fee_zat: q.fee_zat };
+        for ack in [None, Some(first_ack)] {
+            let e = pq_confirm(&mut o, id.clone(), which, ack)
+                .await
+                .unwrap_err();
+            assert!(e.message.starts_with("unusual-fee:"), "{e}");
+            assert!(matches!(o.previews.get(&id), Some(Preview::PqRebuilt(_))));
+        }
+        assert_eq!(lwd.lock().unwrap().sent.len(), 1);
+        let sent = pq_confirm(&mut o, id, which, Some(own_ack)).await.unwrap();
+        assert_eq!(sent.txid, q.txid);
+        assert_eq!(lwd.lock().unwrap().sent.len(), 2);
     }
 }

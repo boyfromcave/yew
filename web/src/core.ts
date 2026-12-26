@@ -5,6 +5,7 @@
 // network, store, gate, build, params, invalid). Amounts are strings (u64 zat / cents), heights
 // are numbers. Nothing here constructs bytes; the screens render these DTOs and send intents,
 // as app/lib does for Flutter. W2 reconciled the names to the real core (plan §5 W2).
+import { PARAMS_CANCELLED } from "./plain";
 
 /** `pq_falcon` / `pq_slh`: the plain-YEC post-quantum forms paired with the receive key (beta2 D-8, D-9):
  *  `sqf…` FN-DSA-512, `sqs…` SLH-DSA-SHA2-128s (testnet `tq…`, regtest `rq…`). */
@@ -117,6 +118,18 @@ export interface MiningReward { address: string; postQuantum: boolean; outpoint:
 export type RewardPreview = MovePreview | PqSendPreview;
 /** The fee of a reward move, whichever its shape. */
 export function rewardFeeZat(p: RewardPreview): string { return "feeZat" in p ? p.feeZat : p.fee; }
+/** A post-quantum send the server refused for its shared signature, signed again with one signature per coin
+ *  and waiting for its own confirmation (`api::PqSendRebuiltInfo`). Nothing was sent. */
+export interface PqSendRebuilt {
+  /** The send as it is now: the same `previewId`, its own fee, amount, change, size and, when its fee is
+   *  unusual, its own `feeNote` and `unusualFeeAck`. */
+  preview: PqSendPreview;
+  /** The text to show: the server's words, the new fee against the first, every amount that changed. */
+  notice: string;
+  /** The server's own words for the refusal. */
+  refusal: string;
+  firstFeeZat: string; firstAmountZat: string; firstChangeZat: string; firstInputs: number;
+}
 /** A send from a post-quantum address before confirmation (`api::PqSendPreviewInfo`). */
 export interface PqSendPreview {
   previewId: string; from: string; schemeName: string; to: string; amountZat: string; amountBumped: boolean;
@@ -162,6 +175,8 @@ export interface Core {
   params_status(): Promise<ParamsStatus>;
   /** `sources`: base URLs ending in `/`; empty = this page's own server, `/sapling-params/` (download.z.cash sends no CORS header). */
   fetch_params(fn: (p: ParamsProgress) => void, sources?: string[]): Promise<void>;
+  /** End the `fetch_params` in progress or waiting: it rejects with "params: The download was cancelled." */
+  cancel_params(): Promise<void>;
   send_yec_preview(to: string, zat: string, memo?: string): Promise<YecPreview>;
   send_yed_preview(to: string, cents: string): Promise<YedPreview>;
   /** The wallet's post-quantum addresses holding spendable plain YEC, largest first. */
@@ -192,6 +207,11 @@ export interface Core {
   /** The ONLY path that signs and broadcasts; passes gate.rs. A preview with `unusualFeeAck`
    *  needs it back as `acceptUnusualFee` after a separate confirmation; without it the core refuses. */
   confirm(previewId: string, acceptUnusualFee?: string): Promise<Confirmed>;
+  /** The rebuilt send kept under `previewId` after `confirm` answered `rebuilt: …`: show it before `confirm_rebuilt`. */
+  pq_send_rebuilt(previewId: string): Promise<PqSendRebuilt>;
+  /** The second confirmation of a rebuilt send, under the same id. `feeZat` is the fee the user confirmed: the
+   *  core sends only when it is the rebuilt send's own. An unusual fee needs the rebuilt send's own acknowledgement. */
+  confirm_rebuilt(previewId: string, feeZat: string, acceptUnusualFee?: string): Promise<Confirmed>;
   export_wif(address: string): Promise<string>;
   import_wif(wif: string, birthday?: number): Promise<AddressPair>;
   /** The open wallet's network, or `network` when none is open. */
@@ -264,6 +284,7 @@ export class CoreClient implements Core {
     this.onParams = fn;
     try { await this.call<void>("fetch_params", sources); } finally { this.onParams = null; }
   }
+  cancel_params() { return this.call<void>("cancel_params"); }
   send_yec_preview(to: string, zat: string, memo?: string) { return this.call<YecPreview>("send_yec_preview", to, zat, memo); }
   send_yed_preview(to: string, cents: string) { return this.call<YedPreview>("send_yed_preview", to, cents); }
   pq_sources() { return this.call<PqSource[]>("pq_sources"); }
@@ -283,6 +304,8 @@ export class CoreClient implements Core {
   claimable() { return this.call<ClaimableItem[]>("claimable"); }
   claim_preview(vaultTxid: string) { return this.call<ClaimPreview>("claim_preview", vaultTxid); }
   confirm(previewId: string, acceptUnusualFee?: string) { return this.call<Confirmed>("confirm", previewId, acceptUnusualFee); }
+  pq_send_rebuilt(previewId: string) { return this.call<PqSendRebuilt>("pq_send_rebuilt", previewId); }
+  confirm_rebuilt(previewId: string, feeZat: string, acceptUnusualFee?: string) { return this.call<Confirmed>("confirm_rebuilt", previewId, feeZat, acceptUnusualFee); }
   export_wif(address: string) { return this.call<string>("export_wif", address); }
   import_wif(wif: string, birthday?: number) { return this.call<AddressPair>("import_wif", wif, birthday === undefined ? undefined : BigInt(birthday)); }
   validate_address(s: string, network?: string) { return this.call<AddressCheck>("validate_address", s, network); }
@@ -290,15 +313,21 @@ export class CoreClient implements Core {
 
 /** One call at a time: the core rejects a second call while one is in progress ("busy"), and
  *  two screens (a recipient check on blur, Preview on click) can race for it. The shell talks
- *  to the core through this queue, so a call waits instead of failing. */
+ *  to the core through this queue, so a call waits instead of failing. `cancel_params` does not
+ *  wait behind the download it ends; a download still waiting then never starts. */
 export function serialized(core: Core): Core {
-  let tail: Promise<unknown> = Promise.resolve();
+  let tail: Promise<unknown> = Promise.resolve(), cancels = 0;
   return new Proxy(core, {
     get(target, prop, receiver) {
       const v = Reflect.get(target, prop, receiver);
       if (typeof v !== "function") return v;
+      if (prop === "cancel_params") return () => { cancels++; return v.apply(target); };
       return (...args: unknown[]) => {
-        const run = tail.then(() => (v as (...a: unknown[]) => unknown).apply(target, args));
+        const asked = cancels;
+        const run = tail.then(() => {
+          if (prop === "fetch_params" && asked !== cancels) throw new Error(`params: ${PARAMS_CANCELLED}`);
+          return (v as (...a: unknown[]) => unknown).apply(target, args);
+        });
         tail = run.catch(() => {});
         return run;
       };

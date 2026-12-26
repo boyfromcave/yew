@@ -652,7 +652,15 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let d = d.canonicalize().unwrap();
         let eng = d.join("fake-engine");
-        std::fs::copy(std::env::current_exe().unwrap(), &eng).unwrap();
+        // copied by another process: a child another test forks while this process holds the
+        // copy open for writing keeps that descriptor until its exec, and the engine's exec
+        // then fails with ETXTBSY ("Text file busy")
+        let cp = std::process::Command::new("cp")
+            .arg(std::env::current_exe().unwrap())
+            .arg(&eng)
+            .status()
+            .unwrap();
+        assert!(cp.success());
         let script = format!(
             "for i in 1 2 3 4; do ('{}' sandbox_tests::probe_child yw13probe=sleep=60 \
              --nocapture >/dev/null 2>&1 &) ; done",

@@ -43,9 +43,10 @@ const hostedServer: string = import.meta.env.VITE_DEFAULT_SERVER || "";
  *  https, none in the dev loop). */
 const defaultServer = !useMock && hostedServer ? hostedServer : defaultServerFor(network, location, useMock);
 /** The hosted build's one server, or "": the server cannot be changed and the proving files come from
- *  this site only (the page's policy allows nothing else). */
+ *  this site only (SettingsVm gives the core no other source). */
 const fixedServer = !useMock && hostedServer ? hostedServer : "";
-/** `?params=<base URL>`: a mirror for the proving files (the test helper); the Settings field. */
+/** `?params=<base URL>`: a mirror for the proving files (the test helper); the Settings field, for
+ *  this visit: the wallet's own kept mirror stays. A hosted build ignores it (SettingsVm). */
 const paramsSource = query.get("params") ?? "";
 
 async function makeCore(): Promise<Core> {
@@ -66,8 +67,9 @@ async function main() {
   let open = false;
 
   const history = new HistoryVm(core), settings = new SettingsVm(core, keystore, paramsSource, network, !!fixedServer), yb = new YellowbackVm(core);
-  // the reward card's parameter download takes the source Settings has (the page's own by default)
-  const home = new HomeVm(core, () => settings.paramsSources()), receive = new ReceiveVm(core), send = new SendVm(core), move = new SendVm(core, "yec");
+  // the parameter downloads (the reward card, the review cards) take the source Settings has (the page's own by default)
+  const sources = () => settings.paramsSources();
+  const home = new HomeVm(core, sources), receive = new ReceiveVm(core), send = new SendVm(core, "yed", undefined, sources), move = new SendVm(core, "yec", undefined, sources);
   let unsub: (() => void) | undefined;
 
   const shell = (name: string, body: HTMLElement) => {
@@ -79,7 +81,7 @@ async function main() {
 
   // Receive's addresses are asked for here, before the first sync takes the core: the core answers one
   // call at a time, and behind a sync an address took up to 15 s (beta3, the hosted acceptance run)
-  const opened = async () => { open = true; meta = await keystore.walletMeta(); setNetwork(meta?.network || network); receive.clear(); void receive.prime(); method = await keystore.unlockMethod(); await home.attach(); await home.load(); home.sync(); home.autoSync(meta ? tipProbe(meta.serverUrl, meta.network || network) : undefined); go("home"); route(); };
+  const opened = async () => { open = true; meta = await keystore.walletMeta(); setNetwork(meta?.network || network); settings.restoreMirror(meta?.paramsMirror); receive.clear(); void receive.prime(); method = await keystore.unlockMethod(); await home.attach(); await home.load(); home.sync(); home.autoSync(meta ? tipProbe(meta.serverUrl, meta.network || network) : undefined); go("home"); route(); };
   // a sync can use up the shown public / post-quantum / YED address (the core moves to the next unused one)
   home.onSynced(() => { yb.onSynced(); void receive.refreshRotating(); });
   const unlockScreen = async (method: "prf" | "passphrase") => {

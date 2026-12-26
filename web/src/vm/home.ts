@@ -1,9 +1,11 @@
 // Home (home.dart): numbers first — YED, YEC by type (private, public ECC, post-quantum by scheme;
 // held and staged-for-mint apart, never in a total), price, sync progress from the
 // core's callback (no polling), Receive / Send / Move.
-import type { Balances, Core, MiningReward, ParamsProgress, ProgressEvent, RewardPreview } from "../core";
+import type { Balances, Core, MiningReward, ParamsProgress, PqSendRebuilt, ProgressEvent, RewardPreview } from "../core";
 import { kindOf, messageOf } from "../core";
 import { Vm } from "./base";
+import { downloadSource } from "../plain";
+import { type DownloadResult, STARTING, downloadParamsFiles } from "./params";
 
 export interface HomeState { balances: Balances | null; progress: ProgressEvent | null;
   /** A sync the user sees: one they asked for, the first after opening, or a background catch-up of
@@ -19,6 +21,9 @@ export interface HomeState { balances: Balances | null; progress: ProgressEvent 
   rewards: MiningReward[];
   /** The reward move being confirmed (its preview), and the result or refusal of the last one. */
   rewardPreview: RewardPreview | null; rewardNote: string;
+  /** A post-quantum reward move the server refused for its shared signature, signed again and not sent: shown
+   *  with its new amount and fee, sent only by `confirmRewardRebuilt`. */
+  rewardRebuilt: PqSendRebuilt | null;
   /** The address whose move waits for the proving parameters (a post-quantum reward is proved at preview), and
    *  the download's progress while it runs. */
   rewardParamsFor: string; rewardFetching: ParamsProgress | null;
@@ -64,8 +69,9 @@ export class HomeVm extends Vm<HomeState> {
   private running: Promise<void> | null = null;
   /** The core's last progress event: shown only while a sync is visible. */
   private lastProgress: ProgressEvent | null = null;
-  /** `paramsSources`: where a reward move's proving files are fetched from (Settings' Source; none = the core's). */
-  constructor(private core: Core, private paramsSources: () => string[] = () => []) { super({ balances: null, progress: null, syncing: false, error: "", network: "", pqNote: "", historyNote: "", behindNote: "", lastSyncAt: null, tip: null, rewards: [], rewardPreview: null, rewardNote: "", rewardParamsFor: "", rewardFetching: null }); }
+  /** `paramsSources`: where a reward move's proving files are fetched from (Settings' Source; none = the core's).
+   *  `hosted`: as SendVm's. */
+  constructor(private core: Core, private paramsSources: () => string[] = () => [], private hosted = !!import.meta.env.VITE_DEFAULT_SERVER) { super({ balances: null, progress: null, syncing: false, error: "", network: "", pqNote: "", historyNote: "", behindNote: "", lastSyncAt: null, tip: null, rewards: [], rewardPreview: null, rewardRebuilt: null, rewardNote: "", rewardParamsFor: "", rewardFetching: null }); }
   onSynced(f: () => void) { this.synced.push(f); return () => { this.synced = this.synced.filter((g) => g !== f); }; }
   /** The wallet syncs by itself while the page is visible, and checks at once when it becomes visible
    *  again. `probe` answers the server's tip cheaply (`Core.latest_height`); without it every check is
@@ -122,7 +128,7 @@ export class HomeVm extends Vm<HomeState> {
   /** "Move to Sapling" for an address's mature mining rewards: the exact-amount preview, or the core's refusal.
    *  A post-quantum reward is proved at preview: without the proving parameters the card offers their download. */
   async previewReward(address: string) {
-    this.set({ rewardPreview: null, rewardNote: "", rewardParamsFor: "" });
+    this.set({ rewardPreview: null, rewardRebuilt: null, rewardNote: "", rewardParamsFor: "" });
     try { this.set({ rewardPreview: await this.core.reward_move_preview(address) }); }
     catch (e) {
       if (kindOf(e) === "params") this.set({ rewardNote: "Moving a post-quantum reward is proved in this browser: it needs the Sapling proving parameters (52 MB, downloaded once).", rewardParamsFor: address });
@@ -130,21 +136,39 @@ export class HomeVm extends Vm<HomeState> {
     }
   }
   /** Download the proving parameters (52 MB, once; verified against their pins) and preview the move again. */
-  async fetchParamsForReward() {
-    const address = this.state.rewardParamsFor; if (!address) return;
-    try { await this.core.fetch_params((p) => this.set({ rewardFetching: p }), this.paramsSources()); }
-    catch (e) { this.set({ rewardFetching: null, rewardNote: messageOf(e) }); return; }
-    this.set({ rewardFetching: null });
-    await this.previewReward(address);
+  async fetchParamsForReward(): Promise<DownloadResult> {
+    const address = this.state.rewardParamsFor; if (!address || this.state.rewardFetching) return "failed";
+    this.set({ rewardFetching: STARTING, rewardNote: "" });
+    const { result, error } = await downloadParamsFiles(this.core, this.paramsSources, this.hosted, (p) => this.setProgress({ rewardFetching: p }));
+    this.set({ rewardFetching: null, rewardNote: error });
+    if (result === "ready") await this.previewReward(address);
+    return result;
   }
+  cancelDownload() { void this.core.cancel_params().catch(() => {}); }
+  /** The address a download would use. */
+  get paramsFrom(): string { return downloadSource(this.paramsSources); }
   /** Confirm the previewed move. A flagged fee is shown on the card (its note), so pressing Move accepts it. */
   async confirmReward() {
     const p = this.state.rewardPreview; if (!p) return;
     const ack = "unusualFeeAck" in p ? p.unusualFeeAck ?? undefined : undefined;
     try { const r = await this.core.confirm(p.previewId, ack); this.set({ rewardPreview: null, rewardNote: `Moved to your private balance: ${r.txid}` }); await this.load(); }
-    catch (e) { this.set({ rewardPreview: null, rewardNote: messageOf(e) }); }
+    catch (e) {
+      if (kindOf(e) !== "rebuilt") { this.set({ rewardPreview: null, rewardNote: messageOf(e) }); return; }
+      // nothing was sent: the move was signed again under the same id. Show it; only its own button sends it.
+      try { this.set({ rewardPreview: null, rewardNote: "", rewardRebuilt: await this.core.pq_send_rebuilt(p.previewId) }); }
+      catch (e2) { this.set({ rewardPreview: null, rewardNote: messageOf(e2) }); }
+    }
   }
-  cancelReward() { this.set({ rewardPreview: null }); }
+  /** The second confirmation of a rebuilt reward move: by the fee the card shows, with the rebuilt move's own
+   *  acknowledgement when that fee is unusual (its note is on the card, so pressing the button accepts it). */
+  async confirmRewardRebuilt() {
+    const r = this.state.rewardRebuilt; if (!r) return;
+    try {
+      const sent = await this.core.confirm_rebuilt(r.preview.previewId, r.preview.feeZat, r.preview.unusualFeeAck ?? undefined);
+      this.set({ rewardRebuilt: null, rewardNote: `Moved to your private balance: ${sent.txid}` }); await this.load();
+    } catch (e) { this.set({ rewardRebuilt: null, rewardNote: messageOf(e) }); }
+  }
+  cancelReward() { this.set({ rewardPreview: null, rewardRebuilt: null }); }
   /** A sync the user sees (the Sync button, the first after opening). A background sync already
    *  running is shown from here on and waited for. */
   async sync() {
