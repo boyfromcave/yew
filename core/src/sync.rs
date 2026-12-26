@@ -71,6 +71,8 @@ const RECHECK: &str = "history_recheck";
 const RECHECK_WAIT: &str = "history_recheck_wait";
 /// Meta, with the chain's number: the highest address index the last finished sync read.
 const READ_INDEX: &str = "history_read_index_";
+/// `meta` key: "1" when the last sync did not read the Bonsai addresses, as the server refused them.
+const BONSAI_UNREAD: &str = "bonsai_unread";
 /// Meta, with a policy hash: `1` once a finished sync read that account from its birthday.
 pub(crate) fn multisig_read_key(policy_hash: &[u8; 32]) -> String {
     format!("multisig_read_{}", keys::hex(policy_hash))
@@ -130,6 +132,8 @@ pub struct SyncReport {
     /// shells show [`PQ_UNINDEXED_NOTE`] (yew#38 review: never a silent 0). Also set when it
     /// refused the address of a followed multisig account.
     pub pq_unindexed: bool,
+    /// The server refused a Bonsai address only: Bonsai coins were not looked up this run.
+    pub bonsai_unindexed: bool,
     /// Addresses of followed multisig accounts asked about this run.
     pub multisig_addresses: usize,
     /// Own plain coins held because layer 3 did not prove them plain YEC (a creating
@@ -389,7 +393,9 @@ pub async fn sync_with_progress(
             }
         }
         // This pass's post-quantum addresses: the sq… forms paired with its P2PKH addresses.
-        let pq_pending: Vec<(String, u64)> = if pq_indexed {
+        // A Bonsai one is read from the birthday until that was done once, and after a refusal.
+        let bonsai_unread = wallet.store.meta(BONSAI_UNREAD)?.as_deref() == Some("1");
+        let pq_pending: Vec<(String, u64, crate::pq::PqKeyId)> = if pq_indexed {
             let by_hash: HashMap<[u8; 20], u64> = wallet
                 .addresses()?
                 .into_iter()
@@ -398,12 +404,16 @@ pub async fn sync_with_progress(
                     Some((r.hash160, from))
                 })
                 .collect();
-            let mut v: Vec<(String, u64)> = own_pq
-                .iter()
-                .filter_map(|(id, h)| {
-                    Some((keys::encode_pq_yec(wallet.network, id)?, *by_hash.get(h)?))
-                })
-                .collect();
+            let mut v = Vec::new();
+            for (id, h) in &own_pq {
+                let address = keys::encode_pq_yec(wallet.network, id);
+                let (Some(address), Some(from)) = (address, by_hash.get(h)) else {
+                    continue;
+                };
+                let whole =
+                    is_bonsai(id) && (bonsai_unread || wallet.store.pq_sig_counter(id)?.is_none());
+                v.push((address, if whole { birthday } else { *from }, *id));
+            }
             v.sort();
             v
         } else {
@@ -426,20 +436,46 @@ pub async fn sync_with_progress(
                 .await?;
             reach.note(read);
         }
-        for (address, from) in pq_pending {
-            let from = from.max(1);
-            if from > tip {
+        for (address, from, id) in pq_pending {
+            let mut from = from.max(1);
+            if from > tip || (is_bonsai(&id) && report.bonsai_unindexed) {
                 continue;
             }
             report.pq_addresses += 1;
-            let answer = client
-                .taddress_txs_each(&address, from, tip, |txs| {
-                    any_new_use |= collect(wallet, &run, true, tip, txs, &own, &own_pq)?;
-                    Ok::<(), WalletError>(())
-                })
-                .await;
+            let answer = loop {
+                let mut spends = BonsaiSpends::default();
+                let answer = client
+                    .taddress_txs_each(&address, from, tip, |txs| {
+                        if is_bonsai(&id) {
+                            spends.note(&txs, &id, tip)?;
+                        }
+                        any_new_use |= collect(wallet, &run, true, tip, txs, &own, &own_pq)?;
+                        Ok::<(), WalletError>(())
+                    })
+                    .await;
+                // A signature in the last blocks: the whole history is read again, as before the
+                // signatures were kept as they are read. One answer holds at most 64 MiB
+                // (`MAX_TX_BYTES_PER_ADDRESS`), about 8,000 Bonsai inputs at one address: a key with more
+                // ends the sync here, with the error of the answer.
+                if answer.is_ok() && !spends.txs.is_empty() && from > birthday.max(1) {
+                    from = birthday.max(1);
+                    continue;
+                }
+                break answer;
+            };
             match answer {
-                Ok(read) => reach.note(read),
+                Ok(read) => {
+                    reach.note(read);
+                    // Every signature read was counted as it came (`collect`), level or not. A
+                    // key starts to sign only after its whole history, as far as an index that is
+                    // level has it.
+                    if is_bonsai(&id) && level(read, tip) {
+                        wallet.start_bonsai_counter(&id, &[])?;
+                    }
+                }
+                Err(WalletError::Net(e)) if is_bonsai(&id) && pq_refused(&e) => {
+                    report.bonsai_unindexed = true;
+                }
                 Err(WalletError::Net(e)) if pq_refused(&e) => {
                     pq_indexed = false;
                     report.pq_unindexed = true;
@@ -542,7 +578,7 @@ pub async fn sync_with_progress(
     // Also in a first sync: one that stopped may have saved rows.
     let window = window_from..=reach.height(tip);
     // A server that was asked for no post-quantum address has not answered for them either.
-    let pq = pq_indexed && report.pq_addresses > 0 && !multisig_refused;
+    let pq = pq_indexed && !report.bonsai_unindexed && report.pq_addresses > 0 && !multisig_refused;
     save_history(wallet, &run, pq, tip, &HashMap::new(), Some(window))?;
 
     // 4a. The token set (D-W-8): the only source of class TOKEN.
@@ -641,15 +677,33 @@ pub async fn sync_with_progress(
     let falcon_ops: HashSet<OutPoint> = falcon_rows.iter().map(|u| u.outpoint).collect();
     let mut pq_rows: Vec<Utxo> = Vec::new();
     if pq_indexed && !own_pq.is_empty() {
-        let mut pq_addrs: Vec<String> = own_pq
-            .keys()
-            .filter_map(|id| keys::encode_pq_yec(wallet.network, id))
-            .collect();
-        pq_addrs.sort();
-        match client.address_utxos_read(&pq_addrs, birthday).await {
+        let addrs = |bonsai: bool| {
+            let mut v: Vec<String> = own_pq
+                .keys()
+                .filter(|id| is_bonsai(id) == bonsai)
+                .filter_map(|id| keys::encode_pq_yec(wallet.network, id))
+                .collect();
+            v.sort();
+            v
+        };
+        match client.address_utxos_read(&addrs(false), birthday).await {
             Ok((mut list, read)) => {
                 reach.note(read);
-                list.extend(unread_coins(wallet, &list, covered(read, tip), Listed::Pq)?);
+                let mut covers = covered(read, tip);
+                // Asked apart: a server that does not know Bonsai refuses the whole question.
+                let bonsai = addrs(true);
+                if !bonsai.is_empty() && !report.bonsai_unindexed {
+                    match client.address_utxos_read(&bonsai, birthday).await {
+                        Ok((more, read)) => {
+                            reach.note(read);
+                            covers = covers.min(covered(read, tip));
+                            list.extend(more);
+                        }
+                        Err(e) if pq_refused(&e) => report.bonsai_unindexed = true,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                list.extend(unread_coins(wallet, &list, covers, Listed::Pq)?);
                 for u in list {
                     let outpoint = OutPoint {
                         txid: u.txid,
@@ -796,7 +850,7 @@ pub async fn sync_with_progress(
             }
         }
         for u in &pq_rows {
-            if let Some(h) = crate::pq::pqpkh_of(&u.script).and_then(|id| own_pq.get(&id)) {
+            if let Some(h) = crate::pq::pq_coin_of(&u.script).and_then(|id| own_pq.get(&id)) {
                 wallet.store.insert_own_output(&u.outpoint, u.value, h)?;
                 wallet.store.mark_used(h)?;
             }
@@ -816,7 +870,8 @@ pub async fn sync_with_progress(
     // after the update; of a post-quantum one, from a server's refusal to the re-read that makes up
     // for it.
     let state = wallet.store.meta(RECHECK)?.unwrap_or_default();
-    let all_read = !report.pq_unindexed && (scanned == 0 || state == "done");
+    let all_read =
+        !report.pq_unindexed && !report.bonsai_unindexed && (scanned == 0 || state == "done");
     let p2pkh_read = scanned == 0 || !state.is_empty();
     wallet.store.in_run(&run, || {
         for (txid, raw, expiry) in wallet.store.pending_txs()? {
@@ -1073,6 +1128,10 @@ pub async fn sync_with_progress(
         wallet
             .store
             .set_meta("last_synced_height", &tip.to_string())?;
+        let unread = report.pq_unindexed || report.bonsai_unindexed;
+        wallet
+            .store
+            .set_meta(BONSAI_UNREAD, if unread { "1" } else { "" })?;
         if scanned == 0 || (state == "done" && !pq) {
             // read from the birthday just now, or the post-quantum part of this sync is missing
             wallet.store.set_meta(RECHECK, want)?;
@@ -1091,11 +1150,12 @@ pub async fn sync_with_progress(
             .and_then(|(f, n)| Some((f.parse::<u32>().ok()?, n.parse::<i64>().ok()?)))
             .unwrap_or((0, 0));
         if next <= now {
+            let bonsai = !report.bonsai_unindexed;
             if recheck_history(
                 wallet,
                 &run,
                 client,
-                (pq, !multisig_refused),
+                (pq, bonsai, !multisig_refused),
                 tip,
                 report.scanned,
             )
@@ -1126,16 +1186,16 @@ pub async fn sync_with_progress(
 }
 
 /// Read the whole history again, birthday to `end`, for the own addresses (`pq`: and their
-/// post-quantum forms; `multisig`: and the followed multisig accounts), and correct the rows that
-/// differ. A sync before beta7 could count blocks as read that its server had not read yet. Nothing
-/// is written until every address has answered for the whole range, and then all of it at once, so
-/// no half-corrected amount is ever shown.
+/// post-quantum forms, `bonsai`: the Bonsai one too; `multisig`: and the followed multisig
+/// accounts), and correct the rows that differ. A sync before beta7 could count blocks as read that
+/// its server had not read yet. Nothing is written until every address has answered for the whole
+/// range, and then all of it at once, so no half-corrected amount is ever shown.
 /// The server sees the requests of a first sync: the same addresses, from the same birthday.
 async fn recheck_history(
     wallet: &Wallet,
     run: &str,
     client: &CompactClient,
-    (pq, multisig): (bool, bool),
+    (pq, bonsai, multisig): (bool, bool, bool),
     tip: u64,
     end: u64,
 ) -> Result<(), WalletError> {
@@ -1158,6 +1218,7 @@ async fn recheck_history(
             addresses.extend(
                 own_pq
                     .keys()
+                    .filter(|id| bonsai || !is_bonsai(id))
                     .filter_map(|id| keys::encode_pq_yec(wallet.network, id)),
             );
         }
@@ -1206,6 +1267,7 @@ async fn recheck_history(
         .map(|r| (r.txid, r))
         .collect();
     // Every own address was asked for the whole range: a row not found is not on the chain.
+    let pq = pq && bonsai;
     let window = (pq && multisig).then_some(from..=end);
     save_history(wallet, run, pq, tip, &rows, window)
 }
@@ -1236,8 +1298,9 @@ enum Listed {
 }
 
 impl Listed {
+    /// Bonsai (scheme 3) coins are asked with the post-quantum addresses (`pq_coin_of`).
     fn of(script: &[u8]) -> Listed {
-        if crate::pq::pqpkh_of(script).is_some() {
+        if crate::pq::pq_coin_of(script).is_some() {
             Listed::Pq
         } else if script::pq_multisig_hash(script).is_some() {
             Listed::Multisig
@@ -1304,6 +1367,8 @@ fn collect(
     own: &HashSet<[u8; 20]>,
     own_pq: &HashMap<crate::pq::PqKeyId, [u8; 20]>,
 ) -> Result<bool, WalletError> {
+    // First, and whatever becomes of this run: no signature of a Bonsai key is seen and forgotten.
+    note_bonsai_signatures(wallet, &txs)?;
     wallet.store.in_run(run, || {
         let mut newly_used = false;
         for raw in txs {
@@ -1325,7 +1390,7 @@ fn collect(
             for o in &mut tx.vout {
                 // Another address may turn out to be an own one.
                 let address = script::p2pkh_hash(&o.script_pubkey).is_some()
-                    || crate::pq::pqpkh_of(&o.script_pubkey).is_some()
+                    || crate::pq::pq_coin_of(&o.script_pubkey).is_some()
                     || script::pq_multisig_hash(&o.script_pubkey).is_some();
                 if !address {
                     o.script_pubkey
@@ -1345,6 +1410,52 @@ fn collect(
         }
         Ok(newly_used)
     })
+}
+
+/// Count the Bonsai signatures of own keys in `txs`, whatever their height, the index's or the
+/// order they come in ([`Wallet::note_bonsai_signatures`]). A signature is checked when its coin is
+/// in a transaction of this answer or of this run; if not, it counts unchecked. Only transactions
+/// that can hold such a signature are parsed here and kept, one at a time otherwise.
+fn note_bonsai_signatures(
+    wallet: &Wallet,
+    txs: &[crate::net::compact::RawTx],
+) -> Result<(), WalletError> {
+    let Some(least) = crate::pq::plain_sig_pushes_size(crate::pq::SCHEME_BONSAI) else {
+        return Ok(());
+    };
+    if wallet.network == params::Network::Mainnet {
+        return Ok(());
+    }
+    let signs = |i: &TxIn| i.script_sig.len() >= least;
+    let mut signed: Vec<(Transaction, [u8; 32])> = Vec::new();
+    for raw in txs.iter().filter(|r| r.data.len() > least) {
+        let (tx, txid) = Transaction::parse(&raw.data)?;
+        if tx.vin.iter().any(signs) {
+            signed.push((tx, txid));
+        }
+    }
+    if signed.is_empty() {
+        return Ok(());
+    }
+    // the coins these inputs spend, as far as this answer has their transactions
+    let spent = signed.iter().flat_map(|(t, _)| &t.vin).filter(|i| signs(i));
+    let mut values: HashMap<OutPoint, Option<i64>> = spent.map(|i| (i.prevout, None)).collect();
+    for raw in txs {
+        let (tx, txid) = Transaction::parse(&raw.data)?;
+        for (coin, value) in values.iter_mut().filter(|(c, _)| c.txid == txid) {
+            *value = tx.vout.get(coin.n as usize).map(|o| o.value);
+        }
+    }
+    let amount_of = |coin: &OutPoint| -> Option<i64> {
+        if let Some(Some(value)) = values.get(coin) {
+            return Some(*value);
+        }
+        let kept = wallet.store.found_tx(&coin.txid).ok()??;
+        let (tx, _) = Transaction::parse(&kept).ok()?;
+        tx.vout.get(coin.n as usize).map(|o| o.value)
+    };
+    let refs: Vec<(&Transaction, [u8; 32])> = signed.iter().map(|(t, id)| (t, *id)).collect();
+    wallet.note_bonsai_signatures(&refs, &amount_of)
 }
 
 /// Run `f` on every transaction found, one in memory at a time.
@@ -1734,8 +1845,9 @@ pub(crate) fn hold_by_provenance(rows: &mut [Utxo], proven: impl Fn(&OutPoint) -
 }
 
 /// The wallet's own post-quantum key ids with the key hash each is paired with: the Falcon
-/// holders given (`falcon`, empty before TOK-PQ is announced) and the SLH-DSA
-/// vault owners of the external keys (`Wallet::own_pq_owners`).
+/// holders given (`falcon`, empty before TOK-PQ is announced), the SLH-DSA
+/// vault owners of the external keys (`Wallet::own_pq_owners`), and on the test networks their
+/// Bonsai keys (`Wallet::own_bonsai_keys`).
 fn own_pq_keys(
     wallet: &Wallet,
     falcon: &HashMap<crate::pq::PqKeyId, crate::store::AddressRow>,
@@ -1743,7 +1855,60 @@ fn own_pq_keys(
     let mut m: HashMap<crate::pq::PqKeyId, [u8; 20]> =
         falcon.iter().map(|(id, r)| (*id, r.hash160)).collect();
     m.extend(wallet.own_pq_owners()?);
+    if wallet.network != params::Network::Mainnet {
+        let paired: HashMap<u32, [u8; 20]> = wallet
+            .addresses()?
+            .into_iter()
+            .filter(|r| r.hd_chain() == Some(keys::Chain::External))
+            .map(|r| (r.index, r.hash160))
+            .collect();
+        let bonsai = wallet.own_bonsai_keys()?.into_iter();
+        m.extend(bonsai.filter_map(|(id, index)| Some((id, *paired.get(&index)?))));
+    }
     Ok(m)
+}
+
+fn is_bonsai(id: &crate::pq::PqKeyId) -> bool {
+    id.scheme == crate::pq::SCHEME_BONSAI
+}
+
+/// An index that read up to `read` is as good as at the tip. One that does not say is taken to be.
+fn level(read: Option<u64>, tip: u64) -> bool {
+    read.is_none_or(|h| h.saturating_add(BEHIND) >= tip)
+}
+
+/// The confirmed transactions of one Bonsai address that carry a signature of its key, each once
+/// and with those inputs only: one in the blocks read again makes the sync read the key's whole
+/// history. (The count itself is [`Wallet::note_bonsai_signatures`]'s, in `collect`.)
+#[derive(Default)]
+struct BonsaiSpends {
+    seen: HashSet<[u8; 32]>,
+    txs: Vec<Transaction>,
+}
+
+impl BonsaiSpends {
+    fn note(
+        &mut self,
+        txs: &[crate::net::compact::RawTx],
+        id: &crate::pq::PqKeyId,
+        tip: u64,
+    ) -> Result<(), WalletError> {
+        for raw in txs.iter().filter(|r| (1..=tip).contains(&r.height)) {
+            let (tx, txid) = Transaction::parse(&raw.data)?;
+            let signed = |i: &TxIn| {
+                crate::pq::parse_pqpkh_script_sig(&i.script_sig)
+                    .is_some_and(|(_, pk)| crate::pq::PqKeyId::of(id.scheme, &pk) == *id)
+            };
+            let vin: Vec<TxIn> = tx.vin.into_iter().filter(signed).collect();
+            if !vin.is_empty() && self.seen.insert(txid) {
+                self.txs.push(Transaction {
+                    vin,
+                    ..Transaction::new_v4()
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Falcon (TOK-PQ) is announced as far as this wallet knows: mainnet and testnet compile it in
@@ -2417,7 +2582,7 @@ fn p2pkh_only(
 ) -> bool {
     let pays = |o: &TxOut| script::p2pkh_hash(&o.script_pubkey).is_some_and(|h| own.contains(&h));
     let own_pq_payee = |o: &TxOut| {
-        crate::pq::pqpkh_of(&o.script_pubkey).is_some_and(|id| own_pq.contains_key(&id))
+        crate::pq::pq_coin_of(&o.script_pubkey).is_some_and(|id| own_pq.contains_key(&id))
     };
     let spends = |i: &TxIn| {
         script::pushes(&i.script_sig)
@@ -2441,7 +2606,7 @@ fn own_payee(
     script::p2pkh_hash(&o.script_pubkey)
         .filter(|h| own.contains(h))
         .or_else(|| {
-            crate::pq::pqpkh_of(&o.script_pubkey)
+            crate::pq::pq_coin_of(&o.script_pubkey)
                 .and_then(|id| own_pq.get(&id))
                 .copied()
         })
@@ -2630,7 +2795,7 @@ async fn falcon_token_utxos(
         .store
         .utxos()?
         .into_iter()
-        .filter(|u| crate::pq::pqpkh_of(&u.script).is_some())
+        .filter(|u| crate::pq::pq_coin_of(&u.script).is_some())
         .map(|u| (u.outpoint, (u.script, u.value)))
         .collect();
     let mut fetched: HashMap<[u8; 32], Option<Transaction>> = HashMap::new();
@@ -3703,6 +3868,15 @@ mod tests {
                     assert_eq!(pq.get(&fal), Some(&row.hash160), "{network:?} Falcon");
                     assert!(falcon.contains_key(&fal));
                 }
+            }
+            // and the Bonsai key of every external key, on the test networks only
+            let bonsai = pq.keys().filter(|id| is_bonsai(id)).count();
+            if network == Network::Mainnet {
+                assert_eq!(bonsai, 0);
+            } else {
+                assert_eq!(bonsai, external.len());
+                let id = w.bonsai_key_id(external[0].index).unwrap();
+                assert_eq!(pq.get(&id), Some(&external[0].hash160));
             }
             if network == Network::Testnet {
                 let a = keys::encode_pq_yec(network, &w.pq_owner_id(external[0].index)).unwrap();

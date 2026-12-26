@@ -150,6 +150,8 @@ rand = { version = "=0.8.8", default-features = false, features = ["std", "std_r
 # 2.3.0-pre.7 a fresh resolve picks (rand_core 0.9's `CryptoRngCore` is gone); a `cargo update`
 # must keep `cargo update -p signature --precise 2.3.0-pre.4`.
 slh-dsa = { version = "=0.1.0", default-features = false, features = ["alloc"] }
+# Bonsai, post-quantum scheme 3 (`bonsai.rs`): the node's crate at its exact version.
+zpq-blake2-160 = "=0.4.0"
 # beta4: the hybrid builder (build::hybrid) is in the browser build too (a post-quantum mining
 # reward moved to Sapling with the in-memory prover), so its dependencies are for every target
 hex = { version = "=0.4.3", optional = true }

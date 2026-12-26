@@ -1655,14 +1655,14 @@ fn mint_source_of(network: Network, from: &str) -> Result<MintSource, JsValue> {
             "Funding a mint from the private balance is not available in the browser (the app has it).",
         ));
     }
-    keys::parse_pq_yec_address(network, from)
-        .map(MintSource::Pq)
-        .map_err(|_| {
-            err(
-                "invalid",
-                "Fund the mint from your public balance or one of your post-quantum (sqf…/sqs…) addresses.",
-            )
-        })
+    let id = keys::parse_pq_yec_address(network, from).map_err(|_| {
+        err(
+            "invalid",
+            "Fund the mint from your public balance or one of your post-quantum (sqf…/sqs…) addresses.",
+        )
+    })?;
+    yew_core::build::mint::no_bonsai_source(&id).map_err(|e| err("invalid", &e.to_string()))?;
+    Ok(MintSource::Pq(id))
 }
 
 #[derive(Serialize)]

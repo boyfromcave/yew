@@ -74,3 +74,6 @@ rand_core
 # spending a Sapling note from before Canopy (pre-ZIP-212, mainnet below height 1,100,006) in the hybrid
 # builder, whose `rseed` is a Jubjub scalar. jubjub 0.10.0, already in both Cargo.lock files (no new crate).
 jubjub
+# beta7 CL-11 (2026-12-25): Bonsai, post-quantum signature scheme 3 (core/src/bonsai.rs), Apache-2.0, =0.4.0.
+# The node's own crate: the checksum in Cargo.lock is the one in ycash6's Cargo.lock (07ca987b…0308). It brings blake2 0.10.6.
+zpq-blake2-160

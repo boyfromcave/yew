@@ -43,7 +43,7 @@ use crate::tx::{txid_hex, Transaction, TxError, TxIn, TxOut};
 use crate::wallet::{Wallet, WalletError};
 
 use super::mint;
-use super::release::own_pq_key;
+use super::release::{own_coin_key, sign_own_coin, CoinKey};
 use super::terms;
 
 /// The privacy policy the app sends under: the transparent sender is revealed by any spend from
@@ -512,10 +512,13 @@ fn build(
             "an FN-DSA-512 (scheme 2) post-quantum address can be spent from only once Falcon is active at the next block",
         ));
     }
+    if id.scheme == crate::pq::SCHEME_BONSAI {
+        wallet.bonsai_usable_after(tip)?;
+    }
     // a multisig co-signer key's own address holds plain coins too (multisig specification 4.1)
-    let key = match own_pq_key(wallet, &id)? {
+    let key = match own_coin_key(wallet, &id)? {
         Some(key) => Some(key),
-        None => crate::multisig_send::cosigner_key_for(wallet, &id)?,
+        None => crate::multisig_send::cosigner_key_for(wallet, &id)?.map(CoinKey::Pq),
     };
     let key = key.ok_or_else(|| {
         other("From address does not belong to this node, post-quantum key not found.")
@@ -541,6 +544,9 @@ fn build(
                 return Err(other(
                     "an FN-DSA-512 (scheme 2) post-quantum address can be paid only once Falcon is active at the next block",
                 ));
+            }
+            if r.scheme == crate::pq::SCHEME_BONSAI {
+                wallet.bonsai_usable_after(tip)?;
             }
         }
         Some(dest.script())
@@ -578,8 +584,10 @@ fn build(
         })
         .collect();
     let (rate, cap) = (terms.fee_rate_zat_per_kb, terms.max_fee_zat);
-    // the node's IsPQFeatureUsable at the next block (PQREADY is checked above)
-    let share = share_from.is_some_and(|h| tip + 1 >= h);
+    // PQREADY is checked above;
+    // the node's IsPQFeatureUsable at the next block; a Bonsai key signs each input on its own,
+    // through its signature counter (`sign_own_coin`)
+    let share = matches!(key, CoinKey::Pq(_)) && share_from.is_some_and(|h| tip + 1 >= h);
     let mut p = if reward {
         if coins.is_empty() {
             return Err(other(
@@ -639,11 +647,17 @@ fn build(
     #[cfg(target_arch = "wasm32")]
     let started = ();
     if let Some(side) = side {
+        // the hybrid signer has no Bonsai key
+        let CoinKey::Pq(key) = &key else {
+            return Err(other(
+                "Sending from a Bonsai address to a private (ys1…) address is not available yet.",
+            ));
+        };
         return finish_to_sapling(
             wallet,
             side,
             &id,
-            &key,
+            key,
             p,
             tx,
             (from, to),
@@ -655,21 +669,22 @@ fn build(
     }
     let spent = spent_outs(&p.selected);
     if shared {
-        pq_shared::sign_group(&mut tx, &spent, &key, branch_id)?;
+        // `share` is never set for a Bonsai key (above)
+        let CoinKey::Pq(pq_key) = &key else {
+            return Err(other("a Bonsai address signs each input on its own"));
+        };
+        pq_shared::sign_group(&mut tx, &spent, pq_key, branch_id)?;
         // A second line: `sign_group` has verified its own signature, and nothing changes `tx`
         // between here and the bytes.
         pq_shared::verify(&tx, &spent, branch_id)?;
+    } else if matches!(key, CoinKey::Bonsai) {
+        // all the inputs or none: a refusal at a later input would have used the earlier ones'
+        wallet.bonsai_signatures_left(&id, p.selected.len())?;
     }
     for (i, c) in p.selected.iter().enumerate().filter(|_| !shared) {
-        let digest = tx.sign_pqpkh_input(i, &key, &c.script, c.value, branch_id)?;
-        // the signature is checked before it leaves (as `release::pq_move`)
-        let ok =
-            crate::pq::parse_pqpkh_script_sig(&tx.vin[i].script_sig).is_some_and(|(sig, pk)| {
-                crate::pq::verify(id.scheme, &pk, &sig[..sig.len() - 1], &digest)
-            });
-        if !ok {
-            return Err(other("the post-quantum signature does not verify"));
-        }
+        sign_own_coin(
+            wallet, &mut tx, i, &id, &key, &c.script, c.value, tip, branch_id,
+        )?;
     }
     #[cfg(not(target_arch = "wasm32"))]
     let sign_millis = Some(started.elapsed().as_millis() as u64);
@@ -702,6 +717,7 @@ fn build(
     gate::check(gate::Path::PqSpend, &raw, |op| {
         wallet.store.utxo_class(op).ok().flatten()
     })?;
+    gate::check_network(wallet.network, &raw)?;
     Ok(PqSendPreview {
         from: from.to_string(),
         scheme: id.scheme,
@@ -845,6 +861,7 @@ fn finish_to_sapling(
         |op| wallet.store.utxo_class(op).ok().flatten(),
         |op| script_of(wallet, op),
     )?;
+    gate::check_network(wallet.network, &raw)?;
     Ok(PqSendPreview {
         from: from.to_string(),
         scheme: id.scheme,
@@ -970,7 +987,7 @@ fn check_signed_locally(
                 "the signed transaction's inputs are not the selected coins",
             ));
         }
-        let id = crate::pq::pqpkh_of(&c.script)
+        let id = crate::pq::pq_coin_of(&c.script)
             .ok_or_else(|| other("a selected coin is not a post-quantum (TX_PQPKH) output"))?;
         // A second line for a shared send: `pq_shared::verify` has checked the leader's key
         // against its coin; for a send with one signature per input this is the check.
@@ -1021,6 +1038,7 @@ pub async fn broadcast(
     // the has-held-YED guard (beta2 item 32): without the service a post-quantum coin carrying
     // YED at another value than TOKEN_VALUE could not be told apart from plain YEC
     gate::refuse_held_absent(validator, p.path, wallet.has_held_yed()?)?;
+    gate::check_network(wallet.network, &p.raw)?;
     let (_, validation) = gate::confirm_with_scripts(
         validator,
         p.path,
@@ -1166,6 +1184,194 @@ mod tests {
         assert_eq!(p.amount + p.fee + p.change, 3_000_000);
         assert!(p.fee >= 1000);
         assert_eq!(p.scheme, crate::pq::SCHEME_FN_DSA_512);
+    }
+
+    /// A regtest wallet with `values` at its Bonsai key 0, whose counter is not started.
+    fn bonsai_wallet(values: &[i64]) -> (Wallet, crate::pq::PqKeyId, String) {
+        let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let mut w = Wallet::from_parts(store, Network::Regtest, &seed, None).unwrap();
+        w.set_regtest_bonsai_height(Some(101)).unwrap();
+        let (id, from) = (w.bonsai_key_id(0).unwrap(), w.bonsai_address(0).unwrap());
+        let coin = |(i, v): (usize, &i64)| Utxo {
+            outpoint: OutPoint {
+                txid: [i as u8 + 1; 32],
+                n: 0,
+            },
+            address: from.clone(),
+            script: crate::pq::pqpkh_script(&id).unwrap(),
+            value: *v,
+            height: 10,
+            class: UtxoClass::PqOwned,
+            cents: 0,
+        };
+        let coins: Vec<Utxo> = values.iter().enumerate().map(coin).collect();
+        w.store.replace_utxos(&coins).unwrap();
+        (w, id, from)
+    }
+
+    fn signatures(w: &Wallet, id: &crate::pq::PqKeyId) -> Option<u64> {
+        w.store.pq_sig_counter(id).unwrap().map(|c| c.used)
+    }
+
+    /// Every input's signature is the Bonsai key's over the input's digest.
+    fn check_bonsai_inputs(raw: &[u8], id: &crate::pq::PqKeyId, values: &[i64], branch: u32) {
+        let (tx, _) = Transaction::parse(raw).unwrap();
+        let script = crate::pq::pqpkh_script(id).unwrap();
+        assert_eq!(tx.vin.len(), values.len());
+        for (i, value) in values.iter().enumerate() {
+            let script_sig = &tx.vin[i].script_sig;
+            assert_eq!(script_sig.len(), 7_902);
+            let (sig, pk) = crate::pq::parse_pqpkh_script_sig(script_sig).unwrap();
+            assert_eq!(crate::pq::PqKeyId::of(3, &pk), *id);
+            let digest = tx.sighash(i, &script, *value, 1, branch).unwrap();
+            let (hash_type, sig) = sig.split_last().unwrap();
+            assert_eq!(*hash_type, 1);
+            assert_eq!(crate::bonsai::verify(&pk, sig, &digest), Ok(true));
+        }
+    }
+
+    /// A Bonsai source: no signature before its history was read, then one counted signature an
+    /// input, the change to the source, and the fee of the size it has.
+    #[test]
+    fn bonsai_source_spends_and_counts() {
+        let branch = params::PQREADY_BRANCH_ID;
+        let (w, id, from) = bonsai_wallet(&[3_000_000, 2_000_000]);
+        let send = |to: &str, branch| build_pq_send(&w, &from, to, 4_000_000, 100, branch);
+        let e = send(&ecc_to(), branch).unwrap_err();
+        assert!(e.to_string().contains("no signature counter"), "{e}");
+        assert_eq!(signatures(&w, &id), None);
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        let start = signatures(&w, &id).unwrap();
+        let e = send(&ecc_to(), 0x19bd_2d2f).unwrap_err();
+        assert!(e.to_string().contains("PQREADY upgrade"), "{e}");
+        assert_eq!(signatures(&w, &id), Some(start));
+
+        let p = send(&ecc_to(), branch).unwrap();
+        assert_eq!(signatures(&w, &id), Some(start + 2), "one an input");
+        assert_eq!((p.scheme, p.inputs.len()), (3, 2));
+        check_bonsai_inputs(&p.raw, &id, &[3_000_000, 2_000_000], branch);
+        let (tx, _) = Transaction::parse(&p.raw).unwrap();
+        let script = crate::pq::pqpkh_script(&id).unwrap();
+        assert_eq!(tx.vout[1].script_pubkey, script, "change to the source");
+        assert_eq!(p.amount + p.fee + p.change, 5_000_000);
+        // 2 × 7,945 bytes of inputs, 78 of outputs, 29 around them
+        let (size, conventional) = (2 * 7_945 + 34 + 44 + 29, 500 * 106);
+        assert_eq!(p.raw.len(), size);
+        assert_eq!(p.fee, w.pq_terms().fee(size).max(conventional));
+
+        // and to another Bonsai address
+        let to = w.bonsai_address(1).unwrap();
+        let p = send(&to, branch).unwrap();
+        let (tx, _) = Transaction::parse(&p.raw).unwrap();
+        let paid = crate::pq::pq_coin_of(&tx.vout[0].script_pubkey);
+        assert_eq!(paid, Some(w.bonsai_key_id(1).unwrap()));
+    }
+
+    /// A Bonsai key never shares a signature, even where shared signatures are usable: each input
+    /// is signed on its own through the key's counter.
+    #[test]
+    fn a_bonsai_key_never_shares_a_signature() {
+        let branch = params::PQREADY_BRANCH_ID;
+        let values = [3_000_000, 2_000_000];
+        let (w, id, from) = bonsai_wallet(&values);
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        let start = signatures(&w, &id).unwrap();
+        w.set_share_from_for_test(Some(0));
+        let p = build_pq_send(&w, &from, &ecc_to(), 4_000_000, 100, branch).unwrap();
+        assert!(!p.shared);
+        assert_eq!(signatures(&w, &id), Some(start + 2), "one an input");
+        check_bonsai_inputs(&p.raw, &id, &values, branch);
+    }
+
+    /// A send of two inputs from a key with one signature left is refused before the first input
+    /// is signed: the last signature is not used up for a transaction that is never made.
+    #[test]
+    fn bonsai_inputs_are_signed_all_or_none() {
+        let branch = params::PQREADY_BRANCH_ID;
+        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+        let (w, id, from) = bonsai_wallet(&[3_000_000, 2_000_000]);
+        let start = crate::store::PqSigCounter {
+            used: limit - 1,
+            exact: false,
+        };
+        w.store.start_pq_sig_counter(&id, start).unwrap();
+        let e = build_pq_send(&w, &from, &ecc_to(), 4_000_000, 100, branch).unwrap_err();
+        assert!(e.to_string().contains("not enough signatures left"), "{e}");
+        assert_eq!(signatures(&w, &id), Some(limit - 1), "none was used");
+        // one input still goes
+        build_pq_send(&w, &from, &ecc_to(), 1_000_000, 100, branch).unwrap();
+        assert_eq!(signatures(&w, &id), Some(limit));
+    }
+
+    /// What a Bonsai source does not do, and none of it uses a signature: another wallet's address,
+    /// a private recipient, mainnet.
+    #[test]
+    fn bonsai_source_refusals_use_no_signature() {
+        let branch = params::PQREADY_BRANCH_ID;
+        let (w, id, from) = bonsai_wallet(&[3_000_000]);
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        let start = signatures(&w, &id);
+        let foreign = crate::pq::PqKeyId {
+            hash: [7; 32],
+            ..id
+        };
+        let other = keys::encode_pq_yec(Network::Regtest, &foreign).unwrap();
+        let e = build_pq_send(&w, &other, &ecc_to(), 1_000_000, 100, branch).unwrap_err();
+        assert!(e.to_string().contains("does not belong"), "{e}");
+        let account =
+            crate::shielded_keys::SaplingAccount::from_mnemonic(PHRASE, "", Network::Regtest)
+                .unwrap();
+        let side = SaplingSide {
+            extsk: account.extended_spending_key(),
+            params_dir: "/nonexistent".into(),
+            loaded: false,
+        };
+        let (_, to) = account.default_address();
+        let e = build_pq_to_sapling(&w, &side, &from, &to, 1_000_000, 100, branch).unwrap_err();
+        assert!(e.to_string().contains("from a Bonsai address"), "{e}");
+        assert_eq!(signatures(&w, &id), start);
+
+        let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let w = Wallet::from_parts(store, Network::Mainnet, &seed, None).unwrap();
+        let from = keys::pq_yec_form(Network::Mainnet, &id).unwrap();
+        let to = keys::encode_p2pkh(Network::Mainnet, &[0x42; 20]);
+        let e = build_pq_send(&w, &from, &to, 1_000_000, 100, branch).unwrap_err();
+        assert!(e.to_string().contains("Invalid from address"), "{e}");
+    }
+
+    /// Before Bonsai's first block a Bonsai address is neither a source nor a recipient, whoever
+    /// its key is, and no signature is counted.
+    #[test]
+    fn bonsai_is_no_source_and_no_recipient_before_its_first_block() {
+        let branch = params::PQREADY_BRANCH_ID;
+        let (w, id, from) = bonsai_wallet(&[3_000_000]);
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        let start = signatures(&w, &id);
+        let foreign = crate::pq::PqKeyId {
+            hash: [7; 32],
+            ..id
+        };
+        let other = keys::encode_pq_yec(Network::Regtest, &foreign).unwrap();
+        // a Falcon source of another wallet with coins, paying a Bonsai address
+        let (falcon, falcon_from, _) = wallet_with(&[(3_000_000, UtxoClass::PqOwned)]);
+        for height in [None, Some(102)] {
+            w.set_regtest_bonsai_height(height).unwrap();
+            falcon.set_regtest_bonsai_height(height).unwrap();
+            for source in [&from, &other] {
+                let e = build_pq_send(&w, source, &ecc_to(), 1_000_000, 100, branch).unwrap_err();
+                assert!(e.to_string().starts_with("pqbonsai-not-active"), "{e}");
+            }
+            let e = build_pq_send(&falcon, &falcon_from, &other, 1_000_000, 100, branch);
+            let e = e.unwrap_err();
+            assert!(e.to_string().starts_with("pqbonsai-not-active"), "{e}");
+            assert_eq!(signatures(&w, &id), start);
+        }
+        // the block before the first one: both
+        build_pq_send(&falcon, &falcon_from, &other, 1_000_000, 101, branch).unwrap();
+        build_pq_send(&w, &from, &ecc_to(), 1_000_000, 101, branch).unwrap();
+        assert_eq!(signatures(&w, &id), start.map(|s| s + 1));
     }
 
     /// ycash6 `EnsurePQSourceSpendable`: a post-quantum source spends from PQREADY on (alone, a

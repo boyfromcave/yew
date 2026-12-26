@@ -542,11 +542,31 @@ pub struct MultisigDraftRow {
 }
 
 /// One row of `pq_sig_counters`: the signatures a key with a limit has made.
+///
+/// Another crate reads a counter and cannot start one: a key signs only after its history was
+/// read, and then from the margin above it (`Wallet::start_bonsai_counter`).
+///
+/// ```
+/// use yew_core::{pq::PqKeyId, store::Store};
+/// let key = PqKeyId { scheme: 3, hash: [1; 32] };
+/// let store = Store::open_in_memory().unwrap();
+/// assert_eq!(store.pq_sig_counter(&key).unwrap(), None);
+/// ```
+///
+/// ```compile_fail
+/// use yew_core::{pq::PqKeyId, store::{PqSigCounter, Store}};
+/// let key = PqKeyId { scheme: 3, hash: [1; 32] };
+/// let store = Store::open_in_memory().unwrap();
+/// let start = PqSigCounter { used: 0, exact: false };
+/// store.start_pq_sig_counter(&key, start).unwrap();
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqSigCounter {
     /// Signatures made, or begun.
     pub used: u64,
     /// `false` when the key may have signed elsewhere (a restored seed): `used` is a lower bound.
+    /// The wallet never writes `true` and nothing reads it yet: a phrase that is new looks like one
+    /// restored. A shell cannot tell from it how much of the key's life is used (CL-14).
     pub exact: bool,
 }
 
@@ -638,6 +658,9 @@ CREATE TABLE IF NOT EXISTS multisig_drafts (
 CREATE TABLE IF NOT EXISTS pq_sig_counters (
   scheme INTEGER NOT NULL, hash BLOB NOT NULL, used INTEGER NOT NULL, exact INTEGER NOT NULL,
   PRIMARY KEY (scheme, hash));
+CREATE TABLE IF NOT EXISTS pq_sig_seen (
+  scheme INTEGER NOT NULL, hash BLOB NOT NULL, mark BLOB NOT NULL,
+  PRIMARY KEY (scheme, hash, mark));
 ";
 
 /// Every coin. Those of class `PQ_MULTISIG` have their own table: a build from before the class
@@ -727,6 +750,12 @@ fn owner_of(scheme: i64, hash: &[u8]) -> Result<Option<crate::pq::PqKeyId>, Stor
     }))
 }
 
+/// Sync with `F_FULLFSYNC`: plain `fsync` on iOS and macOS leaves a commit, such as a signature
+/// count, in the drive's cache. SQLite has the setting on every system and uses it on those two.
+fn full_fsync(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch("PRAGMA fullfsync=ON;")
+}
+
 impl Store {
     /// Open (or create) the database at `path` and ensure the schema. On Unix the file is made
     /// owner-only (`0600`; SQLite creates it `0644 & ~umask`, and its `-wal` / `-shm` files
@@ -754,7 +783,14 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Store, StoreError> {
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        // `synchronous=FULL` is SQLite's default, but only of a build that left it so: a commit,
+        // such as a signature count, is on the drive before it returns.
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+        )?;
+        if cfg!(any(target_os = "ios", target_os = "macos")) {
+            full_fsync(&conn)?;
+        }
         // Read the version before creating tables: a v1 `utxos` must be altered, not recreated.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
@@ -1080,6 +1116,15 @@ impl Store {
             )?
             .execute(params![txid.as_slice(), height as i64, shielded, tx])?;
         Ok(())
+    }
+
+    /// The found transaction `txid`, as it was kept.
+    pub fn found_tx(&self, txid: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT tx FROM found_txs WHERE txid = ?1")?
+            .query_row([txid.as_slice()], |r| r.get(0))
+            .optional()?)
     }
 
     /// Is `txid` among the found transactions?
@@ -2026,8 +2071,9 @@ impl Store {
         Ok(())
     }
 
-    /// Start the signature counter of `key`. A counter that exists stays as it is.
-    pub fn start_pq_sig_counter(
+    /// Start the signature counter of `key`. A counter that exists stays as it is. Only the wallet
+    /// starts one, after the key's history was read (`Wallet::start_bonsai_counter`).
+    pub(crate) fn start_pq_sig_counter(
         &self,
         key: &crate::pq::PqKeyId,
         start: PqSigCounter,
@@ -2062,6 +2108,37 @@ impl Store {
                 },
             )
             .optional()?)
+    }
+
+    /// Remember signatures of `key` seen outside this store (`marks`: one value a signature), for
+    /// good and each once, and lift the key's counter, if it has one, to `floor(all seen)` in the
+    /// same commit. A counter is never lowered. Returns how many are known in all.
+    pub fn note_pq_signatures(
+        &self,
+        key: &crate::pq::PqKeyId,
+        marks: &[[u8; 32]],
+        floor: impl Fn(u64) -> u64,
+    ) -> Result<u64, StoreError> {
+        self.atomically(|| {
+            for mark in marks {
+                self.conn
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO pq_sig_seen (scheme, hash, mark) VALUES (?1, ?2, ?3)",
+                    )?
+                    .execute(params![key.scheme, key.hash.as_slice(), mark.as_slice()])?;
+            }
+            let seen: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM pq_sig_seen WHERE scheme = ?1 AND hash = ?2",
+                params![key.scheme, key.hash.as_slice()],
+                |r| r.get(0),
+            )?;
+            let seen = seen as u64;
+            self.conn.execute(
+                "UPDATE pq_sig_counters SET used = MAX(used, ?3) WHERE scheme = ?1 AND hash = ?2",
+                params![key.scheme, key.hash.as_slice(), floor(seen) as i64],
+            )?;
+            Ok(seen)
+        })
     }
 
     /// Count one signature of `key` before it is made: the new count is on disk when this returns.
@@ -2471,6 +2548,35 @@ mod tests {
             0o600
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A commit is on the drive: `synchronous` FULL (2) everywhere, and `fullfsync` on iOS and macOS.
+    /// The statement is run and read back on every system.
+    #[test]
+    fn commits_are_synced_to_the_drive() {
+        let s = Store::open_in_memory().unwrap();
+        let read = |name: &str| -> i64 {
+            s.conn
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(read("synchronous"), 2);
+        // set by the store, not left to the default of the SQLite it was built with
+        for level in ["OFF", "NORMAL"] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!("PRAGMA synchronous={level};"))
+                .unwrap();
+            let opened = Store::init(conn).unwrap();
+            let now: i64 = opened
+                .conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(now, 2, "{level}");
+        }
+        let apple = cfg!(any(target_os = "ios", target_os = "macos"));
+        assert_eq!(read("fullfsync"), i64::from(apple));
+        full_fsync(&s.conn).unwrap();
+        assert_eq!((read("fullfsync"), read("synchronous")), (1, 2));
     }
 
     #[test]
@@ -2908,11 +3014,12 @@ mod tests {
     /// at commit b484876) opens, keeps every row, and gains the four tables at the same version.
     #[test]
     fn a_file_from_before_beta7_keeps_its_rows() {
-        const TABLES: [&str; 4] = [
+        const TABLES: [&str; 5] = [
             "multisig_accounts",
             "multisig_drafts",
             "multisig_utxos",
             "pq_sig_counters",
+            "pq_sig_seen",
         ];
         let dir = std::env::temp_dir().join(format!("yew-store-beta7-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3280,6 +3387,50 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// Signatures seen outside the store: each once, kept without a counter and across a reopen,
+    /// and a counter is lifted to their floor in the same call, never lowered, never made.
+    #[test]
+    fn seen_signatures_are_kept_and_lift_the_counter() {
+        let dir = std::env::temp_dir().join(format!("yew-store-seen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.sqlite");
+        let key = crate::pq::PqKeyId {
+            scheme: 3,
+            hash: [1; 32],
+        };
+        let other = crate::pq::PqKeyId {
+            hash: [2; 32],
+            ..key
+        };
+        let floor = |seen: u64| seen + 10;
+        let used = |s: &Store| s.pq_sig_counter(&key).unwrap().map(|c| c.used);
+        {
+            let s = Store::open(path.to_str().unwrap()).unwrap();
+            let seen = s.note_pq_signatures(&key, &[[7; 32], [8; 32], [7; 32]], floor);
+            assert_eq!(seen.unwrap(), 2);
+            assert_eq!(s.note_pq_signatures(&other, &[[7; 32]], floor).unwrap(), 1);
+            assert_eq!(used(&s), None, "noting starts no counter");
+        }
+        let s = Store::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(s.note_pq_signatures(&key, &[[8; 32]], floor).unwrap(), 2);
+        let start = PqSigCounter {
+            used: 5,
+            exact: false,
+        };
+        s.start_pq_sig_counter(&key, start).unwrap();
+        assert_eq!(s.note_pq_signatures(&key, &[], floor).unwrap(), 2);
+        assert_eq!(used(&s), Some(12), "lifted to the floor of what was seen");
+        assert_eq!(s.note_pq_signatures(&key, &[[9; 32]], floor).unwrap(), 3);
+        assert_eq!(used(&s), Some(13));
+        for _ in 0..4 {
+            s.reserve_pq_signature(&key, 99).unwrap();
+        }
+        assert_eq!(s.note_pq_signatures(&key, &[[9; 32]], floor).unwrap(), 3);
+        assert_eq!(used(&s), Some(17), "never lowered");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What a transaction spends is looked up through an index, also in a file from before it.

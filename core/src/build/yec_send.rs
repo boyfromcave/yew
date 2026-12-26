@@ -109,6 +109,9 @@ pub fn build_yec_send(
                 "an FN-DSA-512 (scheme 2) post-quantum address can be paid only once Falcon is active at the next block".into(),
             ));
         }
+        if id.scheme == crate::pq::SCHEME_BONSAI {
+            wallet.bonsai_usable_after(tip)?;
+        }
     }
     let total: i64 = inputs.iter().map(|u| u.value).sum();
     let mut fee = FEE_ZAT;
@@ -153,6 +156,7 @@ pub fn build_yec_send(
     let txid = tx.txid()?;
     // The gate sees the bytes that will be sent (D-W-5); `broadcast` runs it again.
     gate::check(path, &raw, |op| wallet.store.utxo_class(op).ok().flatten())?;
+    gate::check_network(wallet.network, &raw)?;
     Ok(YecSendPreview {
         to: to.to_string(),
         amount,
@@ -185,6 +189,7 @@ pub async fn broadcast(
     // when the server offers it; without the service (W-P1) the local layer and layer 3 below
     let path = send_path(wallet.network, &preview.to)?;
     gate::refuse_held_absent(validator, path, wallet.has_held_yed()?)?;
+    gate::check_network(wallet.network, &preview.raw)?;
     gate::confirm(validator, path, &preview.raw, |op| {
         wallet.store.utxo_class(op).ok().flatten()
     })
@@ -398,6 +403,43 @@ mod tests {
             1
         )
         .is_err());
+    }
+
+    /// YEC to a Bonsai address of a test network pays its script; never before PQREADY, and on
+    /// mainnet never.
+    #[test]
+    fn pays_a_bonsai_address_on_the_test_networks() {
+        let w = wallet_with(&[(50_000, UtxoClass::Yec)]);
+        let id = crate::pq::PqKeyId {
+            scheme: crate::pq::SCHEME_BONSAI,
+            hash: [7; 32],
+        };
+        let to = keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+        // not before Bonsai's first block: the coin could not be spent
+        let send = |tip| build_yec_send(&w, &to, 20_000, false, false, tip, 0x5051_5231);
+        let e = send(100).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot be used on this network yet"),
+            "{e}"
+        );
+        w.set_regtest_bonsai_height(Some(102)).unwrap();
+        let e = send(100).unwrap_err();
+        assert!(e.to_string().contains("from block 102 on"), "{e}");
+        send(101).unwrap();
+        w.set_regtest_bonsai_height(Some(101)).unwrap();
+        let e = build_yec_send(&w, &to, 20_000, false, false, 100, 1).unwrap_err();
+        assert!(e.to_string().contains("PQREADY upgrade is active"), "{e}");
+        let p = build_yec_send(&w, &to, 20_000, false, false, 100, 0x5051_5231).unwrap();
+        let (tx, _) = Transaction::parse(&p.raw).unwrap();
+        let script = crate::pq::pqpkh_script(&id).unwrap();
+        assert_eq!(
+            (tx.vout[0].value, &tx.vout[0].script_pubkey),
+            (20_000, &script)
+        );
+        assert_eq!(keys::encode_pq_yec(Network::Mainnet, &id), None);
+        let main = keys::pq_yec_form(Network::Mainnet, &id).unwrap();
+        let e = send_path(Network::Mainnet, &main).unwrap_err().to_string();
+        assert!(e.contains("test networks"), "{e}");
     }
 
     /// D-Q-20: YEC to a post-quantum `sq…`/`rq…` pays a `TX_PQPKH` (the regtest pair from a

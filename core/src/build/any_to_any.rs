@@ -56,7 +56,8 @@ pub const SAPLING_OUTPUT_BYTES: usize = 948;
 /// The Sapling binding signature.
 pub const SAPLING_BINDING_SIG_BYTES: usize = 64;
 /// The schemes a balance split reports, always both and in this order (beta2 item 15; ycashd's
-/// `PQ_BALANCE_SCHEMES`): SLH-DSA-SHA2-128s, then FN-DSA-512.
+/// `PQ_BALANCE_SCHEMES`): SLH-DSA-SHA2-128s, then FN-DSA-512. yewd indexes [`TypeSplit::pq`] with
+/// them, so Bonsai is not among them; its part is [`TypeSplit::bonsai`].
 pub const PQ_BALANCE_SCHEMES: [u8; 2] = [pq::SCHEME_SLH_DSA_SHA2_128S, pq::SCHEME_FN_DSA_512];
 
 /// ycashd's `FormatMoney`: at least two decimals, trailing zeros dropped (`1.00`, `0.0001`).
@@ -178,21 +179,19 @@ pub fn checked_total(amounts: impl Iterator<Item = i64>) -> Result<i64, PlanErro
 }
 
 /// One post-quantum input's serialized size (`PQSpendInputSize`): the outpoint and sequence (40),
-/// the scriptSig's compact size and the chunked pushes. The node counts nothing for scheme 3.
-// A Bonsai spend needs `plain_sig_pushes_size` here (41 becomes 7,945), and `pq_coin_of` with it in
-// `script_sig_size`. `dust_threshold` stays the node's.
+/// the scriptSig's compact size and the chunked pushes (7,945 for Bonsai).
 pub fn pq_input_size(scheme: u8) -> usize {
-    let ss = pq::pq_sig_pushes_size(scheme).unwrap_or(0);
+    let ss = pq::plain_sig_pushes_size(scheme).unwrap_or(0);
     40 + if ss > 252 { 3 } else { 1 } + ss
 }
 
 /// `GetPQDustThreshold` at `ONE_THIRD_DUST_THRESHOLD_RATE` (100 zat/kB): 3 × the fee of the output
-/// plus the input that spends it, the input a post-quantum spend for `TX_PQPKH`, 148 bytes otherwise
-/// (`CTxOut::GetDustThreshold`: 54 zat for P2PKH, 57 for a scheme 3 output, which the node's
-/// `Solver` does not know).
+/// plus the input that spends it, the input a post-quantum spend for `TX_PQPKH` (scheme 3 included:
+/// the wallet pays a Bonsai output only where the node is built with Bonsai, whose `Solver` knows
+/// it), 148 bytes otherwise (`CTxOut::GetDustThreshold`: 54 zat for P2PKH, 57 for a multisig output).
 pub fn dust_threshold(script: &[u8]) -> i64 {
     let out = 8 + if script.len() > 252 { 3 } else { 1 } + script.len();
-    let input = match pq::pqpkh_of(script) {
+    let input = match pq::pq_coin_of(script) {
         Some(id) => pq_input_size(id.scheme),
         None => 148,
     };
@@ -202,8 +201,8 @@ pub fn dust_threshold(script: &[u8]) -> i64 {
 /// The scriptSig a wallet coin's input will carry: a post-quantum signature's pushes for
 /// `TX_PQPKH`, the P2PKH maximum otherwise.
 pub fn script_sig_size(script: &[u8]) -> usize {
-    match pq::pqpkh_of(script) {
-        Some(id) => pq::pq_sig_pushes_size(id.scheme).unwrap_or(MAX_P2PKH_SCRIPT_SIG),
+    match pq::pq_coin_of(script) {
+        Some(id) => pq::plain_sig_pushes_size(id.scheme).unwrap_or(MAX_P2PKH_SCRIPT_SIG),
         None => MAX_P2PKH_SCRIPT_SIG,
     }
 }
@@ -301,17 +300,23 @@ pub struct TypeSplit {
     pub transparent: i64,
     /// The `TX_PQPKH` part by scheme number (index 1 SLH-DSA, 2 FN-DSA-512; 0 unused).
     pub pq: [i64; 3],
+    /// The Bonsai (scheme 3) part, counted as ECC (as the node).
+    pub bonsai: i64,
     /// The Falcon multisig part.
     pub multisig: i64,
 }
 
 impl TypeSplit {
-    /// Count a coin of `value` zat paying `script`. As the node's `PQSchemeOfScript`, a script of
-    /// scheme 3 is not post-quantum here: only a watched one can reach this, and it counts as ECC.
+    /// Count a coin of `value` zat paying `script`. A scheme 3 coin goes to [`TypeSplit::bonsai`],
+    /// which stays out of [`TypeSplit::pq_total`]: the node's `PQSchemeOfScript` (ycash6
+    /// `src/wallet/rpcwallet.cpp`) matches `OP_1`/`OP_2` only, so `GetWalletBalanceSplit` counts a
+    /// Bonsai coin as ECC, with or without Bonsai built.
     pub fn add(&mut self, script: &[u8], value: i64) {
         self.transparent += value;
-        if let Some(id) = pq::pqpkh_of(script) {
-            if let Some(slot) = self.pq.get_mut(id.scheme as usize) {
+        if let Some(id) = pq::pq_coin_of(script) {
+            if id.scheme == pq::SCHEME_BONSAI {
+                self.bonsai += value;
+            } else if let Some(slot) = self.pq.get_mut(id.scheme as usize) {
                 *slot += value;
             }
         } else if crate::script::pq_multisig_hash(script).is_some() {
@@ -319,18 +324,23 @@ impl TypeSplit {
         }
     }
 
-    /// The post-quantum part: every registered scheme and Falcon multisig.
+    /// The post-quantum part: schemes 1 and 2 and Falcon multisig, which is post-quantum (the
+    /// rule this wallet follows; Bonsai is not counted, as the node's `PQSchemeOfScript` reads
+    /// `OP_1`/`OP_2` only).
     pub fn pq_total(&self) -> i64 {
         self.pq[1] + self.pq[2] + self.multisig
     }
 
-    /// The ECC (P2PKH and any other non-PQ script) part.
+    /// The ECC part: P2PKH, any other non-post-quantum script and Bonsai.
     pub fn ecc(&self) -> i64 {
         self.transparent - self.pq_total()
     }
 
     /// The part of `scheme` (0 outside the registry); multisig coins are in none.
     pub fn scheme(&self, scheme: u8) -> i64 {
+        if scheme == pq::SCHEME_BONSAI {
+            return self.bonsai;
+        }
         self.pq.get(scheme as usize).copied().unwrap_or(0)
     }
 }
@@ -615,7 +625,7 @@ pub(crate) fn plan_pq_source_sharing<K: Clone>(
     for pq_first in [false, true] {
         for r in recipients {
             if let Some(s) = &r.script {
-                if pq::pqpkh_of(s).is_some() == pq_first {
+                if pq::pq_coin_of(s).is_some() == pq_first {
                     t_outs.push((s.clone(), r.amount));
                 }
             }
@@ -872,21 +882,34 @@ mod tests {
         assert_eq!(dust_threshold(&pq_script(1, 0)), 2406);
         assert_eq!(dust_threshold(&pq_script(2, 0)), 498);
         // ycash6 `GetPQDustThreshold`: `CTxOut::GetDustThreshold` for what the `Solver` does not know
-        assert_eq!(dust_threshold(&pq_script(3, 0)), 57);
         let multisig = crate::script::pq_multisig_script(&[0; 32]);
         assert_eq!(dust_threshold(&multisig), 57);
-        // nothing here spends either, so both get the P2PKH size
+        // nothing here spends a multisig coin, so it gets the P2PKH size
         for (spk, size) in [
             (p2pkh.clone(), 108),
             (pq_script(1, 0), 7_938),
             (pq_script(2, 0), 1_577),
-            (pq_script(3, 0), 108),
+            (pq_script(3, 0), 7_902),
             (multisig, 108),
         ] {
             assert_eq!(script_sig_size(&spk), size, "{spk:02x?}");
             assert_eq!(crate::tx::script_sig_size_bound(&spk), size, "{spk:02x?}");
         }
-        assert_eq!(pq_input_size(1), crate::params::pq_spend_input_size(1));
+        // one size for an input wherever it is priced: every scheme, and none for an unknown one
+        for scheme in 0..=4 {
+            let priced = crate::params::pq_spend_input_size(scheme);
+            let known = (1..=3).contains(&scheme);
+            assert_eq!(priced, if known { pq_input_size(scheme) } else { 0 });
+        }
+        assert_eq!(crate::params::pq_spend_input_size(3), 7_945);
+        // Bonsai: 7,902 bytes of pushes, 7,945 the input (ycash6 `gen_pq_combined_vectors.py`)
+        assert_eq!(pq_input_size(3), 7_945);
+        assert_eq!(script_sig_size(&pq_script(3, 0)), 7_902);
+        assert_eq!(crate::tx::script_sig_size_bound(&pq_script(3, 0)), 7_902);
+        assert_eq!(
+            dust_threshold(&pq_script(3, 0)),
+            3 * (100 * (44 + 7_945) / 1000)
+        );
         assert_eq!(checked_total([MAX_MONEY].into_iter()), Ok(MAX_MONEY));
         assert_eq!(
             checked_total([MAX_MONEY, 1].into_iter()),
@@ -906,13 +929,13 @@ mod tests {
         // ycash6 `PQSchemeOfScript`: OP_1 and OP_2 only, the rest of the total is ECC
         s.add(&pq_script(3, 3), 1_000);
         assert_eq!((s.transparent, s.ecc(), s.pq), (1_579, 1_500, [0, 70, 9]));
-        // multisig is post-quantum, not ECC
+        // Falcon multisig is post-quantum, not ECC
         s.add(&multisig_script(), 20_000);
         assert_eq!(
             (s.transparent, s.ecc(), s.pq_total()),
             (21_579, 1_500, 20_079)
         );
-        assert_eq!((s.scheme(3), s.multisig), (0, 20_000));
+        assert_eq!((s.scheme(3), s.multisig), (1_000, 20_000));
         assert_eq!((s.scheme(1), s.scheme(2)), (70, 9));
     }
 

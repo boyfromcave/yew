@@ -30,7 +30,7 @@ use crate::params::{Network, GAP_LIMIT};
 use crate::shielded::{Shielded, ShieldedError};
 use crate::shielded_keys::{SaplingAccount, ShieldedKeyError};
 use crate::store::{
-    AddressRow, MintRow, Store, StoreError, VaultRow, CHAIN_COSIGNER, CHAIN_IMPORTED,
+    AddressRow, MintRow, PqSigCounter, Store, StoreError, VaultRow, CHAIN_COSIGNER, CHAIN_IMPORTED,
 };
 use crate::tx::TxError;
 
@@ -128,6 +128,11 @@ pub struct Wallet {
     /// The server's post-quantum terms as last read (`params.pq`, rpcversion 7): the size fee
     /// rate and the Falcon activation ([`Wallet::pq_terms`]).
     pq_terms: std::sync::Mutex<crate::build::terms::PqTerms>,
+    /// Regtest only: the node's `-pqbonsaiheight`, when the shell was told it
+    /// ([`Wallet::set_regtest_bonsai_height`]). Not kept in the file.
+    regtest_bonsai_height: std::sync::Mutex<Option<u64>>,
+    /// The indices whose cached Bonsai id was compared with the key since this wallet was opened.
+    bonsai_checked: std::sync::Mutex<std::collections::HashSet<u32>>,
     /// Why the last server's terms were refused ([`Wallet::note_server_params`]), `None` once a
     /// server's terms were accepted: a post-quantum send refuses with it rather than price itself
     /// on older terms (review YEW-REVIEW-3 M1).
@@ -178,6 +183,27 @@ impl CosignerKeyRef {
     pub fn chain_index(self) -> (u32, u32) {
         (CHAIN_COSIGNER, self.0)
     }
+}
+
+/// Signatures added to the count of a Bonsai key's signatures the wallet was shown, when its
+/// counter starts and whenever it is lifted: half its limit. The chain does not show what was signed
+/// and never handed out, nor what another copy of the phrase signs meanwhile. With half, one store
+/// makes at most 2^20 signatures with a key, so two stores of this wallet stay within the 2^21
+/// together. Three or more that a server hides the spends from, or a node wallet with the same
+/// phrase (it starts 1,024 above the chain and does not follow it), are outside that guarantee:
+/// the count is a lower bound. The key weakens slowly past its limit, with no cliff, and the half
+/// that is left is far more than a wallet key spends coins.
+pub const BONSAI_RESTORE_MARGIN: u64 = 1 << 20;
+
+/// A counted Bonsai signature ([`Wallet::sign_bonsai_digest`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BonsaiSignature {
+    /// 7,812 bytes, no hashtype.
+    pub signature: Vec<u8>,
+    /// The public key.
+    pub public_key: [u8; crate::bonsai::PUBLIC_KEY_SIZE],
+    /// Its number in the key's life. No other signature of this store has it.
+    pub number: u64,
 }
 
 /// The wrapping key, wiped on drop (`Wallet` itself stays `Drop`-free so a test can move its
@@ -357,6 +383,8 @@ impl Wallet {
             falcon_ids: std::sync::Mutex::new(HashMap::new()),
             pq_terms: std::sync::Mutex::new(stored_terms),
             terms_refused: std::sync::Mutex::new(None),
+            regtest_bonsai_height: std::sync::Mutex::new(None),
+            bonsai_checked: std::sync::Mutex::new(std::collections::HashSet::new()),
             shared_refused: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "share-for-test"))]
             share_from_for_test: std::sync::Mutex::new(None),
@@ -574,6 +602,344 @@ impl Wallet {
     /// Re-derived on every use, never stored.
     pub fn cosigner_key(&self, key: CosignerKeyRef) -> crate::pq::PqKey {
         self.pq_root.cosigner_key(key.index())
+    }
+
+    // ---- Bonsai keys (post-quantum scheme 3)
+
+    /// Bonsai keys are made and used on the test networks only.
+    fn bonsai_allowed(&self) -> Result<(), WalletError> {
+        match self.network {
+            Network::Mainnet => Err(WalletError::Other(
+                "pqbonsai-not-active: mainnet has no Bonsai".into(),
+            )),
+            Network::Testnet | Network::Regtest => Ok(()),
+        }
+    }
+
+    /// The first block that may pay to or spend from a Bonsai address: the network's
+    /// ([`Network::pq_first_use_height`]); `None` while it has none, and then nothing does. Regtest
+    /// has no height of its own and takes the one it was told.
+    pub fn bonsai_first_use_height(&self) -> Option<u64> {
+        let compiled = self
+            .network
+            .pq_first_use_height(crate::params::PqFeature::Bonsai);
+        match self.network {
+            Network::Regtest => {
+                let told = self.regtest_bonsai_height.lock();
+                compiled.or(*told.unwrap_or_else(|e| e.into_inner()))
+            }
+            Network::Mainnet | Network::Testnet => compiled,
+        }
+    }
+
+    /// Regtest: the node's `-pqbonsaiheight` (`None`: it has none). Refused on the other networks,
+    /// whose height is compiled in.
+    pub fn set_regtest_bonsai_height(&self, height: Option<u64>) -> Result<(), WalletError> {
+        if self.network != Network::Regtest {
+            return Err(WalletError::Other(
+                "the Bonsai height of this network is not set by hand".into(),
+            ));
+        }
+        *self
+            .regtest_bonsai_height
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = height;
+        Ok(())
+    }
+
+    /// Refuses unless the block after `tip` may hold a payment to a Bonsai address or a spend from
+    /// one. Every builder asks this before it selects a coin or counts a signature: a coin paid
+    /// there earlier cannot be spent, and a spend made earlier uses up signatures for nothing.
+    pub fn bonsai_usable_after(&self, tip: u64) -> Result<(), WalletError> {
+        self.bonsai_allowed()?;
+        let next = tip.saturating_add(1);
+        match self.bonsai_first_use_height() {
+            Some(first) if next >= first => Ok(()),
+            Some(first) => Err(WalletError::Other(format!(
+                "pqbonsai-not-active: Bonsai addresses can be used from block {first} on, the next block is {next}"
+            ))),
+            None => Err(WalletError::Other(
+                "pqbonsai-not-active: Bonsai addresses cannot be used on this network yet".into(),
+            )),
+        }
+    }
+
+    /// The id of the Bonsai key paired with the external key at `index`, the pairing rule of
+    /// [`Wallet::pq_owner_key`]. Cached in the store, as the key is not free to make; signing makes
+    /// the key again and checks it.
+    pub fn bonsai_key_id(&self, index: u32) -> Result<crate::pq::PqKeyId, WalletError> {
+        self.bonsai_allowed()?;
+        let cache = format!("bonsai_id:{index}");
+        let stored = self.store.meta(&cache)?.and_then(|h| keys::unhex(&h).ok());
+        if let Some(id) = stored.and_then(|b| crate::pq::PqKeyId::from_bytes(&b)) {
+            if id.scheme == crate::pq::SCHEME_BONSAI {
+                return Ok(id);
+            }
+        }
+        let id = crate::bonsai::BonsaiKey::derive(&self.pq_root, index).id();
+        self.store.set_meta(&cache, &keys::hex(&id.to_bytes()))?;
+        Ok(id)
+    }
+
+    /// What a cached Bonsai id that is not its key's is answered with. Not "delete the cache": a
+    /// new file also forgets what the key signed and never confirmed.
+    fn wrong_cached_bonsai_id(index: u32) -> WalletError {
+        WalletError::Other(format!(
+            "the cached Bonsai id of key {index} does not match its key: the wallet file is damaged. Restore it from a backup, or from the phrase after its Bonsai coins were moved"
+        ))
+    }
+
+    /// The Bonsai address (`tqb…`/`rqb…`) of [`Wallet::bonsai_key_id`]. Not to be shown before the
+    /// block [`Wallet::bonsai_first_use_height`]: a coin sent there earlier cannot be spent. The
+    /// cached id is checked against the key here, once for each open wallet: an address of a
+    /// changed cache would be one the wallet cannot spend from.
+    pub fn bonsai_address(&self, index: u32) -> Result<String, WalletError> {
+        let id = self.bonsai_key_id(index)?;
+        let mut checked = self
+            .bonsai_checked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !checked.contains(&index) {
+            if crate::bonsai::BonsaiKey::derive(&self.pq_root, index).id() != id {
+                return Err(Wallet::wrong_cached_bonsai_id(index));
+            }
+            checked.insert(index);
+        }
+        drop(checked);
+        keys::encode_pq_yec(self.network, &id)
+            .ok_or_else(|| WalletError::Other("no Bonsai address on this network".into()))
+    }
+
+    /// Every own Bonsai key id with the index of the external key it is paired with (the
+    /// gap-scanned set, so a restore finds the coins of every used receive key).
+    pub fn own_bonsai_keys(&self) -> Result<HashMap<crate::pq::PqKeyId, u32>, WalletError> {
+        self.store
+            .addresses()?
+            .into_iter()
+            .filter(|r| r.hd_chain() == Some(Chain::External))
+            .map(|r| Ok((self.bonsai_key_id(r.index)?, r.index)))
+            .collect()
+    }
+
+    /// The counter a key with `seen` signatures outside this store is never below:
+    /// [`BONSAI_RESTORE_MARGIN`] above them, at most the key's limit.
+    fn bonsai_floor(seen: u64) -> u64 {
+        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+        seen.saturating_add(BONSAI_RESTORE_MARGIN).min(limit)
+    }
+
+    /// Whether input `index` of `tx` counts as a signature of the own Bonsai key `id`, whose public
+    /// key and signature (with its hash type) the input carries. `amount` is the spent coin's, from
+    /// a transaction whose id was computed here, or `None`.
+    ///
+    /// It counts unless it is proven not to be one: its length is not a signature's, or it does not
+    /// verify over the input's own digest. What cannot be checked counts (an unknown coin, a
+    /// shielded part, another hash type): a count too many wastes one signature of the key, a count
+    /// too few can lose money.
+    fn bonsai_signature_counts(
+        id: &crate::pq::PqKeyId,
+        tx: &crate::tx::Transaction,
+        index: usize,
+        (sig, pk): (&[u8], &[u8]),
+        amount: Option<i64>,
+    ) -> bool {
+        let Some((hash_type, sig)) = sig.split_last() else {
+            return false;
+        };
+        if sig.len() != crate::pq::sig_size(crate::pq::SCHEME_BONSAI) {
+            return false;
+        }
+        let plain = crate::tx::Transaction::new_v4();
+        let checkable = u32::from(*hash_type) == crate::params::SIGHASH_ALL
+            && (tx.header, tx.version_group_id) == (plain.header, plain.version_group_id);
+        let (Some(amount), true, Some(script)) = (amount, checkable, crate::pq::pqpkh_script(id))
+        else {
+            return true;
+        };
+        for branch in crate::params::UPGRADES_AFTER_CANOPY {
+            let hash_type = crate::params::SIGHASH_ALL;
+            let Ok(digest) = tx.sighash(index, &script, amount, hash_type, branch) else {
+                return true;
+            };
+            if crate::bonsai::verify(pk, sig, &digest) == Ok(true) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remember every signature of an own Bonsai key that `txs` carry (each with its id), and lift
+    /// the counters that exist. To be called with every transaction the wallet is shown, confirmed
+    /// or not, in any order and any number of times: a signature seen once is counted for good,
+    /// and once. `amount_of` is the value of a coin, known from a transaction whose id was computed
+    /// from its bytes (never a server's word), or `None`. Outside `Store::atomically`.
+    pub fn note_bonsai_signatures(
+        &self,
+        txs: &[(&crate::tx::Transaction, [u8; 32])],
+        amount_of: &dyn Fn(&crate::tx::OutPoint) -> Option<i64>,
+    ) -> Result<(), WalletError> {
+        if self.network == Network::Mainnet {
+            return Ok(());
+        }
+        let mut own: Option<HashMap<crate::pq::PqKeyId, u32>> = None;
+        let mut marks: HashMap<crate::pq::PqKeyId, Vec<[u8; 32]>> = HashMap::new();
+        for (tx, _) in txs {
+            for (index, input) in tx.vin.iter().enumerate() {
+                let Some((sig, pk)) = crate::pq::parse_pqpkh_script_sig(&input.script_sig) else {
+                    continue;
+                };
+                if pk.len() != crate::bonsai::PUBLIC_KEY_SIZE {
+                    continue;
+                }
+                let id = crate::pq::PqKeyId::of(crate::pq::SCHEME_BONSAI, &pk);
+                let own = match &own {
+                    Some(own) => own,
+                    None => own.insert(self.own_bonsai_keys()?),
+                };
+                if !own.contains_key(&id) {
+                    continue;
+                }
+                let amount = amount_of(&input.prevout);
+                if Wallet::bonsai_signature_counts(&id, tx, index, (&sig, &pk), amount) {
+                    let mark = crate::tx::blake2b_256(b"YEW_BonsaiSigSee", &sig);
+                    marks.entry(id).or_default().push(mark);
+                }
+            }
+        }
+        for (id, marks) in marks {
+            self.store
+                .note_pq_signatures(&id, &marks, Wallet::bonsai_floor)?;
+        }
+        Ok(())
+    }
+
+    /// Start the signature counter of the own key `id`, or raise it: call this after each complete
+    /// read of the key's history, outside `Store::atomically`. Until the first call the key does
+    /// not sign. `txs` are transactions to note first, as [`Wallet::note_bonsai_signatures`] does
+    /// with no coin known.
+    ///
+    /// The count is never below [`BONSAI_RESTORE_MARGIN`] above the key's signatures the wallet was
+    /// ever shown. A phrase that is new looks like one restored, so every key starts this way and
+    /// none is `exact`.
+    pub fn start_bonsai_counter(
+        &self,
+        id: &crate::pq::PqKeyId,
+        txs: &[crate::tx::Transaction],
+    ) -> Result<PqSigCounter, WalletError> {
+        self.bonsai_allowed()?;
+        if !self.own_bonsai_keys()?.contains_key(id) {
+            return Err(WalletError::Other("not a Bonsai key of this wallet".into()));
+        }
+        // a transaction without an id of its own (a shielded part was cut off) still has its signatures
+        let with_ids: Vec<(&crate::tx::Transaction, [u8; 32])> = txs
+            .iter()
+            .map(|tx| (tx, tx.txid().unwrap_or_default()))
+            .collect();
+        self.note_bonsai_signatures(&with_ids, &|_| None)?;
+        let seen = self
+            .store
+            .note_pq_signatures(id, &[], Wallet::bonsai_floor)?;
+        let start = PqSigCounter {
+            used: Wallet::bonsai_floor(seen),
+            exact: false,
+        };
+        self.store.start_pq_sig_counter(id, start)?;
+        // Another copy of the wallet signed, or this file is an older one: one statement lifts it.
+        self.store
+            .note_pq_signatures(id, &[], Wallet::bonsai_floor)?;
+        Ok(self.store.pq_sig_counter(id)?.unwrap_or(start))
+    }
+
+    /// Refuses unless the own Bonsai key `id` has `wanted` signatures left: asked before the first
+    /// input of a transaction is signed, so that a refusal at a later one has not used up the
+    /// signatures of those before it.
+    pub fn bonsai_signatures_left(
+        &self,
+        id: &crate::pq::PqKeyId,
+        wanted: usize,
+    ) -> Result<(), WalletError> {
+        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+        let counter = self
+            .store
+            .pq_sig_counter(id)?
+            .ok_or(StoreError::SignatureLimit("it has no signature counter"))?;
+        if limit.saturating_sub(counter.used) < wanted as u64 {
+            return Err(StoreError::SignatureLimit(
+                "it has not enough signatures left for every input",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Sign the 32-byte sighash `digest` with the own Bonsai key `id`, for the block after `tip`:
+    /// the signature (no hashtype), the public key, and the signature's number, which is on disk
+    /// before the signature is made. Refused, and nothing counted, before Bonsai's first block.
+    pub fn sign_bonsai_digest(
+        &self,
+        id: &crate::pq::PqKeyId,
+        digest: &[u8; 32],
+        tip: u64,
+    ) -> Result<BonsaiSignature, WalletError> {
+        self.sign_bonsai_with(id, tip, |key| key.sign(digest))
+    }
+
+    /// [`Wallet::sign_bonsai_digest`] with the signer given (a test looks at the store from there).
+    fn sign_bonsai_with(
+        &self,
+        id: &crate::pq::PqKeyId,
+        tip: u64,
+        signer: impl FnOnce(&crate::bonsai::BonsaiKey) -> Result<Vec<u8>, crate::bonsai::SignerFault>,
+    ) -> Result<BonsaiSignature, WalletError> {
+        self.bonsai_usable_after(tip)?;
+        let index = *self
+            .own_bonsai_keys()?
+            .get(id)
+            .ok_or_else(|| WalletError::Other("not a Bonsai key of this wallet".into()))?;
+        let key = crate::bonsai::BonsaiKey::derive(&self.pq_root, index);
+        if key.id() != *id {
+            return Err(Wallet::wrong_cached_bonsai_id(index));
+        }
+        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+        // Nothing between here and the signature may give the number back, an error included.
+        let number = self.store.reserve_pq_signature(id, limit)?;
+        let signature = signer(&key).map_err(|e| WalletError::Other(e.to_string()))?;
+        Ok(BonsaiSignature {
+            signature,
+            public_key: key.public_key(),
+            number,
+        })
+    }
+
+    /// Sign input `index` of `tx` (no shielded part), which spends a coin of `amount` zat at the own
+    /// Bonsai `script_pubkey`, `SIGHASH_ALL` under `branch_id`, the branch of the block after `tip`,
+    /// and set its scriptSig. Refused before Bonsai's first block
+    /// ([`Wallet::bonsai_usable_after`]).
+    pub fn sign_bonsai_input(
+        &self,
+        tx: &mut crate::tx::Transaction,
+        index: usize,
+        script_pubkey: &[u8],
+        amount: i64,
+        tip: u64,
+        branch_id: u32,
+    ) -> Result<(), WalletError> {
+        self.bonsai_usable_after(tip)?;
+        if !crate::params::pq_active(branch_id) {
+            return Err(WalletError::Other(
+                "pqbonsai-not-active: the next block has no post-quantum signatures".into(),
+            ));
+        }
+        let id = crate::pq::pq_coin_of(script_pubkey)
+            .filter(|id| id.scheme == crate::pq::SCHEME_BONSAI)
+            .ok_or_else(|| WalletError::Other("the coin is not a Bonsai coin".into()))?;
+        let hash_type = crate::params::SIGHASH_ALL;
+        let digest = tx.sighash(index, script_pubkey, amount, hash_type, branch_id)?;
+        let mut s = self.sign_bonsai_digest(&id, &digest, tip)?;
+        s.signature.push(hash_type as u8);
+        tx.vin[index].script_sig =
+            crate::pq::pqpkh_script_sig(&s.signature, &s.public_key).map_err(TxError::from)?;
+        Ok(())
     }
 
     // ---- Falcon YED holders (TOK-PQ)
@@ -1325,6 +1691,26 @@ pub(crate) fn unix_day() -> i64 {
 mod tests {
     use super::*;
 
+    /// Mainnet makes no Bonsai key and uses no Bonsai address, on its own guard
+    /// (`bonsai_allowed`), whatever height the network may carry.
+    #[test]
+    fn mainnet_refuses_bonsai_by_its_own_guard() {
+        let seed = crate::keys::seed_from_mnemonic(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "",
+        )
+        .unwrap();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let w = Wallet::from_parts(store, Network::Mainnet, &seed, None).unwrap();
+        for e in [
+            w.bonsai_allowed().unwrap_err(),
+            w.bonsai_key_id(0).unwrap_err(),
+            w.bonsai_usable_after(u64::MAX - 1).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("mainnet has no Bonsai"), "{e}");
+        }
+    }
+
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     fn wallet() -> Wallet {
@@ -1440,6 +1826,173 @@ mod tests {
         };
         assert!(w.store.insert_address(&as_address).is_err());
         assert_eq!(w.addresses().unwrap().len(), rows.len());
+    }
+
+    /// The signature's number is on disk, for another opener of the file, when the signer starts, and
+    /// stays used when the signer fails or the process dies in it.
+    #[test]
+    fn a_bonsai_signature_is_counted_on_disk_before_it_is_made() {
+        let dir = std::env::temp_dir().join(format!("yew-bonsai-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.sqlite");
+        let p = path.to_str().unwrap();
+        let open = || {
+            let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
+            let w =
+                Wallet::from_parts(Store::open(p).unwrap(), Network::Regtest, &seed, None).unwrap();
+            w.set_regtest_bonsai_height(Some(101)).unwrap();
+            w
+        };
+        let w = open();
+        let id = w.bonsai_key_id(0).unwrap();
+        let used = |s: &Store| s.pq_sig_counter(&id).unwrap().unwrap().used;
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        let first = BONSAI_RESTORE_MARGIN + 1;
+        let on_disk = std::cell::Cell::new(0);
+        let failed = w.sign_bonsai_with(&id, 100, |_| {
+            on_disk.set(used(&Store::open(p).unwrap()));
+            Err(crate::bonsai::SignerFault)
+        });
+        assert_eq!(on_disk.get(), first, "counted before the signer ran");
+        let e = failed.unwrap_err().to_string();
+        assert!(e.starts_with("pqbonsai-signer-fault"), "{e}");
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            w.sign_bonsai_with(&id, 100, |_| panic!("the process dies here"))
+        }));
+        assert!(died.is_err());
+        drop(w);
+        let w = open();
+        assert_eq!(used(&w.store), first + 1);
+        assert_eq!(
+            w.sign_bonsai_digest(&id, &[1; 32], 100).unwrap().number,
+            first + 2
+        );
+        // not inside a transaction, which could take the count back
+        let nested = w
+            .store
+            .atomically(|| w.sign_bonsai_digest(&id, &[2; 32], 100));
+        assert!(matches!(
+            nested,
+            Err(WalletError::Store(StoreError::SignatureLimit(_)))
+        ));
+        assert_eq!(used(&w.store), first + 2);
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bonsai is used from its first block on, the network's own (`Network::pq_first_use_height`):
+    /// before it, and on a network without one, nothing is signed and nothing counted. Only regtest
+    /// takes a height it is told.
+    #[test]
+    fn bonsai_signs_only_from_its_first_block() {
+        use crate::params::PqFeature;
+        let w = wallet();
+        let id = w.bonsai_key_id(0).unwrap();
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        let used = || w.store.pq_sig_counter(&id).unwrap().unwrap().used;
+        let script = crate::pq::pqpkh_script(&id).unwrap();
+        let mut tx = crate::tx::Transaction::new_v4();
+        tx.vin.push(crate::tx::TxIn::new(crate::tx::OutPoint {
+            txid: [1; 32],
+            n: 0,
+        }));
+        let branch = crate::params::PQREADY_BRANCH_ID;
+        let refused = |tip: u64, tx: &mut crate::tx::Transaction| {
+            let before = (used(), tx.clone());
+            let texts = [
+                w.bonsai_usable_after(tip).unwrap_err().to_string(),
+                w.sign_bonsai_digest(&id, &[1; 32], tip)
+                    .unwrap_err()
+                    .to_string(),
+                w.sign_bonsai_input(tx, 0, &script, 5, tip, branch)
+                    .unwrap_err()
+                    .to_string(),
+            ];
+            assert_eq!((used(), tx.clone()), before, "nothing counted or signed");
+            assert!(texts.iter().all(|t| *t == texts[0]), "{texts:?}");
+            texts[0].clone()
+        };
+        // no height: never
+        assert_eq!(w.bonsai_first_use_height(), None);
+        let none = "pqbonsai-not-active: Bonsai addresses cannot be used on this network yet";
+        assert_eq!(refused(0, &mut tx), none);
+        assert_eq!(refused(u64::MAX, &mut tx), none);
+        // a height: from the block before it on
+        w.set_regtest_bonsai_height(Some(200)).unwrap();
+        assert_eq!(w.bonsai_first_use_height(), Some(200));
+        let early = "pqbonsai-not-active: Bonsai addresses can be used from block 200 on, the next block is 199";
+        assert_eq!(refused(198, &mut tx), early);
+        let start = used();
+        w.bonsai_usable_after(199).unwrap();
+        w.sign_bonsai_digest(&id, &[1; 32], 199).unwrap();
+        w.sign_bonsai_input(&mut tx, 0, &script, 5, 200, branch)
+            .unwrap();
+        assert_eq!(used(), start + 2);
+        w.set_regtest_bonsai_height(None).unwrap();
+        assert_eq!(refused(500, &mut tx), none);
+
+        // the other networks have the compiled height, today none, and take no other
+        for network in [Network::Testnet, Network::Mainnet] {
+            let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
+            let w = Wallet::from_parts(Store::open_in_memory().unwrap(), network, &seed, None);
+            let w = w.unwrap();
+            let e = w.set_regtest_bonsai_height(Some(1)).unwrap_err();
+            assert!(e.to_string().contains("not set by hand"), "{e}");
+            let compiled = network.pq_first_use_height(PqFeature::Bonsai);
+            assert_eq!((w.bonsai_first_use_height(), compiled), (None, None));
+            assert!(w.bonsai_usable_after(1_000_000).is_err(), "{network:?}");
+        }
+    }
+
+    /// A counter starts and is lifted to the margin above what was seen, and never above the key's
+    /// limit, where it signs no more.
+    #[test]
+    fn the_counter_floor_is_capped_at_the_limit() {
+        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+        assert_eq!(Wallet::bonsai_floor(0), BONSAI_RESTORE_MARGIN);
+        assert_eq!(Wallet::bonsai_floor(3), BONSAI_RESTORE_MARGIN + 3);
+        assert_eq!(
+            Wallet::bonsai_floor(limit - BONSAI_RESTORE_MARGIN - 1),
+            limit - 1
+        );
+        for seen in [limit - BONSAI_RESTORE_MARGIN, limit, u64::MAX] {
+            assert_eq!(Wallet::bonsai_floor(seen), limit, "{seen}");
+        }
+    }
+
+    /// A cached id that is not its key's signs nothing and uses no signature.
+    #[test]
+    fn a_wrong_cached_bonsai_id_does_not_sign() {
+        let w = wallet();
+        w.set_regtest_bonsai_height(Some(101)).unwrap();
+        let wrong = w.bonsai_key_id(1).unwrap();
+        let hex = keys::hex(&wrong.to_bytes());
+        w.store.set_meta("bonsai_id:0", &hex).unwrap();
+        w.store.set_meta("bonsai_id:1", "").unwrap();
+        w.store
+            .set_meta(
+                "bonsai_id:1",
+                &keys::hex(&w.bonsai_key_id(2).unwrap().to_bytes()),
+            )
+            .unwrap();
+        w.start_bonsai_counter(&wrong, &[]).unwrap();
+        let before = w.store.pq_sig_counter(&wrong).unwrap();
+        let e = w.sign_bonsai_digest(&wrong, &[1; 32], 100).unwrap_err();
+        assert!(e.to_string().contains("does not match its key"), "{e}");
+        assert!(!e.to_string().contains("delete"), "{e}");
+        assert_eq!(w.store.pq_sig_counter(&wrong).unwrap(), before);
+        // nor is an address shown that the wallet could not spend from
+        for index in [0, 1] {
+            let shown = w.bonsai_address(index).unwrap_err();
+            assert_eq!(
+                shown.to_string(),
+                e.to_string().replace("key 0", &format!("key {index}"))
+            );
+        }
+        // a right one is checked once and shown
+        let third = w.bonsai_address(2).unwrap();
+        assert_eq!(w.bonsai_address(2).unwrap(), third);
+        assert!(w.bonsai_checked.lock().unwrap().contains(&2));
     }
 
     /// The server's terms survive an offline reopen; mainnet and testnet are Falcon from day one
