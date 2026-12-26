@@ -6127,14 +6127,8 @@ mod tests {
             })
             .collect();
         w.store.replace_utxos(&utxos).unwrap();
-        let params_dir: PathBuf = match std::env::var("YEW_SAPLING_PARAMS") {
-            Ok(d) => d.into(),
-            Err(_) => format!(
-                "{}/.zcash-params",
-                std::env::var("HOME").unwrap_or_default()
-            )
-            .into(),
-        };
+        let params_dir: PathBuf = crate::sapling_params::tests::local_params_dir()
+            .expect("Sapling params: YEW_SAPLING_PARAMS, ~/Library/Application Support/ZcashParams or ~/.zcash-params");
         let side = pq_send::SaplingSide::of(&w, &params_dir).unwrap();
         let to = w.shielded().unwrap().default_address().1;
         let p =
