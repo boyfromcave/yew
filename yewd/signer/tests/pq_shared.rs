@@ -288,3 +288,139 @@ fn two_addresses_make_two_groups_and_a_p2pkh_input_signs_alone() {
     }
     assert!(!t.vin[4].script_sig.is_empty());
 }
+
+/// The wallet's Bonsai key `index` and its `TX_PQPKH` script.
+fn bonsai(index: u32) -> (yew_core::bonsai::BonsaiKey, Vec<u8>) {
+    let root = PqSeedRoot::from_seed(&keys::seed_from_mnemonic(PHRASE, "").unwrap());
+    let k = yew_core::bonsai::BonsaiKey::derive(&root, index);
+    let s = yew_core::pq::pqpkh_script(&k.id()).unwrap();
+    (k, s)
+}
+
+/// `n` coins of 2 YEC at the wallet's Bonsai key 0, paid to a foreign script and change to the key.
+fn bonsai_payment(n: u8, salt: u8) -> (Transaction, Vec<SignInput>, Vec<OwnOutput>) {
+    let (_, script) = bonsai(0);
+    let key = KeyRef::Pq {
+        scheme: yew_core::pq::SCHEME_BONSAI,
+        index: 0,
+    };
+    let mut tx = Transaction::new_v4();
+    let mut inputs = Vec::new();
+    for i in 1..=n {
+        let o = OutPoint {
+            txid: [salt; 32],
+            n: u32::from(i),
+        };
+        tx.vin.push(TxIn::new(o));
+        inputs.push(SignInput {
+            prevout: Prevout {
+                outpoint: opstr(&o),
+                script: hex::encode(&script),
+                amount_zat: 200_000_000,
+            },
+            key,
+            carrier_bundle: None,
+        });
+    }
+    tx.vout.push(TxOut {
+        value: 100_000_000,
+        script_pubkey: yew_core::script::p2pkh_script(&[9u8; 20]),
+    });
+    tx.vout.push(TxOut {
+        value: i64::from(n) * 200_000_000 - 100_000_000 - 100_000,
+        script_pubkey: script,
+    });
+    let own = vec![OwnOutput {
+        n: 1,
+        key,
+        bond_locktime: None,
+    }];
+    (tx, inputs, own)
+}
+
+fn bonsai_used(d: &std::path::Path) -> u64 {
+    let store = yew_core::store::Store::open(&d.join("bonsai.sqlite").to_string_lossy()).unwrap();
+    store
+        .pq_sig_counter(&bonsai(0).0.id())
+        .unwrap()
+        .unwrap()
+        .used
+}
+
+/// CL-18 step 3: a Bonsai input is signed alone (never shared), each signature counted on disk in
+/// yew-core's counter before it is made, and no count is used twice, across a restart of the signer.
+#[test]
+fn bonsai_signatures_are_counted_and_never_reuse_a_count_across_restart() {
+    let d = dir("bonsai-counter");
+    let (key, script) = bonsai(0);
+    let c = core(&d);
+    let (tx, inputs, own) = bonsai_payment(2, 0x41);
+    let signed = signed_tx(ask(&c, request(&tx, inputs, own, false)));
+    for (i, input) in signed.vin.iter().enumerate() {
+        let (sig, pk) = yew_core::pq::parse_pqpkh_script_sig(&input.script_sig).unwrap();
+        assert_eq!(pk, key.public_key().to_vec());
+        let (hash_type, sig) = sig.split_last().unwrap();
+        assert_eq!(u32::from(*hash_type), yew_core::params::SIGHASH_ALL);
+        let digest = signed
+            .sighash(
+                i,
+                &script,
+                200_000_000,
+                yew_core::params::SIGHASH_ALL,
+                BRANCH,
+            )
+            .unwrap();
+        assert_eq!(yew_core::bonsai::verify(&pk, sig, &digest), Ok(true));
+    }
+    let start = yew_core::wallet::BONSAI_RESTORE_MARGIN;
+    assert_eq!(bonsai_used(&d), start + 2);
+    drop(c);
+    // a new signer process over the same directory continues the count
+    let c = core(&d);
+    let (tx, inputs, own) = bonsai_payment(1, 0x42);
+    signed_tx(ask(&c, request(&tx, inputs, own, false)));
+    assert_eq!(bonsai_used(&d), start + 3);
+    // a shared group of Bonsai coins (lead architect's ruling, 2026-12-26): one counted signature
+    // on the leader, the member empty, the whole transaction verifies
+    let (tx, inputs, own) = bonsai_payment(2, 0x43);
+    let spent: Vec<TxOut> = inputs
+        .iter()
+        .map(|i| TxOut {
+            value: i.prevout.amount_zat,
+            script_pubkey: hex::decode(&i.prevout.script).unwrap(),
+        })
+        .collect();
+    let shared = signed_tx(ask(&c, request(&tx, inputs, own, true)));
+    assert!(shared.vin[1].script_sig.is_empty());
+    let roles = pq_shared::compute(&shared, &spent).unwrap().unwrap();
+    assert_eq!(roles.roles[0], PqShareRole::Leader);
+    assert!(roles.is_member(1));
+    let (sig, pk) = yew_core::pq::parse_pqpkh_script_sig(&shared.vin[0].script_sig).unwrap();
+    let (hash_type, sig) = sig.split_last().unwrap();
+    assert_eq!(*hash_type, pq_shared::SIGHASH_PQ_SHARED);
+    let digest = pq_shared::digest(&shared, &roles, &script, BRANCH).unwrap();
+    assert_eq!(yew_core::bonsai::verify(&pk, sig, &digest), Ok(true));
+    assert_eq!(bonsai_used(&d), start + 4);
+    // a refusal before signing uses no count: a foreign output amount (preview mismatch)
+    let (tx, inputs, own) = bonsai_payment(1, 0x44);
+    let mut r = request(&tx, inputs, own, false);
+    r.preview.fee_zat += 1;
+    refused(ask(&c, r));
+    assert_eq!(bonsai_used(&d), start + 4);
+    // mainnet has no Bonsai key
+    let m = SignerCore::open(
+        Keystore::from_mnemonic(Network::Mainnet, PHRASE),
+        &dir("bonsai-main"),
+    )
+    .unwrap();
+    let (tx, inputs, own) = bonsai_payment(1, 0x45);
+    let mut r = request(&tx, inputs, own, false);
+    r.preview = yewd_proto::preview::compute(
+        Network::Mainnet,
+        &tx,
+        &[r.inputs[0].prevout.clone()],
+        &BTreeSet::from([0]),
+        &BTreeSet::from([1]),
+    );
+    assert_eq!(refused(ask(&m, r)).0, refuse::KEY_MISMATCH);
+}

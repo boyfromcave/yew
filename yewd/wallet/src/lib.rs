@@ -247,6 +247,9 @@ pub struct ChainFacts {
     /// (`getblockchaininfo.pqfeatures.bonsai.height`, its activation height, not `useheight`).
     /// `None` from a node without Bonsai ([`Wallet::coinbase_waived`]).
     pub bonsai_activation: Option<u32>,
+    /// From this height the node makes and relays Bonsai transactions
+    /// (`getblockchaininfo.pqfeatures.bonsai.useheight`, `IsPQFeatureUsable`); `None` without Bonsai.
+    pub bonsai_use: Option<u32>,
     /// The tip height at which the step heights were last asked for, whatever the answer: asked
     /// at most once per tip.
     pub pq_coinbase_tried_at: Option<u32>,
@@ -899,7 +902,10 @@ impl Wallet {
         self.book
             .extend(INTERNAL, self.st.issued.internal + WINDOW)?;
         let mut req = PublicRequest::default();
-        for scheme in [1u8, 2] {
+        // Bonsai keys (scheme 3) where the node has Bonsai and the network has its addresses
+        let bonsai = self.chain.bonsai_activation.is_some() && self.network != Network::Mainnet;
+        let schemes: &[u8] = if bonsai { &[1, 2, 3] } else { &[1, 2] };
+        for &scheme in schemes {
             let have = self
                 .st
                 .public
@@ -1416,6 +1422,9 @@ impl Wallet {
             .as_u64()
             .map(|h| h as u32);
         self.chain.bonsai_activation = info["pqfeatures"]["bonsai"]["height"]
+            .as_u64()
+            .and_then(|h| u32::try_from(h).ok());
+        self.chain.bonsai_use = info["pqfeatures"]["bonsai"]["useheight"]
             .as_u64()
             .and_then(|h| u32::try_from(h).ok());
         self.chain.upgrades = Some(upgrades_spec(&info["upgrades"]));

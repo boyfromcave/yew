@@ -1282,7 +1282,9 @@ pub fn shares_a_script(prevouts: &[NodeCoin], keys: &[KeyRef]) -> bool {
             let g = groups.entry(p.script.as_slice()).or_insert((0, true));
             g.0 += 1;
             let own = matches!(k, KeyRef::Pq { .. })
-                && yew_core::pq::pq_coin_of(&p.script).is_some_and(|id| id.is_known());
+                // Bonsai (scheme 3) shares too (the lead architect, 2026-12-26)
+                && yew_core::pq::pq_coin_of(&p.script)
+                    .is_some_and(|id| id.is_known() || id.scheme == yew_core::pq::SCHEME_BONSAI);
             g.1 &= own;
         }
     }

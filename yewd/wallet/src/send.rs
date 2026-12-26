@@ -167,6 +167,16 @@ impl Wallet {
     /// ycashd's `EnsurePQRecipientPayable` (`wallet/rpcwallet.cpp`): a post-quantum recipient only
     /// once the vault upgrade, and for FN-DSA-512 Falcon, is active at the next block.
     pub(crate) fn ensure_pq_payable(&self, script: &[u8]) -> Result<(), RpcError> {
+        // beta7: a Bonsai (scheme 3) recipient once Bonsai is usable at the next block
+        if yew_core::pq::pq_coin_of(script)
+            .is_some_and(|id| id.scheme == yew_core::pq::SCHEME_BONSAI)
+            && !self.bonsai_next()
+        {
+            return Err(RpcError::new(
+                code::INVALID_ADDRESS_OR_KEY,
+                "pqbonsai-not-active: a Bonsai address can be paid only once Bonsai is usable at the next block",
+            ));
+        }
         let Some(id) = yew_core::pq::pqpkh_of(script) else {
             return Ok(());
         };

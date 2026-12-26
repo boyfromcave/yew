@@ -1477,6 +1477,13 @@ impl SignerCore {
                     yew_core::pq::pqpkh_script_sig(&sig, k.public_key())
                         .map_err(|e| (refuse::FAILED, e.to_string()))?
                 }
+                // a Yugen deposit never spends a Bonsai coin (CL-18 step 4)
+                Derived::Bonsai(_) => {
+                    return no(
+                        refuse::KEY_MISMATCH,
+                        "A Yugen deposit does not spend a Bonsai coin",
+                    )
+                }
             })
         };
         // decision record yugen-bundler-first, rule 6: for a bundle, the same transaction with
