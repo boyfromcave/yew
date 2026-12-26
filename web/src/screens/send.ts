@@ -5,6 +5,7 @@ import type { PqSendPreview, PqSendRebuilt } from "../core";
 import { SendVm } from "../vm/send";
 import { errorCard, downloadControls, feeLine, resultCard, reviewCard, showDownload, slideToConfirm, unusualFeeCard } from "../widgets";
 import { localize } from "../prefixes";
+import { BONSAI_LABEL } from "../plain";
 
 /** `behindNote`: Home's note while the server is behind the chain. */
 export function renderSend(root: HTMLElement, vm: SendVm, behindNote: () => string = () => "") {
@@ -24,7 +25,7 @@ export function renderSend(root: HTMLElement, vm: SendVm, behindNote: () => stri
     // this build cannot run is one line of text, never an option
     const fromSelect = h("select", { disabled: !!previewing, "aria-label": "From", on: { change: () => vm.setFrom(fromSelect.value) } },
       h("option", { value: "", selected: s.from === "" }, "Automatic: private first, then public"),
-      s.sources.map((x) => h("option", { value: x.address, selected: s.from === x.address }, `Post-quantum ${x.schemeName} · ${shorten(x.address, 6, 4)} · ${formatYec(x.balanceZat)} YEC`)));
+      s.sources.map((x) => h("option", { value: x.address, selected: s.from === x.address }, `${x.scheme === 3 ? BONSAI_LABEL : `Post-quantum ${x.schemeName}`} · ${shorten(x.address, 6, 4)} · ${formatYec(x.balanceZat)} YEC`)));
     // only the automatic source could have paid it privately
     const privateToPq = s.from ? null : vm.unavailableReason("private_to_pq");
     mount(root, h("h2", null, "Send"), h("div", { class: "seg" }, seg("yed", "YED"), seg("yec", "YEC")),
@@ -84,7 +85,7 @@ export function pqPreviewCard(p: PqSendPreview): HTMLElement {
   const signing = formatSigning(ms);
   const rows: [string, string][] = [["To", p.to], ["Amount", `${formatYec(p.amountZat)} YEC`]];
   if (p.amountBumped) rows.push(["", "Raised by 1 zat: exactly 0.0001 YEC would look like a YED token"]);
-  rows.push(["From", p.fromPrivate ? "your private balance" : `post-quantum ${p.schemeName} · ${shorten(p.from, 6, 4)}`],
+  rows.push(["From", p.fromPrivate ? "your private balance" : `${p.schemeName === "Bonsai" ? BONSAI_LABEL : `post-quantum ${p.schemeName}`} · ${shorten(p.from, 6, 4)}`],
     ["Fee", feeLine(p.feeZat)], ["Size", `${p.sizeBytes} bytes · ${p.inputs} ${p.fromPrivate ? "note" : "input"}${p.inputs === 1 ? "" : "s"}`],
     [p.fromPrivate ? "Proving" : "Signing", signing]);
   if (BigInt(p.changeZat) > 0n) rows.push(["Change", p.fromPrivate ? `${formatYec(p.changeZat)} YEC back to your private balance` : `${formatYec(p.changeZat)} YEC back to the same address`]);

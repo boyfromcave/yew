@@ -1,12 +1,14 @@
 import { mount } from "../dom";
 import { clear, go, h, keepingFocus } from "../dom";
-import { formatPriceLine, formatYec, formatYed } from "../format";
+import { formatPriceLine, formatYec, formatYed, shorten } from "../format";
 import { rewardFeeZat } from "../core";
 import type { PqSendRebuilt } from "../core";
 import { HomeVm } from "../vm/home";
 import { withoutLabel } from "../plain";
 import { downloadControls, errorCard, progressBar, showDownload } from "../widgets";
 import { localize } from "../prefixes";
+import type { MultisigVm } from "../vm/multisig";
+import { BONSAI_LABEL } from "../plain";
 
 /** WEB-REAL LOW-5: a balance that could not be computed is never shown as 0. */
 export function termsRefusedText(why: string): string {
@@ -59,7 +61,20 @@ export function syncedLine(at: number, tip: number | null): string {
   return tip === null ? `Synced ${time}` : `Synced ${time} · block ${tip.toLocaleString("en-US")}`;
 }
 
-export function renderHome(root: HTMLElement, vm: HomeVm) {
+/** beta7: the shared addresses' balance (post-quantum) and Bonsai's, and their entries, only where the feature is
+ *  in use or an account or key exists (`ms.offered`, `ms.bonsaiOffered`: never Bonsai on mainnet). */
+function beta7Rows(b: { multisigZat: string; pqBonsaiZat: string } | null, ms: MultisigVm | undefined): (HTMLElement | null)[] {
+  if (!ms) return [];
+  const shared = ms.offered || (!!b && BigInt(b.multisigZat) !== 0n), bonsai = ms.bonsaiOffered || (!!b && BigInt(b.pqBonsaiZat) !== 0n);
+  return [
+    shared ? h("div", { class: "row", "data-balance": "multisig" }, h("span", null, localize("PQ · Shared address (sqk…)")), h("span", { class: "yec" }, b ? `${formatYec(b.multisigZat)} YEC` : "—")) : null,
+    bonsai ? h("div", { class: "row", "data-balance": "bonsai" }, h("span", null, BONSAI_LABEL), h("span", { class: "yec" }, b ? `${formatYec(b.pqBonsaiZat)} YEC` : "—")) : null,
+    bonsai && ms.state.bonsaiKeys.length ? h("div", { class: "small", "data-bonsai": "signatures" }, ms.state.bonsaiKeys.map((k) => h("div", null, `${shorten(k.address)}: ${k.signaturesLeft} of ${k.signatureLimit} signatures left`))) : null,
+    ms.offered ? h("div", { class: "actions" }, h("button", { class: "secondary", "data-go": "multisig", on: { click: () => go("multisig") } }, "Shared addresses")) : null,
+  ];
+}
+
+export function renderHome(root: HTMLElement, vm: HomeVm, ms?: MultisigVm) {
   const draw = () => keepingFocus(root, () => {
     clear(root);
     const s = vm.state; const b = s.balances;
@@ -76,6 +91,7 @@ export function renderHome(root: HTMLElement, vm: HomeVm) {
         // beta2 D-8: balances by type; post-quantum YEC is spent only from its own address (Send → From)
         h("div", { class: "row" }, h("span", null, localize("PQ · SLH-DSA (sqs…)")), h("span", { class: "yec" }, b ? `${formatYec(b.pqSlhZat)} YEC` : "—")),
         h("div", { class: "row" }, h("span", null, localize("PQ · FN-DSA-512 (sqf…)")), h("span", { class: "yec" }, b && !b.termsRefused ? `${formatYec(b.pqFalconZat)} YEC` : "—")),
+        ...beta7Rows(b, ms),
         s.pqNote ? h("div", { class: "small pending", "data-balance": "pq-unindexed" }, s.pqNote) : null,
         // never in a spendable total: held outputs and YEC staged for a mint are listed on their own
         b && BigInt(b.stagedForMintZat) !== 0n ? h("div", { class: "small pending", "data-balance": "staged" }, `${formatYec(b.stagedForMintZat)} YEC staged for a mint in progress (not spendable until the mint finishes or lapses)`) : null,
@@ -95,5 +111,8 @@ export function renderHome(root: HTMLElement, vm: HomeVm) {
         h("button", { on: { click: () => go("send") } }, "Send"),
         h("button", { class: "secondary", disabled: s.syncing, on: { click: () => vm.sync() } }, s.syncing ? "Syncing…" : "Sync")));
   });
-  draw(); return vm.watch(draw, () => showDownload(root, vm.state.rewardFetching));
+  draw();
+  const off = ms?.subscribe(draw);
+  const unwatch = vm.watch(draw, () => showDownload(root, vm.state.rewardFetching));
+  return () => { off?.(); unwatch(); };
 }

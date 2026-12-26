@@ -24,6 +24,31 @@ const fakePqFalcon = 'rqfPqFalcon8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8y';
 const fakePqSlh = 'rqsPqSlh8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6yy';
 const fakeZ = 'yregtestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfake';
 const fakeZ2 = 'yregtestsapling1zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzsecond';
+/// A regtest Bonsai address (scheme 3) and a Falcon multisig address, 53 characters.
+const fakeBonsai = 'rqbBonsai8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y';
+const fakeMultisig = 'rqkShared8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y';
+const fakeCosigner = 'rqfCosigner6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y';
+const fakeCosigner2 = 'rqfCosignerTwo8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8vy';
+const multisigSaveFirst = 'Save the account file. Your recovery phrase alone cannot restore this address.';
+
+FeatureInfo feature(String name, FeatureState state, [int? height]) => FeatureInfo(name: name, state: state, height: height);
+
+/// Every feature off (no network has a first-use height in this build).
+final PqFeatures featuresOff = PqFeatures(
+  nextHeight: 485,
+  sharedSignatures: feature('sharedsignatures', FeatureState.off),
+  multisig: feature('multisig', FeatureState.off),
+  bonsai: feature('bonsai', FeatureState.off),
+);
+
+/// Both features in use at the next block (a fast-testnet or regtest node past the height).
+final PqFeatures featuresOn = PqFeatures(
+  nextHeight: 485,
+  sharedSignatures: feature('sharedsignatures', FeatureState.active, 400),
+  multisig: feature('multisig', FeatureState.active, 400),
+  bonsai: feature('bonsai', FeatureState.active, 400),
+);
+
 const fakeWords = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 
 class FakeWalletApi implements WalletApi {
@@ -40,7 +65,7 @@ class FakeWalletApi implements WalletApi {
     syncHeight: 484,
     yedSendMinZat: 21000, yecShieldedZat: 0, yecShieldedSpendableZat: 0, yecShieldedPendingZat: 0, shieldedScannedHeight: 0, shieldedSendable: false,
     yecPqZat: 0,
-    yecPqSlhZat: 0, yecPqFalconZat: 0, yecStagedForMintZat: 0, pqCoins: [],
+    yecPqSlhZat: 0, yecPqFalconZat: 0, yecStagedForMintZat: 0, yecPqBonsaiZat: 0, yecMultisigZat: 0, yecPqTotalZat: 0, pqCoins: [],
   );
   List<HistoryItem> historyAnswer = const [];
   Object? yedPreviewError;
@@ -500,6 +525,17 @@ class FakeWalletApi implements WalletApi {
     if (kind == ReceiveKind.shielded) return privateAddress;
     if (kind == ReceiveKind.pqFalcon) return pqFalconAddress;
     if (kind == ReceiveKind.pqSlh) return pqSlhAddress;
+    if (kind == ReceiveKind.pqBonsai) {
+      if (features.bonsai.state != FeatureState.active) {
+        throw const YewError(kind: ErrorKind.refused, message: 'Bonsai addresses cannot be used on this network yet.');
+      }
+      return const AddressPair(ye: '', s: fakeS, path: "m/44'/347'/0'/0/0 (Bonsai)", coveredBySeed: true, address: fakeBonsai, kind: ReceiveKind.pqBonsai);
+    }
+    if (kind == ReceiveKind.multisig) {
+      final saved = msAccounts.where((a) => a.saved).toList();
+      if (saved.isEmpty) throw const YewError(kind: ErrorKind.refused, message: multisigSaveFirst);
+      return AddressPair(ye: '', s: '', path: 'shared address', coveredBySeed: false, address: saved.last.address, kind: ReceiveKind.multisig);
+    }
     if (fresh) this.fresh++;
     return address;
   }
@@ -839,6 +875,137 @@ class FakeWalletApi implements WalletApi {
 
   @override
   String coreVersion() => '0.1.0-test';
+
+  // ---- beta7 (CL-14): feature states, Bonsai, Falcon multisig, scripted.
+  PqFeatures features = featuresOff;
+  List<BonsaiKeyInfo> bonsaiKeysAnswer = const [];
+  List<MultisigAccountInfo> msAccounts = [];
+  /// An error to throw from the multisig call of that name (`describe`, `sign`, `combine`, `send`, `join`, `create`).
+  final Map<String, Object> msErrors = {};
+  int msSignatures = 0;
+
+  void _msFail(String name) {
+    calls.add('multisig.$name');
+    final e = msErrors[name];
+    if (e != null) throw e;
+  }
+
+  MultisigAccountInfo _account({required bool saved, String label = ''}) => MultisigAccountInfo(
+    id: 'ab' * 32,
+    address: saved ? fakeMultisig : '',
+    saved: saved,
+    k: 2,
+    n: 3,
+    label: label,
+    keyAddresses: const [fakeCosigner, fakeCosigner2, fakePqFalcon],
+    ownKey: 0,
+    balanceZat: 300000000,
+    lockedZat: 0,
+    coins: 2,
+  );
+
+  /// A 2-of-3 payment of 1 YEC with [signed] signatures.
+  MultisigDraftInfo draft({int signed = 0, bool checked = true}) => MultisigDraftInfo(
+    id: 'cd' * 32,
+    text: 'YPMT-payment-file-$signed',
+    from: fakeMultisig,
+    inputs: const [MultisigInput(outpoint: 'aa00:0', amountZat: 300000000)],
+    outputs: const [
+      MultisigOutput(address: fakeS, amountZat: 100000000, change: false),
+      MultisigOutput(address: fakeMultisig, amountZat: 199990000, change: true),
+    ],
+    feeZat: 10000,
+    expiryHeight: 1636,
+    signed: signed,
+    needed: 2,
+    signers: [if (signed > 0) fakeCosigner, if (signed > 1) fakeCosigner2],
+    invalidSigners: const [],
+    checked: checked,
+    complete: signed >= 2,
+    lines: const [],
+    notes: const [],
+    unusualFeeAck: null,
+    feeNote: null,
+  );
+
+  @override
+  Future<PqFeatures> pqFeatures() async => features;
+
+  @override
+  Future<List<BonsaiKeyInfo>> bonsaiKeys() async => bonsaiKeysAnswer;
+
+  @override
+  Future<CosignerKeyInfo> multisigNewKey() async {
+    calls.add('multisig.newKey');
+    return const CosignerKeyInfo(index: 0, address: fakeCosigner);
+  }
+
+  @override
+  Future<MultisigAccountInfo> multisigCreate({required int k, required List<String> keys, required String label}) async {
+    _msFail('create');
+    calls.add('multisig.create $k ${keys.length}');
+    final a = _account(saved: false, label: label);
+    msAccounts = [a];
+    return a;
+  }
+
+  @override
+  Future<MultisigAccountInfo> multisigJoin({required String record, required String label, required bool watchOnly}) async {
+    _msFail('join');
+    final a = _account(saved: false, label: label);
+    msAccounts = [a];
+    return a;
+  }
+
+  @override
+  Future<List<MultisigAccountInfo>> multisigAccounts() async => msAccounts;
+
+  @override
+  Future<String> multisigExport({required String id}) async {
+    calls.add('multisig.export');
+    return 'multisig account file $id';
+  }
+
+  @override
+  Future<MultisigAccountInfo> multisigFileSaved({required String id}) async {
+    calls.add('multisig.saved');
+    final a = _account(saved: true, label: msAccounts.isEmpty ? '' : msAccounts.first.label);
+    msAccounts = [a];
+    return a;
+  }
+
+  @override
+  Future<MultisigDraftInfo> multisigDraftNew({required String id, required String to, required int zat, required bool subtractFee, int? expiryDelta}) async {
+    _msFail('new');
+    calls.add('multisig.new $to $zat ${expiryDelta ?? 1152}');
+    return draft(checked: false);
+  }
+
+  @override
+  Future<MultisigDraftInfo> multisigDescribe({required String text}) async {
+    _msFail('describe');
+    return draft(signed: msSignatures);
+  }
+
+  @override
+  Future<MultisigDraftInfo> multisigSign({required String text, String? acceptUnusualFee}) async {
+    _msFail('sign');
+    msSignatures++;
+    return draft(signed: msSignatures);
+  }
+
+  @override
+  Future<MultisigDraftInfo> multisigCombine({required List<String> texts}) async {
+    _msFail('combine');
+    msSignatures = texts.length;
+    return draft(signed: msSignatures, checked: false);
+  }
+
+  @override
+  Future<SendResult> multisigSend({required String text, String? acceptUnusualFee}) async {
+    _msFail('send');
+    return SendResult(txid: 'ms' * 32, verdict: '');
+  }
 
   @override
   String pqUnindexedNote() => 'post-quantum addresses not looked up';

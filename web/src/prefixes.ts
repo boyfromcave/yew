@@ -5,16 +5,18 @@
 // The address prefixes a label names, for the network in use (real-stack run WEB-REAL LOW-4: the
 // labels said the mainnet `sqs…`/`sqf…` on regtest, where the wallet shows `rqs…`/`rqf…`). The
 // texts are written with the mainnet prefixes; `localize` rewrites them for the open wallet's
-// network. The prefixes are the node's (core/src/params.rs: p2pkh_prefix, pq_yec_version,
+// network. `sqb` is Bonsai (beta7, test networks only; mainnet's prefix exists and is never used) and
+// `sqk` the Falcon multisig ("Shared address (k of n)"). The prefixes are the node's
+// (core/src/params.rs: p2pkh_prefix, pq_yec_version, pq_multisig_version,
 // pq_yellowback_version, yellowback_prefix, sapling_address_hrp); the core's test
 // `params::tests::web_prefix_table_matches_the_core` derives each one from those parameters and
 // fails when this table differs, so the table cannot drift from the core.
 export type Network = "mainnet" | "testnet" | "regtest";
 
 const PREFIXES: Record<Network, Record<string, string>> = {
-  mainnet: { sqf: "sqf", sqs: "sqs", ybf: "ybf", ybs: "ybs", yb: "yb", ys1: "ys1", s1: "s1" },
-  testnet: { sqf: "tqf", sqs: "tqs", ybf: "ytf", ybs: "yts", yb: "yt", ys1: "ytestsapling1", s1: "sm" },
-  regtest: { sqf: "rqf", sqs: "rqs", ybf: "yrf", ybs: "yrs", yb: "yr", ys1: "yregtestsapling1", s1: "sm" },
+  mainnet: { sqf: "sqf", sqs: "sqs", sqb: "sqb", sqk: "sqk", ybf: "ybf", ybs: "ybs", yb: "yb", ys1: "ys1", s1: "s1" },
+  testnet: { sqf: "tqf", sqs: "tqs", sqb: "tqb", sqk: "tqk", ybf: "ytf", ybs: "yts", yb: "yt", ys1: "ytestsapling1", s1: "sm" },
+  regtest: { sqf: "rqf", sqs: "rqs", sqb: "rqb", sqk: "rqk", ybf: "yrf", ybs: "yrs", yb: "yr", ys1: "yregtestsapling1", s1: "sm" },
 };
 
 let current: Network = "mainnet";
@@ -26,12 +28,12 @@ export function setNetwork(n: string): void {
 
 export function currentNetwork(): Network { return current; }
 
-/** `text` with every mainnet prefix (`sqf…`, `sqs…`, `ybf…`, `ybs…`, `yb…`, `ys1…`, and `s1…`, the
+/** `text` with every mainnet prefix (`sqf…`, `sqs…`, `sqb…`, `sqk…`, `ybf…`, `ybs…`, `yb…`, `ys1…`, and `s1…`, the
  *  wallet's own transparent form) replaced by the current network's. Only a prefix followed by "…" is
  *  touched; a bare `s…` (any transparent address, `s1…`/`s3…` on mainnet) is right on every network. */
 export function localize(text: string, network: Network = current): string {
   const p = PREFIXES[network];
-  return text.replace(/\b(sqf|sqs|ybf|ybs|yb|ys1|s1)…/g, (_, k: string) => `${p[k]}…`);
+  return text.replace(/\b(sqf|sqs|sqb|sqk|ybf|ybs|yb|ys1|s1)…/g, (_, k: string) => `${p[k]}…`);
 }
 
 /** The line shown above every screen of a build for a network whose coins are worth nothing, or
@@ -55,8 +57,8 @@ export function mockMode(build: { dev: boolean; flag: string | undefined }, sear
 
 /** Each receive tab's address prefixes, as keys of the table above (`yb` covers the YED forms with
  *  and without a scheme letter: `yb…`, `ybf…`, `ybs…`). */
-const KIND_KEYS: Record<"shielded" | "transparent" | "pq_falcon" | "pq_slh" | "yed", string[]> = {
-  shielded: ["ys1"], transparent: ["s1"], pq_falcon: ["sqf"], pq_slh: ["sqs"], yed: ["yb", "ybf", "ybs"],
+const KIND_KEYS: Record<"shielded" | "transparent" | "pq_falcon" | "pq_slh" | "pq_bonsai" | "multisig" | "yed", string[]> = {
+  shielded: ["ys1"], transparent: ["s1"], pq_falcon: ["sqf"], pq_slh: ["sqs"], pq_bonsai: ["sqb"], multisig: ["sqk"], yed: ["yb", "ybf", "ybs"],
 };
 export type ReceiveKind = keyof typeof KIND_KEYS;
 

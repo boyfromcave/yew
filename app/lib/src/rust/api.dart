@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `claim_intent_of`, `connect`, `download_params_inner`, `download_params_to`, `ensure_conn`, `format_yec`, `from_network`, `gate_message`, `height_time`, `hex_or_empty`, `history_item`, `locked`, `merge_shielded`, `mint_source_of`, `mint_status_of`, `new`, `now_secs`, `open_wallet`, `params_dir_of`, `params_status_of`, `parse_outpoint`, `parse_server`, `parse_txid`, `pq_confirm`, `pq_info`, `pq_preview_info`, `pq_rebuilt_info`, `pq_send_refused`, `price_opt`, `renew_lock_blocks`, `row_status`, `runtime`, `shielded_pair`, `store_err`, `sync_shielded`, `sync_with`, `sync`, `synced_tip`, `to_network`, `vault_summary`, `wallet_id`, `with_open_async`, `with_open`, `with_pending_spend`, `yec_preview_of`, `yellowback_refusal`, `yellowback_status`, `yellowback_usable`
+// These functions are ignored because they are not marked as `pub`: `account_by_id`, `claim_intent_of`, `connect`, `download_params_inner`, `download_params_to`, `draft_info`, `ensure_conn`, `format_yec`, `from_network`, `gate_message`, `height_time`, `hex_or_empty`, `history_item`, `join_record`, `locked`, `merge_shielded`, `mint_source_of`, `mint_status_of`, `multisig_infos`, `multisig_total`, `new`, `now_secs`, `open_wallet`, `params_dir_of`, `params_status_of`, `parse_draft`, `parse_outpoint`, `parse_server`, `parse_txid`, `pq_confirm`, `pq_features_of`, `pq_info`, `pq_preview_info`, `pq_rebuilt_info`, `pq_send_refused`, `price_opt`, `refusal_text`, `refusal`, `renew_lock_blocks`, `row_status`, `runtime`, `saved_key`, `shielded_pair`, `store_err`, `sync_shielded`, `sync_with`, `sync`, `synced_tip`, `to_network`, `vault_summary`, `wallet_id`, `with_open_async`, `with_open`, `with_pending_spend`, `yec_preview_of`, `yellowback_refusal`, `yellowback_status`, `yellowback_usable`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Conn`, `Open`, `PqConfirm`, `Preview`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
 
 /// The line a shell shows while [`SyncEvent::pq_unindexed`] is set
 /// ([`crate::sync::PQ_UNINDEXED_NOTE`]; the web wallet shows the same text, `web/core-wasm`
@@ -451,6 +451,101 @@ Future<MintStatus> claim({
   confirmed: confirmed,
 );
 
+/// The feature states for the block after the last sync (no network call). The heights are this
+/// build's table (`params::Network::pq_first_use_height`); regtest's Bonsai height is the one the
+/// wallet was told. Screens offer a feature only when it is [`FeatureState::Active`] (multisig
+/// also while an account exists).
+Future<PqFeatures> pqFeatures() => RustLib.instance.api.crateApiPqFeatures();
+
+/// The own Bonsai keys that have a signature counter, by index. Empty on mainnet.
+Future<List<BonsaiKeyInfo>> bonsaiKeys() =>
+    RustLib.instance.api.crateApiBonsaiKeys();
+
+/// A new co-signer key: a Falcon key of its own label, never a receive or YED key (§2.4 rule 1).
+Future<CosignerKeyInfo> multisigNewKey() =>
+    RustLib.instance.api.crateApiMultisigNewKey();
+
+/// Make the account file of a `k` of `keys.len()` shared address and follow it. The wallet's own
+/// key must be one of `keys`. The address stays hidden until the file was saved
+/// ([`multisig_export`], then [`multisig_file_saved`]).
+Future<MultisigAccountInfo> multisigCreate({
+  required int k,
+  required List<String> keys,
+  required String label,
+}) =>
+    RustLib.instance.api.crateApiMultisigCreate(k: k, keys: keys, label: label);
+
+/// Follow the shared address of an account file. Refused when none of its keys is the wallet's,
+/// unless `watch_only`. The text is parsed by the core only.
+Future<MultisigAccountInfo> multisigJoin({
+  required String record,
+  required String label,
+  required bool watchOnly,
+}) => RustLib.instance.api.crateApiMultisigJoin(
+  record: record,
+  label: label,
+  watchOnly: watchOnly,
+);
+
+/// The shared addresses the wallet follows, as of the last sync.
+Future<List<MultisigAccountInfo>> multisigAccounts() =>
+    RustLib.instance.api.crateApiMultisigAccounts();
+
+/// The account file of `id`, to save or share (public: keys' hashes and k).
+Future<String> multisigExport({required String id}) =>
+    RustLib.instance.api.crateApiMultisigExport(id: id);
+
+/// The user saved or shared the account file of `id`: its address may be shown from now on.
+Future<MultisigAccountInfo> multisigFileSaved({required String id}) =>
+    RustLib.instance.api.crateApiMultisigFileSaved(id: id);
+
+/// A new payment from the shared address `id` to `to`, unsigned; its coins are locked to it. The
+/// file goes to each co-signer. `expiry_delta`: blocks until it expires, 4 to 34,560 (default
+/// 1,152). Judged against the last sync.
+Future<MultisigDraftInfo> multisigDraftNew({
+  required String id,
+  required String to,
+  required PlatformInt64 zat,
+  required bool subtractFee,
+  int? expiryDelta,
+}) => RustLib.instance.api.crateApiMultisigDraftNew(
+  id: id,
+  to: to,
+  zat: zat,
+  subtractFee: subtractFee,
+  expiryDelta: expiryDelta,
+);
+
+/// A payment file as the core reads it, its coins compared with the chain (connects). A coin that
+/// differs from the chain is refused here, before anything can be signed.
+Future<MultisigDraftInfo> multisigDescribe({required String text}) =>
+    RustLib.instance.api.crateApiMultisigDescribe(text: text);
+
+/// Sign a payment file with this wallet's keys, after its coins were compared with the chain
+/// again. Returns the file with the new signatures (kept in the wallet too).
+Future<MultisigDraftInfo> multisigSign({
+  required String text,
+  String? acceptUnusualFee,
+}) => RustLib.instance.api.crateApiMultisigSign(
+  text: text,
+  acceptUnusualFee: acceptUnusualFee,
+);
+
+/// Join copies of one payment signed by different key holders. Files of different payments are
+/// refused.
+Future<MultisigDraftInfo> multisigCombine({required List<String> texts}) =>
+    RustLib.instance.api.crateApiMultisigCombine(texts: texts);
+
+/// Send a payment with enough signatures: coins compared again, then both gate layers. Fewer than
+/// k signatures, an expired payment and a changed coin are refused.
+Future<SendResult> multisigSend({
+  required String text,
+  String? acceptUnusualFee,
+}) => RustLib.instance.api.crateApiMultisigSend(
+  text: text,
+  acceptUnusualFee: acceptUnusualFee,
+);
+
 /// [`validate_address`].
 class AddressCheck {
   /// Parses for the network.
@@ -618,6 +713,18 @@ class Balances {
   /// spendable total; shown on its own row.
   final PlatformInt64 yecStagedForMintZat;
 
+  /// [`Balances::yec_pq_zat`] at Bonsai keys (`tqb…`/`rqb…`, scheme 3; test networks only), zat.
+  final PlatformInt64 yecPqBonsaiZat;
+
+  /// YEC at the Falcon multisig addresses the wallet follows (`sqk…`), confirmed, zat. Spent only
+  /// through [`multisig_draft_new`]; never in a spendable total.
+  final PlatformInt64 yecMultisigZat;
+
+  /// Every post-quantum YEC the wallet shows: SLH-DSA, FN-DSA-512 and Falcon multisig, zat (a
+  /// multisig coin counts as post-quantum, the lead architect's ruling for beta7). Bonsai, which
+  /// the node counts as ECC, is apart in [`Balances::yec_pq_bonsai_zat`].
+  final PlatformInt64 yecPqTotalZat;
+
   const Balances({
     required this.yecZat,
     required this.yecReservedZat,
@@ -638,6 +745,9 @@ class Balances {
     required this.yecPqSlhZat,
     required this.yecPqFalconZat,
     required this.yecStagedForMintZat,
+    required this.yecPqBonsaiZat,
+    required this.yecMultisigZat,
+    required this.yecPqTotalZat,
   });
 
   static Future<Balances> default_() =>
@@ -663,7 +773,10 @@ class Balances {
       pqCoins.hashCode ^
       yecPqSlhZat.hashCode ^
       yecPqFalconZat.hashCode ^
-      yecStagedForMintZat.hashCode;
+      yecStagedForMintZat.hashCode ^
+      yecPqBonsaiZat.hashCode ^
+      yecMultisigZat.hashCode ^
+      yecPqTotalZat.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -688,7 +801,55 @@ class Balances {
           pqCoins == other.pqCoins &&
           yecPqSlhZat == other.yecPqSlhZat &&
           yecPqFalconZat == other.yecPqFalconZat &&
-          yecStagedForMintZat == other.yecStagedForMintZat;
+          yecStagedForMintZat == other.yecStagedForMintZat &&
+          yecPqBonsaiZat == other.yecPqBonsaiZat &&
+          yecMultisigZat == other.yecMultisigZat &&
+          yecPqTotalZat == other.yecPqTotalZat;
+}
+
+/// An own Bonsai key with its signature counter.
+class BonsaiKeyInfo {
+  /// The external key index it is paired with.
+  final int index;
+
+  /// Its `tqb…` / `rqb…` address.
+  final String address;
+
+  /// Signatures made or begun (a lower bound after a restore).
+  final PlatformInt64 signaturesUsed;
+
+  /// Signatures left before the key refuses to sign.
+  final PlatformInt64 signaturesLeft;
+
+  /// The key's limit.
+  final PlatformInt64 signatureLimit;
+
+  const BonsaiKeyInfo({
+    required this.index,
+    required this.address,
+    required this.signaturesUsed,
+    required this.signaturesLeft,
+    required this.signatureLimit,
+  });
+
+  @override
+  int get hashCode =>
+      index.hashCode ^
+      address.hashCode ^
+      signaturesUsed.hashCode ^
+      signaturesLeft.hashCode ^
+      signatureLimit.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BonsaiKeyInfo &&
+          runtimeType == other.runtimeType &&
+          index == other.index &&
+          address == other.address &&
+          signaturesUsed == other.signaturesUsed &&
+          signaturesLeft == other.signaturesLeft &&
+          signatureLimit == other.signatureLimit;
 }
 
 /// A claim intent paying this wallet (the vault upgrade, U-15, U-23, U-24): the claimant's
@@ -1032,6 +1193,28 @@ class ClaimableItem {
           feePriceMicroUsd == other.feePriceMicroUsd;
 }
 
+/// A new co-signer key ([`multisig_new_key`]): give `address` to the other key holders.
+class CosignerKeyInfo {
+  /// Its count among the wallet's co-signer keys.
+  final int index;
+
+  /// Its `sqf…` address (53 characters: fits one QR code).
+  final String address;
+
+  const CosignerKeyInfo({required this.index, required this.address});
+
+  @override
+  int get hashCode => index.hashCode ^ address.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CosignerKeyInfo &&
+          runtimeType == other.runtimeType &&
+          index == other.index &&
+          address == other.address;
+}
+
 /// The result of [`create_wallet`].
 class Created {
   /// The wallet id (the primary address's key hash, hex-prefixed).
@@ -1210,6 +1393,47 @@ enum ErrorKind {
   /// preview is kept under the same id: read it with [`pq_send_rebuilt`], show it, and send it
   /// with [`pq_send_confirm_rebuilt`] only after the user confirmed the new fee.
   sendRebuilt,
+}
+
+/// One feature's state and its first-use height.
+class FeatureInfo {
+  /// Its key in `getblockchaininfo.pqfeatures` (`sharedsignatures`, `multisig`, `bonsai`).
+  final String name;
+
+  /// The state for [`PqFeatures::next_height`].
+  final FeatureState state;
+
+  /// The first block that may use it; `None` when none is known.
+  final PlatformInt64? height;
+
+  const FeatureInfo({required this.name, required this.state, this.height});
+
+  @override
+  int get hashCode => name.hashCode ^ state.hashCode ^ height.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FeatureInfo &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          state == other.state &&
+          height == other.height;
+}
+
+/// Where a post-quantum feature of node 6.25.0-beta7 stands for the next block.
+enum FeatureState {
+  /// Never on this network (Bonsai on mainnet).
+  unavailable,
+
+  /// This build knows no first-use height for it: not used.
+  off,
+
+  /// A first-use height is known and not reached.
+  scheduled,
+
+  /// The next block may use it.
+  active,
 }
 
 /// One history row.
@@ -1927,6 +2151,257 @@ enum MoveDirection {
   toPublic,
 }
 
+/// A shared address the wallet follows.
+class MultisigAccountInfo {
+  /// Its id: the policy hash, hex.
+  final String id;
+
+  /// Its `sqk…` address; empty until the account file was saved ([`multisig_file_saved`]).
+  final String address;
+
+  /// The account file was saved: the address may be shown.
+  final bool saved;
+
+  /// Signatures needed.
+  final int k;
+
+  /// Keys in the set.
+  final int n;
+
+  /// The user's name for it.
+  final String label;
+
+  /// The `sqf…` addresses of its keys, in the policy's order.
+  final List<String> keyAddresses;
+
+  /// This wallet's own key in it; `None`: watch-only.
+  final int? ownKey;
+
+  /// Its confirmed coins, zat (post-quantum; in no spendable total).
+  final PlatformInt64 balanceZat;
+
+  /// The part a payment under way spends, zat.
+  final PlatformInt64 lockedZat;
+
+  /// The number of its coins.
+  final int coins;
+
+  const MultisigAccountInfo({
+    required this.id,
+    required this.address,
+    required this.saved,
+    required this.k,
+    required this.n,
+    required this.label,
+    required this.keyAddresses,
+    this.ownKey,
+    required this.balanceZat,
+    required this.lockedZat,
+    required this.coins,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      address.hashCode ^
+      saved.hashCode ^
+      k.hashCode ^
+      n.hashCode ^
+      label.hashCode ^
+      keyAddresses.hashCode ^
+      ownKey.hashCode ^
+      balanceZat.hashCode ^
+      lockedZat.hashCode ^
+      coins.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MultisigAccountInfo &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          address == other.address &&
+          saved == other.saved &&
+          k == other.k &&
+          n == other.n &&
+          label == other.label &&
+          keyAddresses == other.keyAddresses &&
+          ownKey == other.ownKey &&
+          balanceZat == other.balanceZat &&
+          lockedZat == other.lockedZat &&
+          coins == other.coins;
+}
+
+/// A multisig payment, computed from its transaction (rule 2 of §2.4): what a co-signer sees.
+/// `text` is the payment file; it carries signatures but no secret.
+class MultisigDraftInfo {
+  /// The payment's id, hex.
+  final String id;
+
+  /// The payment file, to save or share.
+  final String text;
+
+  /// The shared address it spends from.
+  final String from;
+
+  /// The coins it spends.
+  final List<MultisigInput> inputs;
+
+  /// Every output, change included.
+  final List<MultisigOutput> outputs;
+
+  /// The fee, zat.
+  final PlatformInt64 feeZat;
+
+  /// Its expiry height (0: never expires).
+  final PlatformInt64 expiryHeight;
+
+  /// Signatures that verify.
+  final int signed;
+
+  /// Signatures needed.
+  final int needed;
+
+  /// The `sqf…` addresses that signed.
+  final List<String> signers;
+
+  /// The `sqf…` addresses whose signature does not verify.
+  final List<String> invalidSigners;
+
+  /// The coins were compared with the chain: only then may it be signed.
+  final bool checked;
+
+  /// Enough keys signed: it may be sent.
+  final bool complete;
+
+  /// The payment as lines, as the CLI shows it.
+  final List<String> lines;
+
+  /// Notes to show before signing (an output that looks like a YED token, relay refusals).
+  final List<String> notes;
+
+  /// Set when the fee is unusual: its acknowledgement for sign and send.
+  final String? unusualFeeAck;
+
+  /// The note that goes with it.
+  final String? feeNote;
+
+  const MultisigDraftInfo({
+    required this.id,
+    required this.text,
+    required this.from,
+    required this.inputs,
+    required this.outputs,
+    required this.feeZat,
+    required this.expiryHeight,
+    required this.signed,
+    required this.needed,
+    required this.signers,
+    required this.invalidSigners,
+    required this.checked,
+    required this.complete,
+    required this.lines,
+    required this.notes,
+    this.unusualFeeAck,
+    this.feeNote,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      text.hashCode ^
+      from.hashCode ^
+      inputs.hashCode ^
+      outputs.hashCode ^
+      feeZat.hashCode ^
+      expiryHeight.hashCode ^
+      signed.hashCode ^
+      needed.hashCode ^
+      signers.hashCode ^
+      invalidSigners.hashCode ^
+      checked.hashCode ^
+      complete.hashCode ^
+      lines.hashCode ^
+      notes.hashCode ^
+      unusualFeeAck.hashCode ^
+      feeNote.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MultisigDraftInfo &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          text == other.text &&
+          from == other.from &&
+          inputs == other.inputs &&
+          outputs == other.outputs &&
+          feeZat == other.feeZat &&
+          expiryHeight == other.expiryHeight &&
+          signed == other.signed &&
+          needed == other.needed &&
+          signers == other.signers &&
+          invalidSigners == other.invalidSigners &&
+          checked == other.checked &&
+          complete == other.complete &&
+          lines == other.lines &&
+          notes == other.notes &&
+          unusualFeeAck == other.unusualFeeAck &&
+          feeNote == other.feeNote;
+}
+
+/// One coin a multisig payment spends.
+class MultisigInput {
+  /// `txid:n`.
+  final String outpoint;
+
+  /// Its amount, zat (the file's word until [`MultisigDraftInfo::checked`]).
+  final PlatformInt64 amountZat;
+
+  const MultisigInput({required this.outpoint, required this.amountZat});
+
+  @override
+  int get hashCode => outpoint.hashCode ^ amountZat.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MultisigInput &&
+          runtimeType == other.runtimeType &&
+          outpoint == other.outpoint &&
+          amountZat == other.amountZat;
+}
+
+/// One output of a multisig payment.
+class MultisigOutput {
+  /// Where it pays.
+  final String address;
+
+  /// Zat.
+  final PlatformInt64 amountZat;
+
+  /// It pays back to the shared address.
+  final bool change;
+
+  const MultisigOutput({
+    required this.address,
+    required this.amountZat,
+    required this.change,
+  });
+
+  @override
+  int get hashCode => address.hashCode ^ amountZat.hashCode ^ change.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MultisigOutput &&
+          runtimeType == other.runtimeType &&
+          address == other.address &&
+          amountZat == other.amountZat &&
+          change == other.change;
+}
+
 /// The network a wallet is for.
 enum NetworkId {
   /// Regtest (the devnet).
@@ -2023,6 +2498,45 @@ class ParamsStatus {
           verified == other.verified &&
           missingBytes == other.missingBytes &&
           totalBytes == other.totalBytes;
+}
+
+/// [`pq_features`]: the three features of beta7, judged for the block after the last sync.
+class PqFeatures {
+  /// The block after the last sync.
+  final PlatformInt64 nextHeight;
+
+  /// One signature for the coins of one address (only the lower fee is shown, §2.3).
+  final FeatureInfo sharedSignatures;
+
+  /// Falcon k-of-n multisig: "Shared address (k of n)".
+  final FeatureInfo multisig;
+
+  /// Bonsai: "Bonsai (test networks only)".
+  final FeatureInfo bonsai;
+
+  const PqFeatures({
+    required this.nextHeight,
+    required this.sharedSignatures,
+    required this.multisig,
+    required this.bonsai,
+  });
+
+  @override
+  int get hashCode =>
+      nextHeight.hashCode ^
+      sharedSignatures.hashCode ^
+      multisig.hashCode ^
+      bonsai.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PqFeatures &&
+          runtimeType == other.runtimeType &&
+          nextHeight == other.nextHeight &&
+          sharedSignatures == other.sharedSignatures &&
+          multisig == other.multisig &&
+          bonsai == other.bonsai;
 }
 
 /// A send from a post-quantum address, before confirmation (beta2 D-8).
@@ -2270,6 +2784,15 @@ enum ReceiveKind {
   /// (`sqs…` / `tqs…` / `rqs…`, the key's vault owner; beta2 D-8, D-9). Plain YEC only; each
   /// spend from it carries a ~7.9 KB signature, so its fees are the largest.
   pqSlh,
+
+  /// The Bonsai address paired with the transparent receive key (`tqb…` / `rqb…`, scheme 3):
+  /// test networks only, and only from its first-use height ([`pq_features`]); refused on
+  /// mainnet and before that height. Plain YEC only.
+  pqBonsai,
+
+  /// The Falcon multisig address saved last ([`multisig_accounts`]): refused while no account's
+  /// file was saved ([`multisig_file_saved`]).
+  multisig,
 }
 
 /// One recipient of a YED send.

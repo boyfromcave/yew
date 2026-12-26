@@ -1822,7 +1822,9 @@ mod tests {
     #[test]
     fn web_prefix_table_matches_the_core() {
         use crate::keys::base58check_encode;
-        use crate::pq::{SCHEME_FN_DSA_512 as F, SCHEME_SLH_DSA_SHA2_128S as S};
+        use crate::pq::{
+            SCHEME_BONSAI as B, SCHEME_FN_DSA_512 as F, SCHEME_SLH_DSA_SHA2_128S as S,
+        };
         // The leading characters every address of a version shares (`n` of them): the lowest and
         // the highest key hash give the same ones.
         fn lead(version: &[u8], hash_len: usize, n: usize) -> String {
@@ -1856,6 +1858,8 @@ mod tests {
                 ("yb", lead(&net.yellowback_prefix(), 20, 2)),
                 ("sqf", lead(&net.pq_yec_version(F).unwrap(), 32, 3)),
                 ("sqs", lead(&net.pq_yec_version(S).unwrap(), 32, 3)),
+                ("sqb", lead(&net.pq_yec_version(B).unwrap(), 32, 3)),
+                ("sqk", lead(&net.pq_multisig_version(), 32, 3)),
                 ("ybf", lead(&net.pq_yellowback_version(F).unwrap(), 32, 3)),
                 ("ybs", lead(&net.pq_yellowback_version(S).unwrap(), 32, 3)),
                 ("ys1", format!("{}1", net.sapling_address_hrp())),
