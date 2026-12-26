@@ -515,7 +515,12 @@ fn build(
     if id.scheme == crate::pq::SCHEME_BONSAI {
         wallet.bonsai_usable_after(tip)?;
     }
-    let key = own_coin_key(wallet, &id)?.ok_or_else(|| {
+    // a multisig co-signer key's own address holds plain coins too (multisig specification 4.1)
+    let key = match own_coin_key(wallet, &id)? {
+        Some(key) => Some(key),
+        None => crate::multisig_send::cosigner_key_for(wallet, &id)?.map(CoinKey::Pq),
+    };
+    let key = key.ok_or_else(|| {
         other("From address does not belong to this node, post-quantum key not found.")
     })?;
     let to_sapling = crate::shielded_keys::is_sapling_address(wallet.network, to);

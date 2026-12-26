@@ -28,6 +28,9 @@
 //! and every history row the server labelled `mint`, so a restore from seed finds them) and
 //! synthesises the `VAULT` (open own vaults) and `CARRIER` (rows holding a carrier) UTXO rows,
 //! which `GetAddressUtxos` never lists: they are P2SH, not an own address.
+//!
+//! **Falcon multisig.** The address of every followed account (`multisig_accounts`) is asked for
+//! too, apart from the wallet's own: its coins get the class `PQ_MULTISIG` and are in no balance.
 
 use std::collections::{HashMap, HashSet};
 
@@ -70,6 +73,12 @@ const RECHECK_WAIT: &str = "history_recheck_wait";
 const READ_INDEX: &str = "history_read_index_";
 /// `meta` key: "1" when the last sync did not read the Bonsai addresses, as the server refused them.
 const BONSAI_UNREAD: &str = "bonsai_unread";
+/// Meta, with a policy hash: `1` once a finished sync read that account from its birthday.
+pub(crate) fn multisig_read_key(policy_hash: &[u8; 32]) -> String {
+    format!("multisig_read_{}", keys::hex(policy_hash))
+}
+/// Meta: how many multisig co-signer keys a finished sync has read the own addresses of.
+const COSIGNERS_READ: &str = "cosigners_read";
 /// Each request of the re-read is given this long.
 const RECHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -120,10 +129,13 @@ pub struct SyncReport {
     pub pq_addresses: usize,
     /// The server refused a post-quantum address in the taddr methods (`INVALID_ARGUMENT`: a
     /// lightwalletd before q/pqaddr): its `TX_PQPKH` outputs were not looked up this run. The
-    /// shells show [`PQ_UNINDEXED_NOTE`] (yew#38 review: never a silent 0).
+    /// shells show [`PQ_UNINDEXED_NOTE`] (yew#38 review: never a silent 0). Also set when it
+    /// refused the address of a followed multisig account.
     pub pq_unindexed: bool,
     /// The server refused a Bonsai address only: Bonsai coins were not looked up this run.
     pub bonsai_unindexed: bool,
+    /// Addresses of followed multisig accounts asked about this run.
+    pub multisig_addresses: usize,
     /// Own plain coins held because layer 3 did not prove them plain YEC (a creating
     /// transaction that assigns them YED, or one that could not be fetched and verified).
     pub provenance_held: usize,
@@ -485,6 +497,76 @@ pub async fn sync_with_progress(
             }
         }
     }
+    // The own addresses of the multisig co-signer keys (specification 4.1), asked for like any own
+    // post-quantum address. A key no finished sync has read is read from the birthday.
+    let cosigners = cosigner_addresses(wallet)?;
+    let cosigners_read: u32 = (wallet.store.meta(COSIGNERS_READ)?)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if pq_indexed && !cosigners.is_empty() {
+        let own = wallet.own_hashes()?;
+        let (_, own_pq) = plain_pq_keys(wallet)?;
+        for (index, address) in &cosigners {
+            let from = if *index < cosigners_read {
+                window_from
+            } else {
+                birthday
+            };
+            let from = from.max(1);
+            if from > tip {
+                continue;
+            }
+            report.pq_addresses += 1;
+            let answer = client
+                .taddress_txs_each(address, from, tip, |txs| {
+                    collect(wallet, &run, true, tip, txs, &own, &own_pq).map(|_| ())
+                })
+                .await;
+            match answer {
+                Ok(read) => reach.note(read),
+                Err(WalletError::Net(e)) if pq_refused(&e) => {
+                    pq_indexed = false;
+                    report.pq_unindexed = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    // The followed multisig accounts: their transactions, asked for like the ones of an own
+    // post-quantum address. What such a transaction pays to own addresses counts as ever.
+    let accounts = multisig_addresses(wallet)?;
+    let mut multisig_refused = false;
+    let mut multisig_txs: HashSet<[u8; 32]> = HashSet::new();
+    for a in &accounts {
+        let from = if wallet.store.meta(&multisig_read_key(&a.policy_hash))? == Some("1".into()) {
+            window_from.max(a.birthday)
+        } else {
+            a.birthday
+        };
+        report.multisig_addresses += 1;
+        if from.max(1) > tip {
+            continue;
+        }
+        let own = wallet.own_hashes()?;
+        let (_, own_pq) = plain_pq_keys(wallet)?;
+        let answer = client
+            .taddress_txs_each(&a.address, from.max(1), tip, |txs| {
+                for t in &txs {
+                    multisig_txs.insert(Transaction::parse(&t.data)?.1);
+                }
+                collect(wallet, &run, true, tip, txs, &own, &own_pq).map(|_| ())
+            })
+            .await;
+        match answer {
+            Ok(read) => reach.note(read),
+            Err(WalletError::Net(e)) if pq_refused(&e) => {
+                multisig_refused = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let _ = GAP_LIMIT; // the gap rule lives in Wallet::ensure_gap
     report.transactions = wallet.store.found_count()?;
 
@@ -496,7 +578,7 @@ pub async fn sync_with_progress(
     // Also in a first sync: one that stopped may have saved rows.
     let window = window_from..=reach.height(tip);
     // A server that was asked for no post-quantum address has not answered for them either.
-    let pq = pq_indexed && !report.bonsai_unindexed && report.pq_addresses > 0;
+    let pq = pq_indexed && !report.bonsai_unindexed && report.pq_addresses > 0 && !multisig_refused;
     save_history(wallet, &run, pq, tip, &HashMap::new(), Some(window))?;
 
     // 4a. The token set (D-W-8): the only source of class TOKEN.
@@ -555,7 +637,12 @@ pub async fn sync_with_progress(
     let mut flagged_coinbase: HashSet<OutPoint> = HashSet::new();
     let (mut listed, read) = client.address_utxos_read(&addresses, birthday).await?;
     reach.note(read);
-    listed.extend(unread_coins(wallet, &listed, covered(read, tip), false)?);
+    listed.extend(unread_coins(
+        wallet,
+        &listed,
+        covered(read, tip),
+        Listed::Ecc,
+    )?);
     let mut utxos: Vec<Utxo> = listed
         .into_iter()
         .map(|u| {
@@ -616,7 +703,7 @@ pub async fn sync_with_progress(
                         Err(e) => return Err(e.into()),
                     }
                 }
-                list.extend(unread_coins(wallet, &list, covers, true)?);
+                list.extend(unread_coins(wallet, &list, covers, Listed::Pq)?);
                 for u in list {
                     let outpoint = OutPoint {
                         txid: u.txid,
@@ -650,6 +737,48 @@ pub async fn sync_with_progress(
             Err(e) => return Err(e.into()),
         }
     }
+    // 2b''. The coins of the followed multisig accounts, in no balance of the wallet. A mining
+    // reward could not be spent to an address, so it is not offered: one the server flags is HELD
+    // here, one it does not flag in step 2b' (`mark_coinbase`), from its creating transaction.
+    let mut multisig_rows: Vec<Utxo> = Vec::new();
+    for a in &accounts {
+        if multisig_refused {
+            break;
+        }
+        let asked = std::slice::from_ref(&a.address);
+        match client.address_utxos_read(asked, a.birthday).await {
+            Ok((mut list, read)) => {
+                reach.note(read);
+                let unread = unread_coins(wallet, &list, covered(read, tip), Listed::Multisig)?;
+                list.extend(unread.into_iter().filter(|u| u.address == a.address));
+                for u in list {
+                    let outpoint = OutPoint {
+                        txid: u.txid,
+                        n: u.index,
+                    };
+                    let class = coins::classify_pq_multisig(&u.script, |h| *h == a.policy_hash);
+                    if class != Some(UtxoClass::PqMultisig) {
+                        continue;
+                    }
+                    multisig_rows.push(Utxo {
+                        outpoint,
+                        address: a.address.clone(),
+                        script: u.script,
+                        value: u.value_zat,
+                        height: u.height,
+                        class: if u.coinbase {
+                            UtxoClass::Held
+                        } else {
+                            UtxoClass::PqMultisig
+                        },
+                        cents: 0,
+                    });
+                }
+            }
+            Err(e) if pq_refused(&e) => multisig_refused = true,
+            Err(e) => return Err(e.into()),
+        }
+    }
     // What the server had read, for everything concluded from an absence below.
     let read = reach.height(tip);
     // A coin whose spend the history holds, in a block this server had not read, is spent. An
@@ -668,7 +797,12 @@ pub async fn sync_with_progress(
             }
         }
     }
-    for rows in [&mut utxos, &mut pq_rows, &mut falcon_rows] {
+    for rows in [
+        &mut utxos,
+        &mut pq_rows,
+        &mut falcon_rows,
+        &mut multisig_rows,
+    ] {
         let mut spent = HashSet::new();
         for u in rows.iter() {
             if wallet.store.spent_above(&u.outpoint, read)? {
@@ -685,6 +819,7 @@ pub async fn sync_with_progress(
     // provenance check and the fee reserve, so no ordinary path ever selects one.
     let mut prefetched = mark_coinbase(wallet, &run, client, &mut utxos, &flagged_coinbase).await?;
     prefetched.extend(mark_coinbase(wallet, &run, client, &mut pq_rows, &flagged_coinbase).await?);
+    mark_coinbase(wallet, &run, client, &mut multisig_rows, &flagged_coinbase).await?;
     report.provenance_held = hold_unproven(
         wallet,
         &run,
@@ -723,6 +858,10 @@ pub async fn sync_with_progress(
         Ok::<(), StoreError>(())
     })?;
     utxos.extend(pq_rows);
+    // A server may name an outpoint twice; the first class stays.
+    let mut listed: HashSet<OutPoint> = utxos.iter().map(|u| u.outpoint).collect();
+    multisig_rows.retain(|u| listed.insert(u.outpoint));
+    utxos.extend(multisig_rows);
 
     // Locks: a spending transaction seen confirmed released its inputs in record_transaction;
     // here the expired ones lapse (nExpiryHeight passed and the spend never confirmed, in blocks
@@ -737,6 +876,15 @@ pub async fn sync_with_progress(
     wallet.store.in_run(&run, || {
         for (txid, raw, expiry) in wallet.store.pending_txs()? {
             if expiry != 0 && read > expiry {
+                let of_multisig = |tx: &Transaction| {
+                    (tx.vin.iter())
+                        .any(|i| crate::multisig::script_sig_policy(&i.script_sig).is_some())
+                };
+                if multisig_refused
+                    && Transaction::parse(&raw).is_ok_and(|(tx, _)| of_multisig(&tx))
+                {
+                    continue; // it may have confirmed: nobody could say
+                }
                 let shown =
                     || Transaction::parse(&raw).is_ok_and(|(tx, _)| p2pkh_only(&tx, &own, &own_pq));
                 if !(all_read || p2pkh_read && shown()) {
@@ -920,6 +1068,44 @@ pub async fn sync_with_progress(
             }
         }
 
+        // A multisig draft locks its coins until they are spent or no later block can hold it.
+        for l in wallet.store.locks()? {
+            if l.reason.starts_with(crate::multisig_send::LOCK_PREFIX)
+                && !multisig_refused
+                && (!present.contains(&l.outpoint) || read >= l.expiry_height)
+            {
+                wallet.store.unlock(&l.outpoint)?;
+                report.locks_released += 1;
+            }
+        }
+        for txid in &multisig_txs {
+            let row = wallet.store.history_row(txid)?;
+            if row.is_some_and(|r| !r.pending && r.yec_delta == 0 && r.label.is_empty()) {
+                let label = "shared address";
+                wallet
+                    .store
+                    .set_history_label(txid, 0, "", "", label, true)?;
+            }
+        }
+        // The co-signer keys this sync asked for. One that was paid counts as handed out, so the
+        // next sync watches the keys after it.
+        if pq && !cosigners.is_empty() {
+            wallet
+                .store
+                .set_meta(COSIGNERS_READ, &cosigners.len().to_string())?;
+            crate::multisig_send::note_cosigner_use(wallet, |id| {
+                Ok(wallet.store.has_own_output_at(&cosigner_pair(id))?)
+            })?;
+        }
+        // After a refusal the blocks of this sync count as read, but not for these addresses: the
+        // next answer is asked for from the birthday again.
+        let account_read = if multisig_refused { "" } else { "1" };
+        for a in &accounts {
+            wallet
+                .store
+                .set_meta(&multisig_read_key(&a.policy_hash), account_read)?;
+        }
+
         // review YEW-REVIEW-8 L2: a staged mint funding is locked to its row while the row is in a
         // carrier state; afterwards it is ordinary YEC again
         report.locks_released += crate::build::mint::release_staged_locks(wallet)? as usize;
@@ -965,9 +1151,16 @@ pub async fn sync_with_progress(
             .unwrap_or((0, 0));
         if next <= now {
             let bonsai = !report.bonsai_unindexed;
-            if recheck_history(wallet, &run, client, (pq, bonsai), tip, report.scanned)
-                .await
-                .is_ok()
+            if recheck_history(
+                wallet,
+                &run,
+                client,
+                (pq, bonsai, !multisig_refused),
+                tip,
+                report.scanned,
+            )
+            .await
+            .is_ok()
             {
                 wallet.store.in_run(&run, || {
                     wallet.store.set_meta(RECHECK, want)?;
@@ -987,19 +1180,22 @@ pub async fn sync_with_progress(
             }
         }
     }
+    // Only the note: what the wallet concluded above about its own addresses stands.
+    report.pq_unindexed |= multisig_refused;
     Ok(report)
 }
 
 /// Read the whole history again, birthday to `end`, for the own addresses (`pq`: and their
-/// post-quantum forms, `bonsai`: the Bonsai one too), and correct the rows that differ. A sync
-/// before beta7 could count blocks as read that its server had not read yet. Nothing is written until every address has answered
-/// for the whole range, and then all of it at once, so no half-corrected amount is ever shown.
+/// post-quantum forms, `bonsai`: the Bonsai one too; `multisig`: and the followed multisig
+/// accounts), and correct the rows that differ. A sync before beta7 could count blocks as read that
+/// its server had not read yet. Nothing is written until every address has answered for the whole
+/// range, and then all of it at once, so no half-corrected amount is ever shown.
 /// The server sees the requests of a first sync: the same addresses, from the same birthday.
 async fn recheck_history(
     wallet: &Wallet,
     run: &str,
     client: &CompactClient,
-    (pq, bonsai): (bool, bool),
+    (pq, bonsai, multisig): (bool, bool, bool),
     tip: u64,
     end: u64,
 ) -> Result<(), WalletError> {
@@ -1026,6 +1222,9 @@ async fn recheck_history(
                     .filter_map(|id| keys::encode_pq_yec(wallet.network, id)),
             );
         }
+        if multisig {
+            addresses.extend(multisig_addresses(wallet)?.into_iter().map(|a| a.address));
+        }
         addresses.retain(|a| asked.insert(a.clone()));
         if addresses.is_empty() {
             break;
@@ -1037,7 +1236,8 @@ async fn recheck_history(
                     .map(|a| {
                         let mut c = client.clone();
                         let (own, own_pq) = (&own, &own_pq);
-                        let of_pq = keys::parse_pq_yec_address(wallet.network, a).is_ok();
+                        let of_pq = keys::parse_pq_yec_address(wallet.network, a).is_ok()
+                            || keys::parse_pq_multisig_address(wallet.network, a).is_ok();
                         async move {
                             let each = c.taddress_txs_each(a, from, end, |txs| {
                                 collect(wallet, run, of_pq, end, txs, own, own_pq).map(|_| ())
@@ -1068,8 +1268,46 @@ async fn recheck_history(
         .collect();
     // Every own address was asked for the whole range: a row not found is not on the chain.
     let pq = pq && bonsai;
-    let window = pq.then_some(from..=end);
+    let window = (pq && multisig).then_some(from..=end);
     save_history(wallet, run, pq, tip, &rows, window)
+}
+
+/// The followed multisig account at `address`.
+struct MultisigAddress {
+    policy_hash: [u8; 32],
+    address: String,
+    birthday: u64,
+}
+
+fn multisig_addresses(wallet: &Wallet) -> Result<Vec<MultisigAddress>, WalletError> {
+    Ok((wallet.store.multisig_accounts()?.into_iter())
+        .map(|a| MultisigAddress {
+            address: keys::encode_pq_multisig(wallet.network, &a.policy_hash),
+            policy_hash: a.policy_hash,
+            birthday: a.birthday,
+        })
+        .collect())
+}
+
+/// Which question about coins a stored coin belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    Ecc,
+    Pq,
+    Multisig,
+}
+
+impl Listed {
+    /// Bonsai (scheme 3) coins are asked with the post-quantum addresses (`pq_coin_of`).
+    fn of(script: &[u8]) -> Listed {
+        if crate::pq::pq_coin_of(script).is_some() {
+            Listed::Pq
+        } else if script::pq_multisig_hash(script).is_some() {
+            Listed::Multisig
+        } else {
+            Listed::Ecc
+        }
+    }
 }
 
 /// The stored coins from blocks above `read`, the height a list of coins covers: the list says
@@ -1078,7 +1316,7 @@ fn unread_coins(
     wallet: &Wallet,
     listed: &[crate::net::compact::Utxo],
     read: u64,
-    pq: bool,
+    question: Listed,
 ) -> Result<Vec<crate::net::compact::Utxo>, WalletError> {
     let mut kept = Vec::new();
     for u in wallet.store.utxos()? {
@@ -1088,14 +1326,13 @@ fn unread_coins(
                 | UtxoClass::Vault
                 | UtxoClass::Carrier
                 | UtxoClass::UnknownP2sh
-                | UtxoClass::PqMultisig
                 | UtxoClass::Foreign
         );
         let Some(height) = confirmed_height(wallet, &u.outpoint.txid)?.filter(|h| *h > read) else {
             continue;
         };
         if !from_list
-            || crate::pq::pq_coin_of(&u.script).is_some() != pq
+            || Listed::of(&u.script) != question
             || listed
                 .iter()
                 .any(|l| (l.txid, l.index) == (u.outpoint.txid, u.outpoint.n))
@@ -1109,7 +1346,9 @@ fn unread_coins(
             script: u.script,
             value_zat: u.value,
             height,
-            coinbase: matches!(u.class, UtxoClass::Coinbase | UtxoClass::PqCoinbase),
+            // the only multisig coin that is held is a mining reward
+            coinbase: matches!(u.class, UtxoClass::Coinbase | UtxoClass::PqCoinbase)
+                || question == Listed::Multisig && u.class == UtxoClass::Held,
         });
     }
     Ok(kept)
@@ -1368,7 +1607,7 @@ async fn within<F: std::future::Future>(d: std::time::Duration, f: F) -> Option<
 
 /// One creating transaction's bytes from the server: `None` on an error, a transaction the
 /// server does not know, or no answer within [`CHECK_TIMEOUT`].
-async fn fetch_parent(mut client: CompactClient, id: [u8; 32]) -> Option<Vec<u8>> {
+pub(crate) async fn fetch_parent(mut client: CompactClient, id: [u8; 32]) -> Option<Vec<u8>> {
     match within(CHECK_TIMEOUT, client.get_transaction(&id)).await {
         Some(Ok(Some((bytes, _)))) => Some(bytes),
         _ => None,
@@ -1389,8 +1628,9 @@ pub(crate) fn is_coinbase_tx(tx: &Transaction) -> bool {
 /// lightwalletd, or an index such as ycash-infra's yindex that does not fill it) costs one
 /// `GetTransaction` per new transaction, once. The answer is stored for good (a txid's
 /// coinbase-ness never changes). A row whose transaction cannot be fetched or does not match
-/// its txid is `HELD` for this sync: it is not offered until the wallet knows. Returns the
-/// fetched transactions, verified by txid, for step 2c to reuse.
+/// its txid is `HELD` for this sync: it is not offered until the wallet knows. A `PQ_MULTISIG`
+/// row is read the same way and is `HELD` when it is a reward. Returns the fetched transactions,
+/// verified by txid, for step 2c to reuse.
 async fn mark_coinbase(
     wallet: &Wallet,
     run: &str,
@@ -1401,7 +1641,10 @@ async fn mark_coinbase(
     let mut known: HashMap<[u8; 32], bool> = HashMap::new();
     let mut want: Vec<[u8; 32]> = Vec::new();
     for u in rows.iter() {
-        if !matches!(u.class, UtxoClass::Yec | UtxoClass::PqOwned) {
+        if !matches!(
+            u.class,
+            UtxoClass::Yec | UtxoClass::PqOwned | UtxoClass::PqMultisig
+        ) {
             continue;
         }
         let id = u.outpoint.txid;
@@ -1449,10 +1692,15 @@ async fn mark_coinbase(
         }
     }
     for u in rows.iter_mut() {
-        if !matches!(u.class, UtxoClass::Yec | UtxoClass::PqOwned) {
+        if !matches!(
+            u.class,
+            UtxoClass::Yec | UtxoClass::PqOwned | UtxoClass::PqMultisig
+        ) {
             continue;
         }
         match known.get(&u.outpoint.txid) {
+            // a multisig spend always has a transparent output, so no path spends such a reward
+            Some(true) if u.class == UtxoClass::PqMultisig => u.class = UtxoClass::Held,
             Some(true) => u.class = coins::coinbase_class(u.class),
             Some(false) => {}
             None => u.class = UtxoClass::Held,
@@ -1675,7 +1923,8 @@ fn falcon_announced(wallet: &Wallet) -> bool {
 /// q/pqaddr serves `TX_PQPKH` there, in CompactTxStreamer), **with or without the Yellowback
 /// service**: a network without the YED module still has post-quantum YEC. The Falcon keys once
 /// Falcon is announced ([`falcon_announced`]; returned first, the YED steps use them too) and the
-/// SLH-DSA keys (the vault owners, `sqs…`/`tqs…`/`rqs…`) always. YED at them is only ever
+/// SLH-DSA keys (the vault owners, `sqs…`/`tqs…`/`rqs…`) always; with the Falcon keys the watched
+/// multisig co-signer keys, whose own addresses hold plain YEC only. YED at them is only ever
 /// learnt through `GetAddressTokens` (4a); without the service nothing there is a token, an
 /// output of exactly `TOKEN_VALUE` is HELD (`coins::classify_pq_listed`) and layer 3 (2c) holds
 /// any other a YED payload names.
@@ -1694,8 +1943,31 @@ fn plain_pq_keys(
     } else {
         HashMap::new()
     };
-    let own_pq = own_pq_keys(wallet, &own_falcon)?;
+    let mut own_pq = own_pq_keys(wallet, &own_falcon)?;
+    if falcon_announced(wallet) {
+        for (_, id) in crate::multisig_send::watched_cosigner_keys(wallet)? {
+            own_pq.insert(id, cosigner_pair(&id));
+        }
+    }
     Ok((own_falcon, own_pq))
+}
+
+/// What stands for the paired key hash of a multisig co-signer key, which has none: the hash of
+/// its own key hash. No address of the wallet has it, so nothing is marked used by it.
+fn cosigner_pair(id: &crate::pq::PqKeyId) -> [u8; 20] {
+    keys::hash160(&id.hash)
+}
+
+/// The `sqf…` addresses of the watched co-signer keys with their indexes
+/// (`multisig_send::watched_cosigner_keys`), once Falcon is announced.
+fn cosigner_addresses(wallet: &Wallet) -> Result<Vec<(u32, String)>, WalletError> {
+    if !falcon_announced(wallet) {
+        return Ok(Vec::new());
+    }
+    Ok(crate::multisig_send::watched_cosigner_keys(wallet)?
+        .into_iter()
+        .filter_map(|(key, id)| Some((key.index(), keys::encode_pq_yec(wallet.network, &id)?)))
+        .collect())
 }
 
 /// The server refused a post-quantum address in a taddr method: a lightwalletd before q/pqaddr
@@ -2931,7 +3203,7 @@ mod tests {
     }
 
     /// A list the server had not read far enough says nothing about the coins above: those are kept,
-    /// but for the classes no such list decides, a multisig coin among them.
+    /// each for the question that lists it, a multisig coin for none but the shared addresses'.
     #[test]
     fn unread_coins_leaves_a_multisig_coin_out() {
         let mut w = Wallet::from_parts(
@@ -2988,13 +3260,14 @@ mod tests {
                 })
                 .unwrap();
         }
-        let kept = |read: u64, pq: bool| -> Vec<[u8; 32]> {
-            let kept = unread_coins(&w, &[], read, pq).unwrap();
+        let kept = |read: u64, question: Listed| -> Vec<[u8; 32]> {
+            let kept = unread_coins(&w, &[], read, question).unwrap();
             kept.into_iter().map(|u| u.txid).collect()
         };
-        assert_eq!(kept(10, false), [[1; 32]]);
-        assert_eq!(kept(10, true), [[3; 32]]);
-        assert!(kept(20, false).is_empty());
+        assert_eq!(kept(10, Listed::Ecc), [[1; 32]]);
+        assert_eq!(kept(10, Listed::Pq), [[3; 32]]);
+        assert_eq!(kept(10, Listed::Multisig), [[2; 32]]);
+        assert!(kept(20, Listed::Ecc).is_empty());
     }
 
     /// beta4, step 2b': the server's flag makes a coin a mining reward (and is stored); a stored
@@ -3038,6 +3311,9 @@ mod tests {
             row(3, UtxoClass::Yec),
             row(4, UtxoClass::PqOwned),
             row(5, UtxoClass::Token),
+            row(2, UtxoClass::PqMultisig),
+            row(3, UtxoClass::PqMultisig),
+            row(4, UtxoClass::PqMultisig),
         ];
         let flagged: HashSet<OutPoint> = [
             row(1, UtxoClass::Yec).outpoint,
@@ -3057,7 +3333,11 @@ mod tests {
                 UtxoClass::PqCoinbase,
                 UtxoClass::Yec,
                 UtxoClass::Held,
-                UtxoClass::Token
+                UtxoClass::Token,
+                // a shared-address coin: a reward and one that cannot be checked are held
+                UtxoClass::Held,
+                UtxoClass::PqMultisig,
+                UtxoClass::Held
             ]
         );
         assert_eq!(w.store.tx_coinbase(&[1; 32]).unwrap(), Some(true));
