@@ -4,7 +4,7 @@
 
 //! A minimal JSON-RPC 1.0 client over HTTP/1.1 for ycashd, yewd and the Yugen mailbox hosts.
 //! An endpoint is `https://host[:port]` (TLS through rustls: SNI, the certificate checked against
-//! the Mozilla roots of `webpki-roots`, the bundle yew-core uses), `http://host[:port]` or a bare
+//! the Mozilla roots of `webpki-roots`, the bundle yew-core uses), `http://host[:port]` (loopback only) or a bare
 //! `host:port` (plain HTTP, for a node or a local test host). An `https` endpoint is never tried
 //! over plain HTTP.
 
@@ -31,8 +31,8 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// `https://host[:port][/]` (port 443 by default), `http://host[:port][/]` (port 80), or a
-    /// bare `host:port`. A path, a user part or another scheme is refused.
+    /// `https://host[:port][/]` (port 443 by default), `http://host[:port][/]` (port 80, a loopback
+    /// host only), or a bare `host:port`. A path, a user part or another scheme is refused.
     pub fn parse(s: &str) -> Result<Endpoint, String> {
         let s = s.trim();
         let bad = |why: &str| format!("{s}: {why} (https://host[:port], http://host[:port] or host:port)");
@@ -69,6 +69,9 @@ impl Endpoint {
         };
         if host.is_empty() {
             return Err(bad("the host"));
+        }
+        if default == Some(80) && !yewd_bundler_client::is_loopback(host) {
+            return Err(format!("{s}: http:// only to a loopback address (127.0.0.0/8, ::1, localhost); use https://"));
         }
         let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
         Ok(Endpoint { target, host: host.to_string(), port, tls })

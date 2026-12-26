@@ -74,8 +74,8 @@ fn endpoints_parse() {
     );
     assert_eq!(e("HTTPS://h.example:8443/").target, "h.example:8443");
     assert!(e("https://h.example:8443").tls);
-    assert_eq!(e("http://h.example").target, "h.example:80");
-    assert!(!e("http://h.example").tls);
+    let err = Endpoint::parse("http://h.example").unwrap_err();
+    assert!(err.contains("http:// only to a loopback address"), "{err}");
     assert_eq!(e("127.0.0.1:18900"), Endpoint { target: "127.0.0.1:18900".into(), host: "127.0.0.1".into(), port: 18900, tls: false });
     assert_eq!(e("https://[::1]:9443"), Endpoint { target: "[::1]:9443".into(), host: "::1".into(), port: 9443, tls: true });
     assert_eq!(e("[::1]:9").target, "[::1]:9");
@@ -98,6 +98,27 @@ fn endpoints_parse() {
 }
 
 #[test]
+fn plain_http_only_to_loopback() {
+    for ok in ["http://127.0.0.1:18900", "http://127.9.9.9", "http://localhost:1", "http://LOCALHOST", "http://[::1]:18900", "http://[::1]"] {
+        let ep = Endpoint::parse(ok).unwrap_or_else(|e| panic!("{ok} refused: {e}"));
+        assert!(!ep.tls);
+    }
+    assert_eq!(Endpoint::parse("http://[::1]:9").unwrap().target, "[::1]:9");
+    for bad in ["http://h.example", "HTTP://h.example:8080", "http://10.0.0.1:1", "http://128.0.0.1", "http://[::2]:1", "http://[::ffff:127.0.0.1]", "http://localhost.example"] {
+        let err = Endpoint::parse(bad).unwrap_err();
+        assert!(err.contains("http:// only to a loopback address"), "{bad}: {err}");
+    }
+    // A mailbox host: plain HTTP (http:// or a bare host:port) to another machine is refused.
+    assert!(Pair::new("127.0.0.1:1,[::1]:2").is_ok());
+    assert!(Pair::new("http://[::1]:1,http://localhost:2").is_ok());
+    for bad in ["h.example:18900,127.0.0.1:1", "127.0.0.1:1,10.0.0.1:2", "127.0.0.1:1,[::2]:2", "http://h.example,https://h.example"] {
+        let err = Pair::new(bad).err().unwrap_or_else(|| panic!("{bad} accepted"));
+        assert!(err.contains("loopback"), "{bad}: {err}");
+    }
+    assert!(Pair::new("https://h.example,https://10.0.0.1:8443").is_ok(), "https unchanged");
+}
+
+#[test]
 fn a_pair_takes_https_and_keeps_the_names() {
     let p = Pair::new("https://fastnet-yugenhost-0.ycash.team, https://fastnet-yugenhost-1.ycash.team").unwrap();
     assert_eq!(p.names, ["https://fastnet-yugenhost-0.ycash.team", "https://fastnet-yugenhost-1.ycash.team"]);
@@ -108,8 +129,8 @@ fn a_pair_takes_https_and_keeps_the_names() {
     // One host, one name: the short address commits to the canonical spelling.
     let p = Pair::new("HTTPS://Fastnet-YugenHost-0.ycash.team:443/,https://h.example:8443").unwrap();
     assert_eq!(p.names, ["https://fastnet-yugenhost-0.ycash.team", "https://h.example:8443"]);
-    let p = Pair::new("http://h.example,https://[::1]:443").unwrap();
-    assert_eq!(p.names, ["h.example:80", "https://[::1]"]);
+    let p = Pair::new("http://localhost,https://[::1]:443").unwrap();
+    assert_eq!(p.names, ["localhost:80", "https://[::1]"]);
     assert!(Pair::new("https://a.example/x,https://b.example").is_err(), "a malformed host fails at the start");
 }
 
