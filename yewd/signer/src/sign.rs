@@ -804,8 +804,22 @@ impl SignerCore {
         };
         let ecdsa = hybrid_sign::ecdsa;
         let mut sighashes = vec![None; tx.vin.len()];
+        // shared signatures: the groups from the prevouts, never from the caller
+        let groups = if r.share_pq {
+            share_groups(r, &tx, &prevouts, &derived)?
+        } else {
+            Vec::new()
+        };
+        let in_group = |i: usize| groups.iter().any(|g| g.contains(&i));
+        let mut group_keys: std::collections::BTreeMap<usize, PqKey> = Default::default();
         for (i, d) in derived.into_iter().enumerate() {
             let Some(d) = d else { continue };
+            if in_group(i) {
+                if let Derived::Pq(k) = d {
+                    group_keys.insert(i, k);
+                }
+                continue;
+            }
             let script = prevouts[i].clone();
             let amount = r.inputs[i].prevout.amount_zat;
             let digest = match (&r.inputs[i].key, d) {
@@ -859,6 +873,58 @@ impl SignerCore {
                 _ => return no(refuse::FAILED, "key kind and derivation disagree"),
             };
             sighashes[i] = Some(hex::encode(digest));
+        }
+        if !groups.is_empty() {
+            let spent: Vec<yew_core::tx::TxOut> = r
+                .inputs
+                .iter()
+                .zip(&prevouts)
+                .map(|(inp, script)| yew_core::tx::TxOut {
+                    value: inp.prevout.amount_zat,
+                    script_pubkey: script.clone(),
+                })
+                .collect();
+            // the message covers the proven Sapling part, which `tx` has not while it is signed
+            let mut whole = tx.clone();
+            if let Some(h) = &hybrid {
+                whole.shielded = h.shielded_summary()?;
+            }
+            let failed = |e: yew_core::tx::TxError| (refuse::FAILED, e.to_string());
+            for g in &groups {
+                let key = group_keys
+                    .get(&g[0])
+                    .ok_or_else(|| (refuse::FAILED, "a group without its key".to_string()))?;
+                yew_core::pq_shared::sign_group(&mut whole, &spent, key, r.branch_id)
+                    .map_err(failed)?;
+            }
+            // every leader checked again on the whole transaction
+            let shared = yew_core::pq_shared::compute(&whole, &spent)
+                .map_err(|e| (refuse::FAILED, e.to_string()))?
+                .ok_or_else(|| (refuse::FAILED, "no group after signing".to_string()))?;
+            for g in &groups {
+                if shared.roles[g[0]] != yew_core::pq_shared::PqShareRole::Leader
+                    || g[1..].iter().any(|&m| !shared.is_member(m))
+                {
+                    return no(
+                        refuse::FAILED,
+                        "the signed groups are not the requested ones",
+                    );
+                }
+                yew_core::pq_shared::verify_leader(
+                    &whole,
+                    &shared,
+                    g[0],
+                    &prevouts[g[0]],
+                    r.branch_id,
+                )
+                .map_err(failed)?;
+                let d = yew_core::pq_shared::digest(&whole, &shared, &prevouts[g[0]], r.branch_id)
+                    .map_err(|e| (refuse::FAILED, e.to_string()))?;
+                for &i in g {
+                    sighashes[i] = Some(hex::encode(d));
+                }
+            }
+            tx.vin = whole.vin;
         }
         let out = hybrid_sign::finish_signed(hybrid, &tx, rand_core::OsRng)?;
         Ok(Signed {
@@ -1620,6 +1686,67 @@ pub(crate) fn owns_input(
 }
 
 /// The owner scriptSig of a V (selector 2 or 3) or an I (selector 3) around `sig ‖ hashtype`.
+/// The groups of a shared request (beta7 SS §2): the inputs of each `TX_PQPKH` script with two
+/// or more inputs, in input order, the lowest first (the leader). Formed from the bound prevouts,
+/// never from the caller. Refused: a path other than a YEC payment, a scriptSig already in the
+/// bytes of a group's input, a group input not signed with this wallet's key of that script (a
+/// foreign input), and a request with no group.
+fn share_groups(
+    r: &SignRequest,
+    tx: &Transaction,
+    prevouts: &[Vec<u8>],
+    derived: &[Option<Derived>],
+) -> Result<Vec<Vec<usize>>, Refused> {
+    if r.gate_path != GatePath::Yec {
+        return no(
+            refuse::GATE,
+            format!(
+                "shared signatures on the {:?} path: only a YEC payment shares",
+                r.gate_path
+            ),
+        );
+    }
+    let mut by_script: std::collections::BTreeMap<&[u8], Vec<usize>> = Default::default();
+    for (i, script) in prevouts.iter().enumerate() {
+        if yew_core::pq::pq_coin_of(script).is_some() {
+            by_script.entry(script.as_slice()).or_default().push(i);
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = by_script.into_values().filter(|g| g.len() > 1).collect();
+    groups.sort();
+    if groups.is_empty() {
+        return no(
+            refuse::MALFORMED,
+            "shared signatures asked, but no two inputs spend one post-quantum address",
+        );
+    }
+    for g in &groups {
+        for &i in g {
+            let owned = matches!(
+                (&r.inputs[i].key, &derived[i]),
+                (KeyRef::Pq { .. }, Some(Derived::Pq(k)))
+                    if yew_core::pq::pqpkh_script(&k.id()).as_deref() == Some(&prevouts[i][..])
+            );
+            if !owned {
+                return no(
+                    refuse::FOREIGN_INPUT,
+                    format!(
+                        "input {i} ({}) spends a shared group's address but is not signed with this wallet's key of it",
+                        r.inputs[i].prevout.outpoint
+                    ),
+                );
+            }
+            if !tx.vin[i].script_sig.is_empty() {
+                return no(
+                    refuse::MALFORMED,
+                    format!("input {i} of a shared group has a scriptSig"),
+                );
+            }
+        }
+    }
+    Ok(groups)
+}
+
 pub fn owner_script_sig(
     script: &[u8],
     selector: u8,
