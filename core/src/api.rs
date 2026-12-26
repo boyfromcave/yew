@@ -4653,7 +4653,8 @@ pub struct MultisigDraftInfo {
 
 /// The post-quantum total: SLH-DSA and Falcon coins plus the Falcon multisig accounts' coins.
 fn pq_total_zat(w: &Wallet, b: &crate::wallet::Balances) -> Result<i64, YewError> {
-    Ok(b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_SLH_DSA_SHA2_128S)
+    Ok(b.yec_pq_by_scheme
+        .scheme(crate::pq::SCHEME_SLH_DSA_SHA2_128S)
         + b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_FN_DSA_512)
         + multisig_total(w)?)
 }
