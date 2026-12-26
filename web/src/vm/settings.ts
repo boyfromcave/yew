@@ -5,35 +5,59 @@ import { messageOf } from "../core";
 import { Vm } from "./base";
 import type { WalletMeta } from "../keystore";
 import { storeDirOf } from "../keystore";
-import { hostedParamsText } from "../plain";
+import { downloadSource, mirrorBase } from "../plain";
+import { type DownloadResult, STARTING, downloadParamsFiles } from "./params";
 export interface SettingsState {
   params: ParamsStatus | null; fetching: ParamsProgress | null; wif: string; error: string; status: string;
   /** The address `wif` was asked for (the core answers the key only, so the screen labels it "the address requested"). */
   wifFor: string;
-  /** Base URL (ending in `/`) the proving files are fetched from; "" = this page's own server, `/sapling-params/`. */
+  /** The Source field as typed (`mirrorBase` checks it); "" = this page's own server, `/sapling-params/`. */
   paramsSource: string;
 }
-export interface Forgettable { forget(): Promise<void> }
+export interface Forgettable { forget(): Promise<void>; updateMeta?(patch: Partial<WalletMeta>): Promise<void> }
 export class SettingsVm extends Vm<SettingsState> {
   private wifSeq = 0;
+  /** The mirror of the page's link (`?params=`): used on this visit, never kept unless the user edits it. */
+  private link: string;
   /** `hosted`: a hosted build, which fetches the proving files from its own site only (no mirror). */
   constructor(private core: Core, private keystore: Forgettable, paramsSource = "", private network = "regtest", private hosted = false) {
     super({ params: null, fetching: null, wif: "", wifFor: "", error: "", status: "", paramsSource: hosted ? "" : paramsSource });
+    this.link = hosted ? "" : paramsSource.trim();
   }
   /** `fresh`: whether the answer is still wanted; a stale call's error is dropped like its answer (beta3 review). */
   private async run(f: () => Promise<void>, fresh: () => boolean = () => true) {
     this.set({ error: "", status: "" });
-    try { await f(); } catch (e) { if (fresh()) this.set({ error: this.hosted ? hostedParamsText(messageOf(e)) : messageOf(e) }); }
+    try { await f(); } catch (e) { if (fresh()) this.set({ error: messageOf(e) }); }
   }
   loadParams() { return this.run(async () => this.set({ params: await this.core.params_status() })); }
-  /** The sources the proving files are fetched from: the Source field's, or none (the core's defaults). */
-  paramsSources(): string[] { const src = this.state.paramsSource.trim(); return src ? [src.endsWith("/") ? src : `${src}/`] : []; }
-  fetchParams() {
-    return this.run(async () => {
-      try { await this.core.fetch_params((p) => this.set({ fetching: p }), this.paramsSources()); } finally { this.set({ fetching: null }); }
-      this.set({ params: await this.core.params_status(), status: "Private sending files ready." });
-    });
+  /** The sources the proving files are fetched from: the Source field's, or none (the core's default). An
+   *  address that cannot be used throws: the default is never asked in its place. */
+  paramsSources = (): string[] => { const base = this.hosted ? "" : mirrorBase(this.state.paramsSource); return base ? [base] : []; };
+  /** The address a download would use. */
+  get paramsFrom(): string { return downloadSource(this.paramsSources); }
+  /** Keep the Source field's mirror with the wallet, for the next visit; why it cannot be used, or "". */
+  async saveMirror(): Promise<string> {
+    if (this.hosted) return "";
+    let paramsMirror: string;
+    try { paramsMirror = mirrorBase(this.state.paramsSource); } catch (e) { return messageOf(e); }
+    await this.keystore.updateMeta?.({ paramsMirror }).catch(() => {}); // this visit still has it
+    return "";
   }
+  /** On opening the wallet: the mirror it kept, unless the page was given one (`?params=`): that one is for
+   *  this visit, and the kept one stays as it is. `kept`: as read from the browser's storage. */
+  restoreMirror(kept?: unknown) {
+    if (!this.hosted && !this.link) this.set({ paramsSource: typeof kept === "string" ? kept : "" });
+  }
+  async fetchParams(): Promise<DownloadResult> {
+    if (this.state.fetching) return "failed";
+    this.set({ error: "", status: "", fetching: STARTING });
+    if (this.state.paramsSource.trim() !== this.link) void this.saveMirror();
+    const { result, error } = await downloadParamsFiles(this.core, this.paramsSources, this.hosted, (p) => this.setProgress({ fetching: p }));
+    this.set({ fetching: null, error });
+    if (result === "ready") await this.run(async () => this.set({ params: await this.core.params_status(), status: "Private sending files ready." }));
+    return result;
+  }
+  cancelDownload() { void this.core.cancel_params().catch(() => {}); }
   /** The previous key leaves the screen at once; only the answer to the latest export is shown (beta3). */
   exportWif(address: string) {
     const a = address.trim(), n = ++this.wifSeq;
@@ -43,10 +67,12 @@ export class SettingsVm extends Vm<SettingsState> {
   /** Also on leaving Settings (main.ts route): a key never waits on screen for the user's return. */
   clearWif() { this.wifSeq++; if (this.state.wif || this.state.wifFor) this.set({ wif: "", wifFor: "" }); }
   importWif(wif: string, birthday: number) { return this.run(async () => { await this.core.import_wif(wif.trim(), birthday); this.set({ status: "Key imported; sync to see its coins." }); }); }
-  lock() { this.clearWif(); return this.run(() => this.core.close()); }
+  /** Lock does not wait for a download: it ends it. */
+  lock() { this.clearWif(); this.cancelDownload(); return this.run(() => this.core.close()); }
   /** Forget: the seed leaves the keystore first, then the core closes the wallet and deletes
    *  its store (`meta.storeDir`, else the network's default). */
   forget(meta: WalletMeta | null = null) {
+    this.cancelDownload();
     return this.run(async () => { await this.core.close().catch(() => {}); await this.keystore.forget(); await this.core.forget(storeDirOf(meta, this.network)); });
   }
 }

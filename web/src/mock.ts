@@ -137,8 +137,12 @@ export class MockCore implements Core {
   balances() { return this.step(() => { this.need(); return { ...this.bal }; }); }
   history(page: number) { return this.step(() => { this.need(); return page === 0 ? [...this.rows] : []; }); }
   params_status() { return this.step(() => ({ ...this.params })); }
+  private cancelled = false;
+  async cancel_params() { this.cancelled = true; }
   async fetch_params(fn: (p: ParamsProgress) => void, _sources: string[] = []) {
+    this.cancelled = false;
     return this.step(() => {
+      if (this.cancelled) throw new Error("params: The download was cancelled.");
       this.net();
       for (const [name, total] of [["sapling-spend.params", 47_958_396], ["sapling-output.params", 3_592_860]] as const) {
         fn({ bytesDone: 0, bytesTotal: total, name }); fn({ bytesDone: total, bytesTotal: total, name });
@@ -175,7 +179,7 @@ export class MockCore implements Core {
       const total = rows.reduce((a, r) => a + BigInt(r.valueZat), 0n);
       if (rows[0].postQuantum) {
         // signed and proved at preview with the cached parameters (one Sapling output proof)
-        if (!this.params.present) throw new Error("params: Private sending needs a one-time download of 52 MB (the Sapling proving parameters): call fetch_params first.");
+        if (!this.params.present) throw new Error("params: Private sending needs a one-time download of 52 MB (the Sapling proving parameters).");
         const slh = from.startsWith("rqs"); const fee = slh ? 84000n : 20000n;
         const ack = this.unusualPqFee ? `accept-unusual-fee:${fee}:mock` : null;
         return this.pqPreview({ previewId: "", from, schemeName: slh ? "SLH-DSA-SHA2-128s" : "FN-DSA-512", to: SHIELDED, amountZat: (total - fee).toString(),

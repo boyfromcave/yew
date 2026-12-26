@@ -7,7 +7,8 @@
 // 'self' https://download.z.cash https://fastnet-lightwallet.ycash.team` (the testnet default
 // server, servers.ts): right where the gateway serves the bundle and the API on one origin, but it
 // would refuse any other hosted server (a browser enforces the <meta> policy
-// and the response header's, each on its own). For such a build connect-src becomes exactly
+// and the response header's, each on its own; the core's worker obeys only the header its own script
+// came with, never the <meta>). For such a build connect-src becomes exactly
 // `'self'` and that server's origin: the proving files come from the page's own origin
 // (/sapling-params/), and download.z.cash sends no CORS header, so it is dropped rather than kept.
 // frame-ancestors is dropped from the <meta> of such a build: a browser ignores it there (and says so

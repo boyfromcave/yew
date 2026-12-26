@@ -5,6 +5,7 @@
 // network, store, gate, build, params, invalid). Amounts are strings (u64 zat / cents), heights
 // are numbers. Nothing here constructs bytes; the screens render these DTOs and send intents,
 // as app/lib does for Flutter. W2 reconciled the names to the real core (plan §5 W2).
+import { PARAMS_CANCELLED } from "./plain";
 
 /** `pq_falcon` / `pq_slh`: the plain-YEC post-quantum forms paired with the receive key (beta2 D-8, D-9):
  *  `sqf…` FN-DSA-512, `sqs…` SLH-DSA-SHA2-128s (testnet `tq…`, regtest `rq…`). */
@@ -174,6 +175,8 @@ export interface Core {
   params_status(): Promise<ParamsStatus>;
   /** `sources`: base URLs ending in `/`; empty = this page's own server, `/sapling-params/` (download.z.cash sends no CORS header). */
   fetch_params(fn: (p: ParamsProgress) => void, sources?: string[]): Promise<void>;
+  /** End the `fetch_params` in progress or waiting: it rejects with "params: The download was cancelled." */
+  cancel_params(): Promise<void>;
   send_yec_preview(to: string, zat: string, memo?: string): Promise<YecPreview>;
   send_yed_preview(to: string, cents: string): Promise<YedPreview>;
   /** The wallet's post-quantum addresses holding spendable plain YEC, largest first. */
@@ -281,6 +284,7 @@ export class CoreClient implements Core {
     this.onParams = fn;
     try { await this.call<void>("fetch_params", sources); } finally { this.onParams = null; }
   }
+  cancel_params() { return this.call<void>("cancel_params"); }
   send_yec_preview(to: string, zat: string, memo?: string) { return this.call<YecPreview>("send_yec_preview", to, zat, memo); }
   send_yed_preview(to: string, cents: string) { return this.call<YedPreview>("send_yed_preview", to, cents); }
   pq_sources() { return this.call<PqSource[]>("pq_sources"); }
@@ -309,15 +313,21 @@ export class CoreClient implements Core {
 
 /** One call at a time: the core rejects a second call while one is in progress ("busy"), and
  *  two screens (a recipient check on blur, Preview on click) can race for it. The shell talks
- *  to the core through this queue, so a call waits instead of failing. */
+ *  to the core through this queue, so a call waits instead of failing. `cancel_params` does not
+ *  wait behind the download it ends; a download still waiting then never starts. */
 export function serialized(core: Core): Core {
-  let tail: Promise<unknown> = Promise.resolve();
+  let tail: Promise<unknown> = Promise.resolve(), cancels = 0;
   return new Proxy(core, {
     get(target, prop, receiver) {
       const v = Reflect.get(target, prop, receiver);
       if (typeof v !== "function") return v;
+      if (prop === "cancel_params") return () => { cancels++; return v.apply(target); };
       return (...args: unknown[]) => {
-        const run = tail.then(() => (v as (...a: unknown[]) => unknown).apply(target, args));
+        const asked = cancels;
+        const run = tail.then(() => {
+          if (prop === "fetch_params" && asked !== cancels) throw new Error(`params: ${PARAMS_CANCELLED}`);
+          return (v as (...a: unknown[]) => unknown).apply(target, args);
+        });
         tail = run.catch(() => {});
         return run;
       };

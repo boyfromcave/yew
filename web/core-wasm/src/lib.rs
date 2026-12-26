@@ -52,6 +52,10 @@ fn err(kind: &str, detail: impl std::fmt::Display) -> JsValue {
     js_sys::Error::new(&format!("{kind}: {detail}")).into()
 }
 
+fn params_err(e: ParamsError) -> JsValue {
+    err(e.web_kind(), e)
+}
+
 fn net_err(e: NetError) -> JsValue {
     err("network", e)
 }
@@ -528,9 +532,7 @@ impl Session {
         if self.has_prover() {
             return Ok(());
         }
-        let cached = sapling_params::cached()
-            .await
-            .map_err(|e| err("params", e))?;
+        let cached = sapling_params::cached().await.map_err(params_err)?;
         match cached {
             Some((spend, output)) => self
                 .wallet
@@ -540,7 +542,7 @@ impl Session {
                 .map_err(shielded_err),
             None => Err(err(
                 "params",
-                "Private sending needs a one-time download of 52 MB (the Sapling proving parameters): call fetch_params first.",
+                "Private sending needs a one-time download of 52 MB (the Sapling proving parameters).",
             )),
         }
     }
@@ -1203,7 +1205,7 @@ pub async fn params_status() -> Result<JsValue, JsValue> {
     let present = loaded
         || sapling_params::cached()
             .await
-            .map_err(|e| err("params", e))?
+            .map_err(params_err)?
             .is_some();
     let bytes = if present {
         sapling_params::TOTAL_BYTES
@@ -1222,8 +1224,10 @@ pub async fn params_status() -> Result<JsValue, JsValue> {
 /// URLs ending in `/`; when empty, this page's own server at `/sapling-params/`,
 /// `sapling_params::WEB_DEFAULT_SOURCES`) — verify them against the
 /// pinned SHA-256s and load the prover (`api::download_params`; `sapling_params::fetch_with`).
-/// `f({bytesDone, bytesTotal, name})` before and after each file. A rejected fetch caches
-/// nothing. Must run before a private send or shield is confirmed.
+/// `f({bytesDone, bytesTotal, name})` before and after each file and with each MiB of it. A
+/// rejected file is not cached. Must run before a private send or shield is confirmed.
+/// [`cancel_params`] ends it, and a server that sends nothing for
+/// `sapling_params::STALL_SECONDS`, or needs more than `LIMIT_SECONDS` in all.
 #[wasm_bindgen]
 pub async fn fetch_params(f: Option<js_sys::Function>, sources: JsValue) -> Result<(), JsValue> {
     let sources: Vec<String> = if sources.is_undefined() || sources.is_null() {
@@ -1254,15 +1258,7 @@ pub async fn fetch_params(f: Option<js_sys::Function>, sources: JsValue) -> Resu
                 }
             })
             .await
-            .map_err(|e| {
-                err(
-                    match e {
-                        ParamsError::Mismatch { .. } | ParamsError::Refused(_) => "params",
-                        _ => "network",
-                    },
-                    e,
-                )
-            })?;
+            .map_err(params_err)?;
             s.wallet
                 .shielded_mut()
                 .map_err(wallet_err)?
@@ -1271,6 +1267,13 @@ pub async fn fetch_params(f: Option<js_sys::Function>, sources: JsValue) -> Resu
         })
     })
     .await
+}
+
+/// End the [`fetch_params`] in progress, if any: it answers that the download was cancelled. It
+/// takes no session, so it is not refused as `busy` while that call runs.
+#[wasm_bindgen]
+pub fn cancel_params() {
+    sapling_params::cancel_fetch();
 }
 
 // ---------------------------------------------------------------------------------------------
