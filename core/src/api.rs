@@ -1999,11 +1999,7 @@ pub fn balances() -> Result<Balances, YewError> {
             yec_staged_for_mint_zat: crate::build::mint::staged_for_mint_zat(&o.wallet)?,
             yec_pq_bonsai_zat: b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_BONSAI),
             yec_multisig_zat: multisig_total(&o.wallet)?,
-            yec_pq_total_zat: b
-                .yec_pq_by_scheme
-                .scheme(crate::pq::SCHEME_SLH_DSA_SHA2_128S)
-                + b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_FN_DSA_512)
-                + multisig_total(&o.wallet)?,
+            yec_pq_total_zat: pq_total_zat(&o.wallet, &b)?,
         })
     })
 }
@@ -4413,6 +4409,11 @@ pub fn pq_features() -> Result<PqFeatures, YewError> {
     with_open(|o| Ok(pq_features_of(&o.wallet, synced_tip(o)?)))
 }
 
+/// A feature with first-use height `height` is active for block `next` from that height on.
+fn active_from(next: u64, height: Option<u64>) -> bool {
+    height.is_some_and(|h| next >= h)
+}
+
 fn pq_features_of(w: &Wallet, tip: u64) -> PqFeatures {
     use crate::params::PqFeature;
     let next = tip.saturating_add(1);
@@ -4445,7 +4446,7 @@ fn pq_features_of(w: &Wallet, tip: u64) -> PqFeatures {
         shared_signatures: info(
             PqFeature::SharedSignatures,
             shared,
-            shared.is_some_and(|h| next >= h),
+            active_from(next, shared),
         ),
         multisig: info(PqFeature::Multisig, multisig, multisig_active),
         bonsai,
@@ -4648,6 +4649,13 @@ pub struct MultisigDraftInfo {
     pub unusual_fee_ack: Option<String>,
     /// The note that goes with it.
     pub fee_note: Option<String>,
+}
+
+/// The post-quantum total: SLH-DSA and Falcon coins plus the Falcon multisig accounts' coins.
+fn pq_total_zat(w: &Wallet, b: &crate::wallet::Balances) -> Result<i64, YewError> {
+    Ok(b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_SLH_DSA_SHA2_128S)
+        + b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_FN_DSA_512)
+        + multisig_total(w)?)
 }
 
 fn multisig_total(w: &Wallet) -> Result<i64, YewError> {
@@ -6271,6 +6279,42 @@ mod tests {
         );
         assert_eq!(pq_features_of(&reg, 149).bonsai.state, FeatureState::Active);
         assert_eq!(pq_features_of(&reg, 149).bonsai.height, Some(150));
+    }
+
+    /// Falcon multisig coins count in the post-quantum total.
+    #[test]
+    fn multisig_coins_count_as_post_quantum() {
+        let mut w = plain_wallet(Network::Regtest, 1);
+        let own = w
+            .cosigner_key(crate::wallet::CosignerKeyRef::new(0))
+            .id()
+            .hash;
+        let policy = crate::multisig::MultisigPolicy::new(2, &[own, [2; 32]]).unwrap();
+        let record = policy.to_record(Network::Regtest);
+        crate::multisig_send::import_account(&w, &record, &Default::default()).unwrap();
+        let coin = crate::coins::Utxo {
+            outpoint: crate::tx::OutPoint {
+                txid: [7; 32],
+                n: 0,
+            },
+            address: policy.address(Network::Regtest),
+            script: policy.script(),
+            value: 4_000_000,
+            height: 10,
+            class: crate::coins::UtxoClass::PqMultisig,
+            cents: 0,
+        };
+        w.store.replace_utxos(&[coin]).unwrap();
+        let b = w.balances().unwrap();
+        assert_eq!(pq_total_zat(&w, &b).unwrap(), 4_000_000);
+    }
+
+    /// A feature is active exactly at its first-use height, not one block before.
+    #[test]
+    fn shared_signatures_active_from_their_height() {
+        assert!(active_from(200, Some(200)));
+        assert!(!active_from(199, Some(200)));
+        assert!(!active_from(200, None));
     }
 
     /// A shared address made here shows its address only after the account file was saved; a file
