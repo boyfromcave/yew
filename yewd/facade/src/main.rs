@@ -29,7 +29,8 @@ Usage: yewd [options]
   -signer=<socket>            a running signer's Unix socket (default: start yewd-signer serve)
   -signerbin=<file>           the yewd-signer binary (default: beside yewd)
   -walletpoll=<ms>            how often the wallet follows the node between calls (default 1000; 0 = only at calls)
-  -initwallet                 create the wallet (seed in the signer, birthday 0), print its coinbase address, exit
+  -initwallet                 create the wallet (seed in the signer, birthday 0), print its transparent coinbase address, exit
+                              (once a coinbase pays post-quantum addresses only, mine to `getnewaddress pq`)
   -mnemonicfile=<file>        a new wallet takes its seed from the recovery phrase in <file> (read by the signer)
   -debug                      log every method called
   -version                    print the version and exit
@@ -92,7 +93,9 @@ fn main() {
     }
     if cli.has("initwallet") {
         // H8: the harness creates the wallet before the backend starts, and gives the backend
-        // `-mineraddress=<the printed address>`.
+        // `-mineraddress=<the printed address>`. The address is transparent: a backend whose next
+        // block is at or past step 2 of the post-quantum coinbase rule takes `getnewaddress pq` instead
+        // (it needs the running pair; README, "Which address to mine to, by height").
         let code = match Config::merged(cli).and_then(|(a, datadir)| {
             let net = Config::network_of(&a)?;
             Config::check_old_testnet_dir(net, &datadir)?;
