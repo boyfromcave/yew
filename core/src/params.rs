@@ -34,6 +34,9 @@ pub const PQ_FALCON_HEIGHT_TESTNET: u64 = 0;
 /// `nPQFeaturesUseHeight` on testnet-yb-fast: 0, none (ycash6 `src/chainparams.cpp`
 /// `CTestNetFastParams`, set at the release cut).
 pub const PQ_FEATURES_USE_HEIGHT_TESTNET: u64 = 0;
+/// `pqBonsaiHeight` on testnet-yb-fast (ycash6 `src/chainparams.cpp` `CTestNetFastParams`, beta7
+/// BZ-3). Mainnet has none.
+pub const PQ_BONSAI_HEIGHT_TESTNET: u64 = 510_400;
 
 /// The three Ycash networks. The chain name is what `GetLightdInfo.chainName` reports
 /// (`"main"`, `"test"`, `"regtest"`) and what `yellowback::Params::network` holds
@@ -689,31 +692,31 @@ impl Network {
     /// The first-use height of `feature` for a server that has no `getblockchaininfo.pqfeatures`.
     /// `None`: this build knows of none, so the feature is not used.
     ///
-    /// Multisig is the node's (ycash6 `src/main.cpp` `PQFeatureHeight`, `IsPQFeatureUsable`):
-    /// `max(PQREADY, pqFalconHeight, nPQFeaturesUseHeight)`. Mainnet has no PQREADY height, so
-    /// none; testnet-yb-fast 510,400 (`src/chainparams.cpp` `CTestNetFastParams`, PQREADY 510,400,
-    /// Falcon 0, no use height); regtest none compiled (`-nuparams`, `-pqfalconheight`,
-    /// `-pqfeaturesuseheight`; [`crate::wallet::Wallet::set_regtest_multisig_height`]).
+    /// The node's rule (ycash6 `src/main.cpp` `PQFeatureHeight`, `IsPQFeatureUsable`):
+    /// `max(PQREADY, own height, nPQFeaturesUseHeight)`, the own height being PQREADY's for shared
+    /// signatures, `pqFalconHeight` for multisig and `pqBonsaiHeight` for Bonsai. Mainnet has no
+    /// PQREADY height and no Bonsai height, so none. testnet-yb-fast (`src/chainparams.cpp`
+    /// `CTestNetFastParams`: PQREADY 510,400, Falcon 0, Bonsai 510,400, no use height): 510,400
+    /// for each. Regtest: none compiled (`-nuparams`, `-pqfalconheight`, `-pqbonsaiheight`,
+    /// `-pqfeaturesuseheight`; the wallet's regtest setters).
     pub fn pq_first_use_height(self, feature: PqFeature) -> Option<u64> {
-        let multisig = |falcon: u64, use_height: u64| {
-            self.activation_height("pqready")
-                .map(|pq| pq.max(falcon).max(use_height))
+        let (falcon, bonsai, use_height) = match self {
+            // `pqBonsaiHeight` unset, `nPQFeaturesUseHeight` 0 on mainnet; its PQREADY height is unset.
+            Network::Mainnet => (PQ_FALCON_HEIGHT_MAINNET, None, 0),
+            Network::Testnet => (
+                PQ_FALCON_HEIGHT_TESTNET,
+                Some(PQ_BONSAI_HEIGHT_TESTNET),
+                PQ_FEATURES_USE_HEIGHT_TESTNET,
+            ),
+            Network::Regtest => return None,
         };
-        let [shared, multisig, bonsai] = match self {
-            // `nPQFeaturesUseHeight` 0 on mainnet; its PQREADY height is unset.
-            Network::Mainnet => [None, multisig(PQ_FALCON_HEIGHT_MAINNET, 0), None],
-            Network::Testnet => [
-                None,
-                multisig(PQ_FALCON_HEIGHT_TESTNET, PQ_FEATURES_USE_HEIGHT_TESTNET),
-                None,
-            ],
-            Network::Regtest => [None, None, None],
+        let pq = self.activation_height("pqready")?;
+        let own = match feature {
+            PqFeature::SharedSignatures => pq,
+            PqFeature::Multisig => falcon,
+            PqFeature::Bonsai => bonsai?,
         };
-        match feature {
-            PqFeature::SharedSignatures => shared,
-            PqFeature::Multisig => multisig,
-            PqFeature::Bonsai => bonsai,
-        }
+        Some(pq.max(own).max(use_height))
     }
 
     /// The network's YED attestor set (U-22, `Params::attestorSetId`): unset on mainnet and
@@ -1711,18 +1714,18 @@ mod tests {
         ));
     }
 
-    /// The compiled first-use heights: multisig as the nodes (none on mainnet, 510,400 on
-    /// testnet-yb-fast, none compiled on regtest); shared signatures and Bonsai none.
+    /// The compiled first-use heights, as the nodes': none on mainnet, 510,400 on testnet-yb-fast
+    /// for each feature, none compiled on regtest.
     #[test]
     fn compiled_first_use_heights() {
-        let multisig = |n: Network| n.pq_first_use_height(PqFeature::Multisig);
-        assert_eq!(multisig(Network::Mainnet), None);
-        assert_eq!(multisig(Network::Testnet), Some(510_400));
-        assert_eq!(multisig(Network::Regtest), None);
-        for n in [Network::Mainnet, Network::Testnet, Network::Regtest] {
-            for f in [PqFeature::SharedSignatures, PqFeature::Bonsai] {
-                assert_eq!(n.pq_first_use_height(f), None, "{n:?} {f:?}");
-            }
+        for f in PqFeature::ALL {
+            assert_eq!(Network::Mainnet.pq_first_use_height(f), None, "{f:?}");
+            assert_eq!(
+                Network::Testnet.pq_first_use_height(f),
+                Some(510_400),
+                "{f:?}"
+            );
+            assert_eq!(Network::Regtest.pq_first_use_height(f), None, "{f:?}");
         }
     }
 
