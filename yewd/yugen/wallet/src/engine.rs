@@ -1073,21 +1073,23 @@ impl Engine {
         Ok(true)
     }
 
-    /// The height of a package entry's output, by this wallet's own scan: the entry's
-    /// commitment is the leaf at its position, and its output number, txid and first nullifier
-    /// are those of the transfer that appended it, in a block a package of `epoch` can be in.
-    fn place(&self, x: &crate::hosts::Entry, epoch: u32) -> Result<u32, String> {
+    /// The height and txid of a package entry's output, by this wallet's own scan: the entry's
+    /// commitment is the leaf at its position, and its output number and first nullifier are
+    /// those of the transfer that appended it, in a block a package of `epoch` can be in. What a
+    /// host states of the height and the txid is not read.
+    fn place(&self, x: &crate::hosts::Entry, epoch: u32) -> Result<(u32, String), String> {
         let fault = |m: &str| format!("host fault: {m}");
         let (height, k, j) = self.st.output_at(x.pos, epoch.saturating_mul(MAILBOX_EPOCH_BLOCKS)).filter(|_| self.st.leaves.get(x.pos as usize).is_some_and(|l| *l == hx(&x.cm))).ok_or_else(|| fault("a package is not in the note tree at its position"))?;
         let epoch_end = epoch.saturating_add(1).saturating_mul(MAILBOX_EPOCH_BLOCKS).saturating_add(ANCHOR_WINDOW);
         if height <= epoch.saturating_mul(MAILBOX_EPOCH_BLOCKS) || height >= epoch_end || self.st.spends_from.is_none_or(|h| h > height) {
             return Err(fault(&format!("a package of block {height} is listed under mailbox epoch {epoch}")));
         }
-        let row = self.st.spends.get(&height).and_then(|b| b.get(k));
-        if j != x.j || !row.is_some_and(|r| r.starts_with(&(hx(&x.txid) + &hx(&x.nf1)[..crate::store::NF_KEPT]))) {
-            return Err(fault(&format!("a package of block {height} does not name its transfer")));
+        // the row: the transfer's txid, then the kept characters of its two nullifiers
+        let row = self.st.spends.get(&height).and_then(|b| b.get(k)).and_then(|r| r.split_at_checked(r.len().checked_sub(2 * crate::store::NF_KEPT)?));
+        match row {
+            Some((txid, nfs)) if j == x.j && nfs.starts_with(&hx(&x.nf1)[..crate::store::NF_KEPT]) => Ok((height, txid.to_string())),
+            _ => Err(fault(&format!("a package of block {height} does not name its transfer"))),
         }
-        Ok(height)
     }
 
     /// Credits the notes the hosts handed over, checked against the wallet's own scan when they

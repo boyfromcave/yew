@@ -297,6 +297,8 @@ impl World {
                     match rig {
                         Some("txid") => it["txid"] = json!("x".repeat(1 << 20)),
                         Some("another txid") => it["txid"] = json!("0".repeat(64)),
+                        Some("no txid") => drop(it.as_object_mut().unwrap().remove("txid")),
+                        Some("words") => (it["txid"], it["height"]) = (json!(7), json!(-1.5)),
                         Some("nf1") => it["nf1"] = json!("0".repeat(64)),
                         Some("path") => it["path"] = json!("0".repeat(it["path"].as_str().unwrap().len())),
                         _ => {}
@@ -520,7 +522,7 @@ fn engine_finds_a_payment_mined_across_an_epoch_boundary() {
 
 /// The read from activation is recorded only when it is complete: hosts that lose their
 /// boundaries or go back below the session's within it, package lists that are not lists and a
-/// package without a txid all make the session an error. It credits nothing and records nothing, `yugen_sync` shows it, also after a restart, and the
+/// package larger than an item may be all make the session an error. It credits nothing and records nothing, `yugen_sync` shows it, also after a restart, and the
 /// next session reads every epoch again.
 #[test]
 fn an_incomplete_session_is_not_recorded() {
@@ -953,18 +955,21 @@ fn a_slow_host_does_not_hold_the_run() {
 
 /// What the hosts are asked, and where a session ends, is the same whether a package is the
 /// wallet's or a stranger's: with a sound one in every list of its epoch, and with one wrong in
-/// any field.
+/// any field that is read. What a host states of a package's txid and height is not read: the
+/// note is found with the txid of the wallet's own scan.
 #[test]
 fn the_hosts_cannot_tell_whose_a_package_is() {
     let (dir, world, hosts) = setup("whose");
-    for rig in ["", "txid", "another txid", "nf1", "j", "path"] {
+    for rig in ["", "another txid", "no txid", "words", "txid", "nf1", "j", "path"] {
+        let sound = ["", "another txid", "no txid", "words"].contains(&rig);
         let mut seen = Vec::new();
         for (seed, own) in [(RECEIVER, true), ([42u8; 32], false)] {
             let _ = std::fs::remove_dir_all(&dir);
             let mut e = wallet_of(&seed, &dir, &world, &hosts, false);
             world.lock().unwrap().fault = Fault::Rigged(rig);
             let out = sync_at(&world, &mut e, EDGE + 17).map(|v| v["session"].clone());
-            assert_eq!(held(&e).len(), (own && rig.is_empty()) as usize, "{rig}");
+            assert_eq!(held(&e).len(), (own && sound) as usize, "{rig}");
+            assert!(e.st.notes.iter().all(|n| n.txid == format!("{:064}", EDGE + 5)), "{rig}");
             let mut lists = world.lock().unwrap().lists.clone();
             let last = lists.iter().filter(|x| **x == lists[lists.len() - 1]).count();
             // (how many lists an epoch takes depends on the drawn covers)
@@ -972,8 +977,8 @@ fn the_hosts_cannot_tell_whose_a_package_is() {
             seen.push((out.clone(), lists.clone(), out.is_err().then_some(last)));
         }
         assert_eq!(seen[0], seen[1], "{rig}");
-        match rig {
-            "" => assert_eq!((&seen[0].0, &seen[0].1), (&Ok(json!(true)), &vec![0, 1, 2])),
+        match sound {
+            true => assert_eq!((&seen[0].0, &seen[0].1), (&Ok(json!(true)), &vec![0, 1, 2]), "{rig}"),
             _ => assert_eq!((&seen[0].1, seen[0].2), (&vec![0, 1], Some(1)), "{rig}: ends at the first list that holds it"),
         }
     }
@@ -1215,7 +1220,7 @@ fn a_repeated_package_is_kept_once() {
     let r = p.list_roots().unwrap();
     let mut l = yewd_yugen::store::HostLists { first: 1, to: r.h, hosts: p.names.clone(), at: r.h, epoch: 1, lists: vec![0, 0], own: 1, next: 0 };
     let (mut own, n) = (Vec::new(), std::cell::Cell::new(0));
-    p.epoch_lists(&r, &mut l, &|x| { n.set(n.get() + 1); Ok(x.pos as u32) }, &mut own, &|| true).unwrap();
+    p.epoch_lists(&r, &mut l, &|x| { n.set(n.get() + 1); Ok((x.pos as u32, String::new())) }, &mut own, &|| true).unwrap();
     assert_eq!((l.next, n.get(), own.len()), (2, 102, 1), "every one checked, the own list's kept once, the cover's not");
     let _ = std::fs::remove_dir_all(&dir);
 }

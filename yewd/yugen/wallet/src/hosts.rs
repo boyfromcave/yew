@@ -332,18 +332,20 @@ impl Pair {
     /// `more` says no. The entries of the wallet's own lists go to `own` with their heights.
     ///
     /// Every entry, the covers' too, is checked by its public parts: its path against the note
-    /// root of `r`, and `place`, the wallet's record of the chain. What the hosts are asked, and
+    /// root of `r`, and `place`, the wallet's record of the chain, which also gives its height and
+    /// txid. What the hosts are asked, and
     /// when it ends, must not depend on whose the packages are: open `own` only after the call.
     ///
     /// Memory is bounded by the outputs `place` accepts, each kept once per list.
-    pub fn epoch_lists(&self, r: &ListRoots, l: &mut HostLists, place: &dyn Fn(&Entry) -> Result<u32, String>, own: &mut Vec<(Entry, u32)>, more: &dyn Fn() -> bool) -> Result<(), ListError> {
+    pub fn epoch_lists(&self, r: &ListRoots, l: &mut HostLists, place: &dyn Fn(&Entry) -> Result<(u32, String), String>, own: &mut Vec<(Entry, u32)>, more: &dyn Fn() -> bool) -> Result<(), ListError> {
         while let Some(&bucket) = l.lists.get(l.next) {
             let mut seen = std::collections::HashSet::new();
             let mut kept = Vec::new();
             let mine = l.next < l.own;
             let mut item = |it: Value| -> Result<(), String> {
-                let x = Entry::parse(&it, &r.note_root)?;
-                let height = place(&x)?;
+                let mut x = Entry::parse(&it, &r.note_root)?;
+                let height;
+                (height, x.txid) = place(&x)?;
                 if seen.insert(x.pos) && mine {
                     kept.push((x, height)); // (a cover's entry is checked, then discarded)
                 }
@@ -390,7 +392,7 @@ impl Pair {
                 rcm: hx(&nt.rcm),
                 pos: x.pos,
                 height,
-                txid: hx(&x.txid),
+                txid: x.txid,
                 nf: hx(&nf),
                 spent_in: None,
                 spent_height: None,
@@ -411,7 +413,9 @@ pub struct Entry {
     pub j: u8,
     pub pos: u64,
     pub nf1: B32,
-    pub txid: B32,
+    /// Of the transfer, by the wallet's own scan (`place` of [`Pair::epoch_lists`]): the host's
+    /// `txid` and `height` are not read.
+    pub txid: String,
     sealed: Vec<u8>,
 }
 
@@ -431,6 +435,6 @@ impl Entry {
         if root_from_path(&leaf_hash(&cm), pos, &path) != *note_root {
             return Err("host fault: a package entry's path does not reach the agreed note root".into());
         }
-        Ok(Entry { cm, j: entry[48], pos, nf1: unhex(&it["nf1"])?, txid: unhex(&it["txid"])?, sealed: entry[54..].to_vec() })
+        Ok(Entry { cm, j: entry[48], pos, nf1: unhex(&it["nf1"])?, txid: String::new(), sealed: entry[54..].to_vec() })
     }
 }
