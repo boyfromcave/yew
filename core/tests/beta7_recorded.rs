@@ -3,8 +3,9 @@
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
 //! The CL-13 refusals of the YEW core on containers made by real nodes: the calls of the beta7
-//! joining run (`scripts/real-run/beta7/recorded/calls.jsonl`, workspace plan clients.md CL-24).
-//! The first `pqmultisig_newtx` of step 2 (made by ycashd) and its first signature (by yewd).
+//! joining run (workspace plan clients.md CL-24), its ycash6 leg (`scripts/real-run/beta7/recorded/`,
+//! yewd on ycashd -disablewallet) and its kogany leg (`recorded/kogany/`, yewd on koganyd). The
+//! first `pqmultisig_newtx` of step 2 (made by ycashd) and its first signature (by yewd).
 
 use sha2::Digest;
 use yew_core::multisig_send::{self as ms, MultisigDraft, NextBlock};
@@ -14,16 +15,35 @@ use yew_core::tx::{Transaction, TxIn, TxOut};
 
 const NET: Network = Network::Regtest;
 
-/// The unsigned container of the first step-2 spend and its first signed form, as the nodes answered.
-fn recorded() -> (MultisigDraft, MultisigDraft) {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/real-run/beta7/recorded/calls.jsonl");
-    let rows: Vec<serde_json::Value> = std::fs::read_to_string(path)
+const RECORDED: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../scripts/real-run/beta7/recorded"
+);
+
+/// The rows of a leg's `calls.jsonl` (`leg`: "" the ycash6 leg, "kogany/" the kogany leg).
+fn calls(leg: &str) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(format!("{RECORDED}/{leg}calls.jsonl"))
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn results(leg: &str) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(format!("{RECORDED}/{leg}results.json")).unwrap())
+        .unwrap()
+}
+
+/// The unsigned container of the first step-2 spend and its first signed form, as the nodes answered.
+fn recorded(leg: &str) -> (MultisigDraft, MultisigDraft) {
+    let rows: Vec<serde_json::Value> = calls(leg)
+        .into_iter()
         .filter(|r: &serde_json::Value| r["step"] == "2" && r.get("result").is_some())
         .collect();
-    let newtx = rows.iter().find(|r| r["method"] == "pqmultisig_newtx").unwrap();
+    let newtx = rows
+        .iter()
+        .find(|r| r["method"] == "pqmultisig_newtx")
+        .unwrap();
     let unsigned = newtx["result"]["container"].as_str().unwrap();
     let signed = rows
         .iter()
@@ -31,7 +51,10 @@ fn recorded() -> (MultisigDraft, MultisigDraft) {
         .unwrap()["result"]["container"]
         .as_str()
         .unwrap();
-    (MultisigDraft::from_text(NET, unsigned).unwrap(), MultisigDraft::from_text(NET, signed).unwrap())
+    (
+        MultisigDraft::from_text(NET, unsigned).unwrap(),
+        MultisigDraft::from_text(NET, signed).unwrap(),
+    )
 }
 
 fn error<T: std::fmt::Debug>(r: Result<T, impl std::fmt::Display>) -> String {
@@ -72,7 +95,74 @@ fn rebuilt(d: &MultisigDraft, network: u8, f: impl FnOnce(&mut Transaction)) -> 
 
 #[test]
 fn node_containers_and_the_core_refusals() {
-    let (d, one) = recorded();
+    core_refusals("");
+}
+
+#[test]
+fn kogany_leg_containers_and_the_core_refusals() {
+    core_refusals("kogany/");
+}
+
+/// The kogany leg against the ycash6 leg: yewd builds the same merges on either node (bytes and fee
+/// of every step-3 cell), every node of the run took each merge's block, koganyd included, and the
+/// 2-of-3 spends of every maker and order were mined.
+#[test]
+fn kogany_leg_matches_the_ycash6_leg() {
+    let (six, kg) = (results(""), results("kogany/"));
+    assert_eq!(kg["backend"], "koganyd");
+    for step in ["1", "2", "3", "6"] {
+        assert_eq!(
+            kg["steps"][step]["pass"], true,
+            "kogany leg step {step}: {}",
+            kg["steps"][step]
+        );
+    }
+    let cells = |r: &serde_json::Value, wallet: &str| -> Vec<(String, u64, u64, u64)> {
+        r["sizes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["wallet"] == wallet && c["scheme"] != "Bonsai")
+            .map(|c| {
+                let s = |k: &str| c[k].as_u64().unwrap();
+                (
+                    c["scheme"].as_str().unwrap().to_string(),
+                    s("coins"),
+                    s("bytes"),
+                    s("fee"),
+                )
+            })
+            .collect()
+    };
+    let yewd_kogany = cells(&kg, "yewd-kogany");
+    assert_eq!(yewd_kogany.len(), 6);
+    assert_eq!(yewd_kogany, cells(&six, "yewd"));
+    assert_eq!(cells(&kg, "ycashd-2"), cells(&six, "ycashd-2"));
+    for c in kg["sizes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["scheme"] != "Bonsai")
+    {
+        assert_eq!(c["full_signatures"], 1, "{c}");
+        let accepted = c["accepted"].as_object().unwrap();
+        assert_eq!(
+            accepted.get("yewd-kogany"),
+            Some(&serde_json::Value::Bool(true)),
+            "{c}"
+        );
+        assert!(accepted.values().all(|v| v == true), "{c}");
+    }
+    let spends = calls("kogany/")
+        .into_iter()
+        .filter(|r| r["step"] == "2" && r["method"] == "pqmultisig_finalize")
+        .filter(|r| r["result"]["txid"].as_str().is_some_and(|t| t.len() == 64))
+        .count();
+    assert_eq!(spends, 6);
+}
+
+fn core_refusals(leg: &str) {
+    let (d, one) = recorded(leg);
     let parse = |b: &[u8]| error(MultisigDraft::parse(NET, b));
     assert_eq!(d.view().signers.len(), 0);
     assert_eq!(one.view().signers.len(), 1);
@@ -101,7 +191,11 @@ fn node_containers_and_the_core_refusals() {
 
     // k - 1 signatures
     let v = one.view();
-    let next = NextBlock { height: u64::from(v.expiry_height) - 1, branch_id: v.branch_id, multisig: true };
+    let next = NextBlock {
+        height: u64::from(v.expiry_height) - 1,
+        branch_id: v.branch_id,
+        multisig: true,
+    };
     let e = error(one.finalize(&next));
     println!("REFUSED k - 1 signatures: {e}");
     assert!(e.starts_with("pqmultisig-incomplete: 1 of 2"), "{e}");
@@ -117,7 +211,10 @@ fn node_containers_and_the_core_refusals() {
     assert!(e.contains("too large"), "{e}");
 
     // a hidden extra output: the view shows it, it does not combine, a signature grafted onto it is invalid
-    let extra = TxOut { value: 1_000_000, script_pubkey: script::p2pkh_script(&[0x66; 20]) };
+    let extra = TxOut {
+        value: 1_000_000,
+        script_pubkey: script::p2pkh_script(&[0x66; 20]),
+    };
     let more = MultisigDraft::parse(
         NET,
         &rebuilt(&d, 2, |tx| {

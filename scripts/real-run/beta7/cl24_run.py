@@ -3,10 +3,11 @@
 # Distributed under the MIT software license, see the accompanying
 # file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 """
-The beta7 joining run on real nodes (workspace docs/plans/beta7/sections/clients.md CL-24), ycash6 half.
+The beta7 joining run on real nodes (workspace docs/plans/beta7/sections/clients.md CL-24).
 
     node 0   ycashd (ycash6) wallet: the miner
-    node 1   the yewd pair: ycash6 -disablewallet + yewd + yewd-signer
+    node 1   the yewd pair: ycash6 -disablewallet + yewd + yewd-signer; with KOGANYD, koganyd + yewd + yewd-signer
+             (the kogany leg: ycash6 qa's column-3 pair, test_framework/kogany.py YEWD_KOGANY)
     node 2   ycashd (ycash6) wallet: the YecWallet node
     node 3   ycashd (ycash-dd) wallet, with DD_BIN: the second C++ line, an observer and a sender
 
@@ -23,7 +24,8 @@ Steps (each call and its answer, refusals included, go to $CL24_OUT/calls.jsonl;
   6  CL-23e: a miner paid at rqb... (getcoinbasetemplatefor); a miner at rqk... refused
 
     YCASH6_QA=<ycash6>/qa/rpc-tests ZCASHD=<ycash6>/src/ycashd YEWD_BIN_PAIR=<yew>/yewd/target/debug/yewd \\
-      [DD_BIN=<ycash-dd>/src/ycashd] CL24_OUT=<dir> python cl24_run.py --tmpdir=<dir> --portseed=<n>
+      [DD_BIN=<ycash-dd>/src/ycashd] [KOGANYD=<kogany>/target/release/koganyd] CL24_OUT=<dir> \\
+      python cl24_run.py --tmpdir=<dir> --portseed=<n>
 """
 
 import json
@@ -35,6 +37,7 @@ from decimal import Decimal
 
 sys.path.insert(0, os.environ['YCASH6_QA'])
 
+from test_framework import kogany  # noqa: E402
 from test_framework.authproxy import JSONRPCException  # noqa: E402
 from test_framework.yellowback_util import YCASH_UPGRADE_ARGS  # noqa: E402
 from test_framework.test_framework import BitcoinTestFramework  # noqa: E402
@@ -45,9 +48,33 @@ from test_framework.util import (  # noqa: E402
 
 PQ_H, H_B, H_U = 5, 130, 150
 OUT = os.environ.get('CL24_OUT', os.getcwd())
-NAMES = {0: 'ycashd-0', 1: 'yewd', 2: 'ycashd-2', 3: 'ycash-dd', 4: 'ycashd-4'}
+KOGANYD = os.environ.get('KOGANYD')
+NAMES = {0: 'ycashd-0', 1: 'yewd-kogany' if KOGANYD else 'yewd', 2: 'ycashd-2', 3: 'ycash-dd', 4: 'ycashd-4'}
 REPO6 = os.path.abspath(os.path.join(os.environ['YCASH6_QA'], '..', '..'))
-RESULTS = {'steps': {}, 'sizes': [], 'defects': []}
+RESULTS = {'steps': {}, 'sizes': [], 'defects': [], 'backend': 'koganyd' if KOGANYD else 'ycashd -disablewallet'}
+
+# The kogany pair's backend config (kogany.yewd_kogany_config -> zakurad_config). The ycash6 harness has no rows for
+# the beta7 regtest options; koganyd's keys are crates/zakura-chain/src/parameters/network/testnet.rs
+# (pq_bonsai_height, pq_features_use_height). -pqmultisigforms has no koganyd key: kogany builds the forms always
+# (zakura-chain network_upgrade.rs PqFeature::multisig_forms_built). -developerencryptwallet is a wallet option.
+_BETA7_HEIGHTS = {'-pqbonsaiheight': 'pq_bonsai_height', '-pqfeaturesuseheight': 'pq_features_use_height'}
+_harness_config = kogany.zakurad_config
+
+
+def _beta7_config(args, *a, **k):
+    heights, rest = {}, []
+    for x in args:
+        name, _, value = x.partition('=')
+        if name in _BETA7_HEIGHTS:
+            heights[_BETA7_HEIGHTS[name]] = int(value)
+        elif name not in ('-pqmultisigforms', '-developerencryptwallet'):
+            rest.append(x)
+    cfg, notes = _harness_config(rest, *a, **k)
+    cfg['network']['network']['params']['activation_heights'].update(heights)
+    return cfg, notes
+
+
+kogany.zakurad_config = _beta7_config
 
 
 class Enc(json.JSONEncoder):
@@ -86,10 +113,13 @@ class CL24(BitcoinTestFramework):
     def start(self, i):
         if i == 1:
             os.environ['YEWD_BIN'] = os.environ['YEWD_BIN_PAIR']
+            if KOGANYD:
+                os.environ['YEWD_KOGANY'] = KOGANYD
         try:
             return start_node(i, self.options.tmpdir, self.node_args(i), binary=self.dd if i == 3 else None)
         finally:
             os.environ.pop('YEWD_BIN', None)
+            os.environ.pop('YEWD_KOGANY', None)
 
     def setup_network(self, split=False):
         self.nodes = [self.start(i) for i in range(self.num_nodes)]
@@ -330,7 +360,7 @@ class CL24(BitcoinTestFramework):
         self.call('2', 2, 'pqmultisig_sign', r3['container'])
         self.addr2of3 = addr
         self.step_result('2', ok and not [x for x in RESULTS['defects'] if x['step'] == '2'],
-                         '6 spends, every maker and order, ycashd and yewd; YEW light seat taken by ycashd-0')
+                         '6 spends, every maker and order, ycashd and %s; seat 0 is ycashd-0' % NAMES[1])
 
     def fund_coins(self, i, scheme, count, amount=Decimal('0.1')):
         """count coins of one new post-quantum address of node i (scheme 'pq' Falcon, 'pqslh' SLH-DSA)."""
@@ -379,7 +409,7 @@ class CL24(BitcoinTestFramework):
             if len(set(w.values())) != 1:
                 ok = False
                 self.defect('3', 'CL-18 size/fee differs for %s: %s' % (cell, w))
-        self.step_result('3', ok, '12 merges recorded; kogany TODO-RUN')
+        self.step_result('3', ok, '12 merges recorded; node 1 backend %s' % RESULTS['backend'])
 
     def step4(self):
         """Bonsai: receive and spend on ycashd (2) and yewd (1); restore from the seed on ycashd 4; the limit shown."""
@@ -428,9 +458,9 @@ class CL24(BitcoinTestFramework):
             self.defect('4', 'restore from the seed: validateaddress of the first Bonsai key %s' % v4)
         self.bonsai_addr = a4
         fees = {r['wallet']: (r['bytes'], r['fee']) for r in RESULTS['sizes'] if r['scheme'] == 'Bonsai'}
-        if fees.get('yewd') != fees.get('ycashd-2'):
+        if fees.get(NAMES[1]) != fees.get('ycashd-2'):
             ok = False
-            self.defect('4', 'CL-18 Bonsai merge of 3 coins: yewd %s, ycashd %s (bytes, fee)' % (fees.get('yewd'),
+            self.defect('4', 'CL-18 Bonsai merge of 3 coins: %s %s, ycashd %s (bytes, fee)' % (NAMES[1], fees.get(NAMES[1]),
                                                                                              fees.get('ycashd-2')))
         if sig.get('used') != 1 + 1024:
             self.defect('4', 'restore: the first Bonsai key counts %s after one signature on the chain; '
@@ -474,13 +504,32 @@ class CL24(BitcoinTestFramework):
         for i in self.live:
             dst = self.nodes[0].getnewaddress()
             t0 = time.time()
-            txids = [self.call('5', i, 'sendtoaddress', dst, Decimal('0.1')) for _ in range(6)]
+            txids = []
+            for k in range(6):
+                try:
+                    txids.append(self.call('5', i, 'sendtoaddress', dst, Decimal('0.1')))
+                except JSONRPCException as e:      # recorded by call(); the node's next sends are not tried
+                    ok = False
+                    self.defect('5', '%s send %d of 6 refused: %s' % (NAMES[i], k + 1, e.error['message']))
+                    break
             secs = time.time() - t0
-            sync_mempools(self.nodes)
-            self.mine()
+            # what each mempool holds of the sends after up to 20 s of relay is measured rather than asserted
+            # (koganyd keeps at most 3 transactions of one unconfirmed chain: zakurad mempool verified_set.rs)
+            for _ in range(100):
+                held = {NAMES[j]: len(set(txids) & set(self.nodes[j].getrawmempool())) for j in self.live}
+                if all(v == len(txids) for v in held.values()):
+                    break
+                time.sleep(0.2)
+            self.nodes[0].generate(1)
+            sync_blocks([self.nodes[j] for j in self.live])
             conf = [1 if self.in_block(t) else 0 for t in txids]
-            print('  %s six sends in %.2fs, confirmations %s' % (NAMES[i], secs, conf))
-            ok = ok and all(c >= 1 for c in conf)
+            print('  %s six sends in %.2fs, confirmations %s, held in the mempools %s' % (NAMES[i], secs, conf, held))
+            RESULTS.setdefault('sends', []).append({'wallet': NAMES[i], 'sent': len(txids), 'mined': sum(conf),
+                                                    'held': held})
+            ok = ok and len(conf) == 6 and all(c >= 1 for c in conf)
+            if any(v != len(txids) for v in held.values()):
+                ok = False
+                self.defect('5', '%s sends: mempools held %s of %d' % (NAMES[i], held, len(txids)))
         self.step_result('5', ok, 'six sendtoaddress per wallet, one block')
 
     def step6(self):
