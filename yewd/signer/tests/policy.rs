@@ -103,6 +103,7 @@ fn request(tx: &Transaction, inputs: Vec<SignInput>, own: Vec<OwnOutput>, cap: i
         sapling: None,
         share_pq: false,
         bonsai_usable: true,
+        bonsai_chain: Vec::new(),
     }
 }
 

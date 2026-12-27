@@ -119,6 +119,7 @@ fn request(
         sapling: None,
         share_pq: share,
         bonsai_usable: true,
+        bonsai_chain: Vec::new(),
     }
 }
 

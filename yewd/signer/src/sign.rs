@@ -58,6 +58,33 @@ pub const MAX_UNLOCK_SECS: i64 = 100_000_000;
 // review YEW-PORT-5 R1: moved to yew-core, re-exported (no logic change)
 pub(crate) use yew_core::refuse::{no, Refused};
 
+/// Start the Bonsai counter of `id` (yew-core's start, the restore margin) and raise it to `chain`
+/// signatures plus the restore margin (bonsai.md §4.4, "count the spent inputs of each key on the
+/// chain"): a count that is not exact is never below `chain + margin`, so a restore with one
+/// signature on the chain counts 1,025, not 1,024. An exact count at or above `chain` is kept.
+fn start_and_raise(
+    store: &yew_core::store::Store,
+    id: &PqKeyId,
+    chain: u64,
+) -> Result<yew_core::store::PqSigCounter, Refused> {
+    let fail = |e: String| (refuse::FAILED, format!("the Bonsai counter: {e}"));
+    let c =
+        yew_core::wallet::start_bonsai_counter_in(store, id).map_err(|e| fail(e.to_string()))?;
+    if chain == 0 || (c.exact && c.used >= chain) {
+        return Ok(c);
+    }
+    let floor = chain
+        .saturating_add(yew_core::wallet::BONSAI_RESTORE_MARGIN)
+        .min(yew_core::bonsai::BonsaiMode::Regular.signature_limit());
+    store
+        .note_pq_signatures(id, &[], |_| floor)
+        .map_err(|e| fail(e.to_string()))?;
+    store
+        .pq_sig_counter(id)
+        .map_err(|e| fail(e.to_string()))?
+        .ok_or_else(|| fail("no counter".into()))
+}
+
 fn no_guard<T>() -> Result<T, Refused> {
     no(refuse::LOCKED, crate::LOCKED)
 }
@@ -485,6 +512,7 @@ impl SignerCore {
             Request::CancelCosign(c) => self.cancel_cosign(c).map(Response::Cosign),
             Request::SignMessage(m) => self.sign_message(m).map(Response::MessageSig),
             Request::CosignerKeys(c) => self.cosigner_keys(c).map(Response::CosignerKeys),
+            Request::BonsaiCount(r) => self.bonsai_count_view(r).map(Response::BonsaiCount),
             Request::SignMultisig(m) => self.sign_multisig(m).map(Response::MultisigSigned),
             Request::ImportKey(i) => self
                 .import_key(&i.wif, i.members.as_deref())
@@ -720,6 +748,50 @@ impl SignerCore {
             .ok_or_else(|| fail("no counter".into()))
     }
 
+    /// [`Request::BonsaiCount`]: the counter of the own Bonsai key `r.hash` (index `r.index`),
+    /// started if it has none and raised to the chain's signatures plus the restore margin.
+    pub(crate) fn bonsai_count_view(
+        &self,
+        r: &yewd_proto::BonsaiCountRequest,
+    ) -> Result<yewd_proto::BonsaiCount, Refused> {
+        let hash: [u8; 32] = hex::decode(&r.hash)
+            .ok()
+            .and_then(|h| h.try_into().ok())
+            .ok_or_else(|| (refuse::MALFORMED, "hash: 32 bytes of hex".to_string()))?;
+        let id = PqKeyId {
+            scheme: yew_core::pq::SCHEME_BONSAI,
+            hash,
+        };
+        let mode = if r.index >= yewd_proto::IMPORTED_PQ_BASE {
+            let store = self.pq_imported.lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .keys
+                .get((r.index - yewd_proto::IMPORTED_PQ_BASE) as usize)
+                .map_or(0, |e| e.mode)
+        } else {
+            0
+        };
+        let mode = if mode == 1 {
+            yew_core::bonsai::BonsaiMode::Custody
+        } else {
+            yew_core::bonsai::BonsaiMode::Regular
+        };
+        let guard = self.bonsai_store()?;
+        let store = guard.as_ref().expect("opened");
+        let c = start_and_raise(store, &id, r.chain)?;
+        Ok(yewd_proto::BonsaiCount {
+            used: c.used,
+            limit: mode.signature_limit(),
+            mode: if mode == yew_core::bonsai::BonsaiMode::Custody {
+                "custody"
+            } else {
+                "regular"
+            }
+            .into(),
+            exact: c.exact,
+        })
+    }
+
     /// The counter of `id`, if it has one.
     pub(crate) fn bonsai_count(
         &self,
@@ -741,6 +813,7 @@ impl SignerCore {
         derived: &[Option<Derived>],
         branch_id: u32,
         bonsai_usable: bool,
+        bonsai_chain: &[(String, u64)],
     ) -> Result<Option<std::sync::MutexGuard<'_, Option<yew_core::store::Store>>>, Refused> {
         let mut wanted: std::collections::BTreeMap<[u8; 32], (PqKeyId, usize)> = Default::default();
         for d in derived.iter().flatten() {
@@ -768,8 +841,15 @@ impl SignerCore {
         let guard = self.bonsai_store()?;
         let store = guard.as_ref().expect("opened");
         for (id, n) in wanted.values() {
-            yew_core::wallet::start_bonsai_counter_in(store, id)
-                .and_then(|_| yew_core::wallet::bonsai_signatures_left_in(store, id, *n))
+            let h = hex::encode(id.hash);
+            let chain = bonsai_chain
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(&h))
+                .map(|(_, n)| *n)
+                .max()
+                .unwrap_or(0);
+            start_and_raise(store, id, chain)?;
+            yew_core::wallet::bonsai_signatures_left_in(store, id, *n)
                 .map_err(|e| (refuse::FAILED, format!("Bonsai key: {e}")))?;
         }
         Ok(Some(guard))
@@ -960,7 +1040,8 @@ impl SignerCore {
         let in_group = |i: usize| groups.iter().any(|g| g.contains(&i));
         // Bonsai inputs: every key's counter has a signature for each of its inputs before the
         // first is made (a refusal later would have used up the earlier ones)
-        let counter = self.bonsai_counter_for(&derived, r.branch_id, r.bonsai_usable)?;
+        let counter =
+            self.bonsai_counter_for(&derived, r.branch_id, r.bonsai_usable, &r.bonsai_chain)?;
         let mut group_keys: std::collections::BTreeMap<usize, PqKey> = Default::default();
         let mut group_bonsai: std::collections::BTreeMap<usize, yew_core::bonsai::BonsaiKey> =
             Default::default();
@@ -2030,4 +2111,26 @@ pub fn owner_script_sig(
         vault::intent_owner_released_script_sig(sig, pk)
     };
     r.map_err(|e| (refuse::FAILED, e.to_string()))
+}
+
+#[cfg(test)]
+mod bonsai_count_tests {
+    use super::*;
+
+    /// A restored seed with one signature on the chain counts 1,025 (chain + margin), not the
+    /// margin alone; with none on the chain the margin; a count above it is never lowered.
+    #[test]
+    fn a_restored_count_is_the_chain_plus_the_margin() {
+        let store = yew_core::store::Store::open(":memory:").unwrap();
+        let id = PqKeyId {
+            scheme: yew_core::pq::SCHEME_BONSAI,
+            hash: [4; 32],
+        };
+        let m = yew_core::wallet::BONSAI_RESTORE_MARGIN;
+        assert_eq!(start_and_raise(&store, &id, 0).unwrap().used, m);
+        assert_eq!(start_and_raise(&store, &id, 1).unwrap().used, m + 1);
+        assert_eq!(start_and_raise(&store, &id, 1).unwrap().used, m + 1);
+        assert_eq!(start_and_raise(&store, &id, 0).unwrap().used, m + 1);
+        assert!(!start_and_raise(&store, &id, 1).unwrap().exact);
+    }
 }
