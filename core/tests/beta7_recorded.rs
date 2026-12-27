@@ -192,6 +192,21 @@ fn yew_light_seat() {
     for maker in ["yew-light", "yewd", "ycashd-2"] {
         let built = spends.iter().filter(|s| s["maker"] == maker).count();
         assert_eq!(built, 2, "{maker}");
+        // both signing orders of the other two seats
+        let mut orders: Vec<(&str, &str)> = spends
+            .iter()
+            .filter(|s| s["maker"] == maker)
+            .map(|s| (s["first"].as_str().unwrap(), s["second"].as_str().unwrap()))
+            .collect();
+        orders.sort();
+        let mut others: Vec<&str> = ["yew-light", "yewd", "ycashd-2"]
+            .into_iter()
+            .filter(|m| *m != maker)
+            .collect();
+        others.sort();
+        let mut want = vec![(others[0], others[1]), (others[1], others[0])];
+        want.sort();
+        assert_eq!(orders, want, "{maker}");
     }
     assert!(spends
         .iter()
