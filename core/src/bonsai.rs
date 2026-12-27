@@ -100,6 +100,14 @@ impl BonsaiKey {
         key
     }
 
+    /// The mode the key was made in: its signature limit ([`BonsaiMode::signature_limit`]).
+    pub fn mode(&self) -> BonsaiMode {
+        match self.0.mode() {
+            KeyMode::Regular => BonsaiMode::Regular,
+            KeyMode::Custody => BonsaiMode::Custody,
+        }
+    }
+
     /// The public key.
     pub fn public_key(&self) -> [u8; PUBLIC_KEY_SIZE] {
         self.0.public_key()
