@@ -229,7 +229,7 @@ pub fn shape_size<'a>(
 }
 
 /// [`shape_size`] with one signature per post-quantum address (beta7 SS §2.8 step 4): each further
-/// input of a `TX_PQPKH` script of a scheme the wallet signs with is
+/// input of a `TX_PQPKH` script of schemes 1 to 3 (Bonsai included, as ycashd) is
 /// [`crate::pq_shared::MEMBER_INPUT_SIZE`] bytes; any other input as in [`shape_size`]. With no
 /// repeated script this is [`shape_size`].
 pub fn shape_size_shared(
@@ -242,7 +242,7 @@ pub fn shape_size_shared(
     let in_bytes: usize = input_scripts
         .iter()
         .map(|s| {
-            let shares = pq::pq_coin_of(s).is_some_and(|id| pq::is_known_scheme(id.scheme));
+            let shares = pq::pq_coin_of(s).is_some_and(|id| pq::is_plain_scheme(id.scheme));
             if shares && !seen.insert(*s) {
                 crate::pq_shared::MEMBER_INPUT_SIZE
             } else {
@@ -999,6 +999,18 @@ mod tests {
             plan(3_800, true),
             Err(PlanError::TooManySigops(_))
         ));
+    }
+
+    /// A 3-coin Bonsai merge shares one signature as ycashd does (beta7 CL-18): 8,090 bytes and
+    /// ycashd's 27,000 zat, one P2PKH output.
+    #[test]
+    fn a_bonsai_merge_shares_one_signature() {
+        let src = pq_script(pq::SCHEME_BONSAI, 5);
+        let scripts: Vec<&[u8]> = vec![&src, &src, &src];
+        let out = vec![(crate::script::p2pkh_script(&[1; 20]), 1_000_000)];
+        let (bytes, conventional) = shape_size_shared(&scripts, &out, 0, 0);
+        let fee = pq_builder_fee(LEGACY_DEFAULT_FEE, bytes, conventional, 100, 10_000_000);
+        assert_eq!((bytes, fee), (8_090, 27_000));
     }
 
     #[test]
