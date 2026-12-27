@@ -127,7 +127,8 @@ pub fn package_from(host_synced: Option<u32>, epochs_version: u32, activation: u
 
 impl Pair {
     /// `-yugenhosts=host1,host2`, each `https://host[:port]` (the fastnet and public hosts),
-    /// `http://host[:port]` or `host:port` (a local test host). The names are kept in their canonical
+    /// `http://host[:port]` or `host:port` (a local test host: plain HTTP is refused for any
+    /// other host). The names are kept in their canonical
     /// spelling ([`crate::node::Endpoint::canonical`]): they are what a short address commits to,
     /// so one host has one name however it was typed.
     pub fn new(spec: &str) -> Result<Pair, String> {
@@ -141,6 +142,9 @@ impl Pair {
         }
         let host = |n: &str| -> Result<Rpc, String> {
             let r = Rpc::checked(n, "", "").map_err(|e| format!("-yugenhosts: {e}"))?;
+            if let Some(ep) = r.ep.as_ref().filter(|e| !e.tls && !yewd_bundler_client::is_loopback(&e.host)) {
+                return Err(format!("-yugenhosts: {n}: plain HTTP only to a loopback address (127.0.0.0/8, ::1, localhost); use https://{}", ep.host));
+            }
             let mut r = match &tls {
                 Some(t) => r.with_tls(t.clone()),
                 None => r,
