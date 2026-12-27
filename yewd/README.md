@@ -350,14 +350,18 @@ by itself (an `AbortNode`, a `stop` sent to the node) and has not come back with
   never adds this sentence. ycashd started with that flag does add it.
   `z_shieldcoinbase` from an ECC address or `"*"` is not served; from a post-quantum address it is
   yewd's extension (below).
-- **A post-quantum coinbase is shielded with `z_sendmany` (beta3, as the C++ lines).** A pool can
+- **A post-quantum coinbase is shielded with `z_sendmany` (beta3, as the C++ lines).** This holds
+  where the post-quantum coinbase rule is not in force (mainnet and the slow testnet today: no
+  heights set). From step 1 of that rule (fast testnet: 527,008) a mature post-quantum coinbase is
+  an ordinary coin for yewd, and from the Sapling no-deposit height (fast testnet: 536,224) a send
+  to Sapling is refused. A pool can
   pay a block reward straight to a post-quantum address (the node's `getcoinbasetemplatefor`).
   Such a coin is immature for 100 confirmations: it is in `getwalletinfo`'s `immature_balance`,
   not in any balance and not in `listunspent`. Once mature, `z_sendmany` from the address spends
   it only when every recipient is shielded, only with no change, and only when the address's
   other coins do not cover the send; it never enters a transaction with a transparent recipient
   or transparent change (the network would refuse it: a coinbase is spent only into the shielded
-  pool). The wallet refuses the other shapes itself, on every network: change left over is
+  pool). The wallet refuses the other shapes itself, wherever that rule holds: change left over is
   "When shielding coinbase funds, the wallet does not allow any change. … To spend the selected
   coins, send exactly <amount> to shielded recipients (the <selected> selected less the fee
   <fee>)." (`-4`). An "Insufficient transparent funds…" refusal (`-6`) names what the send could
@@ -382,6 +386,8 @@ by itself (an `AbortNode`, a `stop` sent to the node) and has not come back with
   post-quantum coinbase out. `z_shieldcoinbase` from the address moves it in one call (beta4, a
   yewd extension: next item).
 - **Paying a miner at a post-quantum address: what a miner or pool operator must know.**
+  - What follows is for a network where the post-quantum coinbase rule is not in force (mainnet
+    today); from step 1 a post-quantum reward needs no shielding.
   - Pay a post-quantum block reward to an address held in a yewd or ycashd wallet. The YEW app and
     the web wallet cannot tell that a coin is a coinbase (lightwalletd's `GetAddressUtxos`, the
     light-client coin listing, carries no such flag): they show the reward as spendable, and the
@@ -458,9 +464,11 @@ by itself (an `AbortNode`, a `stop` sent to the node) and has not come back with
 
 A pool can pay a block reward to the post-quantum address the YEW app or the web wallet shows
 (`sqf…` FN-DSA-512, `sqs…` SLH-DSA; `tqf…`/`tqs…` on the testnets). The network spends a coinbase
-only after 100 blocks, and only in a transaction with no transparent output: no ECC recipient, no
-post-quantum recipient and no change. The reward has to go to a Sapling address first, at the
-exact amount. The YEW app and the web wallet cannot build that transaction (they cannot tell a
+only after 100 blocks. Where the post-quantum coinbase rule is not in force (mainnet today), it
+also allows no transparent output: no ECC recipient, no post-quantum recipient and no change, so
+the reward goes to a Sapling address first, at the exact amount. From step 1 of that rule (fast
+testnet: 527,008) yewd spends a mature post-quantum reward as an ordinary coin, and from the
+Sapling no-deposit height (fast testnet: 536,224) a send to Sapling is refused: skip step 3. The YEW app and the web wallet cannot build that transaction (they cannot tell a
 coinbase from an ordinary coin), so restore the recovery phrase in yewd and move the reward there.
 The funds are not lost, and the phrase keeps working in the app.
 
@@ -481,7 +489,8 @@ The funds are not lost, and the phrase keeps working in the app.
    ycash-cli z_getnewaddress sapling                    # -> <ys1… address>, the wallet's own
    ```
 
-3. **Move the rewards to Sapling, at the exact amount.** Use either call:
+3. **Move the rewards to Sapling, at the exact amount** (only where the coinbase rule is not in
+   force; from step 1 send them as ordinary coins). Use either call:
 
    - `z_shieldcoinbase` (yewd since beta4; ycashd accepts a post-quantum source too). The wallet
      works out the amount: all mature rewards at the address (at most `limit`, default 50; at most
