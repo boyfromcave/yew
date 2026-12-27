@@ -252,3 +252,43 @@ class PqSendPreviewCard extends StatelessWidget {
     );
   }
 }
+
+/// A Falcon multisig payment as the core computed it from the transaction (§2.4 rule 2): every
+/// coin, recipient, the change, the fee, the expiry and who signed. Until [MultisigDraftInfo.checked]
+/// the amounts are only the file's word, and the card says so.
+class MultisigDraftCard extends StatelessWidget {
+  const MultisigDraftCard({super.key, required this.draft});
+  final MultisigDraftInfo draft;
+
+  @override
+  Widget build(BuildContext context) {
+    final d = draft;
+    final unchecked = d.checked ? '' : ' (unchecked)';
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            PreviewRow('From', shorten(d.from, head: 8, tail: 6)),
+            for (final i in d.inputs) PreviewRow('Coin', '${formatYec(i.amountZat)} YEC$unchecked · ${shorten(i.outpoint, head: 8, tail: 4)}'),
+            for (final o in d.outputs)
+              PreviewRow(o.change ? 'Change' : 'Pays', '${formatYec(o.amountZat)} YEC to ${shorten(o.address, head: 8, tail: 6)}', emphasis: !o.change),
+            PreviewRow('Fee', '${formatYec(d.feeZat)} YEC$unchecked'),
+            PreviewRow('Expiry', d.expiryHeight == 0 ? 'never expires' : 'block ${d.expiryHeight}'),
+            PreviewRow('Signed', '${d.signed} of ${d.needed}', key: const Key('ms-signed')),
+            for (final s in d.signers) PreviewRow('', shorten(s, head: 8, tail: 6)),
+            if (d.invalidSigners.isNotEmpty) PreviewRow('Invalid', d.invalidSigners.map((s) => shorten(s, head: 8, tail: 6)).join(', '), color: Colors.red),
+            if (!d.checked)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text('The amounts of the coins and the fee are the file\'s word until the coins are compared with the chain.', key: Key('ms-unchecked')),
+              ),
+            for (final n in d.notes) Padding(padding: const EdgeInsets.only(top: 8), child: Text(n)),
+            if (d.feeNote != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(d.feeNote!)),
+          ],
+        ),
+      ),
+    );
+  }
+}

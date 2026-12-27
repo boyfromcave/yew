@@ -357,7 +357,7 @@ class _SendScreenState extends State<SendScreen> {
                       DropdownMenuItem<String?>(
                         value: s.address,
                         child: Text(
-                          'Post-quantum ${s.schemeName} · ${shorten(s.address, head: 6, tail: 4)} · ${formatYec(s.balanceZat)} YEC',
+                          '${s.scheme == 3 ? 'Bonsai (test networks only)' : 'Post-quantum ${s.schemeName}'} · ${shorten(s.address, head: 6, tail: 4)} · ${formatYec(s.balanceZat)} YEC',
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),

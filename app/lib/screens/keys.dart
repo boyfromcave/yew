@@ -219,3 +219,56 @@ class _ImportKeyScreenState extends State<ImportKeyScreen> {
     );
   }
 }
+
+/// Bonsai keys (beta7, test networks only): each key's signatures used and left. A key at its
+/// limit refuses to sign; its coins are moved with another key before that.
+class BonsaiKeysScreen extends StatefulWidget {
+  const BonsaiKeysScreen({super.key});
+
+  @override
+  State<BonsaiKeysScreen> createState() => _BonsaiKeysScreenState();
+}
+
+class _BonsaiKeysScreenState extends State<BonsaiKeysScreen> {
+  List<BonsaiKeyInfo>? _keys;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        final k = await AppScope.read(context).api.bonsaiKeys();
+        if (mounted) setState(() => _keys = k);
+      } catch (e) {
+        if (mounted) setState(() => _error = messageOf(e));
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final keys = _keys;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Bonsai (test networks only)')),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+          children: [
+            const Text('Each Bonsai key can make a limited number of signatures. The count after a restore is a safe upper estimate.'),
+            const SizedBox(height: 12),
+            if (keys == null && _error == null) const Center(child: CircularProgressIndicator()),
+            if (keys != null && keys.isEmpty) const Text('No Bonsai key has signed yet.', key: Key('bonsai-none')),
+            for (final k in keys ?? const <BonsaiKeyInfo>[])
+              ListTile(
+                key: Key('bonsai-key-${k.index}'),
+                title: Text(shorten(k.address, head: 8, tail: 6)),
+                subtitle: Text('${k.signaturesLeft} of ${k.signatureLimit} signatures left · ${k.signaturesUsed} used'),
+              ),
+            if (_error != null) Text(_error!, key: const Key('bonsai-error')),
+          ],
+        ),
+      ),
+    );
+  }
+}

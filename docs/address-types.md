@@ -16,6 +16,8 @@ what stays with the full node, the layers that keep a light client from burning 
 | Public, YED form | `yb…` (35 characters), or the 53-character Falcon holder `ybf…` | YED and the YEC that pays its fees | secp256k1 / FN-DSA-512 |
 | Post-quantum · FN-DSA-512 | `sqf…` / `tqf…` / `rqf…` | plain YEC only | FN-DSA-512 (~1.6 KB signature) |
 | Post-quantum · SLH-DSA | `sqs…` / `tqs…` / `rqs…` | plain YEC only | SLH-DSA-SHA2-128s (~7.9 KB signature: the largest fees) |
+| Shared address (k of n) | `sqk…` / `tqk…` / `rqk…` | plain YEC only; counted as post-quantum | k of n FN-DSA-512 keys (§7) |
+| Bonsai (test networks only) | `tqb…` / `rqb…` (none on mainnet) | plain YEC only | Bonsai, a limited number of signatures per key (§7) |
 
 The post-quantum forms are bound to their asset (D-Q-20, D-Q-21): YEC goes to `sqf…`/`sqs…`, YED
 to `ybf…`. Each screen refuses the other form before it asks the core, and the core's builders
@@ -300,3 +302,52 @@ a mock chain, the real signer and real Sapling proofs.
 **Not run at all**
 - `core/tests/devnet.rs`.
 - The web wallet in a browser against a server. Only its view-models were run, against a mock core.
+
+## 7. Shared addresses and Bonsai (beta7)
+
+Wording, the same in the app and the web wallet: "Shared address (k of n)", in text "k of the n
+key holders must sign"; "Bonsai (test networks only)". Shared signatures are not named; only the
+lower fee shows.
+
+- **Shared address.** Each key holder makes a co-signer key (its own `sqf…` address, never a
+  receive key) and gives that address to the others, by QR code or text. The account file and the
+  payment files travel as files (share sheet, file open and save). Only the core reads them. The
+  shared address is shown only after its account file was saved: "Save the account file. Your
+  recovery phrase alone cannot restore this address." A co-signer sees every recipient, the change,
+  the fee, the coins and the expiry, all computed from the transaction, and can sign only after the
+  coins were compared with the chain. Its balance counts as post-quantum and is in no spendable
+  total. The screens show only while the network uses shared addresses or an account exists.
+- **Bonsai.** Receive and send on test networks from the first-use height; never on mainnet. Each
+  key shows the signatures it has left.
+
+Each refusal is shown with its fixed text (`core/src/api.rs` `REFUSAL_TEXTS`, `web/src/plain.ts`
+`REFUSAL_TEXTS`; tests compare both with this table):
+
+| refusal | text shown |
+|---|---|
+| `pqmultisig-amount-mismatch` | A coin in this file is not what the chain says. Do not sign it. |
+| `pqmultisig-amounts-unknown` | The coins of this file could not be compared with the chain. Nothing was signed; try again when the server answers. |
+| `pqmultisig-signature-invalid` | A signature in this file does not verify. Ask that key holder to sign again. |
+| `pqmultisig-container-mismatch` | These files are of different payments. |
+| `pqmultisig-container-malformed` | This file is not a valid payment file. |
+| `pqmultisig-container-shape` | This payment file is not one this wallet can sign. |
+| `pqmultisig-container-version` | This payment file is of a version this wallet does not know. |
+| `pqmultisig-container-network` | This file is for another network. |
+| `pqmultisig-incomplete` | Not enough key holders have signed yet. |
+| `pqmultisig-expired` | This payment has expired. Make a new one. |
+| `pqmultisig-branch-changed` | A network upgrade made these signatures worthless. Make a new payment. |
+| `pqmultisig-no-key` | This wallet holds none of the keys of this shared address. |
+| `pqmultisig-unknown-policy` | This wallet does not follow that shared address. Join it with its account file first. |
+| `pqmultisig-not-active` | Shared addresses cannot be used on this network yet. |
+| `pqmultisig-duplicate-key` | The same key is listed twice. |
+| `pqmultisig-key-scheme` | Only FN-DSA-512 (sqf…) addresses can be keys of a shared address. |
+| `pqmultisig-key-invalid` | One of the keys is not a valid address for this network. |
+| `pqmultisig-n-out-of-range` | A shared address has 2 to 16 keys. |
+| `pqmultisig-k-out-of-range` | At least one key and at most every key must sign. |
+| `pqmultisig-k-not-relayable` | At most 5 key holders can be asked to sign. |
+| `pqmultisig-record-mismatch` | This account file is damaged or was changed. |
+| `pqmultisig-mining-reward` | A mining reward cannot be paid to a shared address. |
+| `pqmultisig-too-many-inputs` | This payment spends too many coins. Send a smaller amount. |
+| `pqmultisig-expirydelta-out-of-range` | The expiry must be 4 to 34,560 blocks. |
+| `pqbonsai-not-active` | Bonsai addresses cannot be used on this network yet. |
+| `pq-signature-limit` | This Bonsai key has no signatures left. Move its coins with another key. |

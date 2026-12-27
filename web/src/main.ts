@@ -15,6 +15,8 @@ import { renderReceive } from "./screens/receive";
 import { renderMove, renderSend } from "./screens/send";
 import { renderHistory } from "./screens/history";
 import { renderSettings } from "./screens/settings";
+import { renderMultisig } from "./screens/multisig";
+import { MultisigVm } from "./vm/multisig";
 import { renderClaimable, renderMint, renderVault, renderYellowback } from "./screens/yellowback";
 import { OnboardingVm } from "./vm/onboarding";
 import { HomeVm } from "./vm/home";
@@ -69,6 +71,7 @@ async function main() {
   const history = new HistoryVm(core), settings = new SettingsVm(core, keystore, paramsSource, network, !!fixedServer), yb = new YellowbackVm(core);
   // the parameter downloads (the reward card, the review cards) take the source Settings has (the page's own by default)
   const sources = () => settings.paramsSources();
+  const ms = new MultisigVm(core);
   const home = new HomeVm(core, sources), receive = new ReceiveVm(core), send = new SendVm(core, "yed", undefined, sources), move = new SendVm(core, "yec", undefined, sources);
   let unsub: (() => void) | undefined;
 
@@ -81,9 +84,9 @@ async function main() {
 
   // Receive's addresses are asked for here, before the first sync takes the core: the core answers one
   // call at a time, and behind a sync an address took up to 15 s (beta3, the hosted acceptance run)
-  const opened = async () => { open = true; meta = await keystore.walletMeta(); setNetwork(meta?.network || network); settings.restoreMirror(meta?.paramsMirror); receive.clear(); void receive.prime(); method = await keystore.unlockMethod(); await home.attach(); await home.load(); home.sync(); home.autoSync(meta ? tipProbe(meta.serverUrl, meta.network || network) : undefined); go("home"); route(); };
+  const opened = async () => { open = true; meta = await keystore.walletMeta(); setNetwork(meta?.network || network); settings.restoreMirror(meta?.paramsMirror); receive.clear(); void receive.prime(); method = await keystore.unlockMethod(); await home.attach(); await home.load(); void ms.load(); home.sync(); home.autoSync(meta ? tipProbe(meta.serverUrl, meta.network || network) : undefined); go("home"); route(); };
   // a sync can use up the shown public / post-quantum / YED address (the core moves to the next unused one)
-  home.onSynced(() => { yb.onSynced(); void receive.refreshRotating(); });
+  home.onSynced(() => { yb.onSynced(); void receive.refreshRotating(); void ms.load(); });
   const unlockScreen = async (method: "prf" | "passphrase") => {
     clear(app); const body = h("div"); app.append(body);
     renderUnlock(body, method, async (u) => {
@@ -117,14 +120,15 @@ async function main() {
     switch (r.name) {
       case "send": unsub = renderSend(body, send, () => home.state.behindNote); break;
       case "move": unsub = renderMove(body, move); break;
-      case "receive": unsub = renderReceive(body, receive); break;
+      case "receive": unsub = renderReceive(body, receive, () => ({ bonsai: ms.bonsaiOffered, shared: ms.state.accounts.some((a) => a.saved) })); break;
+      case "multisig": unsub = renderMultisig(body, ms); break;
       case "history": unsub = renderHistory(body, history); break;
       case "settings": unsub = renderSettings(body, settings, meta, version, () => { open = false; home.stopAutoSync(); receive.clear(); route(); }, fixedServer); break;
       case "yellowback": unsub = renderYellowback(body, yb, home.state.balances?.termsRefused ? "" : home.state.balances?.yedCents ?? "0"); break;
       case "mint": unsub = renderMint(body, yb, () => home.state.balances); break;
       case "vault": unsub = renderVault(body, yb, r.arg); break;
       case "claimable": unsub = renderClaimable(body, yb); break;
-      default: unsub = renderHome(body, home); home.load();
+      default: unsub = renderHome(body, home, ms); home.load();
     }
   }
   onRoute(() => route());

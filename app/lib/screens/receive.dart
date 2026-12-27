@@ -6,7 +6,9 @@
 // the private balance has synced; a toggle to the public `s…` address and to the YED `yb…`
 // form; copy; "new address" (a new private address on the private tab). Where the server offers
 // Yellowback, a post-quantum tab (beta2 D-8, D-9) shows the receive key's FN-DSA-512 `sqf…` or
-// SLH-DSA `sqs…` address, the scheme named beside the prefix.
+// SLH-DSA `sqs…` address, the scheme named beside the prefix. beta7: a Bonsai tab on the test
+// networks once Bonsai is in use (never on mainnet), and a Shared tab with the shared address whose
+// account file was saved (none is shown before).
 import 'package:flutter/material.dart';
 
 import '../api/wallet_api.dart';
@@ -24,8 +26,49 @@ class ReceiveScreen extends StatefulWidget {
   State<ReceiveScreen> createState() => _ReceiveScreenState();
 }
 
+/// The tab label of a Bonsai address (§2.3 wording).
+const String bonsaiLabel = 'Bonsai (test networks only)';
+
 class _ReceiveScreenState extends State<ReceiveScreen> {
   ReceiveKind? _kind;
+  AddressPair? _bonsai;
+  AddressPair? _shared;
+  String _sharedTitle = '';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _loadBeta7());
+  }
+
+  /// The Bonsai address only where Bonsai is in use and the network is not mainnet; the shared
+  /// address only once its account file was saved.
+  Future<void> _loadBeta7() async {
+    final app = AppScope.read(context);
+    AddressPair? bonsai;
+    AddressPair? shared;
+    var title = '';
+    try {
+      final f = await app.api.pqFeatures();
+      if (app.settings.network != NetworkId.mainnet && f.bonsai.state == FeatureState.active) {
+        bonsai = await app.api.receiveAddress(kind: ReceiveKind.pqBonsai, fresh: false);
+      }
+      final saved = (await app.api.multisigAccounts()).where((a) => a.saved && a.address.isNotEmpty).toList();
+      if (saved.isNotEmpty) {
+        final a = saved.last;
+        title = 'Shared address (${a.k} of ${a.n})';
+        shared = AddressPair(ye: '', s: '', path: '${a.k} of the ${a.n} key holders must sign', coveredBySeed: false, address: a.address, kind: ReceiveKind.multisig);
+      }
+    } catch (_) {
+      // a locked wallet or an older store: the tabs stay hidden
+    }
+    if (!mounted) return;
+    setState(() {
+      _bonsai = bonsai;
+      _shared = shared;
+      _sharedTitle = title;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -46,6 +89,8 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
       ReceiveKind.yed => a?.ye,
       ReceiveKind.pqFalcon => pqF?.address,
       ReceiveKind.pqSlh => pqS?.address,
+      ReceiveKind.pqBonsai => _bonsai?.address,
+      ReceiveKind.multisig => _shared?.address,
     };
     return Scaffold(
       appBar: AppBar(title: const Text('Receive')),
@@ -63,6 +108,8 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                         const ButtonSegment(value: ReceiveKind.transparent, label: Text('Public')),
                         const ButtonSegment(value: ReceiveKind.yed, label: Text('YED')),
                         if (hasPq) ButtonSegment(value: pqF != null ? ReceiveKind.pqFalcon : ReceiveKind.pqSlh, label: const Text('PQ'), icon: const Icon(Icons.shield_outlined)),
+                        if (_bonsai != null) const ButtonSegment(value: ReceiveKind.pqBonsai, label: Text('Bonsai'), icon: Icon(Icons.park_outlined)),
+                        if (_shared != null) const ButtonSegment(value: ReceiveKind.multisig, label: Text('Shared'), icon: Icon(Icons.groups_outlined)),
                       ],
                       selected: {pq ? (pqF != null ? ReceiveKind.pqFalcon : ReceiveKind.pqSlh) : kind},
                       onSelectionChanged: (s) => setState(() => _kind = s.first),
@@ -96,9 +143,11 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                           'Send YEC here: your post-quantum FN-DSA-512 (Falcon) address. YEC only, public on the chain. Spending from it signs with a ~1.6 KB signature.',
                         ReceiveKind.pqSlh =>
                           'Send YEC here: your post-quantum SLH-DSA address. YEC only, public on the chain. Spending from it signs with a ~7.9 KB signature, so its fees are the largest and signing is slower.',
+                        ReceiveKind.pqBonsai => '$bonsaiLabel. Send YEC here: YEC only, public on the chain. Each Bonsai key can make a limited number of signatures.',
+                        ReceiveKind.multisig => '$_sharedTitle. YEC only, public on the chain: ${_shared?.path ?? ''} to spend it.',
                       },
                     ),
-                  if (pq) ...[
+                  if (pq || kind == ReceiveKind.pqBonsai || kind == ReceiveKind.multisig) ...[
                     const SizedBox(height: 12),
                     Text(
                       'Not for mining payouts: a mining reward paid here can only be moved by shielding it at the exact amount after 101 confirmations. Pay mining rewards to a ycashd or yewd wallet address instead.',
@@ -108,9 +157,9 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                     ),
                   ],
                   const SizedBox(height: 16),
-                  if (!private) Text(pq ? ((kind == ReceiveKind.pqFalcon ? pqF : pqS)?.path ?? '') : a.path, textAlign: TextAlign.center, style: t.bodySmall?.copyWith(color: c.pending)),
+                  if (!private) Text(pq ? ((kind == ReceiveKind.pqFalcon ? pqF : pqS)?.path ?? '') : kind == ReceiveKind.pqBonsai ? (_bonsai?.path ?? '') : kind == ReceiveKind.multisig ? _sharedTitle : a.path, textAlign: TextAlign.center, style: t.bodySmall?.copyWith(color: c.pending)),
                   const SizedBox(height: 16),
-                  TextButton.icon(
+                  if (kind != ReceiveKind.multisig) TextButton.icon(
                     key: const Key('new-address'),
                     onPressed: private ? app.newPrivateAddress : app.newReceiveAddress,
                     icon: const Icon(Icons.refresh_rounded),

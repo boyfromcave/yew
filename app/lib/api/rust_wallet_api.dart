@@ -246,4 +246,48 @@ class RustWalletApi implements WalletApi {
 
   @override
   String pqUnindexedNote() => rust.pqUnindexedNote();
+
+  @override
+  Future<PqFeatures> pqFeatures() => rust.pqFeatures();
+
+  @override
+  Future<List<BonsaiKeyInfo>> bonsaiKeys() => rust.bonsaiKeys();
+
+  @override
+  Future<CosignerKeyInfo> multisigNewKey() => rust.multisigNewKey();
+
+  @override
+  Future<MultisigAccountInfo> multisigCreate({required int k, required List<String> keys, required String label}) =>
+      rust.multisigCreate(k: k, keys: keys, label: label);
+
+  @override
+  Future<MultisigAccountInfo> multisigJoin({required String record, required String label, required bool watchOnly}) =>
+      rust.multisigJoin(record: record, label: label, watchOnly: watchOnly);
+
+  @override
+  Future<List<MultisigAccountInfo>> multisigAccounts() => rust.multisigAccounts();
+
+  @override
+  Future<String> multisigExport({required String id}) => rust.multisigExport(id: id);
+
+  @override
+  Future<MultisigAccountInfo> multisigFileSaved({required String id}) => rust.multisigFileSaved(id: id);
+
+  @override
+  Future<MultisigDraftInfo> multisigDraftNew({required String id, required String to, required int zat, required bool subtractFee, int? expiryDelta}) =>
+      rust.multisigDraftNew(id: id, to: to, zat: zat, subtractFee: subtractFee, expiryDelta: expiryDelta);
+
+  @override
+  Future<MultisigDraftInfo> multisigDescribe({required String text}) => rust.multisigDescribe(text: text);
+
+  @override
+  Future<MultisigDraftInfo> multisigSign({required String text, String? acceptUnusualFee}) =>
+      rust.multisigSign(text: text, acceptUnusualFee: acceptUnusualFee);
+
+  @override
+  Future<MultisigDraftInfo> multisigCombine({required List<String> texts}) => rust.multisigCombine(texts: texts);
+
+  @override
+  Future<SendResult> multisigSend({required String text, String? acceptUnusualFee}) =>
+      rust.multisigSend(text: text, acceptUnusualFee: acceptUnusualFee);
 }

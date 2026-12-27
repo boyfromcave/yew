@@ -995,6 +995,7 @@ pub fn balances() -> Result<JsValue, JsValue> {
             s.synced_tip()?,
             staged,
             s.wallet.terms_refused(),
+            multisig_total(&s.wallet)?,
         ))
     })
 }
@@ -1071,9 +1072,39 @@ fn receive_pair(w: &Wallet, kind: &str) -> Result<dto::AddressPair, JsValue> {
                 kind: kind.into(),
             })
         }
+        // beta7: the Bonsai address of the receive key, on the test networks from Bonsai's
+        // first-use height only (`api::receive_address`, `ReceiveKind::PqBonsai`)
+        "pq_bonsai" => {
+            let tip = w.store.meta_u64("last_synced_height").map_err(store_err)?;
+            w.bonsai_usable_after(tip).map_err(wallet_err)?;
+            let row = w.receive_address(false).map_err(wallet_err)?;
+            Ok(dto::AddressPair {
+                ye: String::new(),
+                s: row.address_s.clone(),
+                path: format!("m/44'/347'/0'/{}/{} (Bonsai)", row.chain, row.index),
+                covered_by_seed: true,
+                address: w.bonsai_address(row.index).map_err(wallet_err)?,
+                kind: kind.into(),
+            })
+        }
+        // the shared address saved last; none before its account file was saved
+        "multisig" => {
+            let a = multisig_infos(w)?
+                .into_iter()
+                .rfind(|a| a.saved)
+                .ok_or_else(|| err("invalid", MULTISIG_SAVE_FIRST))?;
+            Ok(dto::AddressPair {
+                ye: String::new(),
+                s: String::new(),
+                path: format!("shared address ({} of {})", a.k, a.n),
+                covered_by_seed: false,
+                address: a.address,
+                kind: kind.into(),
+            })
+        }
         other => Err(err(
             "invalid",
-            format!("receive kind {other:?}: shielded, transparent, yed, pq_falcon or pq_slh"),
+            format!("receive kind {other:?}: shielded, transparent, yed, pq_falcon, pq_slh, pq_bonsai or multisig"),
         )),
     }
 }
@@ -2339,4 +2370,376 @@ pub fn import_wif(wif: String, birthday: Option<u64>) -> Result<JsValue, JsValue
             covered_by_seed: false,
         })
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// beta7 (CL-14): feature states, Bonsai keys, Falcon multisig (`api.rs`'s functions of the same
+// names). Account and payment files are read by the core only; a refusal is
+// `build: <node's error name>: …`, which the page shows with its fixed text (`plain.ts`).
+// ---------------------------------------------------------------------------------------------
+
+/// Shown before a multisig address, and in place of it until its account file is saved.
+const MULTISIG_SAVE_FIRST: &str =
+    "Save the account file. Your recovery phrase alone cannot restore this address.";
+
+fn multisig_total(w: &Wallet) -> Result<i64, JsValue> {
+    Ok(yew_core::multisig_send::accounts(w)
+        .map_err(wallet_err)?
+        .iter()
+        .map(|a| a.balance)
+        .sum())
+}
+
+fn saved_key(id: &str) -> String {
+    format!("multisig_saved:{id}")
+}
+
+fn multisig_infos(w: &Wallet) -> Result<Vec<dto::MultisigAccountInfo>, JsValue> {
+    let mut out = Vec::new();
+    for a in yew_core::multisig_send::accounts(w).map_err(wallet_err)? {
+        let id = keys::hex(&a.policy.hash());
+        let saved = w.store.meta(&saved_key(&id)).map_err(store_err)?.is_some();
+        out.push(dto::MultisigAccountInfo {
+            address: if saved {
+                a.address.clone()
+            } else {
+                String::new()
+            },
+            saved,
+            k: a.policy.k() as u32,
+            n: a.policy.n() as u32,
+            label: a.label.clone(),
+            key_addresses: (0..a.policy.n())
+                .map(|i| a.policy.key_address(w.network, i))
+                .collect(),
+            own_key: a.own_key.map(|k| k.index()),
+            balance_zat: dto::amt(a.balance),
+            locked_zat: dto::amt(a.locked),
+            coins: a.coins as u32,
+            id,
+        });
+    }
+    Ok(out)
+}
+
+fn account_by_id(
+    w: &Wallet,
+    id: &str,
+) -> Result<yew_core::multisig_send::MultisigAccount, JsValue> {
+    let hash: [u8; 32] = keys::unhex(id)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| err("invalid", "not a shared address id"))?;
+    yew_core::multisig_send::account(w, &hash).map_err(wallet_err)
+}
+
+fn info_of(w: &Wallet, id: &str) -> Result<JsValue, JsValue> {
+    let a = multisig_infos(w)?
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| err("store", "the account was not kept"))?;
+    to_js(&a)
+}
+
+fn ms_err(e: yew_core::multisig::MultisigError) -> JsValue {
+    wallet_err(e.into())
+}
+
+fn parse_draft(w: &Wallet, text: &str) -> Result<yew_core::multisig_send::MultisigDraft, JsValue> {
+    if text.len() > yew_core::multisig_send::MAX_CONTAINER_TEXT + 2 {
+        return Err(err("build", "pqmultisig-container-malformed: too large"));
+    }
+    yew_core::multisig_send::MultisigDraft::from_text(w.network, text.trim_end()).map_err(ms_err)
+}
+
+fn draft_js(
+    w: &Wallet,
+    d: &yew_core::multisig_send::MultisigDraft,
+    checked: bool,
+) -> Result<JsValue, JsValue> {
+    let guard = yew_core::multisig_send::guard(w, d).ok();
+    to_js(&dto::multisig_draft(w.network, d, checked, guard))
+}
+
+/// The three post-quantum features for the block after the last sync (`api::pq_features`).
+#[wasm_bindgen]
+pub fn pq_features() -> Result<JsValue, JsValue> {
+    use yew_core::params::PqFeature;
+    with_session_sync(|s| {
+        let w = &s.wallet;
+        let tip = s.synced_tip()?;
+        let next = tip.saturating_add(1);
+        let info = |f: PqFeature, height: Option<u64>, active: bool| dto::FeatureInfo {
+            name: f.rpc_name().into(),
+            state: match height {
+                None => "off",
+                Some(_) if active => "active",
+                Some(_) => "scheduled",
+            }
+            .into(),
+            height,
+        };
+        let shared = w.network.pq_first_use_height(PqFeature::SharedSignatures);
+        let multisig = w.network.pq_first_use_height(PqFeature::Multisig);
+        let multisig_active = yew_core::multisig_send::NextBlock::of(w, None)
+            .map(|n| n.multisig)
+            .unwrap_or(false);
+        let bonsai = if w.network == Network::Mainnet {
+            dto::FeatureInfo {
+                name: PqFeature::Bonsai.rpc_name().into(),
+                state: "unavailable".into(),
+                height: None,
+            }
+        } else {
+            info(
+                PqFeature::Bonsai,
+                w.bonsai_first_use_height(),
+                w.bonsai_usable_after(tip).is_ok(),
+            )
+        };
+        to_js(&dto::PqFeatures {
+            next_height: next,
+            shared_signatures: info(
+                PqFeature::SharedSignatures,
+                shared,
+                shared.is_some_and(|h| next >= h),
+            ),
+            multisig: info(PqFeature::Multisig, multisig, multisig_active),
+            bonsai,
+        })
+    })
+}
+
+/// The own Bonsai keys with a signature counter (`api::bonsai_keys`); empty on mainnet.
+#[wasm_bindgen]
+pub fn bonsai_keys() -> Result<JsValue, JsValue> {
+    with_session_sync(|s| {
+        let w = &s.wallet;
+        if w.network == Network::Mainnet {
+            return to_js(&Vec::<dto::BonsaiKeyInfo>::new());
+        }
+        let limit = yew_core::bonsai::BonsaiMode::Regular.signature_limit();
+        let mut keys: Vec<(yew_core::pq::PqKeyId, u32)> = w
+            .own_bonsai_keys()
+            .map_err(wallet_err)?
+            .into_iter()
+            .collect();
+        keys.sort_by_key(|(_, i)| *i);
+        let mut out = Vec::new();
+        for (id, index) in keys {
+            if let Some(c) = w.store.pq_sig_counter(&id).map_err(store_err)? {
+                out.push(dto::BonsaiKeyInfo {
+                    index,
+                    address: w.bonsai_address(index).map_err(wallet_err)?,
+                    signatures_used: c.used.to_string(),
+                    signatures_left: limit.saturating_sub(c.used).to_string(),
+                    signature_limit: limit.to_string(),
+                });
+            }
+        }
+        to_js(&out)
+    })
+}
+
+/// A new co-signer key (`api::multisig_new_key`).
+#[wasm_bindgen]
+pub fn multisig_new_key() -> Result<JsValue, JsValue> {
+    with_session_sync(|s| {
+        let (key, address) =
+            yew_core::multisig_send::new_cosigner_key(&s.wallet).map_err(wallet_err)?;
+        to_js(&dto::CosignerKeyInfo {
+            index: key.index(),
+            address,
+        })
+    })
+}
+
+fn join(w: &Wallet, record: &str, label: String, watch_only: bool) -> Result<JsValue, JsValue> {
+    if record.len() > yew_core::multisig::MAX_RECORD_SIZE {
+        return Err(err("build", "pqmultisig-record-mismatch: too large"));
+    }
+    let options = yew_core::multisig_send::ImportOptions {
+        label,
+        watch_only,
+        ..Default::default()
+    };
+    let a =
+        yew_core::multisig_send::import_account(w, record.trim(), &options).map_err(wallet_err)?;
+    info_of(w, &keys::hex(&a.policy.hash()))
+}
+
+/// Make a `k` of `keys.length` shared address and follow it (`api::multisig_create`).
+#[wasm_bindgen]
+pub fn multisig_create(k: u32, keys_arg: JsValue, label: String) -> Result<JsValue, JsValue> {
+    let entries: Vec<String> = serde_wasm_bindgen::from_value(keys_arg)
+        .map_err(|_| err("invalid", "keys: a list of sqf… addresses"))?;
+    with_session_sync(|s| {
+        let policy = yew_core::multisig::MultisigPolicy::create(s.network, i64::from(k), &entries)
+            .map_err(ms_err)?;
+        join(&s.wallet, &policy.to_record(s.network), label, false)
+    })
+}
+
+/// Follow the shared address of an account file (`api::multisig_join`).
+#[wasm_bindgen]
+pub fn multisig_join(record: String, label: String, watch_only: bool) -> Result<JsValue, JsValue> {
+    with_session_sync(|s| join(&s.wallet, &record, label, watch_only))
+}
+
+/// The shared addresses the wallet follows (`api::multisig_accounts`).
+#[wasm_bindgen]
+pub fn multisig_accounts() -> Result<JsValue, JsValue> {
+    with_session_sync(|s| to_js(&multisig_infos(&s.wallet)?))
+}
+
+/// The account file of `id` (`api::multisig_export`), for the page to save as a file.
+#[wasm_bindgen]
+pub fn multisig_export(id: String) -> Result<String, JsValue> {
+    with_session_sync(|s| Ok(account_by_id(&s.wallet, &id)?.policy.to_record(s.network)))
+}
+
+/// The account file of `id` was saved: its address may be shown (`api::multisig_file_saved`).
+#[wasm_bindgen]
+pub fn multisig_file_saved(id: String) -> Result<JsValue, JsValue> {
+    with_session_sync(|s| {
+        account_by_id(&s.wallet, &id)?;
+        s.wallet
+            .store
+            .set_meta(&saved_key(&id), "1")
+            .map_err(store_err)?;
+        info_of(&s.wallet, &id)
+    })
+}
+
+/// A new unsigned payment from the shared address `id` (`api::multisig_draft_new`).
+#[wasm_bindgen]
+pub fn multisig_draft_new(
+    id: String,
+    to: String,
+    zat: JsValue,
+    subtract_fee: bool,
+    expiry_delta: Option<u32>,
+) -> Result<JsValue, JsValue> {
+    let zat = amount_arg(&zat, "zat")?;
+    with_session_sync(|s| {
+        let w = &s.wallet;
+        let a = account_by_id(w, &id)?;
+        let next = yew_core::multisig_send::NextBlock::of(w, None).map_err(wallet_err)?;
+        let options = yew_core::multisig_send::SpendOptions {
+            subtract_fee,
+            expiry_delta,
+            ..Default::default()
+        };
+        let p = yew_core::multisig_send::build_spend(
+            w,
+            &a.policy.hash(),
+            &[(to, zat)],
+            &options,
+            &next,
+        )
+        .map_err(wallet_err)?;
+        yew_core::multisig_send::keep_spend(w, &p).map_err(wallet_err)?;
+        draft_js(w, &p.draft, false)
+    })
+}
+
+/// A payment file with its coins compared with the chain (`api::multisig_describe`): a changed
+/// coin is refused here.
+#[wasm_bindgen]
+pub async fn multisig_describe(text: String) -> Result<JsValue, JsValue> {
+    with_session(|s| {
+        Box::pin(async move {
+            let d = parse_draft(&s.wallet, &text)?;
+            s.ensure_conn().await?;
+            let conn = s.conn.as_mut().expect("connected");
+            d.check_amounts(&conn.compact).await.map_err(ms_err)?;
+            draft_js(&s.wallet, &d, true)
+        })
+    })
+    .await
+}
+
+/// Sign a payment file with this wallet's keys after comparing its coins (`api::multisig_sign`).
+#[wasm_bindgen]
+pub async fn multisig_sign(
+    text: String,
+    accept_unusual_fee: Option<String>,
+) -> Result<JsValue, JsValue> {
+    with_session(|s| {
+        Box::pin(async move {
+            let mut d = parse_draft(&s.wallet, &text)?;
+            let next =
+                yew_core::multisig_send::NextBlock::of(&s.wallet, None).map_err(wallet_err)?;
+            s.ensure_conn().await?;
+            let conn = s.conn.as_mut().expect("connected");
+            let checked = d.check_amounts(&conn.compact).await.map_err(ms_err)?;
+            yew_core::multisig_send::sign_checked(
+                &s.wallet,
+                &mut d,
+                &checked,
+                &next,
+                accept_unusual_fee.as_deref(),
+            )
+            .map_err(wallet_err)?;
+            let kept = yew_core::multisig_send::keep_draft(&s.wallet, &d).map_err(wallet_err)?;
+            draft_js(&s.wallet, &kept, true)
+        })
+    })
+    .await
+}
+
+/// Join signed copies of one payment (`api::multisig_combine`).
+#[wasm_bindgen]
+pub fn multisig_combine(texts: JsValue) -> Result<JsValue, JsValue> {
+    let texts: Vec<String> = serde_wasm_bindgen::from_value(texts)
+        .map_err(|_| err("invalid", "texts: a list of payment files"))?;
+    with_session_sync(|s| {
+        let drafts = texts
+            .iter()
+            .map(|t| parse_draft(&s.wallet, t))
+            .collect::<Result<Vec<_>, _>>()?;
+        let d = yew_core::multisig_send::MultisigDraft::combine_all(&drafts).map_err(ms_err)?;
+        draft_js(&s.wallet, &d, false)
+    })
+}
+
+/// Send a payment with enough signatures (`api::multisig_send`): coins compared again, both gate
+/// layers. Returns `{txid, verdict}`.
+#[wasm_bindgen]
+pub async fn multisig_send(
+    text: String,
+    accept_unusual_fee: Option<String>,
+) -> Result<JsValue, JsValue> {
+    #[derive(Serialize)]
+    struct Sent {
+        txid: String,
+        verdict: String,
+    }
+    with_session(|s| {
+        Box::pin(async move {
+            let d = parse_draft(&s.wallet, &text)?;
+            let next =
+                yew_core::multisig_send::NextBlock::of(&s.wallet, None).map_err(wallet_err)?;
+            s.ensure_conn().await?;
+            let Session { wallet, conn, .. } = s;
+            let conn = conn.as_mut().expect("connected");
+            let checked = d.check_amounts(&conn.compact).await.map_err(ms_err)?;
+            let (txid, validation) = yew_core::multisig_send::send_checked(
+                wallet,
+                &mut conn.compact,
+                &mut conn.validator,
+                &d,
+                &checked,
+                &next,
+                accept_unusual_fee.as_deref(),
+            )
+            .await
+            .map_err(wallet_err)?;
+            to_js(&Sent {
+                txid,
+                verdict: validation.map(|v| v.verdict).unwrap_or_default(),
+            })
+        })
+    })
+    .await
 }
