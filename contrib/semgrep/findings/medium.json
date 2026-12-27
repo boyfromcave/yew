@@ -62,7 +62,7 @@
    "fingerprint": "5119b355b1a56dec",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 558,
+   "line": 586,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -70,7 +70,7 @@
    "fingerprint": "5fc0a8d341ccbe81",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 662,
+   "line": 690,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -158,7 +158,7 @@
    "fingerprint": "6d826bc943a4d305",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1090,
+   "line": 1112,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -166,7 +166,7 @@
    "fingerprint": "b5d09888da778c72",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1139,
+   "line": 1161,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -174,7 +174,7 @@
    "fingerprint": "0f41ed94c3c81987",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1485,
+   "line": 1507,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -182,7 +182,7 @@
    "fingerprint": "c0471a8df3bf090d",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1500,
+   "line": 1522,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -190,7 +190,7 @@
    "fingerprint": "bfafa9de15e961cb",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1699,
+   "line": 1721,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -198,7 +198,7 @@
    "fingerprint": "8ffcbaf216400a9b",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1871,
+   "line": 1893,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -206,7 +206,7 @@
    "fingerprint": "f22134bf3d6378f6",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 2305,
+   "line": 2333,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -470,7 +470,7 @@
    "fingerprint": "578ffc211efb037e",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 147,
+   "line": 174,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -790,7 +790,7 @@
    "fingerprint": "2efa306cb0fe92f3",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 600,
+   "line": 628,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -798,7 +798,7 @@
    "fingerprint": "2efa306cb0fe92f3-1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 655,
+   "line": 683,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -806,15 +806,7 @@
    "fingerprint": "16c3d32f863ffa25",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 706,
-   "first_seen": "2026-12-27",
-   "due": "2027-03-27"
-  },
-  {
-   "fingerprint": "405348cdca8f6fee",
-   "rule": "trailofbits.rs.panic-in-function-returning-result",
-   "path": "yewd/signer/src/sign.rs",
-   "line": 729,
+   "line": 734,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -822,7 +814,23 @@
    "fingerprint": "16c3d32f863ffa25-1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 769,
+   "line": 779,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "405348cdca8f6fee",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "yewd/signer/src/sign.rs",
+   "line": 800,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "16c3d32f863ffa25-2",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "yewd/signer/src/sign.rs",
+   "line": 844,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
