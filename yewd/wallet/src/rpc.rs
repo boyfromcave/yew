@@ -238,7 +238,7 @@ pub(crate) use yew_core::build::any_to_any::PQ_BALANCE_SCHEMES;
 /// `PQSchemeOfScript`): Falcon multisig in scheme 2 (every signature of its spend is Falcon), Bonsai
 /// in scheme 3.
 pub(crate) fn pq_by_scheme(s: &yew_core::build::any_to_any::TypeSplit) -> [i64; 4] {
-    [0, s.pq[1], s.pq[2] + s.multisig, s.bonsai]
+    [0, s.pq[1], s.pq[2], s.bonsai]
 }
 
 /// The post-quantum part of [`pq_by_scheme`]: schemes 1, 2 and 3.
