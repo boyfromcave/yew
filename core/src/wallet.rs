@@ -199,15 +199,16 @@ pub struct BonsaiSignature {
     pub number: u64,
 }
 
-/// Refuses unless the Bonsai key `id` has `wanted` signatures left in the counter of `store`
-/// ([`Wallet::bonsai_signatures_left`]; a key holder without a [`Wallet`], as yewd's signer, uses
-/// the same counter through this).
+/// Refuses unless the Bonsai key `id`, made in `mode`, has `wanted` signatures left in the counter
+/// of `store` under its mode's limit ([`Wallet::bonsai_signatures_left`]; a key holder without a
+/// [`Wallet`], as yewd's signer, uses the same counter through this).
 pub fn bonsai_signatures_left_in(
     store: &Store,
     id: &crate::pq::PqKeyId,
+    mode: crate::bonsai::BonsaiMode,
     wanted: usize,
 ) -> Result<(), WalletError> {
-    let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+    let limit = mode.signature_limit();
     let counter = store
         .pq_sig_counter(id)?
         .ok_or(StoreError::SignatureLimit("it has no signature counter"))?;
@@ -222,25 +223,36 @@ pub fn bonsai_signatures_left_in(
 
 /// Start the counter of the Bonsai key `id` in `store` for a key holder that reads no history (yewd's
 /// signer): at [`BONSAI_RESTORE_MARGIN`] above the signatures `store` was shown, as
-/// [`Wallet::start_bonsai_counter`] starts a key. A counter that exists is kept, never lowered.
+/// [`Wallet::start_bonsai_counter`] starts a key, at most the limit of the key's `mode`. A counter
+/// that exists is kept, never lowered.
 pub fn start_bonsai_counter_in(
     store: &Store,
     id: &crate::pq::PqKeyId,
+    mode: crate::bonsai::BonsaiMode,
 ) -> Result<PqSigCounter, WalletError> {
     if id.scheme != crate::pq::SCHEME_BONSAI {
         return Err(WalletError::Other("not a Bonsai key".into()));
     }
-    let seen = store.note_pq_signatures(id, &[], Wallet::bonsai_floor)?;
+    let floor = |seen| bonsai_floor(seen, mode);
+    let seen = store.note_pq_signatures(id, &[], floor)?;
     let start = PqSigCounter {
-        used: Wallet::bonsai_floor(seen),
+        used: floor(seen),
         exact: false,
     };
     store.start_pq_sig_counter(id, start)?;
     Ok(store.pq_sig_counter(id)?.unwrap_or(start))
 }
 
+/// The counter a key of `mode` with `seen` signatures outside this store is never below:
+/// [`BONSAI_RESTORE_MARGIN`] above them, at most the mode's limit (ycash6 `PQ_BONSAI_RESTORE_MARGIN`).
+pub fn bonsai_floor(seen: u64, mode: crate::bonsai::BonsaiMode) -> u64 {
+    seen.saturating_add(BONSAI_RESTORE_MARGIN)
+        .min(mode.signature_limit())
+}
+
 /// Sign the 32-byte sighash `digest` with `key`, counted first in the counter of `store` (the
-/// number is on disk before the signature is made; refused without a counter or at the limit).
+/// number is on disk before the signature is made; refused without a counter or at the limit of
+/// the key's own mode, ycash6's `Limit(key.Mode())`).
 /// The one counted path: [`Wallet::sign_bonsai_digest`] signs through it too.
 pub fn sign_bonsai_counted(
     store: &Store,
@@ -255,7 +267,7 @@ fn counted_bonsai_signature(
     key: &crate::bonsai::BonsaiKey,
     signer: impl FnOnce(&crate::bonsai::BonsaiKey) -> Result<Vec<u8>, crate::bonsai::SignerFault>,
 ) -> Result<BonsaiSignature, WalletError> {
-    let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+    let limit = key.mode().signature_limit();
     // Nothing between here and the signature may give the number back, an error included.
     let number = store.reserve_pq_signature(&key.id(), limit)?;
     let signature = signer(key).map_err(|e| WalletError::Other(e.to_string()))?;
@@ -781,11 +793,11 @@ impl Wallet {
             .collect()
     }
 
-    /// The counter a key with `seen` signatures outside this store is never below:
-    /// [`BONSAI_RESTORE_MARGIN`] above them, at most the key's limit.
+    /// [`bonsai_floor`] of the wallet's own keys, which are all regular ([`BonsaiKey::derive`]).
+    ///
+    /// [`BonsaiKey::derive`]: crate::bonsai::BonsaiKey::derive
     fn bonsai_floor(seen: u64) -> u64 {
-        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
-        seen.saturating_add(BONSAI_RESTORE_MARGIN).min(limit)
+        bonsai_floor(seen, crate::bonsai::BonsaiMode::Regular)
     }
 
     /// Whether input `index` of `tx` counts as a signature of the own Bonsai key `id`, whose public
@@ -918,7 +930,8 @@ impl Wallet {
         id: &crate::pq::PqKeyId,
         wanted: usize,
     ) -> Result<(), WalletError> {
-        bonsai_signatures_left_in(&self.store, id, wanted)
+        // the wallet's own keys are all regular (`BonsaiKey::derive`)
+        bonsai_signatures_left_in(&self.store, id, crate::bonsai::BonsaiMode::Regular, wanted)
     }
 
     /// Sign the 32-byte sighash `digest` with the own Bonsai key `id`, for the block after `tip`:
@@ -2044,6 +2057,75 @@ mod tests {
         for seen in [limit - BONSAI_RESTORE_MARGIN, limit, u64::MAX] {
             assert_eq!(Wallet::bonsai_floor(seen), limit, "{seen}");
         }
+    }
+
+    /// Each key signs up to its own mode's limit and no further (ycash6 `Limit(key.Mode())`): a
+    /// custody key past the regular limit, up to 2^28; a regular key up to 2^21. The counter is set
+    /// directly; the signer is a stand-in, so only the bookkeeping runs.
+    #[test]
+    fn each_bonsai_key_signs_up_to_its_own_modes_limit() {
+        use crate::bonsai::{BonsaiKey, BonsaiMode};
+        let regular_limit = BonsaiMode::Regular.signature_limit();
+        let custody_limit = BonsaiMode::Custody.signature_limit();
+        let store = Store::open(":memory:").unwrap();
+        let set = |id: &crate::pq::PqKeyId, used: u64| {
+            store
+                .start_pq_sig_counter(
+                    id,
+                    PqSigCounter {
+                        used: 0,
+                        exact: true,
+                    },
+                )
+                .unwrap();
+            store.note_pq_signatures(id, &[], |_| used).unwrap();
+            assert_eq!(store.pq_sig_counter(id).unwrap().unwrap().used, used);
+        };
+        let sign = |key: &BonsaiKey| counted_bonsai_signature(&store, key, |_| Ok(vec![1]));
+
+        let custody = BonsaiKey::from_seed(&[5; crate::bonsai::SEED_SIZE], BonsaiMode::Custody);
+        assert_eq!(custody.mode(), BonsaiMode::Custody);
+        let cid = custody.id();
+        set(&cid, regular_limit);
+        assert!(bonsai_signatures_left_in(&store, &cid, BonsaiMode::Custody, 1000).is_ok());
+        assert_eq!(sign(&custody).unwrap().number, regular_limit + 1);
+        set(&cid, custody_limit - 1);
+        assert!(bonsai_signatures_left_in(&store, &cid, BonsaiMode::Custody, 1).is_ok());
+        assert!(bonsai_signatures_left_in(&store, &cid, BonsaiMode::Custody, 2).is_err());
+        assert_eq!(sign(&custody).unwrap().number, custody_limit);
+        assert!(sign(&custody).is_err());
+        assert!(bonsai_signatures_left_in(&store, &cid, BonsaiMode::Custody, 1).is_err());
+        assert_eq!(
+            store.pq_sig_counter(&cid).unwrap().unwrap().used,
+            custody_limit
+        );
+
+        let regular = BonsaiKey::from_seed(&[5; crate::bonsai::SEED_SIZE], BonsaiMode::Regular);
+        assert_eq!(regular.mode(), BonsaiMode::Regular);
+        let rid = regular.id();
+        assert_ne!(rid, cid);
+        set(&rid, regular_limit - 1);
+        assert_eq!(sign(&regular).unwrap().number, regular_limit);
+        assert!(sign(&regular).is_err());
+        assert!(bonsai_signatures_left_in(&store, &rid, BonsaiMode::Regular, 1).is_err());
+        assert_eq!(
+            store.pq_sig_counter(&rid).unwrap().unwrap().used,
+            regular_limit
+        );
+
+        // a custody key's floor passes the regular limit and stops at its own
+        assert_eq!(
+            bonsai_floor(regular_limit, BonsaiMode::Custody),
+            regular_limit + BONSAI_RESTORE_MARGIN
+        );
+        assert_eq!(bonsai_floor(u64::MAX, BonsaiMode::Custody), custody_limit);
+        let fresh = crate::pq::PqKeyId {
+            scheme: crate::pq::SCHEME_BONSAI,
+            hash: [9; 32],
+        };
+        store.note_pq_signatures(&fresh, &[], |_| 0).unwrap();
+        let started = start_bonsai_counter_in(&store, &fresh, BonsaiMode::Custody).unwrap();
+        assert_eq!(started.used, BONSAI_RESTORE_MARGIN);
     }
 
     /// A cached id that is not its key's signs nothing and uses no signature.

@@ -61,21 +61,21 @@ pub(crate) use yew_core::refuse::{no, Refused};
 /// Start the Bonsai counter of `id` (yew-core's start, the restore margin) and raise it to `chain`
 /// signatures plus the restore margin (bonsai.md §4.4, "count the spent inputs of each key on the
 /// chain"): a count that is not exact is never below `chain + margin`, so a restore with one
-/// signature on the chain counts 1,025, not 1,024. An exact count at or above `chain` is kept.
+/// signature on the chain counts 1,025, not 1,024. An exact count at or above `chain` is kept. The
+/// floor is at most the limit of the key's `mode` (ycash6 `Limit(key.Mode())`).
 fn start_and_raise(
     store: &yew_core::store::Store,
     id: &PqKeyId,
+    mode: yew_core::bonsai::BonsaiMode,
     chain: u64,
 ) -> Result<yew_core::store::PqSigCounter, Refused> {
     let fail = |e: String| (refuse::FAILED, format!("the Bonsai counter: {e}"));
-    let c =
-        yew_core::wallet::start_bonsai_counter_in(store, id).map_err(|e| fail(e.to_string()))?;
+    let c = yew_core::wallet::start_bonsai_counter_in(store, id, mode)
+        .map_err(|e| fail(e.to_string()))?;
     if chain == 0 || (c.exact && c.used >= chain) {
         return Ok(c);
     }
-    let floor = chain
-        .saturating_add(yew_core::wallet::BONSAI_RESTORE_MARGIN)
-        .min(yew_core::bonsai::BonsaiMode::Regular.signature_limit());
+    let floor = yew_core::wallet::bonsai_floor(chain, mode);
     store
         .note_pq_signatures(id, &[], |_| floor)
         .map_err(|e| fail(e.to_string()))?;
@@ -723,21 +723,20 @@ impl SignerCore {
 
     /// ycash6's `RestorePQBonsaiCount` (`src/wallet/pqbonsai.cpp:372`): the counter of `id` is
     /// started if it has none, then lifted to `given` (a dump's `pqsigcount=`) plus the restore
-    /// margin, never lowered. Returns the counter.
+    /// margin (at most the limit of the key's `mode`), never lowered. Returns the counter.
     pub(crate) fn restore_bonsai_count(
         &self,
         id: &yew_core::pq::PqKeyId,
         given: Option<u64>,
-        limit: u64,
+        mode: yew_core::bonsai::BonsaiMode,
     ) -> Result<yew_core::store::PqSigCounter, Refused> {
         let guard = self.bonsai_store()?;
         let store = guard.as_ref().expect("opened");
         let fail = |e: String| (refuse::FAILED, format!("the Bonsai counter: {e}"));
-        yew_core::wallet::start_bonsai_counter_in(store, id).map_err(|e| fail(e.to_string()))?;
+        yew_core::wallet::start_bonsai_counter_in(store, id, mode)
+            .map_err(|e| fail(e.to_string()))?;
         if let Some(g) = given {
-            let floor = g
-                .saturating_add(yew_core::wallet::BONSAI_RESTORE_MARGIN)
-                .min(limit);
+            let floor = yew_core::wallet::bonsai_floor(g, mode);
             store
                 .note_pq_signatures(id, &[], |_| floor)
                 .map_err(|e| fail(e.to_string()))?;
@@ -778,7 +777,7 @@ impl SignerCore {
         };
         let guard = self.bonsai_store()?;
         let store = guard.as_ref().expect("opened");
-        let c = start_and_raise(store, &id, r.chain)?;
+        let c = start_and_raise(store, &id, mode, r.chain)?;
         Ok(yewd_proto::BonsaiCount {
             used: c.used,
             limit: mode.signature_limit(),
@@ -815,11 +814,14 @@ impl SignerCore {
         bonsai_usable: bool,
         bonsai_chain: &[(String, u64)],
     ) -> Result<Option<std::sync::MutexGuard<'_, Option<yew_core::store::Store>>>, Refused> {
-        let mut wanted: std::collections::BTreeMap<[u8; 32], (PqKeyId, usize)> = Default::default();
+        let mut wanted: std::collections::BTreeMap<
+            [u8; 32],
+            (PqKeyId, yew_core::bonsai::BonsaiMode, usize),
+        > = Default::default();
         for d in derived.iter().flatten() {
             if let Derived::Bonsai(k) = d {
                 let id = k.id();
-                wanted.entry(id.hash).or_insert((id, 0)).1 += 1;
+                wanted.entry(id.hash).or_insert((id, k.mode(), 0)).2 += 1;
             }
         }
         if wanted.is_empty() {
@@ -840,7 +842,7 @@ impl SignerCore {
         }
         let guard = self.bonsai_store()?;
         let store = guard.as_ref().expect("opened");
-        for (id, n) in wanted.values() {
+        for (id, mode, n) in wanted.values() {
             let h = hex::encode(id.hash);
             let chain = bonsai_chain
                 .iter()
@@ -848,8 +850,8 @@ impl SignerCore {
                 .map(|(_, n)| *n)
                 .max()
                 .unwrap_or(0);
-            start_and_raise(store, id, chain)?;
-            yew_core::wallet::bonsai_signatures_left_in(store, id, *n)
+            start_and_raise(store, id, *mode, chain)?;
+            yew_core::wallet::bonsai_signatures_left_in(store, id, *mode, *n)
                 .map_err(|e| (refuse::FAILED, format!("Bonsai key: {e}")))?;
         }
         Ok(Some(guard))
@@ -2127,10 +2129,37 @@ mod bonsai_count_tests {
             hash: [4; 32],
         };
         let m = yew_core::wallet::BONSAI_RESTORE_MARGIN;
-        assert_eq!(start_and_raise(&store, &id, 0).unwrap().used, m);
-        assert_eq!(start_and_raise(&store, &id, 1).unwrap().used, m + 1);
-        assert_eq!(start_and_raise(&store, &id, 1).unwrap().used, m + 1);
-        assert_eq!(start_and_raise(&store, &id, 0).unwrap().used, m + 1);
-        assert!(!start_and_raise(&store, &id, 1).unwrap().exact);
+        let r = yew_core::bonsai::BonsaiMode::Regular;
+        assert_eq!(start_and_raise(&store, &id, r, 0).unwrap().used, m);
+        assert_eq!(start_and_raise(&store, &id, r, 1).unwrap().used, m + 1);
+        assert_eq!(start_and_raise(&store, &id, r, 1).unwrap().used, m + 1);
+        assert_eq!(start_and_raise(&store, &id, r, 0).unwrap().used, m + 1);
+        assert!(!start_and_raise(&store, &id, r, 1).unwrap().exact);
+    }
+
+    /// A custody key's chain count raises its counter past the regular limit, up to its own limit;
+    /// a regular key's stops at 2^21.
+    #[test]
+    fn a_restored_count_stops_at_the_keys_own_limit() {
+        use yew_core::bonsai::BonsaiMode;
+        let store = yew_core::store::Store::open(":memory:").unwrap();
+        let m = yew_core::wallet::BONSAI_RESTORE_MARGIN;
+        let regular_limit = BonsaiMode::Regular.signature_limit();
+        let custody_limit = BonsaiMode::Custody.signature_limit();
+        let id = |b| PqKeyId {
+            scheme: yew_core::pq::SCHEME_BONSAI,
+            hash: [b; 32],
+        };
+        let (c, r) = (id(5), id(6));
+        let custody = start_and_raise(&store, &c, BonsaiMode::Custody, regular_limit).unwrap();
+        assert_eq!(custody.used, regular_limit + m);
+        let custody = start_and_raise(&store, &c, BonsaiMode::Custody, u64::MAX).unwrap();
+        assert_eq!(custody.used, custody_limit);
+        let regular = start_and_raise(&store, &r, BonsaiMode::Regular, regular_limit).unwrap();
+        assert_eq!(regular.used, regular_limit);
+        assert!(
+            yew_core::wallet::bonsai_signatures_left_in(&store, &c, BonsaiMode::Custody, 1)
+                .is_err()
+        );
     }
 }
