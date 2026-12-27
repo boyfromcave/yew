@@ -70,7 +70,8 @@ YEW core (CL-13), on the node-made containers of this run: `core/tests/beta7_rec
 `pqmultisig_newtx` (ycashd) and its first signature (yewd) from `recorded/calls.jsonl`.
 
 ```
-$ CARGO_TARGET_DIR=$PWD/target cargo test -p yew-core --test beta7_recorded -- --nocapture
+$ cargo test -p yew-core --test beta7_recorded -- --nocapture
+running 1 test
 REFUSED signer twice: pqmultisig-container-malformed: its signers
 REFUSED signer at another place: pqmultisig-container-malformed: its signers
 REFUSED a key outside the set: pqmultisig-container-malformed: its signers
@@ -78,8 +79,10 @@ REFUSED k - 1 signatures: pqmultisig-incomplete: 1 of 2 signatures
 REFUSED a foreign network: pqmultisig-container-network: it is for another network
 REFUSED above the size bound: pqmultisig-container-malformed: it is too large
 REFUSED a hidden extra output: pqmultisig-container-mismatch: the files are of different transactions
-REFUSED a signature of another payment: pqmultisig-signature-invalid: rqf3CUPf7b66oha6cwR315ntKYiVzER8pFrEqCsa5YN8WaSBPazUJ
-test result: ok. 1 passed; 0 failed
+REFUSED a signature of another payment: pqmultisig-signature-invalid: rqf3qZceGEABDdaeMfvEdRhojYjoXMdeY1P3JGxVisSn8tu8cNL5v
+test node_containers_and_the_core_refusals ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 ```
 
 The core's wrong-amount refusal needs the spent transactions from a server (`check_amounts_with`); the node's
