@@ -205,6 +205,22 @@ pub const BETA3_WALLET: &[(&str, Stage)] = &[
     ("importpubkey", S5),
 ];
 
+/// beta7 CL-19 (N-4, MS §4.3, §4.4): the Falcon multisig calls, ycash6 `src/rpc/pqmultisig.cpp`
+/// and `src/wallet/rpcpqmultisig.cpp` in table order, served by `yewd_wallet::multisig`. Never
+/// forwarded: the stateless four too are answered by the wallet over the YEW core's codec.
+pub const PQMULTISIG_WALLET: &[(&str, Stage)] = &[
+    ("pqmultisig_create", S5),
+    ("pqmultisig_decode", S5),
+    ("pqmultisig_combine", S5),
+    ("pqmultisig_finalize", S5),
+    ("pqmultisig_newkey", S5),
+    ("pqmultisig_getkey", S5),
+    ("pqmultisig_import", S5),
+    ("pqmultisig_list", S5),
+    ("pqmultisig_newtx", S5),
+    ("pqmultisig_sign", S5),
+];
+
 /// The rest of ycashd's wallet table (`src/wallet/rpcwallet.cpp`, `rpcdump.cpp`, the
 /// disclosure pair): outside K-25, answered `-32601` and never forwarded.
 pub const OUT_OF_SCOPE: &[&str] = &[
@@ -274,6 +290,7 @@ pub fn wallet_methods() -> impl Iterator<Item = (&'static str, Group, Stage)> {
         .chain(g(GATE_WALLET, Stock))
         .chain(g(BETA2_WALLET, Stock))
         .chain(g(BETA3_WALLET, Stock))
+        .chain(g(PQMULTISIG_WALLET, Pq))
 }
 
 /// The class of `method`; `None` = a node RPC, forwarded unchanged.
@@ -332,6 +349,7 @@ mod tests {
         assert_eq!(GATE_WALLET.len(), 5, "S5's findings F-S5-1, F-S5-10");
         assert_eq!(BETA2_WALLET.len(), 2, "K-25 amended for beta2, 2026-11-11");
         assert_eq!(BETA3_WALLET.len(), 7, "K-25 amended for beta3, item 14");
+        assert_eq!(PQMULTISIG_WALLET.len(), 10, "beta7 CL-19, MS §4.3, §4.4");
         assert_eq!(OUT_OF_SCOPE.len(), 26, "the rest of ycashd's wallet table");
     }
 
@@ -376,5 +394,21 @@ mod tests {
         assert_eq!(classify(CLEAR_UNKNOWN), Some(Class::Own));
         assert!(answered_locally(CLEAR_UNKNOWN));
         assert!(!answered_locally("validateaddress"));
+    }
+
+    #[test]
+    fn multisig_calls_are_never_forwarded() {
+        for &(m, _) in PQMULTISIG_WALLET {
+            assert_eq!(
+                classify(m),
+                Some(Class::Wallet {
+                    group: Pq,
+                    stage: S5
+                }),
+                "{m}"
+            );
+            assert!(answered_locally(m), "{m}");
+            assert!(yewd_wallet::rpc::served(m), "{m} served by the wallet");
+        }
     }
 }

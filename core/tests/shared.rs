@@ -447,6 +447,7 @@ fn group_bytes() {
     assert_eq!(bytes(&[&a]), Ok(1_620));
     assert_eq!(bytes(&[&a, &a, &a]), Ok(1_620 + 2 * 41));
     assert_eq!(bytes(&[&a, &c, &b, &a, &c]), Ok(2 * 1_620 + 7_981 + 2 * 41));
-    assert_eq!(bytes(&[&a, &spk(3, 1)]), Err(PqError::Scheme(3)));
+    // Bonsai groups too (shared-signatures.md §2: schemes 1 to 3)
+    assert_eq!(bytes(&[&a, &spk(3, 1), &spk(3, 1)]), Ok(1_620 + 7_945 + 41));
     assert_eq!(bytes(&[&[0x51]]), Err(PqError::Scheme(0)));
 }

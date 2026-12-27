@@ -40,7 +40,7 @@ export class MockCore implements Core {
     yecZat: "250000000", yecReservedZat: "0", yecPendingZat: "0", yedCents: "12500", yedPendingCents: "0",
     priceCents: "52", priceMicroUsd: "520000", heldCount: 1, syncHeight: 1200, yedSendMinZat: "21000",
     shieldedZat: "150000000", shieldedSpendableZat: "150000000", shieldedPendingZat: "0", shieldedScannedHeight: 1200, shieldedSendable: true,
-    pqZat: "80000000", pqSlhZat: "30000000", pqFalconZat: "50000000", stagedForMintZat: "0",
+    pqZat: "80000000", pqSlhZat: "30000000", pqFalconZat: "50000000", pqBonsaiZat: "0", stagedForMintZat: "0",
   };
   /** The post-quantum sources (largest first, as the core lists them). */
   pqSourceRows: PqSource[] = [

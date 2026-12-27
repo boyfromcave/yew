@@ -140,6 +140,21 @@ pub fn sign_group(
     branch_id: u32,
 ) -> Result<(), TxError> {
     let script = pq::pqpkh_script(&key.id()).ok_or(PqError::Scheme(key.scheme()))?;
+    sign_group_with(tx, spent, &script, branch_id, |d| {
+        Ok::<_, TxError>((key.sign(d), key.public_key().to_vec()))
+    })
+}
+
+/// [`sign_group`] for the coins at `script`, signed by `sign`: the group digest in, the signature
+/// (no hashtype) and the public key out. A Bonsai key signs here through the wallet's counter, one
+/// signature for the whole group. `sign` is called only once the group is known to exist.
+pub fn sign_group_with<E: From<TxError>>(
+    tx: &mut Transaction,
+    spent: &[TxOut],
+    script: &[u8],
+    branch_id: u32,
+    sign: impl FnOnce(&[u8; 32]) -> Result<(Vec<u8>, Vec<u8>), E>,
+) -> Result<(), E> {
     let mut signed = tx.clone();
     let mut leader = None;
     for (i, input) in signed.vin.iter_mut().enumerate() {
@@ -156,14 +171,15 @@ pub fn sign_group(
         0,
         "no input spends the key's coin",
     ))?;
-    let shared = compute(&signed, spent)?
+    let shared = compute(&signed, spent)
+        .map_err(TxError::from)?
         .filter(|s| s.roles[i] == PqShareRole::Leader)
         .ok_or(TxError::SharedSignature(i, "the key has no two inputs"))?;
-    let mut sig = key.sign(&digest(&signed, &shared, &script, branch_id)?);
+    let (mut sig, pk) = sign(&digest(&signed, &shared, script, branch_id).map_err(TxError::from)?)?;
     sig.push(SIGHASH_PQ_SHARED);
-    signed.vin[i].script_sig = pq::pqpkh_script_sig(&sig, key.public_key())?;
+    signed.vin[i].script_sig = pq::pqpkh_script_sig(&sig, &pk).map_err(TxError::from)?;
     // A second line: every caller verifies the whole transaction again ([`verify`]).
-    verify_leader(&signed, &shared, i, &script, branch_id)?;
+    verify_leader(&signed, &shared, i, script, branch_id)?;
     *tx = signed;
     Ok(())
 }
@@ -204,7 +220,13 @@ pub fn verify_leader(
     let Some((&SIGHASH_PQ_SHARED, sig)) = sig.split_last() else {
         return Err(no("the signature is not marked as shared"));
     };
-    if !pq::verify(id.scheme, &pk, sig, &digest(tx, shared, script, branch_id)?) {
+    let digest = digest(tx, shared, script, branch_id)?;
+    let ok = if id.scheme == pq::SCHEME_BONSAI {
+        crate::bonsai::verify(&pk, sig, &digest) == Ok(true)
+    } else {
+        pq::verify(id.scheme, &pk, sig, &digest)
+    };
+    if !ok {
         return Err(no("the signature does not verify"));
     }
     Ok(())
@@ -218,7 +240,8 @@ pub fn group_input_bytes(spent_scripts: &[&[u8]]) -> Result<usize, PqError> {
     let mut bytes = 0;
     for s in spent_scripts {
         let scheme = pq::pq_coin_of(s).map_or(0, |id| id.scheme);
-        if !pq::is_known_scheme(scheme) {
+        // schemes 1 to 3 (Bonsai's group is valid under PQ_BONSAI, its builder asks for its height)
+        if !pq::is_plain_scheme(scheme) {
             return Err(PqError::Scheme(scheme));
         }
         bytes += if seen.insert(s) {
