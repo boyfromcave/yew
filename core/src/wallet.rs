@@ -131,6 +131,9 @@ pub struct Wallet {
     /// Regtest only: the node's `-pqbonsaiheight`, when the shell was told it
     /// ([`Wallet::set_regtest_bonsai_height`]). Not kept in the file.
     regtest_bonsai_height: std::sync::Mutex<Option<u64>>,
+    /// Regtest only: the node's multisig first-use height, when the shell was told it
+    /// ([`Wallet::set_regtest_multisig_height`]). Not kept in the file.
+    regtest_multisig_height: std::sync::Mutex<Option<u64>>,
     /// The indices whose cached Bonsai id was compared with the key since this wallet was opened.
     bonsai_checked: std::sync::Mutex<std::collections::HashSet<u32>>,
     /// Why the last server's terms were refused ([`Wallet::note_server_params`]), `None` once a
@@ -456,6 +459,7 @@ impl Wallet {
             pq_terms: std::sync::Mutex::new(stored_terms),
             terms_refused: std::sync::Mutex::new(None),
             regtest_bonsai_height: std::sync::Mutex::new(None),
+            regtest_multisig_height: std::sync::Mutex::new(None),
             bonsai_checked: std::sync::Mutex::new(std::collections::HashSet::new()),
             shared_refused: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "share-for-test"))]
@@ -714,6 +718,37 @@ impl Wallet {
         }
         *self
             .regtest_bonsai_height
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = height;
+        Ok(())
+    }
+
+    /// The first block in which this wallet may use Falcon multisig: the network's
+    /// ([`Network::pq_first_use_height`]); `None` while it has none, and then multisig is not used.
+    /// Regtest has no height of its own and takes the one it was told.
+    pub fn multisig_first_use_height(&self) -> Option<u64> {
+        let compiled = self
+            .network
+            .pq_first_use_height(crate::params::PqFeature::Multisig);
+        match self.network {
+            Network::Regtest => {
+                let told = self.regtest_multisig_height.lock();
+                compiled.or(*told.unwrap_or_else(|e| e.into_inner()))
+            }
+            Network::Mainnet | Network::Testnet => compiled,
+        }
+    }
+
+    /// Regtest: the node's multisig first-use height (`getblockchaininfo.pqfeatures.multisig.useheight`;
+    /// `None`: it has none). Refused on the other networks, whose height is compiled in.
+    pub fn set_regtest_multisig_height(&self, height: Option<u64>) -> Result<(), WalletError> {
+        if self.network != Network::Regtest {
+            return Err(WalletError::Other(
+                "the multisig height of this network is not set by hand".into(),
+            ));
+        }
+        *self
+            .regtest_multisig_height
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = height;
         Ok(())
@@ -1985,16 +2020,22 @@ mod tests {
         w.set_regtest_bonsai_height(None).unwrap();
         assert_eq!(refused(500, &mut tx), none);
 
-        // the other networks have the compiled height, today none, and take no other
-        for network in [Network::Testnet, Network::Mainnet] {
+        // the other networks have the compiled height (the fast testnet 510,400, mainnet none)
+        // and take no other
+        for (network, first) in [(Network::Testnet, Some(510_400)), (Network::Mainnet, None)] {
             let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
             let w = Wallet::from_parts(Store::open_in_memory().unwrap(), network, &seed, None);
             let w = w.unwrap();
             let e = w.set_regtest_bonsai_height(Some(1)).unwrap_err();
             assert!(e.to_string().contains("not set by hand"), "{e}");
             let compiled = network.pq_first_use_height(PqFeature::Bonsai);
-            assert_eq!((w.bonsai_first_use_height(), compiled), (None, None));
-            assert!(w.bonsai_usable_after(1_000_000).is_err(), "{network:?}");
+            assert_eq!((w.bonsai_first_use_height(), compiled), (first, first));
+            assert!(w.bonsai_usable_after(510_398).is_err(), "{network:?}");
+            assert_eq!(
+                w.bonsai_usable_after(510_399).is_ok(),
+                first.is_some(),
+                "{network:?}"
+            );
         }
     }
 

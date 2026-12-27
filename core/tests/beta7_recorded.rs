@@ -5,7 +5,9 @@
 //! The CL-13 refusals of the YEW core on containers made by real nodes: the calls of the beta7
 //! joining run (workspace plan clients.md CL-24), its ycash6 leg (`scripts/real-run/beta7/recorded/`,
 //! yewd on ycashd -disablewallet) and its kogany leg (`recorded/kogany/`, yewd on koganyd). The
-//! first `pqmultisig_newtx` of step 2 (made by ycashd) and its first signature (by yewd).
+//! first `pqmultisig_newtx` of step 2 (made by ycashd) and its first signature (by yewd). The YEW
+//! light seat (`recorded/yew-light/`, step 2y): the YEW core over lightwalletd-dd as one of three
+//! co-signers with yewd and ycashd.
 
 use sha2::Digest;
 use yew_core::multisig_send::{self as ms, MultisigDraft, NextBlock};
@@ -159,6 +161,123 @@ fn kogany_leg_matches_the_ycash6_leg() {
         .filter(|r| r["result"]["txid"].as_str().is_some_and(|t| t.len() == 64))
         .count();
     assert_eq!(spends, 6);
+}
+
+/// The container rows of the YEW light seat: `(spend, kind)` to its text (kind `new`, `signed`,
+/// `combined`).
+fn yew_containers() -> std::collections::HashMap<(String, String), String> {
+    calls("yew-light/")
+        .into_iter()
+        .filter(|r| r["step"] == "2y" && r["method"] == "container")
+        .map(|r| {
+            let p = |i: usize| r["params"][i].as_str().unwrap().to_string();
+            (
+                (p(0), p(1)),
+                r["result"]["container"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The YEW light wallet held one key of a 2-of-3 with yewd and ycashd: each of the three built two
+/// spends, the other two signed in both orders, all six were mined. The core reads every container
+/// the nodes made and signed; what it combines from the nodes' signatures is the container it sent,
+/// and a node combines the core's signature with its own.
+#[test]
+fn yew_light_seat() {
+    let r = results("yew-light/");
+    assert_eq!(r["steps"]["2y"]["pass"], true, "{}", r["steps"]["2y"]);
+    let spends = r["yew_light"].as_array().unwrap();
+    assert_eq!(spends.len(), 6);
+    for maker in ["yew-light", "yewd", "ycashd-2"] {
+        let built = spends.iter().filter(|s| s["maker"] == maker).count();
+        assert_eq!(built, 2, "{maker}");
+        // both signing orders of the other two seats
+        let mut orders: Vec<(&str, &str)> = spends
+            .iter()
+            .filter(|s| s["maker"] == maker)
+            .map(|s| (s["first"].as_str().unwrap(), s["second"].as_str().unwrap()))
+            .collect();
+        orders.sort();
+        let mut others: Vec<&str> = ["yew-light", "yewd", "ycashd-2"]
+            .into_iter()
+            .filter(|m| *m != maker)
+            .collect();
+        others.sort();
+        let mut want = vec![(others[0], others[1]), (others[1], others[0])];
+        want.sort();
+        assert_eq!(orders, want, "{maker}");
+    }
+    assert!(spends
+        .iter()
+        .all(|s| s["conf"] == 1 && s["txid"].as_str().is_some_and(|t| t.len() == 64)));
+
+    let texts = yew_containers();
+    let rows = calls("yew-light/");
+    let draft = |t: &str| MultisigDraft::from_text(NET, t).unwrap();
+    let signed_by_nodes = |unsigned: &str| -> Vec<MultisigDraft> {
+        rows.iter()
+            .filter(|r| r["method"] == "pqmultisig_sign" && r["params"][0] == unsigned)
+            .map(|r| draft(r["result"]["container"].as_str().unwrap()))
+            .collect()
+    };
+    for s in spends {
+        let tag = s["spend"].as_str().unwrap().to_string();
+        let get = |kind: &str| texts.get(&(tag.clone(), kind.to_string()));
+        if s["maker"] == "yew-light" {
+            // built by the core: both nodes sign it, the core combines their signatures
+            let new = draft(get("new").unwrap());
+            assert_eq!(new.view().signers.len(), 0, "{tag}");
+            assert_eq!(new.view().policy.k(), 2);
+            assert!(
+                new.view().outputs.iter().any(|o| o.value == 25_000_000),
+                "{tag}"
+            );
+            let signed = signed_by_nodes(get("new").unwrap());
+            assert_eq!(signed.len(), 2, "{tag}");
+            let combined = MultisigDraft::combine_all(&signed).unwrap();
+            assert_eq!(combined.view().signers.len(), 2, "{tag}");
+            assert_eq!(
+                combined.view().signers,
+                draft(get("combined").unwrap()).view().signers,
+                "{tag}"
+            );
+        } else {
+            // built by a node: the core signs one signature, a node combines it with its own
+            let ours = get("signed").unwrap();
+            let one = draft(ours);
+            assert_eq!(one.view().signers.len(), 1, "{tag}");
+            let combine = rows
+                .iter()
+                .find(|r| {
+                    r["method"] == "pqmultisig_combine"
+                        && r["params"][0]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|t| t == ours))
+                })
+                .unwrap();
+            let both = draft(combine["result"]["container"].as_str().unwrap());
+            assert_eq!(both.view().signers.len(), 2, "{tag}");
+            let finalized = rows.iter().any(|r| {
+                r["method"] == "pqmultisig_finalize"
+                    && r["params"][0] == combine["result"]["container"]
+                    && r["result"]["txid"] == s["txid"]
+            });
+            assert!(finalized, "{tag}");
+        }
+    }
+    // the core's refusals on the YEW seat: a false amount, a coin that is not on the chain
+    let refused = |want: &str| {
+        rows.iter().any(|r| {
+            r["node"] == "yew-light"
+                && r["method"] == "yew-cli multisig-sign"
+                && r["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(want))
+        })
+    };
+    assert!(refused("pqmultisig-amount-mismatch"));
+    assert!(refused("pqmultisig-amounts-unknown"));
 }
 
 fn core_refusals(leg: &str) {

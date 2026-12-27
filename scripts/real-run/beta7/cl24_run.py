@@ -39,14 +39,19 @@ sys.path.insert(0, os.environ['YCASH6_QA'])
 
 from test_framework import kogany  # noqa: E402
 from test_framework.authproxy import JSONRPCException  # noqa: E402
-from test_framework.yellowback_util import YCASH_UPGRADE_ARGS  # noqa: E402
+from test_framework.yellowback_util import ATTESTOR_SET_SPEC, YCASH_UPGRADE_ARGS  # noqa: E402
 from test_framework.test_framework import BitcoinTestFramework  # noqa: E402
 from test_framework.util import (  # noqa: E402
-    PQREADY_BRANCH_ID, connect_nodes_bi, initialize_datadir, rpc_port, nuparams, start_node, stop_node, bitcoind_processes,
+    PQREADY_BRANCH_ID, VAULT_BRANCH_ID, connect_nodes_bi, initialize_datadir, rpc_port, nuparams, start_node, stop_node, bitcoind_processes,
     sync_blocks, sync_mempools,
 )
 
 PQ_H, H_B, H_U = 5, 130, 150
+STEPS = os.environ.get('CL24_STEPS', '1,3,5,dd,2,4,6').split(',')
+# The YEW light wallet reads its chain through lightwalletd-dd's Yellowback service, which a node offers only under the
+# vault upgrade with a YED attestor set: a run with step 2y activates Vault at VAULT_H and creates the set in step 2y.
+YEW_LIGHT = '2y' in STEPS
+VAULT_H = 20
 OUT = os.environ.get('CL24_OUT', os.getcwd())
 KOGANYD = os.environ.get('KOGANYD')
 NAMES = {0: 'ycashd-0', 1: 'yewd-kogany' if KOGANYD else 'yewd', 2: 'ycashd-2', 3: 'ycash-dd', 4: 'ycashd-4'}
@@ -99,6 +104,7 @@ class CL24(BitcoinTestFramework):
         self.num_nodes = 4 if self.dd else 3
         self.setup_clean_chain = True
         self.calls = open(os.path.join(OUT, 'calls.jsonl'), 'a')
+        self.yed_args = []
 
     def node_args(self, i):
         a = list(YCASH_UPGRADE_ARGS) + [nuparams(PQREADY_BRANCH_ID, PQ_H), '-pqfalconheight=%d' % PQ_H,
@@ -108,6 +114,8 @@ class CL24(BitcoinTestFramework):
             a += ['-pqbonsaiheight=%d' % H_B, '-pqmultisigforms']
         if i == 0:
             a += ['-txindex', '-insightexplorer']
+        if YEW_LIGHT:
+            a += [nuparams(VAULT_BRANCH_ID, VAULT_H)] + self.yed_args
         return a
 
     def start(self, i):
@@ -205,9 +213,8 @@ class CL24(BitcoinTestFramework):
 
     # --- the run ---------------------------------------------------------------------------------------------------
     def run_test(self):
-        steps = os.environ.get('CL24_STEPS', '1,3,5,dd,2,4,6').split(',')
         self.mine_to(10)
-        for s in steps:
+        for s in STEPS:
             try:
                 if s == 'dd':
                     self.drop_dd()
@@ -361,6 +368,211 @@ class CL24(BitcoinTestFramework):
         self.addr2of3 = addr
         self.step_result('2', ok and not [x for x in RESULTS['defects'] if x['step'] == '2'],
                          '6 spends, every maker and order, ycashd and %s; seat 0 is ycashd-0' % NAMES[1])
+
+    # --- the YEW light seat (step 2y) ------------------------------------------------------------------------------
+    def start_lwd(self, port, name):
+        """lightwalletd-dd on node 0 with its Yellowback service (gRPC at 127.0.0.1:port), for the YEW light wallet."""
+        import subprocess
+        conf = {}
+        with open(os.path.join(self.options.tmpdir, 'node0', 'ycash.conf')) as f:
+            for line in f:
+                if '=' in line:
+                    k, v = line.strip().split('=', 1)
+                    conf[k] = v
+        d = os.path.join(self.options.tmpdir, name)
+        os.makedirs(d, exist_ok=True)
+        return subprocess.Popen([os.environ['LWD_BIN'], '--rpcuser', conf['rpcuser'], '--rpcpassword', conf['rpcpassword'],
+                                 '--rpchost', '127.0.0.1', '--rpcport', str(rpc_port(0)), '--no-tls-very-insecure',
+                                 '--grpc-bind-addr', '127.0.0.1:%d' % port, '--http-bind-addr', '127.0.0.1:%d' % (port + 1),
+                                 '--data-dir', d, '--log-file', os.path.join(d, 'lwd.log'), '--yellowback'])
+
+    def lwd_height(self, port):
+        import subprocess
+        r = subprocess.run(['grpcurl', '-plaintext', '127.0.0.1:%d' % port,
+                            'cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock'],
+                           capture_output=True, text=True, timeout=60)
+        try:
+            return int(json.loads(r.stdout)['height'])
+        except (ValueError, KeyError):
+            return -1
+
+    def wait_lwd(self, port):
+        h = self.nodes[0].getblockcount()
+        for _ in range(240):
+            if self.lwd_height(port) >= h:
+                return
+            time.sleep(0.5)
+        raise AssertionError('lightwalletd did not reach height %d' % h)
+
+    def yew(self, step, *args, expect_error=None):
+        """Run the YEW light wallet (yew-cli, the YEW core over lightwalletd-dd) and record call and answer."""
+        import subprocess
+        cmd = [os.environ['YEW_CLI'], '--server', '127.0.0.1:%d' % self.yew_port, '--plain', '--wallet', self.yew_wallet,
+               '--network', 'regtest', '--seed-file', self.yew_seed, '--birthday', '1',
+               '--multisig-height', str(H_U)] + list(args)
+        t0 = time.time()
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        row = {'step': step, 'node': 'yew-light', 'method': 'yew-cli ' + args[0], 'params': list(args[1:]),
+               'ms': round((time.time() - t0) * 1000), 'exit': r.returncode}
+        if r.returncode == 0:
+            row['result'] = r.stdout
+        else:
+            row['error'] = {'message': (r.stderr + r.stdout).strip()}
+        self.calls.write(json.dumps(row, cls=Enc) + '\n')
+        self.calls.flush()
+        if r.returncode != 0:
+            msg = row['error']['message']
+            if expect_error is None:
+                raise AssertionError('yew-cli %s failed: %s' % (' '.join(args), msg))
+            ok = expect_error in msg
+            print('  %s yew-light yew-cli %s: %s' % ('REFUSED' if ok else 'WRONG-REFUSAL', args[0], msg[:120]))
+            if not ok:
+                self.defect(step, 'yew-cli %s refused with %r, expected %r' % (args[0], msg, expect_error))
+            return None
+        if expect_error is not None:
+            self.defect(step, 'yew-cli %s accepted, expected a refusal %r' % (args[0], expect_error))
+        return r.stdout
+
+    def record_container(self, tag, kind, text):
+        """A container of the YEW seat (kind new, signed or combined) as a calls.jsonl row."""
+        row = {'step': '2y', 'node': 'yew-light', 'method': 'container', 'params': [tag, kind],
+               'result': {'container': text}}
+        self.calls.write(json.dumps(row) + '\n')
+        self.calls.flush()
+
+    def yew_file(self, name, text=None):
+        """A container or record file of the YEW seat; with text, written first. Returns (path, text)."""
+        path = os.path.join(self.yew_dir, name)
+        if text is not None:
+            with open(path, 'w') as f:
+                f.write(text.strip() + '\n')
+        with open(path) as f:
+            return path, f.read().strip()
+
+    def yed_on(self):
+        """The YED attestor set (set_create on node 0), then every node restarted with it: lightwalletd-dd's
+        Yellowback service, which the YEW light wallet reads, needs it."""
+        n = self.nodes
+        self.mine_to(max(VAULT_H + 101, n[0].getblockcount()))    # mature coinbases for the set's bond
+        created = self.call('2y', 0, 'set_create', dict(ATTESTOR_SET_SPEC))
+        self.mine()
+        self.yed_args = ['-yellowbackattestorset=%s' % created['setid'], '-yellowbacksigmaref=0']
+        for i in self.live:
+            if i == 1:
+                os.environ['YEWD_BIN'] = os.environ['YEWD_BIN_PAIR']
+            try:
+                stop_node(n[i], i)
+            finally:
+                os.environ.pop('YEWD_BIN', None)
+        for i in self.live:
+            n[i] = self.start(i)
+        for i in self.live[1:]:
+            connect_nodes_bi(n, 0, i)
+        self.sync()
+
+    def step2y(self):
+        """2-of-3 with the YEW light wallet (yew-cli over lightwalletd-dd on node 0) in seat 0, yewd (node 1) and
+        ycashd (node 2): each builds once, the other two sign, in both orders; mined by node 0."""
+        n = self.nodes
+        self.yed_on()
+        self.mine_to(max(H_U, n[0].getblockcount()))
+        self.yew_port = int(os.environ.get('YEW_LWD_PORT', '29591'))
+        self.yew_dir = os.path.join(self.options.tmpdir, 'yew-light')
+        os.makedirs(self.yew_dir, exist_ok=True)
+        self.yew_wallet = os.path.join(self.yew_dir, 'wallet.sqlite')
+        self.yew_seed = os.path.join(self.yew_dir, 'seed.txt')
+        lwd = self.start_lwd(self.yew_port, 'lwd-yew')
+        ok = True
+        try:
+            time.sleep(5)
+            assert lwd.poll() is None, 'lightwalletd exited'
+            self.wait_lwd(self.yew_port)
+            self.yew('2y', 'new-seed', self.yew_seed)
+            key0 = self.yew('2y', 'multisig-key').split()[0]
+            keys = [key0] + [self.call('2y', i, 'pqmultisig_newkey')['address'] for i in (1, 2)]
+            made = self.call('2y', 2, 'pqmultisig_create', 2, keys)
+            record, _ = self.yew_file('account.json', json.dumps(made['record']))
+            self.yew('2y', 'multisig-import', record)
+            for i in (1, 2):
+                self.call('2y', i, 'pqmultisig_import', made['record'])
+            addr = made['address']
+            for _ in range(8):
+                n[0].sendtoaddress(addr, Decimal('2'))
+            self.mine()
+            self.wait_lwd(self.yew_port)
+            listed = self.yew('2y', 'multisig-list')
+            if addr not in listed or '16.' not in listed:
+                ok = False
+                self.defect('2y', 'the YEW light wallet does not show the 16 YEC of %s: %s' % (addr, listed[:300]))
+            payee = n[2].getnewaddress()
+            seat = 'Y'
+            orders = [(seat, 1, 2), (1, seat, 2), (2, seat, 1)]
+            spend = 0
+            for maker, a, b in orders:
+                for first, second in ((a, b), (b, a)):
+                    spend += 1
+                    tag = 's%d' % spend
+                    # the maker builds
+                    if maker == seat:
+                        path, _ = self.yew_file(tag + '-new.txt', '')
+                        self.yew('2y', 'multisig-new', addr, payee, '25000000', path)
+                        _, container = self.yew_file(tag + '-new.txt')
+                        self.record_container(tag, 'new', container)
+                    else:
+                        container = self.call('2y', maker, 'pqmultisig_newtx', addr,
+                                              [{'address': payee, 'amount': Decimal('0.25')}])['container']
+                    # both co-signers check and sign
+                    signed = []
+                    for i in (first, second):
+                        if i == seat:
+                            path, _ = self.yew_file('%s-yew.txt' % tag, container)
+                            self.yew('2y', 'multisig-show', path)
+                            self.yew('2y', 'multisig-sign', path, '--yes')
+                            signed.append(self.yew_file('%s-yew.txt' % tag)[1])
+                            self.record_container(tag, 'signed', signed[-1])
+                        else:
+                            d = self.call('2y', i, 'pqmultisig_decode', container)
+                            if d.get('amounts') != 'checked':
+                                ok = False
+                                self.defect('2y', '%s decodes amounts %r' % (NAMES[i], d.get('amounts')))
+                            signed.append(self.call('2y', i, 'pqmultisig_sign', container)['container'])
+                    # the maker combines and sends
+                    if maker == seat:
+                        files = [self.yew_file('%s-c%d.txt' % (tag, j), t)[0] for j, t in enumerate(signed)]
+                        out = os.path.join(self.yew_dir, tag + '-combined.txt')
+                        self.yew('2y', 'multisig-combine', out, *files)
+                        self.record_container(tag, 'combined', self.yew_file(tag + '-combined.txt')[1])
+                        sent = self.yew('2y', 'multisig-send', out)
+                        txid = sent.strip().split()[-1] if sent and 'sent ' in sent else None
+                    else:
+                        c = self.call('2y', maker, 'pqmultisig_combine', signed)
+                        txid = self.call('2y', maker, 'pqmultisig_finalize', c['container'], True).get('txid')
+                    sync_mempools([n[j] for j in self.live])
+                    self.mine()
+                    self.wait_lwd(self.yew_port)
+                    conf = 1 if txid and self.in_block(txid) else 0
+                    name = lambda i: 'yew-light' if i == seat else NAMES[i]
+                    print('  2-of-3 built by %s, signed %s then %s: %s conf %s' % (name(maker), name(first),
+                                                                                  name(second), txid, conf))
+                    RESULTS.setdefault('yew_light', []).append({'spend': tag, 'maker': name(maker), 'first': name(first),
+                                                                'second': name(second), 'txid': txid, 'conf': conf})
+                    if not conf:
+                        ok = False
+                        self.defect('2y', 'spend %d (maker %s) not mined: %s' % (spend, name(maker), txid))
+            # the YEW seat's refusals: a container whose amount is false, one whose coin is not on the chain
+            from pq_multisig_sign import Container   # ycash6 qa: the container editor (spec 4.4)
+            r = self.call('2y', 2, 'pqmultisig_newtx', addr, [{'address': payee, 'amount': Decimal('0.2')}])
+            amount = int(Decimal(r['inputs'][0]['amount']) * 100000000)
+            false, _ = self.yew_file('false.txt', Container(r['container']).set_amount(0, amount + 50000000).text())
+            self.yew('2y', 'multisig-sign', false, '--yes', expect_error='pqmultisig-amount-mismatch')
+            unknown, _ = self.yew_file('unknown.txt', Container(r['container']).set_prevout_hash(0, bytes(range(32))).text())
+            self.yew('2y', 'multisig-sign', unknown, '--yes', expect_error='pqmultisig-amounts-unknown')
+            self.yew('2y', 'multisig-list')
+        finally:
+            lwd.terminate()
+            lwd.wait(30)
+        self.step_result('2y', ok and not [x for x in RESULTS['defects'] if x['step'] == '2y'],
+                         '6 spends with the YEW light wallet in seat 0, every maker and order')
 
     def fund_coins(self, i, scheme, count, amount=Decimal('0.1')):
         """count coins of one new post-quantum address of node i (scheme 'pq' Falcon, 'pqslh' SLH-DSA)."""

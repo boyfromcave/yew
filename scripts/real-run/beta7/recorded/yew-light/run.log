@@ -1,0 +1,13 @@
+Initializing test directory <tmpdir>
+Starting insecure server
+  2-of-3 built by yew-light, signed yewd then ycashd-2: f41c4fcb71b6f8e98507a7a26451df0c01198a62c80a95f87b1ea64cd7f3e6d0 conf 1
+  2-of-3 built by yew-light, signed ycashd-2 then yewd: da0b4e9c89a3095b714d3eb12efb62f657d639a9e13b1440390fef83c966e830 conf 1
+  2-of-3 built by yewd, signed yew-light then ycashd-2: 541d66de3be08fe531d07df2b02c990705c2b762960314f31e56a0b1c7830aee conf 1
+  2-of-3 built by yewd, signed ycashd-2 then yew-light: 77aa113722c508f9852c76bd21161ed9d4277b21afb2229b3d638bfd442da856 conf 1
+  2-of-3 built by ycashd-2, signed yew-light then yewd: 55601d3f7a60213c150fa705465980eb443664845871270f08a650e5ef2a6da6 conf 1
+  2-of-3 built by ycashd-2, signed yewd then yew-light: e132f188b8fc8dc9d4170a7f5e36f9f5fc3c67bf40379ce18630565992696cae conf 1
+  REFUSED yew-light yew-cli multisig-sign: error: pqmultisig-amount-mismatch: the coin 7ad842829b12016760497ac46cca62e209a5af24c231601e133552e614d51c91:0 is not wh
+  REFUSED yew-light yew-cli multisig-sign: error: pqmultisig-amounts-unknown: the server did not give the transaction 1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a0
+STEP 2y PASS 6 spends with the YEW light wallet in seat 0, every maker and order
+Stopping nodes
+Tests successful

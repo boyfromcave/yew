@@ -4401,8 +4401,8 @@ pub struct PqFeatures {
 }
 
 /// The feature states for the block after the last sync (no network call). The heights are this
-/// build's table (`params::Network::pq_first_use_height`); regtest's Bonsai height is the one the
-/// wallet was told. Screens offer a feature only when it is [`FeatureState::Active`] (multisig
+/// build's table (`params::Network::pq_first_use_height`); regtest's Bonsai and multisig heights
+/// are the ones the wallet was told. Screens offer a feature only when it is [`FeatureState::Active`] (multisig
 /// also while an account exists).
 pub fn pq_features() -> Result<PqFeatures, YewError> {
     with_open(|o| Ok(pq_features_of(&o.wallet, synced_tip(o)?)))
@@ -4426,7 +4426,7 @@ fn pq_features_of(w: &Wallet, tip: u64) -> PqFeatures {
         height: height.map(|h| h as i64),
     };
     let shared = w.network.pq_first_use_height(PqFeature::SharedSignatures);
-    let multisig = w.network.pq_first_use_height(PqFeature::Multisig);
+    let multisig = w.multisig_first_use_height();
     let multisig_active = crate::multisig_send::NextBlock::of(w, None)
         .map(|n| n.multisig)
         .unwrap_or(false);
@@ -6247,20 +6247,32 @@ mod tests {
         Wallet::from_parts(store, network, &[n; 64], None).unwrap()
     }
 
-    /// Mainnet offers no Bonsai; no network has a first-use height in this build, so every feature
-    /// is off on the test networks, and a Bonsai receive is refused with its fixed text.
+    /// Mainnet offers no Bonsai and has no first-use height, so its features are off; the fast
+    /// testnet has the nodes' 510,400 for each (scheduled before it, active from it), and a Bonsai
+    /// receive before it is refused with its fixed text.
     #[test]
     fn feature_states_follow_the_height_table() {
         let main = pq_features_of(&plain_wallet(Network::Mainnet, 1), 100);
         assert_eq!(main.bonsai.state, FeatureState::Unavailable);
         assert_eq!(main.multisig.state, FeatureState::Off);
+        assert_eq!(main.shared_signatures.state, FeatureState::Off);
         assert_eq!(main.next_height, 101);
         let test = plain_wallet(Network::Testnet, 1);
         let f = pq_features_of(&test, 100);
-        assert_eq!(f.bonsai.state, FeatureState::Off);
-        assert_eq!(f.shared_signatures.state, FeatureState::Off);
+        for x in [&f.bonsai, &f.shared_signatures, &f.multisig] {
+            assert_eq!(
+                (x.state, x.height),
+                (FeatureState::Scheduled, Some(510_400)),
+                "{}",
+                x.name
+            );
+        }
         assert_eq!(f.bonsai.name, "bonsai");
-        let e = refusal(test.bonsai_usable_after(100).unwrap_err());
+        let f = pq_features_of(&test, 510_399);
+        assert_eq!(f.bonsai.state, FeatureState::Active);
+        assert_eq!(f.shared_signatures.state, FeatureState::Active);
+        test.bonsai_usable_after(510_399).unwrap();
+        let e = refusal(test.bonsai_usable_after(510_398).unwrap_err());
         assert_eq!(e.kind, ErrorKind::Refused);
         assert_eq!(
             e.message,

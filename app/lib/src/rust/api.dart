@@ -452,8 +452,8 @@ Future<MintStatus> claim({
 );
 
 /// The feature states for the block after the last sync (no network call). The heights are this
-/// build's table (`params::Network::pq_first_use_height`); regtest's Bonsai height is the one the
-/// wallet was told. Screens offer a feature only when it is [`FeatureState::Active`] (multisig
+/// build's table (`params::Network::pq_first_use_height`); regtest's Bonsai and multisig heights
+/// are the ones the wallet was told. Screens offer a feature only when it is [`FeatureState::Active`] (multisig
 /// also while an account exists).
 Future<PqFeatures> pqFeatures() => RustLib.instance.api.crateApiPqFeatures();
 
