@@ -1,0 +1,2 @@
+{"app":"lightwalletd","buildDate":"","buildUser":"","gitCommit":"0ae6a6a0347948584576d8d2da9481f1669d6f9e","level":"info","msg":"Starting gRPC server version v0.0.0.0-dev on 127.0.0.1:29591","time":"2026-12-26T21:58:36-08:00"}
+{"app":"lightwalletd","level":"info","msg":"Yellowback service started (node rpcversion 15, network regtest)","time":"2026-12-26T21:58:36-08:00"}

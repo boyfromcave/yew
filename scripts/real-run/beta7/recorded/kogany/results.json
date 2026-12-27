@@ -1,0 +1,344 @@
+{
+ "steps": {
+  "1": {
+   "pass": true,
+   "note": "N-1 recorded on 4 nodes; N-4 newkey/getkey/create/import/list compared"
+  },
+  "3": {
+   "pass": true,
+   "note": "12 merges recorded; node 1 backend koganyd"
+  },
+  "5": {
+   "pass": false,
+   "note": "six sendtoaddress per wallet, one block"
+  },
+  "2": {
+   "pass": true,
+   "note": "6 spends, every maker and order, ycashd and yewd-kogany; seat 0 is ycashd-0"
+  },
+  "4": {
+   "pass": false,
+   "note": "receive + spend on ycashd and yewd; restore on ycashd-4; limit field shown (the half-limit warning needs a test limit, not reachable on a node)"
+  },
+  "6": {
+   "pass": true,
+   "note": "CL-23e template for rqb..., rqk... refused; N-2 lookups on node 0; CL-22 with LWD_BIN"
+  }
+ },
+ "sizes": [
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "FN-DSA-512",
+   "coins": 1,
+   "bytes": 1693,
+   "fee": 5500,
+   "signing_s": "0.02",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "67af251e3f1d91acb556d42f9c481c437e2d8fc5c8d5f838dd94ade99e206ed1"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "FN-DSA-512",
+   "coins": 10,
+   "bytes": 2062,
+   "fee": 7000,
+   "signing_s": "0.02",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "aabd51974135f3a46e5f32b6ec164f7bad22a3e07f99d401cf0fa288970f017a"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "FN-DSA-512",
+   "coins": 50,
+   "bytes": 3702,
+   "fee": 12500,
+   "signing_s": "0.01",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "a7b21d4647c665859a0f148323a0318429b956d38e82249d5d72745a81e17ad6"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 1,
+   "bytes": 8054,
+   "fee": 27000,
+   "signing_s": "0.26",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "15e8550e78569671a402bfbd4256c9691ad28c3eb43a4b36cf941a4660df04b0"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 10,
+   "bytes": 8423,
+   "fee": 28000,
+   "signing_s": "0.25",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "0c03eaa93d05096aed56d99571d2f9625ad6b577c0513e0956f31cc71d167ea3"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 50,
+   "bytes": 10063,
+   "fee": 33500,
+   "signing_s": "0.26",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "befd3d994716a7466425d19919b82e33327751534e1620195c4d036a89d95750"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd-kogany",
+   "scheme": "FN-DSA-512",
+   "coins": 1,
+   "bytes": 1693,
+   "fee": 5500,
+   "signing_s": "0.02",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "3158ec049d1856d8688da22c5d4d3de42ee1c6cb30620c2059e16de24fa8b280"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd-kogany",
+   "scheme": "FN-DSA-512",
+   "coins": 10,
+   "bytes": 2062,
+   "fee": 7000,
+   "signing_s": "0.11",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "f583d5b18a666eae1c636eb868402818dc0e4d6edec9bb09fda2f568f89f3f79"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd-kogany",
+   "scheme": "FN-DSA-512",
+   "coins": 50,
+   "bytes": 3702,
+   "fee": 12500,
+   "signing_s": "0.43",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "225592802fb609a01626965896a2c4fda12fb609cbeb7ada066f95841e0208fb"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd-kogany",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 1,
+   "bytes": 8054,
+   "fee": 27000,
+   "signing_s": "0.63",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "c5b4768d240c98606214d35fb0eef2213db6b22c44f9b913d85f5072f01b9083"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd-kogany",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 10,
+   "bytes": 8423,
+   "fee": 28000,
+   "signing_s": "1.20",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "6cbfc92b83a778bab96d6f11b196ddbf8fc953d43c373bf490164ef3479b80ab"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd-kogany",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 50,
+   "bytes": 10063,
+   "fee": 33500,
+   "signing_s": "3.72",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd-kogany": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "dda4071e49e23bca4bbbcc1e72c4ba157f4232258cf8520a68585dc5eb8efdcc"
+  },
+  {
+   "wallet": "ycashd-2",
+   "scheme": "Bonsai",
+   "coins": 3,
+   "bytes": 8090,
+   "fee": 27000,
+   "signing_s": "0.09",
+   "full_signatures": 1,
+   "accepted": true,
+   "txid": "b4beb60e345841d2546152f13af345f573e4962ed6e539b8c9572413ea0ae234"
+  },
+  {
+   "wallet": "yewd-kogany",
+   "scheme": "Bonsai",
+   "coins": 3,
+   "bytes": 8090,
+   "fee": 79500,
+   "signing_s": "0.23",
+   "full_signatures": 1,
+   "accepted": true,
+   "txid": "37dba9b599e8d5217e36e3c014371fcb210b161b2daaa145bbae25e226299686"
+  },
+  {
+   "wallet": "ycashd-4",
+   "scheme": "Bonsai",
+   "coins": 3,
+   "bytes": 8090,
+   "fee": 27000,
+   "signing_s": "0.08",
+   "full_signatures": 1,
+   "accepted": true,
+   "txid": "7f728f8bc6317ffa82b56620ee5637f0e4b1952ba70d6e9ef246a5799a0608a8"
+  }
+ ],
+ "defects": [
+  {
+   "step": "5",
+   "text": "yewd-kogany send 4 of 6 refused: 64: too-long-mempool-chain"
+  },
+  {
+   "step": "5",
+   "text": "ycashd-2 sends: mempools held {'ycashd-0': 6, 'yewd-kogany': 3, 'ycashd-2': 6, 'ycash-dd': 6} of 6"
+  },
+  {
+   "step": "5",
+   "text": "ycash-dd sends: mempools held {'ycashd-0': 6, 'yewd-kogany': 3, 'ycashd-2': 6, 'ycash-dd': 6} of 6"
+  },
+  {
+   "step": "4",
+   "text": "yewd-kogany Bonsai address rqb1TUp3u8byvv7e15zLqwM5S8uj8L3rKCMYYdgZgjXnjtpP9gDqb validate {'account': '', 'address': 'rqb1TUp3u8byvv7e15zLqwM5S8uj8L3rKCMYYdgZgjXnjtpP9gDqb', 'ismine': True, 'isscript': False, 'isvalid': True, 'iswatchonly': False, 'pqkeyhash': '1fa55bb335491e9db4c87b02dd0f1324b282879e20bf014aee74378fd8d4f2bc', 'pqscheme': 3, 'pqschemename': 'unknown', 'scriptPubKey': '201fa55bb335491e9db4c87b02dd0f1324b282879e20bf014aee74378fd8d4f2bc53c2'}"
+  },
+  {
+   "step": "4",
+   "text": "yewd-kogany Bonsai spend: signature count None, mined True"
+  },
+  {
+   "step": "4",
+   "text": "CL-18 Bonsai merge of 3 coins: yewd-kogany (8090, 79500), ycashd (8090, 27000) (bytes, fee)"
+  },
+  {
+   "step": "4",
+   "text": "restore: the first Bonsai key counts 1024 after one signature on the chain; bonsai.md BZ-4 step 4 says chain count + 1,024 = 1,025"
+  }
+ ],
+ "backend": "koganyd",
+ "sends": [
+  {
+   "wallet": "ycashd-0",
+   "sent": 6,
+   "mined": 6,
+   "held": {
+    "ycashd-0": 6,
+    "yewd-kogany": 6,
+    "ycashd-2": 6,
+    "ycash-dd": 6
+   }
+  },
+  {
+   "wallet": "yewd-kogany",
+   "sent": 3,
+   "mined": 3,
+   "held": {
+    "ycashd-0": 3,
+    "yewd-kogany": 3,
+    "ycashd-2": 3,
+    "ycash-dd": 3
+   }
+  },
+  {
+   "wallet": "ycashd-2",
+   "sent": 6,
+   "mined": 6,
+   "held": {
+    "ycashd-0": 6,
+    "yewd-kogany": 3,
+    "ycashd-2": 6,
+    "ycash-dd": 6
+   }
+  },
+  {
+   "wallet": "ycash-dd",
+   "sent": 6,
+   "mined": 6,
+   "held": {
+    "ycashd-0": 6,
+    "yewd-kogany": 3,
+    "ycashd-2": 6,
+    "ycash-dd": 6
+   }
+  }
+ ]
+}

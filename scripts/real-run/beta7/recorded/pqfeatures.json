@@ -1,0 +1,156 @@
+{
+ "before": {
+  "ycashd-0": {
+   "peerminimum": 0,
+   "sharedsignatures": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": false
+   },
+   "multisig": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": false,
+    "maxk": 5,
+    "maxn": 16
+   },
+   "bonsai": {
+    "height": 130,
+    "useheight": 150,
+    "nextblock": false
+   }
+  },
+  "yewd": {
+   "peerminimum": 0,
+   "sharedsignatures": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": false
+   },
+   "multisig": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": false,
+    "maxk": 5,
+    "maxn": 16
+   },
+   "bonsai": {
+    "height": 130,
+    "useheight": 150,
+    "nextblock": false
+   }
+  },
+  "ycashd-2": {
+   "peerminimum": 0,
+   "sharedsignatures": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": false
+   },
+   "multisig": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": false,
+    "maxk": 5,
+    "maxn": 16
+   },
+   "bonsai": {
+    "height": 130,
+    "useheight": 150,
+    "nextblock": false
+   }
+  },
+  "ycash-dd": {
+   "peerminimum": 0,
+   "sharedsignatures": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": false
+   },
+   "multisig": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": false,
+    "maxk": 5,
+    "maxn": 16
+   }
+  }
+ },
+ "use": {
+  "ycashd-0": {
+   "peerminimum": 0,
+   "sharedsignatures": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": true
+   },
+   "multisig": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": true,
+    "maxk": 5,
+    "maxn": 16
+   },
+   "bonsai": {
+    "height": 130,
+    "useheight": 150,
+    "nextblock": true
+   }
+  },
+  "yewd": {
+   "peerminimum": 0,
+   "sharedsignatures": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": true
+   },
+   "multisig": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": true,
+    "maxk": 5,
+    "maxn": 16
+   },
+   "bonsai": {
+    "height": 130,
+    "useheight": 150,
+    "nextblock": true
+   }
+  },
+  "ycashd-2": {
+   "peerminimum": 0,
+   "sharedsignatures": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": true
+   },
+   "multisig": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": true,
+    "maxk": 5,
+    "maxn": 16
+   },
+   "bonsai": {
+    "height": 130,
+    "useheight": 150,
+    "nextblock": true
+   }
+  },
+  "ycash-dd": {
+   "peerminimum": 0,
+   "sharedsignatures": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": true
+   },
+   "multisig": {
+    "height": 5,
+    "useheight": 150,
+    "nextblock": true,
+    "maxk": 5,
+    "maxn": 16
+   }
+  }
+ }
+}

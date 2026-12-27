@@ -188,10 +188,15 @@ fn open_wallet(o: &Opts) -> Wallet {
         .clone()
         .or_else(|| std::env::var("YEW_PASSPHRASE").ok())
         .unwrap_or_default();
-    Wallet::open(&o.wallet, o.network, &phrase, &pass, o.birthday).unwrap_or_else(|e| {
+    let w = Wallet::open(&o.wallet, o.network, &phrase, &pass, o.birthday).unwrap_or_else(|e| {
         eprintln!("cannot open wallet: {e}");
         exit(1)
-    })
+    });
+    // regtest: the node's multisig first-use height, as the app's shell tells it
+    if o.multisig_height.is_some() {
+        fail(w.set_regtest_multisig_height(o.multisig_height));
+    }
+    w
 }
 
 fn server_of(o: &Opts) -> Server {
@@ -1601,7 +1606,7 @@ async fn main() {
                     _ => usage(),
                 };
             let (w, _, _, _) = synced(&o).await;
-            let next = fail(ms::NextBlock::of(&w, o.multisig_height));
+            let next = fail(ms::NextBlock::of(&w, None));
             let policy = fail(yew_core::keys::parse_pq_multisig_address(w.network, from));
             let options = ms::SpendOptions {
                 subtract_fee: o.rest.iter().any(|a| a == "--subtract-fee"),
@@ -1627,7 +1632,7 @@ async fn main() {
             let path = o.rest.get(1).unwrap_or_else(|| usage());
             let mut d = read_draft(o.network, path);
             let (w, c, _, _) = synced(&o).await;
-            let next = fail(ms::NextBlock::of(&w, o.multisig_height));
+            let next = fail(ms::NextBlock::of(&w, None));
             let checked = show_checked(w.network, &c, &d, &next).await;
             let guard = fail(ms::guard(&w, &d));
             if let (Some(note), Some(ack)) = (guard.note, guard.ack) {
@@ -1662,7 +1667,7 @@ async fn main() {
             let path = o.rest.get(1).unwrap_or_else(|| usage());
             let d = read_draft(o.network, path);
             let (w, mut c, mut v, _) = synced(&o).await;
-            let next = fail(ms::NextBlock::of(&w, o.multisig_height));
+            let next = fail(ms::NextBlock::of(&w, None));
             let checked = show_checked(w.network, &c, &d, &next).await;
             let accept = option_after(&o, "--accept");
             let sent = ms::send_checked(&w, &mut c, &mut v, &d, &checked, &next, accept).await;

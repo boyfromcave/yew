@@ -24,8 +24,7 @@ use crate::keys::{self, YecDestination};
 use crate::multisig::{MultisigError, MultisigPolicy};
 use crate::net::{CompactClient, Validation};
 use crate::params::{
-    self, Network, PqFeature, SAPLING_VERSION_GROUP_ID, SEQUENCE_FINAL, SIGHASH_ALL, TOKEN_VALUE,
-    TX_HEADER_V4,
+    self, Network, SAPLING_VERSION_GROUP_ID, SEQUENCE_FINAL, SIGHASH_ALL, TOKEN_VALUE, TX_HEADER_V4,
 };
 use crate::pq::{self, PqKey, PqKeyId, SCHEME_FN_DSA_512};
 use crate::script;
@@ -98,14 +97,15 @@ pub struct NextBlock {
 
 impl NextBlock {
     /// The block after the last sync's tip. `first_use` is the first-use height a node states
-    /// (`getblockchaininfo.pqfeatures.multisig.useheight`); `None` takes this build's table.
+    /// (`getblockchaininfo.pqfeatures.multisig.useheight`); `None` takes the wallet's
+    /// ([`Wallet::multisig_first_use_height`]: this build's table, or regtest's told height).
     pub fn of(wallet: &Wallet, first_use: Option<u64>) -> Result<NextBlock, WalletError> {
         let tip = wallet.store.meta_u64("last_synced_height")?;
         let branch = wallet.store.meta("branch_id")?.unwrap_or_default();
         let branch_id = u32::from_str_radix(&branch, 16)
             .map_err(|_| other("this wallet has not synced yet"))?;
         let height = tip + 1;
-        let first_use = first_use.or(wallet.network.pq_first_use_height(PqFeature::Multisig));
+        let first_use = first_use.or(wallet.multisig_first_use_height());
         Ok(NextBlock {
             height,
             branch_id,
@@ -1084,15 +1084,12 @@ fn own_keys(
     Ok(own)
 }
 
-/// Whether this wallet watches the own addresses of its co-signer keys: once this build knows a
-/// first-use height of multisig for the network, or the wallet has handed out a key or follows an
+/// Whether this wallet watches the own addresses of its co-signer keys: once it knows a
+/// first-use height of multisig ([`Wallet::multisig_first_use_height`]), or the wallet has handed out a key or follows an
 /// account. Until then a wallet that never used multisig asks a server for nothing more than
 /// before: the feature is not in use by default.
 fn watches_cosigner_keys(wallet: &Wallet) -> Result<bool, WalletError> {
-    Ok(wallet
-        .network
-        .pq_first_use_height(PqFeature::Multisig)
-        .is_some()
+    Ok(wallet.multisig_first_use_height().is_some()
         || next_cosigner(wallet)? > 0
         || !wallet.store.multisig_accounts()?.is_empty())
 }
@@ -1378,7 +1375,7 @@ fn recipient(
 ) -> Result<TxOut, WalletError> {
     let to = keys::decode_yec_destination(wallet.network, address.trim())?;
     if let YecDestination::Pq(id) = &to {
-        let first = wallet.network.pq_first_use_height(PqFeature::Bonsai);
+        let first = wallet.bonsai_first_use_height();
         if id.scheme == pq::SCHEME_BONSAI && first.is_none_or(|h| next.height < h) {
             return Err(keys::KeyError::BonsaiAddress(address.to_string()).into());
         }
@@ -2897,6 +2894,16 @@ mod tests {
         ] {
             assert!(!build(&[(bad, 1_000_000)], &o, &NEXT).is_empty());
         }
+        // a Bonsai address from the wallet's Bonsai height on (regtest: the one it was told)
+        let to_bonsai = [(
+            keys::encode_pq_yec(Network::Regtest, &bonsai).unwrap(),
+            1_000_000,
+        )];
+        w.set_regtest_bonsai_height(Some(102)).unwrap();
+        assert!(build(&to_bonsai, &o, &NEXT).contains("Bonsai"));
+        w.set_regtest_bonsai_height(Some(101)).unwrap();
+        assert_eq!(build(&to_bonsai, &o, &NEXT), "");
+        w.set_regtest_bonsai_height(None).unwrap();
         for (fee, want) in [(-1, "Fee"), (1, "Fee"), (i64::MAX, "Fee"), (100_000, "")] {
             let o = SpendOptions {
                 fee: Some(fee),
@@ -3017,6 +3024,49 @@ mod tests {
             let next = NextBlock::of(&w, first_use).unwrap();
             assert_eq!(next.height, 101);
             assert_eq!(next.multisig, want, "{branch} {falcon} {first_use:?}");
+        }
+    }
+
+    /// The wallet's first-use height, as the nodes': regtest takes the height it is told (and
+    /// only regtest), testnet-yb-fast has 510,400 compiled in, mainnet none. Multisig is active
+    /// from that height on and refused before it.
+    #[test]
+    fn multisig_first_use_heights() {
+        let at = |w: &Wallet, tip: u64, branch: &str| {
+            w.store
+                .set_meta("last_synced_height", &tip.to_string())
+                .unwrap();
+            w.store.set_meta("branch_id", branch).unwrap();
+            NextBlock::of(w, None).unwrap().multisig
+        };
+        let w = wallet();
+        let mut terms = w.pq_terms();
+        (terms.falcon_active, terms.falcon_height) = (true, None);
+        w.set_pq_terms_for_test(terms);
+        assert_eq!(w.multisig_first_use_height(), None);
+        assert!(!at(&w, 100, "50515231"), "regtest, not told");
+        w.set_regtest_multisig_height(Some(150)).unwrap();
+        assert_eq!(w.multisig_first_use_height(), Some(150));
+        assert!(!at(&w, 148, "50515231"), "next block 149");
+        assert!(at(&w, 149, "50515231"), "next block 150");
+        assert!(at(&w, 500, "50515231"));
+        assert!(watches_cosigner_keys(&w).unwrap());
+        // a node-stated height wins over the told one
+        assert!(NextBlock::of(&w, Some(600)).is_ok_and(|n| !n.multisig));
+        w.set_regtest_multisig_height(None).unwrap();
+        assert!(!at(&w, 500, "50515231"));
+
+        for (network, first) in [(Network::Testnet, Some(510_400)), (Network::Mainnet, None)] {
+            let w = Wallet::from_parts(Store::open_in_memory().unwrap(), network, &[1; 64], None)
+                .unwrap();
+            let e = w.set_regtest_multisig_height(Some(1)).unwrap_err();
+            assert!(e.to_string().contains("not set by hand"), "{e}");
+            assert_eq!(w.multisig_first_use_height(), first, "{network:?}");
+            assert!(w.pq_terms().falcon_at(510_400), "{network:?}");
+            let vault = format!("{:08x}", params::VAULT_BRANCH_ID);
+            assert!(!at(&w, 510_398, &vault), "{network:?}: next block 510,399");
+            assert_eq!(at(&w, 510_399, &vault), first.is_some(), "{network:?}");
+            assert_eq!(at(&w, 600_000, &vault), first.is_some(), "{network:?}");
         }
     }
 
