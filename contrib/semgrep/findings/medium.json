@@ -46,7 +46,7 @@
    "fingerprint": "a96a01bb30cff4dd",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/lib.rs",
-   "line": 215,
+   "line": 216,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -54,7 +54,7 @@
    "fingerprint": "aba793adef169c68",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/lib.rs",
-   "line": 483,
+   "line": 484,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -62,7 +62,7 @@
    "fingerprint": "5119b355b1a56dec",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 549,
+   "line": 558,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -70,15 +70,7 @@
    "fingerprint": "5fc0a8d341ccbe81",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 617,
-   "first_seen": "2026-11-03",
-   "due": "2027-02-01"
-  },
-  {
-   "fingerprint": "6ceee7347ae778e7",
-   "rule": "trailofbits.rs.panic-in-function-returning-result",
-   "path": "yewd/signer/src/walletio.rs",
-   "line": 143,
+   "line": 662,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -102,7 +94,7 @@
    "fingerprint": "e7161bdf18dabc44",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/build.rs",
-   "line": 344,
+   "line": 349,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -110,7 +102,7 @@
    "fingerprint": "7b00aae1ad81334e",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/build.rs",
-   "line": 358,
+   "line": 363,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -134,7 +126,7 @@
    "fingerprint": "c41bb7b0d82ca700",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/lib.rs",
-   "line": 539,
+   "line": 543,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -142,7 +134,7 @@
    "fingerprint": "1f9809817d79d0ba",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/lib.rs",
-   "line": 650,
+   "line": 654,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -150,7 +142,7 @@
    "fingerprint": "5acc73f997f37779",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/lib.rs",
-   "line": 659,
+   "line": 663,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -158,7 +150,7 @@
    "fingerprint": "40dcef753cd441d2",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/lib.rs",
-   "line": 668,
+   "line": 672,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -166,7 +158,7 @@
    "fingerprint": "6d826bc943a4d305",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1055,
+   "line": 1090,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -174,7 +166,7 @@
    "fingerprint": "b5d09888da778c72",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1104,
+   "line": 1139,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -182,7 +174,7 @@
    "fingerprint": "0f41ed94c3c81987",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1427,
+   "line": 1485,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -190,7 +182,7 @@
    "fingerprint": "c0471a8df3bf090d",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1442,
+   "line": 1500,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -198,7 +190,7 @@
    "fingerprint": "bfafa9de15e961cb",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1641,
+   "line": 1699,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -206,7 +198,7 @@
    "fingerprint": "8ffcbaf216400a9b",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1813,
+   "line": 1871,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -214,7 +206,7 @@
    "fingerprint": "f22134bf3d6378f6",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 2247,
+   "line": 2305,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -254,7 +246,7 @@
    "fingerprint": "6839c0b3b5f5982c",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/vaultrpc.rs",
-   "line": 1864,
+   "line": 1866,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -262,7 +254,7 @@
    "fingerprint": "7276201a52e84d4f",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/vaultrpc.rs",
-   "line": 1878,
+   "line": 1880,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -270,7 +262,7 @@
    "fingerprint": "d1f13774e7c33183",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/vaultrpc.rs",
-   "line": 2404,
+   "line": 2408,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -278,7 +270,7 @@
    "fingerprint": "7e320c7ad845ba19-13",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4208,
+   "line": 4256,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -286,7 +278,7 @@
    "fingerprint": "7e320c7ad845ba19-14",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4232,
+   "line": 4280,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -294,7 +286,7 @@
    "fingerprint": "7e320c7ad845ba19-15",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4292,
+   "line": 4340,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -374,7 +366,7 @@
    "fingerprint": "eb383301ca6697e5-13",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "web/core-wasm/src/lib.rs",
-   "line": 2262,
+   "line": 2293,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -478,7 +470,7 @@
    "fingerprint": "578ffc211efb037e",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 143,
+   "line": 147,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -574,7 +566,7 @@
    "fingerprint": "032fdba3354f4028",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/lib.rs",
-   "line": 552,
+   "line": 556,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -590,7 +582,7 @@
    "fingerprint": "7579d10a0d3e0fa8",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/engine.rs",
-   "line": 778,
+   "line": 861,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -598,7 +590,7 @@
    "fingerprint": "5d7adc8555e3b9ab",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/engine.rs",
-   "line": 791,
+   "line": 874,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -606,7 +598,7 @@
    "fingerprint": "7b54ad2e6a7a6344",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/engine.rs",
-   "line": 1897,
+   "line": 1980,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -614,7 +606,7 @@
    "fingerprint": "09d0cac115feb0db",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/hosts.rs",
-   "line": 227,
+   "line": 231,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -622,7 +614,7 @@
    "fingerprint": "2eb86046992b5ca1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/hosts.rs",
-   "line": 421,
+   "line": 425,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -630,7 +622,7 @@
    "fingerprint": "a97d912690b87a8f",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/hosts.rs",
-   "line": 425,
+   "line": 429,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -678,7 +670,7 @@
    "fingerprint": "bdc1a9fc4e0353c7",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5086,
+   "line": 5762,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -686,7 +678,7 @@
    "fingerprint": "11aae5fd11e72b2b",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5089,
+   "line": 5765,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -694,7 +686,7 @@
    "fingerprint": "dd845252874764d2",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5100,
+   "line": 5776,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -702,7 +694,7 @@
    "fingerprint": "effd0c7a0744e6a8",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5101,
+   "line": 5777,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -729,6 +721,118 @@
    "line": 1383,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
+  },
+  {
+   "fingerprint": "d563c6eb7481d91c-1",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/src/api.rs",
+   "line": 4901,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "d563c6eb7481d91c-2",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/src/api.rs",
+   "line": 4921,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "7e320c7ad845ba19-16",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "core/src/api.rs",
+   "line": 4966,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "90e29344f7accec1",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "web/core-wasm/src/lib.rs",
+   "line": 2654,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "90e29344f7accec1-1",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "web/core-wasm/src/lib.rs",
+   "line": 2674,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "eb383301ca6697e5-14",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "web/core-wasm/src/lib.rs",
+   "line": 2725,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "b02563ee954373e9",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "yewd/signer/src/multisig.rs",
+   "line": 28,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "afb81b21860ac3f5",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "yewd/signer/src/multisig.rs",
+   "line": 59,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "2efa306cb0fe92f3",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "yewd/signer/src/sign.rs",
+   "line": 600,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "2efa306cb0fe92f3-1",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "yewd/signer/src/sign.rs",
+   "line": 655,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "16c3d32f863ffa25",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "yewd/signer/src/sign.rs",
+   "line": 706,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "405348cdca8f6fee",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "yewd/signer/src/sign.rs",
+   "line": 729,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "16c3d32f863ffa25-1",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "yewd/signer/src/sign.rs",
+   "line": 769,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "b1c05c3028e36087",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "yewd/signer/src/walletio.rs",
+   "line": 147,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
   }
  ]
 }
