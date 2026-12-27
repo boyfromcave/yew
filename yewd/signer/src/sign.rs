@@ -484,6 +484,8 @@ impl SignerCore {
             Request::SignAttestation(a) => self.sign_attestation(a).map(Response::Attestation),
             Request::CancelCosign(c) => self.cancel_cosign(c).map(Response::Cosign),
             Request::SignMessage(m) => self.sign_message(m).map(Response::MessageSig),
+            Request::CosignerKeys(c) => self.cosigner_keys(c).map(Response::CosignerKeys),
+            Request::SignMultisig(m) => self.sign_multisig(m).map(Response::MultisigSigned),
             Request::ImportKey(i) => self
                 .import_key(&i.wif, i.members.as_deref())
                 .map(Response::ImportedKey),
@@ -586,6 +588,19 @@ impl SignerCore {
             | KeyRef::Bond { chain, index, .. } => {
                 let (sk, pk) = self.transparent(chain, index)?;
                 Ok(Some(Derived::T(sk, pk)))
+            }
+            KeyRef::Pq { scheme, index } | KeyRef::PqOwner { scheme, index, .. }
+                if (yewd_proto::COSIGNER_PQ_BASE..yewd_proto::IMPORTED_PQ_BASE)
+                    .contains(&index) =>
+            {
+                if scheme != yew_core::pq::SCHEME_FN_DSA_512 {
+                    return no(refuse::KEY_MISMATCH, "a co-signer key is FN-DSA-512");
+                }
+                let keys = self.keys()?;
+                let root = &keys.as_ref().expect("checked").pq_root;
+                Ok(Some(Derived::Pq(
+                    root.cosigner_key(index - yewd_proto::COSIGNER_PQ_BASE),
+                )))
             }
             KeyRef::Pq { scheme, index } | KeyRef::PqOwner { scheme, index, .. }
                 if index >= yewd_proto::IMPORTED_PQ_BASE =>

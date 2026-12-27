@@ -69,7 +69,7 @@ describe("home", () => {
     const core = await openWallet(); const vm = new HomeVm(core);
     await vm.attach(); await vm.load();
     expect(vm.state.balances?.yedCents).toBe("12500"); expect(vm.state.network).toBe("regtest");
-    const b = vm.state.balances!; expect(BigInt(b.pqSlhZat) + BigInt(b.pqFalconZat)).toBe(BigInt(b.pqZat)); expect(b.stagedForMintZat).toBe("0");
+    const b = vm.state.balances!; expect(BigInt(b.pqSlhZat) + BigInt(b.pqFalconZat) + BigInt(b.pqBonsaiZat)).toBe(BigInt(b.pqZat)); expect(b.stagedForMintZat).toBe("0");
     await vm.sync(); expect(vm.state.progress?.pct).toBe(100); expect(vm.state.syncing).toBe(false);
     expect(vm.state.pqNote).toBe("");
   });

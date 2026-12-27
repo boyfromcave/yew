@@ -612,6 +612,9 @@ class Balances {
   /// [`Balances::yec_pq_zat`] at FN-DSA-512 keys (`sqf…`, the Falcon holders), zat.
   final PlatformInt64 yecPqFalconZat;
 
+  /// [`Balances::yec_pq_zat`] at Bonsai keys (scheme 3, post-quantum), zat.
+  final PlatformInt64 yecPqBonsaiZat;
+
   /// YEC staged for mints in progress (`build::mint::staged_for_mint_zat`): the staged funding
   /// output of a mint funded from a post-quantum address or the private balance, locked to its
   /// mint row until the MINT spends it or the row lapses or fails. In no balance and never in a
@@ -637,6 +640,7 @@ class Balances {
     required this.pqCoins,
     required this.yecPqSlhZat,
     required this.yecPqFalconZat,
+    required this.yecPqBonsaiZat,
     required this.yecStagedForMintZat,
   });
 
@@ -663,6 +667,7 @@ class Balances {
       pqCoins.hashCode ^
       yecPqSlhZat.hashCode ^
       yecPqFalconZat.hashCode ^
+      yecPqBonsaiZat.hashCode ^
       yecStagedForMintZat.hashCode;
 
   @override
@@ -688,6 +693,7 @@ class Balances {
           pqCoins == other.pqCoins &&
           yecPqSlhZat == other.yecPqSlhZat &&
           yecPqFalconZat == other.yecPqFalconZat &&
+          yecPqBonsaiZat == other.yecPqBonsaiZat &&
           yecStagedForMintZat == other.yecStagedForMintZat;
 }
 

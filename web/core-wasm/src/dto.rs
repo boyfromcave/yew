@@ -64,6 +64,8 @@ pub struct Balances {
     pub pq_slh_zat: String,
     /// [`Balances::pq_zat`] at FN-DSA-512 keys (`sqf…`).
     pub pq_falcon_zat: String,
+    /// [`Balances::pq_zat`] at Bonsai keys (scheme 3).
+    pub pq_bonsai_zat: String,
     /// YEC staged for mints in progress (locked to the mint; `build::mint::staged_for_mint_zat`):
     /// in no balance above, never in a spendable total.
     pub staged_for_mint_zat: String,
@@ -103,6 +105,7 @@ pub fn balances(
             .yec_pq_by_scheme
             .scheme(yew_core::pq::SCHEME_SLH_DSA_SHA2_128S)),
         pq_falcon_zat: amt(b.yec_pq_by_scheme.scheme(yew_core::pq::SCHEME_FN_DSA_512)),
+        pq_bonsai_zat: amt(b.yec_pq_by_scheme.scheme(yew_core::pq::SCHEME_BONSAI)),
         staged_for_mint_zat: amt(staged_for_mint_zat),
         terms_refused,
     }
