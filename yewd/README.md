@@ -93,7 +93,11 @@ node and one wallet.
    that one call: the signer verifies it and keeps nothing, and an unlock does not stand in for it. Watched scripts are not derived from the phrase: after a
    restore from it, import them again.
 6. **Mining to the wallet** (optional): `yewd -initwallet` creates the wallet and prints its
-   coinbase address; give it to koganyd as `mining.miner_address`. Where Yellowback is live, quote
+   coinbase address, a transparent one; give it to koganyd as `mining.miner_address`. That holds
+   only below step 2 of the post-quantum coinbase rule (fast testnet: 535,072; mainnet and the
+   slow testnet have no heights). From step 2 a coinbase pays post-quantum addresses only: take
+   the address from `getnewaddress pq` on the running pair instead ("Coinbase (H8)", below). Where
+   Yellowback is live, quote
    the price with `yed_setquote` through yewd (koganyd's README, "Mining: quote the price").
 
 Everything else, from the options to the wallet's limits, is below. yewd is built from source; it
@@ -241,7 +245,7 @@ ycashd's wallet arguments (`-keypool`, `-exportdir`, …) and a ycashd-format `y
 | `-yugenbundler=<url>[,<url>]` | none | the Yugen bundlers (decision record yugen-bundler-first, ycash6 `doc/yugen-bundler-first.md`): every Yugen transfer (the engine) and deposit (yewd, its inputs signed over `dep_sighash`, spec §15.5) goes to the first bundler that takes it (`submittransfer`, route `leaf` or `deposit`); `https://`, or `http://` to a loopback address; credentials in the URL's user part, and then only in `yewd.conf` or the environment variable `YEWD_YUGEN_BUNDLERS` (same form; used when neither the command line nor `yewd.conf` names one): a URL with credentials on yewd's command line is refused, since `ps` shows it to every local user. yewd hands the list to the engine in `YEWD_YUGEN_BUNDLERS`, never on its command line (the engine refuses `-yugenbundler`). A deposit a bundler accepted answers `txid: null` with `submit_route: "deposit"`, `bundler`, `nf1` and `fallback_leaf_txid` (the leaf broadcast only if the bundler fails); `yugen_depositstatus <nf1>` then gives the bundle's txid once mined (or the leaf's, after the fallback). A verdict (`bad-proof`, `spent`, …) is final; when every bundler is out of reach or busy, the leaf goes to the node (`leaf-fallback`, logged). Unset: leaves, as before. The bundlers' ports join the engine sandbox's allow-list |
 | `-yugenbundlerwait=<blocks>` | 8 | blocks a bundler has to get an accepted transfer or deposit mined; past them (or when the bundler drops it) the leaf goes to the node once, while its anchor window allows |
 | `-walletpoll=<ms>` | 1000 | how often the wallet follows the node between calls (the poll fallback); 0 = only at calls (every wallet RPC syncs first anyway: the barrier, H1) |
-| `-initwallet` | | create the wallet (the seed in `<datadir>/<net>/signer/`, birthday 0), print `{"mineaddress": "<s…>"}` and exit; needs no backend (H8, below) |
+| `-initwallet` | | create the wallet (the seed in `<datadir>/<net>/signer/`, birthday 0), print `{"mineaddress": "<s…>"}` (a transparent address, mined to only below step 2 of the post-quantum coinbase rule) and exit; needs no backend (H8, below) |
 | `-exportdir=<dir>` | — | where `z_exportwallet` and `backupwallet` write (ycashd's) |
 | `-paytxfee=<amt>` | 0 | the legacy fee rate `settxfee` sets (YEC per 1000 bytes; reported, as ycashd's `payTxFee`) |
 | `-developerencryptwallet=0` | (allowed) | refuse `encryptwallet` (`-16 "Error: wallet encryption is disabled."`); yewd allows it otherwise, F-S4-3 |
@@ -456,9 +460,26 @@ by itself (an `AbortNode`, a `stop` sent to the node) and has not come back with
   again from the released coins can go out twice.** Only the node's rejections `-25`, `-26`,
   `-27` count as a refusal; any other JSON-RPC error (a proxy's `-32603` or `-1`) or transport
   failure is "status unknown" (review L2). Nothing is submitted again automatically.
-- **Coinbase (H8).** A new wallet's first external address is its coinbase address. ycash6
-  `-disablewallet` mines only with `-mineraddress=<it> -minetolocalwallet=0`; kogany takes it as its
-  `miner_address`.
+- **Coinbase (H8).** A new wallet's first external address is its coinbase address, the transparent
+  one `-initwallet` prints. ycash6 `-disablewallet` mines only with `-mineraddress=<it>
+  -minetolocalwallet=0`; kogany takes it as its `miner_address`.
+- **Which address to mine to, by height.** The post-quantum coinbase rule has two heights per
+  network (fast testnet: step 1 at 527,008, step 2 at 535,072; mainnet and the slow testnet: none
+  set). Where the next block is:
+  - below step 1, or on a network without the heights: the transparent address of `-initwallet`
+    (koganyd builds no template for a post-quantum miner address before step 1; ycash6 does from
+    PQREADY, and the reward is then shielded like any coinbase).
+  - from step 1, below step 2: that transparent address or a post-quantum address of the wallet.
+  - from step 2: a post-quantum address only. ycash6 refuses to start with any other
+    `-mineraddress` ("from height … a coinbase pays post-quantum addresses only"), and koganyd
+    answers `getblocktemplate` with `pq-coinbase-miner-address`.
+
+  yewd makes the post-quantum address with `getnewaddress pq` (FN-DSA-512 once that scheme is
+  active at the next block, SLH-DSA before; `getnewaddress pqslh` is always SLH-DSA). The call
+  needs the running pair, so `-initwallet` cannot print it: start the backend with no miner
+  address, start yewd, call `getnewaddress pq`, then set `-mineraddress=<it> -minetolocalwallet=0`
+  (kogany: `mining.miner_address`) and restart the backend. A backend that mines to the
+  transparent address has to be moved to a post-quantum one before step 2.
 
 ## Recovering a mining reward paid to a YEW address
 
@@ -1131,6 +1152,7 @@ over** (`qa/s4_contract.py` takes it for every pair: the wallet first, then the 
 address — except a Yellowback-live node that names no `-yellowbackpayoutaddress`, since ycashd takes a P2PKH
 `-mineraddress` as its default payout address, F-S4-1): before the backend of node *i* starts, run `YEWD_BIN -datadir=node<i> -conf=ycash.conf
 -regtest -initwallet` and give the backend `-mineraddress=<mineaddress> -minetolocalwallet=0`
+(a transparent address: for a chain below step 2 of the post-quantum coinbase rule, "Coinbase (H8)" above)
 (`yewd/qa/s1_wallet_reads.py` does this for its one pair node in `setup_network`/`node_args`).
 
 The ycash6 functional harness (`qa/rpc-tests/test_framework/`) gains `YEWD_BIN` beside

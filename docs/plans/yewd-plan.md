@@ -120,7 +120,9 @@ cannot be reached a wallet RPC answers `-28`.
 
 **Coinbase (H8).** `yewd -initwallet` creates the wallet before the node and prints its coinbase
 address (the first external key, in the address book); ycash6 `-disablewallet` needs
-`-mineraddress=<it> -minetolocalwallet=0`. One address for every coinbase: H8's "distinct
+`-mineraddress=<it> -minetolocalwallet=0`. That address is transparent, so it serves only below
+step 2 of the post-quantum coinbase rule; from step 2 the backend mines to the wallet's
+`getnewaddress pq` (yewd/README.md, "Which address to mine to, by height"). One address for every coinbase: H8's "distinct
 coinbase addresses" question stays S0's §9 record.
 
 **The wallet-state API S2 builds on** (`yewd-wallet`): `Wallet::open(dir, network, Box<dyn Signer>,
