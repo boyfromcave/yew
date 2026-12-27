@@ -461,6 +461,12 @@ impl Wallet {
             } else if let Some(s) = crate::rpc::parse_taddr_script(self.network, a) {
                 has_t = true;
                 Dest::T(s)
+            } else if let Some(s) =
+                crate::multisig::multisig_recipient(node, self.network, a).await?
+            {
+                // beta7 MS-6a: a Falcon multisig address is paid like a post-quantum key
+                has_t = true;
+                Dest::T(s)
             } else if yew_core::shielded_keys::is_sapling_address(self.network, a) {
                 Dest::Z(a.to_string())
             } else {
@@ -473,7 +479,8 @@ impl Wallet {
                     "Invalid parameter, duplicated recipient address: {a}"
                 )));
             }
-            if pq.is_some() && obj.get("memo").is_some_and(|m| !m.is_null()) {
+            let pq_out = matches!(&dest, Dest::T(s) if crate::send::is_pq_output(s));
+            if pq_out && obj.get("memo").is_some_and(|m| !m.is_null()) {
                 return Err(invalid("Memos cannot be sent to transparent addresses."));
             }
             let memo = match obj.get("memo") {
@@ -506,8 +513,9 @@ impl Wallet {
             if amount < 0 {
                 return Err(invalid("Invalid parameter, amount must be positive"));
             }
-            if let (Some(_), Dest::T(s)) = (pq, &dest) {
-                // EnsurePQAmountNotDust: the dust threshold of a PQ output at its real spend size
+            if let (true, Dest::T(s)) = (pq_out, &dest) {
+                // EnsurePQAmountNotDust: the dust threshold of a PQ or multisig output at its real
+                // spend size
                 let dust = crate::send::dust_threshold(s);
                 if amount < dust {
                     return Err(invalid(format!(
@@ -662,10 +670,12 @@ impl Wallet {
             .filter(|r| matches!(r.0, Dest::T(_)))
             .count();
         let n_z_out = recipients.len() - n_t_out;
-        // a TX_PQPKH output's 35-byte script: 10 bytes more than ZIP-317's 34-byte output each
+        // a post-quantum output's 35-byte script (Bonsai's and Falcon multisig's too): 10 bytes more
+        // than ZIP-317's 34-byte output each, and built here rather than by librustzcash's builder,
+        // which pays P2PKH/P2SH only
         let n_pq_out = recipients
             .iter()
-            .filter(|r| matches!(&r.0, Dest::T(s) if yew_core::pq::pqpkh_of(s).is_some()))
+            .filter(|r| matches!(&r.0, Dest::T(s) if crate::send::is_pq_output(s)))
             .count();
         let pq_extra = n_pq_out * 10;
         let tip = self.tip_height();

@@ -672,17 +672,39 @@ impl Wallet {
                 .sum()
         };
         let vout_total: i64 = px.tx.vout.iter().map(|o| o.value).sum();
-        let fee = if debit > 0 {
-            debit - vout_total + px.tx.shielded.value_balance
-        } else {
-            0
+        let vb = px.tx.shielded.value_balance;
+        // ycashd gettransaction (Y6-FEE-DISPLAY): a transaction is from the wallet when it spends a
+        // wallet coin or note; its amount is the credit less GetValueOut (transparent outputs and
+        // value into Sapling), its fee the transparent value in (every input's funding transaction
+        // known, else no fee is listed) plus the Sapling value balance less the transparent outputs
+        let from_me = debit > 0 || {
+            let (_, nfs) = self.own_sets();
+            px.nullifiers.iter().any(|n| nfs.contains(n))
         };
-        let amount = credit - debit + fee;
+        let transparent_in: Option<i64> = px
+            .tx
+            .vin
+            .iter()
+            .map(|i| {
+                self.parsed(&txid_hex(&i.prevout.txid))
+                    .and_then(|t| t.tx.vout.get(i.prevout.n as usize))
+                    .map(|o| o.value)
+            })
+            .sum();
+        let (fee, amount, fee_known) = if from_me {
+            (
+                transparent_in.unwrap_or(0) + vb - vout_total,
+                credit - vout_total - (-vb).max(0),
+                transparent_in.is_some(),
+            )
+        } else {
+            (0, credit, false)
+        };
         let mut o = J::obj()
             .with("version", px.tx.version() as i64)
             .with("amount", J::Amount(amount))
             .with("amountZat", amount);
-        if debit > 0 {
+        if fee_known {
             o.push("fee", J::Amount(-fee));
         }
         o.push("confirmations", J::Int(depth));

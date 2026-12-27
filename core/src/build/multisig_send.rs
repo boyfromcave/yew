@@ -1322,7 +1322,7 @@ fn input_limit(policy: &MultisigPolicy, p2pkh_outputs: usize) -> usize {
 
 /// The smallest multisig output relayed at `rate` zat per 1000 bytes (the node's `dust` vectors): it
 /// is priced as a 5-of-16 spend, since it does not show its k and n.
-fn multisig_dust(rate: i64) -> i64 {
+pub fn multisig_dust(rate: i64) -> i64 {
     const LARGEST_INPUT: i64 = 8_435;
     3 * (rate * (44 + LARGEST_INPUT) / 1000)
 }

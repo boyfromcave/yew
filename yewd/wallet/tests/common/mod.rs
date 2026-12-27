@@ -81,6 +81,8 @@ pub struct Chain {
     pub shared_signatures: bool,
     /// `pqfeatures.multisig`, usable at the next block (beta7 CL-19).
     pub multisig: bool,
+    /// With `multisig`: listed, but not usable at the next block (`nextblock: false`).
+    pub multisig_not_yet: bool,
     /// The Sapling no-deposit height `getblockchaininfo.saplingNoDeposit` reports (none:
     /// the object is absent, as on a node without it).
     pub sapling_no_deposit: Option<u64>,
@@ -329,7 +331,7 @@ impl Node for MockNode {
                             v["pqfeatures"] = json!({"peerminimum": 0});
                         }
                         v["pqfeatures"]["multisig"] = json!({"height": 1, "useheight": 1,
-                            "nextblock": true, "maxk": 5, "maxn": 16});
+                            "nextblock": !c.multisig_not_yet, "maxk": 5, "maxn": 16});
                     }
                     if let Some(h) = c.sapling_no_deposit {
                         v["saplingNoDeposit"] =

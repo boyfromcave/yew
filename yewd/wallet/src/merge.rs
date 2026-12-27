@@ -170,6 +170,10 @@ impl Wallet {
                 Ok(s)
             } else if let Some(s) = crate::rpc::parse_taddr_script(self.network, dest_str) {
                 Ok(s)
+            } else if let Some(s) =
+                crate::multisig::multisig_recipient(node, self.network, dest_str).await?
+            {
+                Ok(s)
             } else if yew_core::shielded_keys::is_sapling_address(self.network, dest_str) {
                 estimated += OUTPUTDESCRIPTION_SIZE * 2;
                 Err(dest_str.to_string())
@@ -181,7 +185,7 @@ impl Wallet {
         let pq_dest = dest
             .as_ref()
             .ok()
-            .is_some_and(|s| yew_core::pq::pqpkh_of(s).is_some());
+            .is_some_and(|s| crate::send::is_pq_output(s));
         let fee = match p.get(2) {
             None | Some(Value::Null) => None,
             Some(v) => Some(amount_param(v)?),

@@ -127,6 +127,31 @@ fn require_forms(c: &Chain) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// A Falcon multisig recipient of `z_sendmany` or `z_mergetoaddress` (ycashd
+/// `EnsurePQRecipientPayable`): its script, refused while multisig is not usable at the next block;
+/// `None` when `a` is not a multisig address or the node has no multisig forms (ycashd then reads
+/// no such address).
+pub(crate) async fn multisig_recipient(
+    node: &dyn Node,
+    network: yew_core::params::Network,
+    a: &str,
+) -> Result<Option<Vec<u8>>, RpcError> {
+    let Ok(h) = yew_core::keys::parse_pq_multisig_address(network, a) else {
+        return Ok(None);
+    };
+    let c = chain(node).await?;
+    if !c.forms {
+        return Ok(None);
+    }
+    if !c.next.multisig {
+        return Err(RpcError::new(
+            code::INVALID_ADDRESS_OR_KEY,
+            "pq-multisig-not-yet: a Falcon multisig address can be paid only once multisig is usable at the next block",
+        ));
+    }
+    Ok(Some(yew_core::script::pq_multisig_script(&h)))
+}
+
 /// `RequireUsable`.
 fn require_usable(c: &Chain) -> Result<(), RpcError> {
     if !c.next.multisig {
