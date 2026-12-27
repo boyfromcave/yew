@@ -6248,7 +6248,7 @@ mod tests {
     }
 
     /// Mainnet offers no Bonsai and has no first-use height, so its features are off; the fast
-    /// testnet has the nodes' 510,400 for each (scheduled before it, active from it), and a Bonsai
+    /// testnet has the nodes' 543,210 for each (scheduled before it, active from it), and a Bonsai
     /// receive before it is refused with its fixed text.
     #[test]
     fn feature_states_follow_the_height_table() {
@@ -6262,17 +6262,19 @@ mod tests {
         for x in [&f.bonsai, &f.shared_signatures, &f.multisig] {
             assert_eq!(
                 (x.state, x.height),
-                (FeatureState::Scheduled, Some(510_400)),
+                (FeatureState::Scheduled, Some(543_210)),
                 "{}",
                 x.name
             );
         }
         assert_eq!(f.bonsai.name, "bonsai");
-        let f = pq_features_of(&test, 510_399);
+        let f = pq_features_of(&test, 543_208);
+        assert_eq!(f.bonsai.state, FeatureState::Scheduled);
+        let f = pq_features_of(&test, 543_209);
         assert_eq!(f.bonsai.state, FeatureState::Active);
         assert_eq!(f.shared_signatures.state, FeatureState::Active);
-        test.bonsai_usable_after(510_399).unwrap();
-        let e = refusal(test.bonsai_usable_after(510_398).unwrap_err());
+        test.bonsai_usable_after(543_209).unwrap();
+        let e = refusal(test.bonsai_usable_after(543_208).unwrap_err());
         assert_eq!(e.kind, ErrorKind::Refused);
         assert_eq!(
             e.message,

@@ -31,9 +31,11 @@ pub const PQ_FALCON_HEIGHT_MAINNET: u64 = 0;
 /// `pqFalconHeight` on testnet (D-Q-2). ycash-dd `src/chainparams.cpp:414`, ycash6
 /// `src/chainparams.cpp:463`.
 pub const PQ_FALCON_HEIGHT_TESTNET: u64 = 0;
-/// `nPQFeaturesUseHeight` on testnet-yb-fast: 0, none (ycash6 `src/chainparams.cpp`
-/// `CTestNetFastParams`, set at the release cut).
-pub const PQ_FEATURES_USE_HEIGHT_TESTNET: u64 = 0;
+/// `nPQFeaturesUseHeight` on testnet-yb-fast: 543,210, set at the 6.25.0-beta7 cut (ycash6
+/// `src/chainparams.cpp` `CTestNetFastParams`; kogany `PQ_FEATURES_USE_HEIGHT_FAST`).
+/// [`Network::Testnet`] is the fast profile only: the slow and legacy profiles are refused
+/// ([`TestnetProfile::network`]), and the nodes set no use height there.
+pub const PQ_FEATURES_USE_HEIGHT_TESTNET: u64 = 543_210;
 /// `pqBonsaiHeight` on testnet-yb-fast (ycash6 `src/chainparams.cpp` `CTestNetFastParams`, beta7
 /// BZ-3). Mainnet has none.
 pub const PQ_BONSAI_HEIGHT_TESTNET: u64 = 510_400;
@@ -696,8 +698,8 @@ impl Network {
     /// `max(PQREADY, own height, nPQFeaturesUseHeight)`, the own height being PQREADY's for shared
     /// signatures, `pqFalconHeight` for multisig and `pqBonsaiHeight` for Bonsai. Mainnet has no
     /// PQREADY height and no Bonsai height, so none. testnet-yb-fast (`src/chainparams.cpp`
-    /// `CTestNetFastParams`: PQREADY 510,400, Falcon 0, Bonsai 510,400, no use height): 510,400
-    /// for each. Regtest: none compiled (`-nuparams`, `-pqfalconheight`, `-pqbonsaiheight`,
+    /// `CTestNetFastParams`: PQREADY 510,400, Falcon 0, Bonsai 510,400, use height 543,210):
+    /// 543,210 for each. Regtest: none compiled (`-nuparams`, `-pqfalconheight`, `-pqbonsaiheight`,
     /// `-pqfeaturesuseheight`; the wallet's regtest setters).
     pub fn pq_first_use_height(self, feature: PqFeature) -> Option<u64> {
         let (falcon, bonsai, use_height) = match self {
@@ -1714,7 +1716,7 @@ mod tests {
         ));
     }
 
-    /// The compiled first-use heights, as the nodes': none on mainnet, 510,400 on testnet-yb-fast
+    /// The compiled first-use heights, as the nodes': none on mainnet, 543,210 on testnet-yb-fast
     /// for each feature, none compiled on regtest.
     #[test]
     fn compiled_first_use_heights() {
@@ -1722,7 +1724,7 @@ mod tests {
             assert_eq!(Network::Mainnet.pq_first_use_height(f), None, "{f:?}");
             assert_eq!(
                 Network::Testnet.pq_first_use_height(f),
-                Some(510_400),
+                Some(543_210),
                 "{f:?}"
             );
             assert_eq!(Network::Regtest.pq_first_use_height(f), None, "{f:?}");

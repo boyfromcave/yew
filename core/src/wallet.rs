@@ -2020,9 +2020,9 @@ mod tests {
         w.set_regtest_bonsai_height(None).unwrap();
         assert_eq!(refused(500, &mut tx), none);
 
-        // the other networks have the compiled height (the fast testnet 510,400, mainnet none)
+        // the other networks have the compiled height (the fast testnet 543,210, mainnet none)
         // and take no other
-        for (network, first) in [(Network::Testnet, Some(510_400)), (Network::Mainnet, None)] {
+        for (network, first) in [(Network::Testnet, Some(543_210)), (Network::Mainnet, None)] {
             let seed = keys::seed_from_mnemonic(PHRASE, "").unwrap();
             let w = Wallet::from_parts(Store::open_in_memory().unwrap(), network, &seed, None);
             let w = w.unwrap();
@@ -2030,9 +2030,9 @@ mod tests {
             assert!(e.to_string().contains("not set by hand"), "{e}");
             let compiled = network.pq_first_use_height(PqFeature::Bonsai);
             assert_eq!((w.bonsai_first_use_height(), compiled), (first, first));
-            assert!(w.bonsai_usable_after(510_398).is_err(), "{network:?}");
+            assert!(w.bonsai_usable_after(543_208).is_err(), "{network:?}");
             assert_eq!(
-                w.bonsai_usable_after(510_399).is_ok(),
+                w.bonsai_usable_after(543_209).is_ok(),
                 first.is_some(),
                 "{network:?}"
             );
