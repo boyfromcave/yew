@@ -747,6 +747,30 @@
    "due": "2027-03-27"
   },
   {
+   "fingerprint": "3b32118eee1bcec5",
+   "rule": "python.lang.security.audit.dangerous-subprocess-use-tainted-env-args",
+   "path": "scripts/real-run/beta7/cl24_run.py",
+   "line": 384,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "88fef816efc42ea8",
+   "rule": "python.lang.security.audit.dangerous-subprocess-use-tainted-env-args",
+   "path": "scripts/real-run/beta7/cl24_run.py",
+   "line": 414,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "5aaa92d5e03e1162",
+   "rule": "python.lang.security.audit.dangerous-subprocess-use-tainted-env-args",
+   "path": "scripts/real-run/beta7/cl24_run.py",
+   "line": 786,
+   "first_seen": "2026-12-27",
+   "due": "2027-03-27"
+  },
+  {
    "fingerprint": "90e29344f7accec1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "web/core-wasm/src/lib.rs",
