@@ -598,7 +598,7 @@
    "fingerprint": "7b54ad2e6a7a6344",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/engine.rs",
-   "line": 1980,
+   "line": 1987,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -614,7 +614,7 @@
    "fingerprint": "2eb86046992b5ca1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/hosts.rs",
-   "line": 425,
+   "line": 432,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -622,7 +622,7 @@
    "fingerprint": "a97d912690b87a8f",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/hosts.rs",
-   "line": 429,
+   "line": 436,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
