@@ -81,3 +81,52 @@ export function downloadSource(sources: () => string[], page = location.href): s
 /** What the Source field says a mirror needs, beside the right files (README, "The Sapling proving
  *  files"). The policy is the worker script's own: a page's <meta> policy does not reach a worker. */
 export const MIRROR_NEEDS = "A mirror must let web pages download from it (CORS) and send the files itself, not redirect to another address. If the server of this wallet sends a security policy with the wallet's worker script, its connect-src must allow the mirror.";
+
+/** beta7: the fixed text of each refusal of a multisig or Bonsai call, by the node's error name: the message
+ *  table of docs/address-types.md §7 (web/tests/multisig.test.ts compares the two; core/src/api.rs keeps the
+ *  same table for the app). */
+export const REFUSAL_TEXTS: [string, string][] = [
+  ["pqmultisig-amount-mismatch", "A coin in this file is not what the chain says. Do not sign it."],
+  ["pqmultisig-amounts-unknown", "The coins of this file could not be compared with the chain. Nothing was signed; try again when the server answers."],
+  ["pqmultisig-signature-invalid", "A signature in this file does not verify. Ask that key holder to sign again."],
+  ["pqmultisig-container-mismatch", "These files are of different payments."],
+  ["pqmultisig-container-malformed", "This file is not a valid payment file."],
+  ["pqmultisig-container-shape", "This payment file is not one this wallet can sign."],
+  ["pqmultisig-container-version", "This payment file is of a version this wallet does not know."],
+  ["pqmultisig-container-network", "This file is for another network."],
+  ["pqmultisig-incomplete", "Not enough key holders have signed yet."],
+  ["pqmultisig-expired", "This payment has expired. Make a new one."],
+  ["pqmultisig-branch-changed", "A network upgrade made these signatures worthless. Make a new payment."],
+  ["pqmultisig-no-key", "This wallet holds none of the keys of this shared address."],
+  ["pqmultisig-unknown-policy", "This wallet does not follow that shared address. Join it with its account file first."],
+  ["pqmultisig-not-active", "Shared addresses cannot be used on this network yet."],
+  ["pqmultisig-duplicate-key", "The same key is listed twice."],
+  ["pqmultisig-key-scheme", "Only FN-DSA-512 (sqf…) addresses can be keys of a shared address."],
+  ["pqmultisig-key-invalid", "One of the keys is not a valid address for this network."],
+  ["pqmultisig-n-out-of-range", "A shared address has 2 to 16 keys."],
+  ["pqmultisig-k-out-of-range", "At least one key and at most every key must sign."],
+  ["pqmultisig-k-not-relayable", "At most 5 key holders can be asked to sign."],
+  ["pqmultisig-record-mismatch", "This account file is damaged or was changed."],
+  ["pqmultisig-mining-reward", "A mining reward cannot be paid to a shared address."],
+  ["pqmultisig-too-many-inputs", "This payment spends too many coins. Send a smaller amount."],
+  ["pqmultisig-expirydelta-out-of-range", "The expiry must be 4 to 34,560 blocks."],
+  ["pqbonsai-not-active", "Bonsai addresses cannot be used on this network yet."],
+  ["pq-signature-limit", "This Bonsai key has no signatures left. Move its coins with another key."],
+];
+
+/** The fixed text for a core error `<kind>: <name>: …` (or `<name>: …`) whose name is in the table; else the
+ *  message as it is. */
+export function refusalText(message: string): string {
+  if (message.includes("this post-quantum key may not sign")) return REFUSAL_TEXTS.find(([c]) => c === "pq-signature-limit")![1];
+  for (const part of message.split(": ").slice(0, 2)) {
+    const hit = REFUSAL_TEXTS.find(([c]) => c === part.trim());
+    if (hit) return hit[1];
+  }
+  return message;
+}
+
+/** §2.3 wording. */
+export const SHARED_SAVE_FIRST = "Save the account file. Your recovery phrase alone cannot restore this address.";
+export const BONSAI_LABEL = "Bonsai (test networks only)";
+export function sharedTitle(k: number, n: number): string { return `Shared address (${k} of ${n})`; }
+export function sharedRule(k: number, n: number): string { return `${k} of the ${n} key holders must sign`; }

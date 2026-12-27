@@ -34,6 +34,7 @@ pub mod legacy;
 pub mod lockfrom;
 pub mod merge;
 pub mod mint;
+pub mod multisig;
 pub mod no_deposit;
 pub mod node;
 pub mod raw;
@@ -944,9 +945,35 @@ impl Wallet {
                 .ok_or("an imported public key is not 33 bytes")?;
             self.book.add_imported(i as u32, pk);
         }
+        self.add_cosigner_keys()?;
         // a key derived or imported now may be one a watched script pays: the key wins
         // (ycashd's IsMineInner), so that script's coins move from the watched to the own ones
         if self.watched_own() != watched_own {
+            self.rebuild();
+        }
+        Ok(())
+    }
+
+    /// The co-signer keys handed out (`pqmultisig_newkey`, an import's seats) as the wallet's own
+    /// post-quantum keys, so coins paid to their `sqf…` addresses are its coins (MS 4.3, MS-6a).
+    pub(crate) fn add_cosigner_keys(&mut self) -> Result<(), String> {
+        let mut added = false;
+        for (i, pk) in self.st.cosigners.pks.clone() {
+            let index = yewd_proto::COSIGNER_PQ_BASE + i;
+            if self
+                .book
+                .pq_key(yew_core::pq::SCHEME_FN_DSA_512, index)
+                .is_none()
+            {
+                self.book.add_pq(&yewd_proto::PqPublic {
+                    scheme: yew_core::pq::SCHEME_FN_DSA_512,
+                    index,
+                    pk,
+                })?;
+                added = true;
+            }
+        }
+        if added {
             self.rebuild();
         }
         Ok(())
@@ -982,8 +1009,9 @@ impl Wallet {
                 true
             }
             // an imported PQ key (index from IMPORTED_PQ_BASE) is no hand-out of the seed's chain:
-            // counting it asked the signer for two billion keys (vault_pq_wallet.py's importwallet)
-            Owner::Pq(s, i) if i >= self.st.pq_issued(s) && i < yewd_proto::IMPORTED_PQ_BASE => {
+            // counting it asked the signer for two billion keys (vault_pq_wallet.py's importwallet);
+            // nor is a co-signer key (from COSIGNER_PQ_BASE), which has its own counter
+            Owner::Pq(s, i) if i >= self.st.pq_issued(s) && i < yewd_proto::COSIGNER_PQ_BASE => {
                 self.st.set_pq_issued(s, i + 1);
                 true
             }

@@ -82,7 +82,9 @@ pub enum Status {
     Unknown,
 }
 
-fn is_loopback(host: &str) -> bool {
+/// `host` (brackets allowed) is `localhost`, 127.0.0.0/8 or `::1`: the one place plain HTTP is
+/// allowed (bundler URLs here, mailbox hosts in yewd-yugen's `node::Endpoint`).
+pub fn is_loopback(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']');
     if h.eq_ignore_ascii_case("localhost") {
         return true;

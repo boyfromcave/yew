@@ -45,6 +45,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Balances dco_decode_balances(dynamic raw);
 
   @protected
+  BonsaiKeyInfo dco_decode_bonsai_key_info(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
 
   @protected
@@ -55,6 +58,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MintTerms dco_decode_box_autoadd_mint_terms(dynamic raw);
+
+  @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
@@ -69,6 +75,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ClaimableItem dco_decode_claimable_item(dynamic raw);
 
   @protected
+  CosignerKeyInfo dco_decode_cosigner_key_info(dynamic raw);
+
+  @protected
   Created dco_decode_created(dynamic raw);
 
   @protected
@@ -79,6 +88,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ErrorKind dco_decode_error_kind(dynamic raw);
+
+  @protected
+  FeatureInfo dco_decode_feature_info(dynamic raw);
+
+  @protected
+  FeatureState dco_decode_feature_state(dynamic raw);
 
   @protected
   HistoryItem dco_decode_history_item(dynamic raw);
@@ -99,6 +114,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<AddressPair> dco_decode_list_address_pair(dynamic raw);
 
   @protected
+  List<BonsaiKeyInfo> dco_decode_list_bonsai_key_info(dynamic raw);
+
+  @protected
   List<ClaimIntent> dco_decode_list_claim_intent(dynamic raw);
 
   @protected
@@ -115,6 +133,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<MintStatus> dco_decode_list_mint_status(dynamic raw);
+
+  @protected
+  List<MultisigAccountInfo> dco_decode_list_multisig_account_info(dynamic raw);
+
+  @protected
+  List<MultisigInput> dco_decode_list_multisig_input(dynamic raw);
+
+  @protected
+  List<MultisigOutput> dco_decode_list_multisig_output(dynamic raw);
 
   @protected
   List<PqSource> dco_decode_list_pq_source(dynamic raw);
@@ -150,6 +177,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MoveDirection dco_decode_move_direction(dynamic raw);
 
   @protected
+  MultisigAccountInfo dco_decode_multisig_account_info(dynamic raw);
+
+  @protected
+  MultisigDraftInfo dco_decode_multisig_draft_info(dynamic raw);
+
+  @protected
+  MultisigInput dco_decode_multisig_input(dynamic raw);
+
+  @protected
+  MultisigOutput dco_decode_multisig_output(dynamic raw);
+
+  @protected
   NetworkId dco_decode_network_id(dynamic raw);
 
   @protected
@@ -159,6 +198,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
 
   @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
+
+  @protected
   BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
 
   @protected
@@ -166,6 +208,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ParamsStatus dco_decode_params_status(dynamic raw);
+
+  @protected
+  PqFeatures dco_decode_pq_features(dynamic raw);
 
   @protected
   PqSendPreviewInfo dco_decode_pq_send_preview_info(dynamic raw);
@@ -268,6 +313,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Balances sse_decode_balances(SseDeserializer deserializer);
 
   @protected
+  BonsaiKeyInfo sse_decode_bonsai_key_info(SseDeserializer deserializer);
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
@@ -278,6 +326,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MintTerms sse_decode_box_autoadd_mint_terms(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
@@ -292,6 +343,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ClaimableItem sse_decode_claimable_item(SseDeserializer deserializer);
 
   @protected
+  CosignerKeyInfo sse_decode_cosigner_key_info(SseDeserializer deserializer);
+
+  @protected
   Created sse_decode_created(SseDeserializer deserializer);
 
   @protected
@@ -302,6 +356,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ErrorKind sse_decode_error_kind(SseDeserializer deserializer);
+
+  @protected
+  FeatureInfo sse_decode_feature_info(SseDeserializer deserializer);
+
+  @protected
+  FeatureState sse_decode_feature_state(SseDeserializer deserializer);
 
   @protected
   HistoryItem sse_decode_history_item(SseDeserializer deserializer);
@@ -320,6 +380,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<AddressPair> sse_decode_list_address_pair(SseDeserializer deserializer);
+
+  @protected
+  List<BonsaiKeyInfo> sse_decode_list_bonsai_key_info(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<ClaimIntent> sse_decode_list_claim_intent(SseDeserializer deserializer);
@@ -344,6 +409,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<MintStatus> sse_decode_list_mint_status(SseDeserializer deserializer);
+
+  @protected
+  List<MultisigAccountInfo> sse_decode_list_multisig_account_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<MultisigInput> sse_decode_list_multisig_input(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<MultisigOutput> sse_decode_list_multisig_output(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<PqSource> sse_decode_list_pq_source(SseDeserializer deserializer);
@@ -381,6 +461,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MoveDirection sse_decode_move_direction(SseDeserializer deserializer);
 
   @protected
+  MultisigAccountInfo sse_decode_multisig_account_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MultisigDraftInfo sse_decode_multisig_draft_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MultisigInput sse_decode_multisig_input(SseDeserializer deserializer);
+
+  @protected
+  MultisigOutput sse_decode_multisig_output(SseDeserializer deserializer);
+
+  @protected
   NetworkId sse_decode_network_id(SseDeserializer deserializer);
 
   @protected
@@ -390,6 +486,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
   BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
@@ -397,6 +496,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ParamsStatus sse_decode_params_status(SseDeserializer deserializer);
+
+  @protected
+  PqFeatures sse_decode_pq_features(SseDeserializer deserializer);
 
   @protected
   PqSendPreviewInfo sse_decode_pq_send_preview_info(
@@ -508,6 +610,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_balances(Balances self, SseSerializer serializer);
 
   @protected
+  void sse_encode_bonsai_key_info(BonsaiKeyInfo self, SseSerializer serializer);
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
@@ -529,6 +634,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
 
   @protected
@@ -539,6 +647,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_claimable_item(ClaimableItem self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_cosigner_key_info(
+    CosignerKeyInfo self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_created(Created self, SseSerializer serializer);
@@ -554,6 +668,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_error_kind(ErrorKind self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_feature_info(FeatureInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_feature_state(FeatureState self, SseSerializer serializer);
 
   @protected
   void sse_encode_history_item(HistoryItem self, SseSerializer serializer);
@@ -573,6 +693,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_address_pair(
     List<AddressPair> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_bonsai_key_info(
+    List<BonsaiKeyInfo> self,
     SseSerializer serializer,
   );
 
@@ -609,6 +735,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_mint_status(
     List<MintStatus> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_multisig_account_info(
+    List<MultisigAccountInfo> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_multisig_input(
+    List<MultisigInput> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_multisig_output(
+    List<MultisigOutput> self,
     SseSerializer serializer,
   );
 
@@ -661,6 +805,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_move_direction(MoveDirection self, SseSerializer serializer);
 
   @protected
+  void sse_encode_multisig_account_info(
+    MultisigAccountInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_multisig_draft_info(
+    MultisigDraftInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_multisig_input(MultisigInput self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_multisig_output(
+    MultisigOutput self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_network_id(NetworkId self, SseSerializer serializer);
 
   @protected
@@ -673,6 +838,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
 
   @protected
@@ -683,6 +851,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_params_status(ParamsStatus self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_pq_features(PqFeatures self, SseSerializer serializer);
 
   @protected
   void sse_encode_pq_send_preview_info(

@@ -1013,7 +1013,7 @@ impl Wallet {
             self.book
                 .pq_by_id(&seed_key_id(scheme, hexs)?)
                 .map(|k| k.index)
-                .filter(|i| *i < yewd_proto::IMPORTED_PQ_BASE)
+                .filter(|i| *i < yewd_proto::COSIGNER_PQ_BASE)
         });
         let q = match self.signer.request(Request::ImportPq(PqImportRequest {
             scheme,
