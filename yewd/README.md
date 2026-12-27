@@ -467,8 +467,8 @@ by itself (an `AbortNode`, a `stop` sent to the node) and has not come back with
   network (fast testnet: step 1 at 527,008, step 2 at 535,072; mainnet and the slow testnet: none
   set). Where the next block is:
   - below step 1, or on a network without the heights: the transparent address of `-initwallet`
-    (koganyd builds no template for a post-quantum miner address before step 1; ycash6 does from
-    PQREADY, and the reward is then shielded like any coinbase).
+    (both node lines also pay a post-quantum miner address from PQREADY; before step 1 its
+    reward is shielded like any coinbase).
   - from step 1, below step 2: that transparent address or a post-quantum address of the wallet.
   - from step 2: a post-quantum address only. ycash6 refuses to start with any other
     `-mineraddress` ("from height … a coinbase pays post-quantum addresses only"), and koganyd

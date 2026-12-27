@@ -94,7 +94,7 @@ fn main() {
     if cli.has("initwallet") {
         // H8: the harness creates the wallet before the backend starts, and gives the backend
         // `-mineraddress=<the printed address>`. The address is transparent: a backend whose next
-        // block is under step 2 of the post-quantum coinbase rule takes `getnewaddress pq` instead
+        // block is at or past step 2 of the post-quantum coinbase rule takes `getnewaddress pq` instead
         // (it needs the running pair; README, "Which address to mine to, by height").
         let code = match Config::merged(cli).and_then(|(a, datadir)| {
             let net = Config::network_of(&a)?;
