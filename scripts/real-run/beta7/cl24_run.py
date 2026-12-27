@@ -302,6 +302,32 @@ class CL24(BitcoinTestFramework):
             self.call('2', i, 'pqmultisig_decode', false, expect_error='pqmultisig-amount-mismatch')
             self.call('2', i, 'pqmultisig_sign', false, expect_error='pqmultisig-amount-mismatch')
             self.call('2', i, 'pqmultisig_sign', unknown, expect_error='pqmultisig-amounts-unknown')
+        # a wallet outside the set: a policy of three keys none of which yewd holds, imported into yewd (watch only)
+        outside = [self.call('2', 0, 'pqmultisig_newkey')['address'], self.call('2', 2, 'pqmultisig_newkey')['address'],
+                   self.call('2', 2, 'pqmultisig_newkey')['address']]
+        made3 = self.call('2', 0, 'pqmultisig_create', 2, outside)
+        for i in (0, 2, 1):
+            self.call('2', i, 'pqmultisig_import', made3['record'])
+        n[0].sendtoaddress(made3['address'], Decimal('1'))
+        self.mine()
+        r3 = self.call('2', 0, 'pqmultisig_newtx', made3['address'], [{'address': payee, 'amount': Decimal('0.1')}])
+        self.call('2', 1, 'pqmultisig_sign', r3['container'], expect_error='pqmultisig-no-key')
+        # a signature that is not the set's: one byte of node 0's signature changed, the checksum written again
+        s3 = self.call('2', 0, 'pqmultisig_sign', r3['container'])
+        bad = Container(s3['container'])
+        bad.b[len(bad.b) - 32 - 64] ^= 0x01
+        s3b = self.call('2', 2, 'pqmultisig_sign', r3['container'])
+        self.call('2', 2, 'pqmultisig_combine', [bad.text(), s3b['container']], expect_error='pqmultisig-signature-invalid')
+        self.call('2', 1, 'pqmultisig_combine', [bad.text(), s3b['container']], expect_error='pqmultisig-signature-invalid')
+        # a locked wallet does not sign (ycashd; encryptwallet stops the node)
+        n[2].encryptwallet('cl24pass')
+        bitcoind_processes[2].wait()
+        n[2] = start_node(2, self.options.tmpdir, self.node_args(2))
+        connect_nodes_bi(n, 0, 2)
+        self.sync()
+        self.call('2', 2, 'pqmultisig_sign', r3['container'], expect_error='walletpassphrase')
+        n[2].walletpassphrase('cl24pass', 100000)
+        self.call('2', 2, 'pqmultisig_sign', r3['container'])
         self.addr2of3 = addr
         self.step_result('2', ok and not [x for x in RESULTS['defects'] if x['step'] == '2'],
                          '6 spends, every maker and order, ycashd and yewd; YEW light seat taken by ycashd-0')

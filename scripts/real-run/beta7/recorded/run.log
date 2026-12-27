@@ -1,61 +1,65 @@
 heavy: slot 1 after 0 s
-Initializing test directory $SCRATCH/run6/t/241
+Initializing test directory $SCRATCH/run7/t/241
 STEP 1 PASS N-1 recorded on 4 nodes; N-4 newkey/getkey/create/import/list compared
-  ycashd-2 FN-DSA-512 1 coins: 1693 bytes fee 5500 0.01s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
+  ycashd-2 FN-DSA-512 1 coins: 1693 bytes fee 5500 0.02s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
   ycashd-2 FN-DSA-512 10 coins: 2062 bytes fee 7000 0.02s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
-  ycashd-2 FN-DSA-512 50 coins: 3702 bytes fee 12500 0.01s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
-  ycashd-2 SLH-DSA-SHA2-128s 1 coins: 8054 bytes fee 27000 0.25s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
-  ycashd-2 SLH-DSA-SHA2-128s 10 coins: 8423 bytes fee 28000 0.25s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
-  ycashd-2 SLH-DSA-SHA2-128s 50 coins: 10063 bytes fee 33500 0.25s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
+  ycashd-2 FN-DSA-512 50 coins: 3702 bytes fee 12500 0.02s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
+  ycashd-2 SLH-DSA-SHA2-128s 1 coins: 8054 bytes fee 27000 0.58s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
+  ycashd-2 SLH-DSA-SHA2-128s 10 coins: 8423 bytes fee 28000 0.73s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
+  ycashd-2 SLH-DSA-SHA2-128s 50 coins: 10063 bytes fee 33500 0.63s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
   yewd FN-DSA-512 1 coins: 1693 bytes fee 5500 0.02s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
-  yewd FN-DSA-512 10 coins: 2062 bytes fee 7000 0.07s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
-  yewd FN-DSA-512 50 coins: 3702 bytes fee 12500 0.28s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
-  yewd SLH-DSA-SHA2-128s 1 coins: 8054 bytes fee 27000 0.64s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
-  yewd SLH-DSA-SHA2-128s 10 coins: 8423 bytes fee 28000 1.22s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
-  yewd SLH-DSA-SHA2-128s 50 coins: 10063 bytes fee 33500 3.82s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
+  yewd FN-DSA-512 10 coins: 2062 bytes fee 7000 0.11s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
+  yewd FN-DSA-512 50 coins: 3702 bytes fee 12500 0.27s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
+  yewd SLH-DSA-SHA2-128s 1 coins: 8054 bytes fee 27000 0.83s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
+  yewd SLH-DSA-SHA2-128s 10 coins: 8423 bytes fee 28000 1.64s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
+  yewd SLH-DSA-SHA2-128s 50 coins: 10063 bytes fee 33500 5.38s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
 STEP 3 PASS 12 merges recorded; kogany TODO-RUN
-  ycashd-0 six sends in 0.46s, confirmations [1, 1, 1, 1, 1, 1]
-  yewd six sends in 0.22s, confirmations [1, 1, 1, 1, 1, 1]
-  ycashd-2 six sends in 0.43s, confirmations [1, 1, 1, 1, 1, 1]
-  ycash-dd six sends in 0.28s, confirmations [1, 1, 1, 1, 1, 1]
+  ycashd-0 six sends in 0.47s, confirmations [1, 1, 1, 1, 1, 1]
+  yewd six sends in 0.37s, confirmations [1, 1, 1, 1, 1, 1]
+  ycashd-2 six sends in 0.46s, confirmations [1, 1, 1, 1, 1, 1]
+  ycash-dd six sends in 0.31s, confirmations [1, 1, 1, 1, 1, 1]
 STEP 5 PASS six sendtoaddress per wallet, one block
   ycash-dd stopped before the multisig and Bonsai steps
-  2-of-3 built by ycashd-0, signed yewd then ycashd-2: 4cec8bf761eba54056fb88d75e5fa81efb1f2ea40ffcfed74b9b34959745d76f conf 1
-  2-of-3 built by ycashd-0, signed ycashd-2 then yewd: 12e14a65091cd07146b6256b8af2d08e023bf9a5062dee4a65b404a1153a7147 conf 1
-  2-of-3 built by yewd, signed ycashd-0 then ycashd-2: 91f1af084225137ef56359541760aba10a66f440a6da0a73fb4f057de1583c07 conf 1
-  2-of-3 built by yewd, signed ycashd-2 then ycashd-0: 2046ef308c75c2ef36d950e5e8780918f2730a350fba8c5a2dabdd4ba84ca8f3 conf 1
-  2-of-3 built by ycashd-2, signed ycashd-0 then yewd: c5d5a3ac41412edd560d7be5a117c6c2db233cedb2a1da74daad361f03dd8de5 conf 1
-  2-of-3 built by ycashd-2, signed yewd then ycashd-0: d8e541f4687420aba22186f2f9748e709343ccddac7f1bdcdd508ecde1ee7586 conf 1
+  2-of-3 built by ycashd-0, signed yewd then ycashd-2: 2f4b73287a594829c0fb6f41857e16e60d47f163ceddb1dfc62dd8290487a99a conf 1
+  2-of-3 built by ycashd-0, signed ycashd-2 then yewd: fa8fc4bcea151c787d6eb82cc7fe3760f1fa73463c8a4324c905015e537ed301 conf 1
+  2-of-3 built by yewd, signed ycashd-0 then ycashd-2: df1aaa6a0f2e56d2d5cddbc7f3ddf8df4701a7faf18470264c8a749f0af56243 conf 1
+  2-of-3 built by yewd, signed ycashd-2 then ycashd-0: 0179541444cd5ee94dc439b2f9f204588bbd3a739b50dcd613a170e018d35282 conf 1
+  2-of-3 built by ycashd-2, signed ycashd-0 then yewd: f3546b1c1ca3b65c9f376ae8ac5a2e0d31a156b3f42f62f6455c121daf38d674 conf 1
+  2-of-3 built by ycashd-2, signed yewd then ycashd-0: 420631441ad24bf4ab0baa8f1cc81b51bf461997d91312afeafa6a8929a4c191 conf 1
   REFUSED ycashd-2 pqmultisig_finalize 2: pqmultisig-incomplete: 1 of 2 signatures
   REFUSED ycashd-2 pqmultisig_finalize 2: pqmultisig-incomplete: 1 of 2 signatures
   REFUSED ycashd-2 pqmultisig_combine 2: pqmultisig-container-mismatch: the containers hold different transactions
-  REFUSED yewd     pqmultisig_newtx 2: pqmultisig-unknown-policy: this wallet has no policy record of rqk3WFm1WJJFdw4hPKea9sWZu4MozvhvRfXVtwHWnKtQjy28xBohS (pq
+  REFUSED yewd     pqmultisig_newtx 2: pqmultisig-unknown-policy: this wallet has no policy record of rqk41BdycP7rRDx4Gv65ydPg6LuRXUqrqHmB2DJzxLNxVq3C9Bu6q (pq
   REFUSED ycashd-0 pqmultisig_sign 2: pqmultisig-expired: expiry height 191, next block 192
   REFUSED ycashd-2 pqmultisig_create 2: pqmultisig-k-not-relayable: no node relays a spend with k above 5
-  REFUSED ycashd-2 pqmultisig_decode 2: pqmultisig-amount-mismatch: input 0, db79ed9b4cbe71a02a4261007ae7653b96fad081360c704b3d2a520e653a38de:1, holds 2.00 at a
-  REFUSED ycashd-2 pqmultisig_sign 2: pqmultisig-amount-mismatch: input 0, db79ed9b4cbe71a02a4261007ae7653b96fad081360c704b3d2a520e653a38de:1, holds 2.00 at a
+  REFUSED ycashd-2 pqmultisig_decode 2: pqmultisig-amount-mismatch: input 0, e1f6e984516dd60fc495a1434e5dce3d7feae3bb84d6fb034175e9e320b37ec0:1, holds 2.00 at a
+  REFUSED ycashd-2 pqmultisig_sign 2: pqmultisig-amount-mismatch: input 0, e1f6e984516dd60fc495a1434e5dce3d7feae3bb84d6fb034175e9e320b37ec0:1, holds 2.00 at a
   REFUSED ycashd-2 pqmultisig_sign 2: pqmultisig-amounts-unknown: this node did not find every coin of the container, so it cannot check the amounts; it does 
-  REFUSED yewd     pqmultisig_decode 2: pqmultisig-amount-mismatch: input 0, db79ed9b4cbe71a02a4261007ae7653b96fad081360c704b3d2a520e653a38de:1, holds 2.00 at a
-  REFUSED yewd     pqmultisig_sign 2: pqmultisig-amount-mismatch: input 0, db79ed9b4cbe71a02a4261007ae7653b96fad081360c704b3d2a520e653a38de:1, holds 2.00 at a
+  REFUSED yewd     pqmultisig_decode 2: pqmultisig-amount-mismatch: input 0, e1f6e984516dd60fc495a1434e5dce3d7feae3bb84d6fb034175e9e320b37ec0:1, holds 2.00 at a
+  REFUSED yewd     pqmultisig_sign 2: pqmultisig-amount-mismatch: input 0, e1f6e984516dd60fc495a1434e5dce3d7feae3bb84d6fb034175e9e320b37ec0:1, holds 2.00 at a
   REFUSED yewd     pqmultisig_sign 2: pqmultisig-amounts-unknown: this node did not find every coin of the container, so it cannot check the amounts; it does 
+  REFUSED yewd     pqmultisig_sign 2: pqmultisig-no-key: this wallet has none of the keys
+  REFUSED ycashd-2 pqmultisig_combine 2: pqmultisig-signature-invalid: rqf3WfccntEuTM9g2drk3AmybDGQfcxxCgJhXXicRrrpsv8KBNhKy
+  REFUSED yewd     pqmultisig_combine 2: pqmultisig-signature-invalid: rqf3WfccntEuTM9g2drk3AmybDGQfcxxCgJhXXicRrrpsv8KBNhKy
+  REFUSED ycashd-2 pqmultisig_sign 2: Error: Please enter the wallet passphrase with walletpassphrase first.
 STEP 2 PASS 6 spends, every maker and order, ycashd and yewd; YEW light seat taken by ycashd-0
-  ycashd-2 Bonsai rqb1beTtx2Am scheme 3 signatures {'used': 0, 'limit': 2097152, 'mode': 'regular', 'exact': True}
-  ycashd-2 Bonsai spend of 3 coins f60f5fd2ce77716ed12f7569f63493b831c03d98ed8561ed5cc7a416fe9ad429: 8090 bytes fee 27000 0.09s, signatures used 1
-  yewd Bonsai rqb1nPeajHya scheme 3 signatures None
-  DEFECT 4: yewd Bonsai address rqb1nPeajHyawruX7meXQSXaBECvbWUHo62DHZoUb8ESqdkCvL7R1 validate {'account': '', 'address': 'rqb1nPeajHyawruX7meXQSXaBECvbWUHo62DHZoUb8ESqdkCvL7R1', 'ismine': True, 'isscript': False, 'isvalid': True, 'iswatchonly': False, 'pqkeyhash': '4a95eb3a0a9940e257cd19a6a2ce7cd8816aadacdc90c4ca7fa269e9b90a3c6c', 'pqscheme': 3, 'pqschemename': 'Bonsai', 'scriptPubKey': '204a95eb3a0a9940e257cd19a6a2ce7cd8816aadacdc90c4ca7fa269e9b90a3c6c53c2'}
-  yewd Bonsai spend of 3 coins fb35e4aab9fd18a1193f6a2aec4dfabf9d6316f8f474165351cd48fa41a533d6: 8090 bytes fee 79500 0.36s, signatures used None
+  ycashd-2 Bonsai rqb2pC31xhRp scheme 3 signatures {'used': 0, 'limit': 2097152, 'mode': 'regular', 'exact': True}
+  ycashd-2 Bonsai spend of 3 coins b4d35a5f4aef1fb6207d1a78ace674b9269ecb12f4a0ad84b5a1eace5439e6ce: 8090 bytes fee 27000 0.10s, signatures used 1
+  yewd Bonsai rqb1hAbHZpDr scheme 3 signatures None
+  DEFECT 4: yewd Bonsai address rqb1hAbHZpDrvK9mHzWCBBJ3928dbr6WYAkndT86QDeM5BGdPAc1r validate {'account': '', 'address': 'rqb1hAbHZpDrvK9mHzWCBBJ3928dbr6WYAkndT86QDeM5BGdPAc1r', 'ismine': True, 'isscript': False, 'isvalid': True, 'iswatchonly': False, 'pqkeyhash': '3eb8aa7f8f195326bb3e3969fd97d6264b621c978e31a2de5333eb274386eba5', 'pqscheme': 3, 'pqschemename': 'Bonsai', 'scriptPubKey': '203eb8aa7f8f195326bb3e3969fd97d6264b621c978e31a2de5333eb274386eba553c2'}
+  yewd Bonsai spend of 3 coins 35c1d36b4e56b73bed8624fc38fcec3aadb2af0531b7e47fc3a3c4c7b1a9c863: 8090 bytes fee 79500 0.30s, signatures used None
   DEFECT 4: yewd Bonsai spend: signature count None, mined True
-  ycashd-4 Bonsai spend of 3 coins 9251153bb389ad1ddd6da9413c115b145be0557c97dc019755230a3d5e9656fd: 8090 bytes fee 27000 0.09s, signatures used 1
+  ycashd-4 Bonsai spend of 3 coins c22dd0dc9ba4f67a45eebda66400b83a103d4ecc7ca6886ef586b42136b3a829: 8090 bytes fee 27000 0.11s, signatures used 1
   restored ycashd-4: next Bonsai rqb1gMoWditk (first was rqb2UmbgopL8), first key {'used': 1024, 'limit': 2097152, 'mode': 'regular', 'exact': False}
   DEFECT 4: CL-18 Bonsai merge of 3 coins: yewd (8090, 79500), ycashd (8090, 27000) (bytes, fee)
   DEFECT 4: restore: the first Bonsai key counts 1024 after one signature on the chain; bonsai.md BZ-4 step 4 says chain count + 1,024 = 1,025
 STEP 4 FAIL receive + spend on ycashd and yewd; restore on ycashd-4; limit field shown (the half-limit warning needs a test limit, not reachable on a node)
   REFUSED ycashd-0 getcoinbasetemplatefor 6: a multisig address cannot receive a coinbase
-  N-2 rqk3iWXffpPG: 8 utxos, 14 txids, balance 1449934000 received 2649934000
+  N-2 rqk2MrNmdt5h: 8 utxos, 14 txids, balance 1449934000 received 2649934000
   N-2 rqb2UmbgopL8: 0 utxos, 4 txids, balance 0 received 150000000
 Starting insecure server
-  CL-22 GetAddressUtxos rqk3iWXffpPG: exit 0, 8 items (node 8)
-  CL-22 GetTaddressTxids rqk3iWXffpPG: exit 0, 14 items (node 14)
+  CL-22 GetAddressUtxos rqk2MrNmdt5h: exit 0, 8 items (node 8)
+  CL-22 GetTaddressTxids rqk2MrNmdt5h: exit 0, 14 items (node 14)
   CL-22 GetAddressUtxos rqb2UmbgopL8: exit 0, 0 items (node 0)
   CL-22 GetTaddressTxids rqb2UmbgopL8: exit 0, 4 items (node 4)
 STEP 6 PASS CL-23e template for rqb..., rqk... refused; N-2 lookups on node 0; CL-22 with LWD_BIN
@@ -84,7 +88,7 @@ BrokenPipeError: [Errno 32] Broken pipe
 During handling of the above exception, another exception occurred:
 
 Traceback (most recent call last):
-  File "$WORKSPACE/wt/b7-cl24-yew/scripts/real-run/beta7/cl24_run.py", line 535, in <module>
+  File "$WORKSPACE/wt/b7-cl24-yew/scripts/real-run/beta7/cl24_run.py", line 561, in <module>
     CL24().main()
     ~~~~~~~~~~~^^
   File "$WORKSPACE/wt/b7-cl24-y6/qa/rpc-tests/test_framework/test_framework.py", line 180, in main

@@ -33,7 +33,7 @@
    "coins": 1,
    "bytes": 1693,
    "fee": 5500,
-   "signing_s": "0.01",
+   "signing_s": "0.02",
    "full_signatures": 1,
    "accepted": {
     "ycashd-0": true,
@@ -41,7 +41,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "a79e05ec89995ccdc5649a595f7f18c8601a18087d72bbf4f919e565f3046497"
+   "txid": "ced4f330b74e00ea376f78cbf2276237563fad2be2874dab1d93ecfc23bd42d9"
   },
   {
    "op_secs_reported": true,
@@ -58,7 +58,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "af7c125a5921946ea0907c145519e7174c57c9cd44ce482e8081f145cced588c"
+   "txid": "7b7ace325aaa4780990665cf020bd7dd0346916e4f8642a4d8d3db2be7199ced"
   },
   {
    "op_secs_reported": true,
@@ -67,7 +67,7 @@
    "coins": 50,
    "bytes": 3702,
    "fee": 12500,
-   "signing_s": "0.01",
+   "signing_s": "0.02",
    "full_signatures": 1,
    "accepted": {
     "ycashd-0": true,
@@ -75,7 +75,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "6d5da965c7ea0e035c2936e2e4b39049a08c440d9b70cbdbbb380d9e6280efce"
+   "txid": "dda292f8456ec6e0f24326788688fb350eb7fa7695d320d3c060d14012dd85ee"
   },
   {
    "op_secs_reported": true,
@@ -84,7 +84,7 @@
    "coins": 1,
    "bytes": 8054,
    "fee": 27000,
-   "signing_s": "0.25",
+   "signing_s": "0.58",
    "full_signatures": 1,
    "accepted": {
     "ycashd-0": true,
@@ -92,7 +92,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "cde525751b2bc30b4ff716918c2fc8f73e7df3f89d6823890a83919947486e61"
+   "txid": "b18950ccdc09e6d4923cd24659f3df145f27d3c318b7ef39b7f2723fbe207800"
   },
   {
    "op_secs_reported": true,
@@ -101,7 +101,7 @@
    "coins": 10,
    "bytes": 8423,
    "fee": 28000,
-   "signing_s": "0.25",
+   "signing_s": "0.73",
    "full_signatures": 1,
    "accepted": {
     "ycashd-0": true,
@@ -109,7 +109,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "0ef64d49e3c5b8ab522a0db69c86a1f14d64c1ac6c428b9c4b6494806aa258b1"
+   "txid": "9409c1c1a92c0bd17826104b550709dbc70cd6edb90f81bc6429d6831a309c16"
   },
   {
    "op_secs_reported": true,
@@ -118,7 +118,7 @@
    "coins": 50,
    "bytes": 10063,
    "fee": 33500,
-   "signing_s": "0.25",
+   "signing_s": "0.63",
    "full_signatures": 1,
    "accepted": {
     "ycashd-0": true,
@@ -126,7 +126,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "181386aaec2c289d3448bb0098d73f09d1eec380253a342d29d6224fe25ee8fc"
+   "txid": "13eeaae5eb8399de8abbd33c494d5dd15c40d89bd2ab81e0e3287597a0fdb663"
   },
   {
    "op_secs_reported": true,
@@ -143,7 +143,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "f247c7697e90d11765d7471f3959e9ec707e7a638aee97778692f079907e4ed6"
+   "txid": "36c34766a6fbde5fe29ba08fdd0483407eb5562a99d96e6178c14e5fe3ab49f2"
   },
   {
    "op_secs_reported": true,
@@ -152,7 +152,7 @@
    "coins": 10,
    "bytes": 2062,
    "fee": 7000,
-   "signing_s": "0.07",
+   "signing_s": "0.11",
    "full_signatures": 1,
    "accepted": {
     "ycashd-0": true,
@@ -160,7 +160,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "9deac22828af91da4f8f2e413f21d7c37959ef714ab4d0ad190db41391b6bd0a"
+   "txid": "452081ff2e980ee1bd20e3c46f4daa6fdc3767f33291fa34bb01ec050ffe7094"
   },
   {
    "op_secs_reported": true,
@@ -169,7 +169,7 @@
    "coins": 50,
    "bytes": 3702,
    "fee": 12500,
-   "signing_s": "0.28",
+   "signing_s": "0.27",
    "full_signatures": 1,
    "accepted": {
     "ycashd-0": true,
@@ -177,7 +177,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "ffa3d7494e19063a8368601bd4c09409140920d986f6d965323250b3c925b11d"
+   "txid": "64ad53b003b6845b169b313164479df5e357ded02cd9af1a5353f5e57d3d3d2c"
   },
   {
    "op_secs_reported": true,
@@ -186,7 +186,7 @@
    "coins": 1,
    "bytes": 8054,
    "fee": 27000,
-   "signing_s": "0.64",
+   "signing_s": "0.83",
    "full_signatures": 1,
    "accepted": {
     "ycashd-0": true,
@@ -194,7 +194,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "acd5fc9522961fb593049499c62f18c4f3800d081ccc0ecb4e6baf7e16413e73"
+   "txid": "f4ef7f8aec9d62e72999e2f02f32f7d26459c46c6ab4fa181feb852585068c91"
   },
   {
    "op_secs_reported": true,
@@ -203,7 +203,7 @@
    "coins": 10,
    "bytes": 8423,
    "fee": 28000,
-   "signing_s": "1.22",
+   "signing_s": "1.64",
    "full_signatures": 1,
    "accepted": {
     "ycashd-0": true,
@@ -211,7 +211,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "b63ff5433f953de85c60a1f23d3bc802a091acbdced50dd574ca552ce2c52a34"
+   "txid": "b134e388ec627ef15e7dc85e20c9b7eaade72256b3faf8e070e7b6416112a29a"
   },
   {
    "op_secs_reported": true,
@@ -220,7 +220,7 @@
    "coins": 50,
    "bytes": 10063,
    "fee": 33500,
-   "signing_s": "3.82",
+   "signing_s": "5.38",
    "full_signatures": 1,
    "accepted": {
     "ycashd-0": true,
@@ -228,7 +228,7 @@
     "ycashd-2": true,
     "ycash-dd": true
    },
-   "txid": "62dc477783aefa3353bc0e5c4fd760416096a3137bdbdcd25539997d2b2a244e"
+   "txid": "d877921e9607949d623b8c5cf759a47e6564069fa734dc20bb7447cf308c5b33"
   },
   {
    "wallet": "ycashd-2",
@@ -236,10 +236,10 @@
    "coins": 3,
    "bytes": 8090,
    "fee": 27000,
-   "signing_s": "0.09",
+   "signing_s": "0.10",
    "full_signatures": 1,
    "accepted": true,
-   "txid": "f60f5fd2ce77716ed12f7569f63493b831c03d98ed8561ed5cc7a416fe9ad429"
+   "txid": "b4d35a5f4aef1fb6207d1a78ace674b9269ecb12f4a0ad84b5a1eace5439e6ce"
   },
   {
    "wallet": "yewd",
@@ -247,10 +247,10 @@
    "coins": 3,
    "bytes": 8090,
    "fee": 79500,
-   "signing_s": "0.36",
+   "signing_s": "0.30",
    "full_signatures": 1,
    "accepted": true,
-   "txid": "fb35e4aab9fd18a1193f6a2aec4dfabf9d6316f8f474165351cd48fa41a533d6"
+   "txid": "35c1d36b4e56b73bed8624fc38fcec3aadb2af0531b7e47fc3a3c4c7b1a9c863"
   },
   {
    "wallet": "ycashd-4",
@@ -258,16 +258,16 @@
    "coins": 3,
    "bytes": 8090,
    "fee": 27000,
-   "signing_s": "0.09",
+   "signing_s": "0.11",
    "full_signatures": 1,
    "accepted": true,
-   "txid": "9251153bb389ad1ddd6da9413c115b145be0557c97dc019755230a3d5e9656fd"
+   "txid": "c22dd0dc9ba4f67a45eebda66400b83a103d4ecc7ca6886ef586b42136b3a829"
   }
  ],
  "defects": [
   {
    "step": "4",
-   "text": "yewd Bonsai address rqb1nPeajHyawruX7meXQSXaBECvbWUHo62DHZoUb8ESqdkCvL7R1 validate {'account': '', 'address': 'rqb1nPeajHyawruX7meXQSXaBECvbWUHo62DHZoUb8ESqdkCvL7R1', 'ismine': True, 'isscript': False, 'isvalid': True, 'iswatchonly': False, 'pqkeyhash': '4a95eb3a0a9940e257cd19a6a2ce7cd8816aadacdc90c4ca7fa269e9b90a3c6c', 'pqscheme': 3, 'pqschemename': 'Bonsai', 'scriptPubKey': '204a95eb3a0a9940e257cd19a6a2ce7cd8816aadacdc90c4ca7fa269e9b90a3c6c53c2'}"
+   "text": "yewd Bonsai address rqb1hAbHZpDrvK9mHzWCBBJ3928dbr6WYAkndT86QDeM5BGdPAc1r validate {'account': '', 'address': 'rqb1hAbHZpDrvK9mHzWCBBJ3928dbr6WYAkndT86QDeM5BGdPAc1r', 'ismine': True, 'isscript': False, 'isvalid': True, 'iswatchonly': False, 'pqkeyhash': '3eb8aa7f8f195326bb3e3969fd97d6264b621c978e31a2de5333eb274386eba5', 'pqscheme': 3, 'pqschemename': 'Bonsai', 'scriptPubKey': '203eb8aa7f8f195326bb3e3969fd97d6264b621c978e31a2de5333eb274386eba553c2'}"
   },
   {
    "step": "4",
