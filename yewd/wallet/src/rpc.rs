@@ -82,6 +82,7 @@ pub fn served(method: &str) -> bool {
         || crate::merge::SERVED.contains(&method)
         || crate::bytype::SERVED.contains(&method)
         || crate::watch::SERVED.contains(&method)
+        || crate::multisig::SERVED.contains(&method)
 }
 
 /// Every served wallet method, S1's reads and S2's builders.
@@ -100,6 +101,7 @@ pub fn all_served() -> Vec<&'static str> {
         .chain(crate::merge::SERVED)
         .chain(crate::bytype::SERVED)
         .chain(crate::watch::SERVED)
+        .chain(crate::multisig::SERVED)
         .copied()
         .collect()
 }
@@ -232,6 +234,18 @@ fn hash_hex(b: &[u8]) -> String {
 /// `PQ_BALANCE_SCHEMES`): SLH-DSA-SHA2-128s, then FN-DSA-512.
 pub(crate) use yew_core::build::any_to_any::PQ_BALANCE_SCHEMES;
 
+/// A split's post-quantum part by scheme (index = scheme byte), as the beta7 node counts it (ycash6
+/// `PQSchemeOfScript`): Falcon multisig in scheme 2 (every signature of its spend is Falcon), Bonsai
+/// in scheme 3.
+pub(crate) fn pq_by_scheme(s: &yew_core::build::any_to_any::TypeSplit) -> [i64; 4] {
+    [0, s.pq[1], s.pq[2], s.bonsai]
+}
+
+/// The post-quantum part of [`pq_by_scheme`]: schemes 1, 2 and 3.
+pub(crate) fn pq_sum(v: &[i64; 4]) -> i64 {
+    v[1] + v[2] + v[3]
+}
+
 /// ycashd's `PQSchemeName`: the registry's names, `"unknown"` for anything else.
 pub(crate) fn pq_scheme_name(scheme: u8) -> &'static str {
     ykeys::pq_scheme_name(scheme).unwrap_or("unknown")
@@ -324,12 +338,12 @@ impl Wallet {
     /// `GetAvailableCredit` of one wallet transaction and its post-quantum part by scheme (index
     /// = scheme byte): the `TX_PQPKH` outputs among the counted ones (ycashd's `GetWalletBalanceSplit`, beta2
     /// item 15).
-    fn available_credit_split(&self, txid: &str, asof: Option<u32>) -> (i64, [i64; 3]) {
+    fn available_credit_split(&self, txid: &str, asof: Option<u32>) -> (i64, [i64; 4]) {
         let Some(p) = self.parsed(txid) else {
-            return (0, [0; 3]);
+            return (0, [0; 4]);
         };
         if self.immature(p.coinbase, self.tx_depth(txid, asof)) {
-            return (0, [0; 3]);
+            return (0, [0; 4]);
         }
         // the split by type: the YEW core's (one implementation with the app, beta2 D-8)
         let mut split = yew_core::build::any_to_any::TypeSplit::default();
@@ -341,7 +355,17 @@ impl Wallet {
             }
             split.add(&o.script_pubkey, o.value);
         }
-        (split.transparent, split.pq)
+        (split.transparent, pq_by_scheme(&split))
+    }
+
+    /// The schemes a balance split reports, all of them, in order: 1 and 2, and 3 where the node has
+    /// Bonsai (ycash6 `PQBalanceSchemes`, beta7).
+    pub(crate) fn pq_balance_schemes(&self) -> Vec<u8> {
+        let mut v = PQ_BALANCE_SCHEMES.to_vec();
+        if self.chain.bonsai_activation.is_some() {
+            v.push(yew_core::pq::SCHEME_BONSAI);
+        }
+        v
     }
 
     /// `GetBalance(asOfHeight, ISMINE_SPENDABLE, min_depth)`.
@@ -477,6 +501,7 @@ impl Wallet {
             m if crate::legacy::SERVED.contains(&m) => self.legacy_call(node, m, p).await,
             m if crate::bytype::SERVED.contains(&m) => self.bytype_call(node, m, p).await,
             m if crate::watch::SERVED.contains(&m) => self.watch_call(node, m, p).await,
+            m if crate::multisig::SERVED.contains(&m) => self.multisig_call(node, m, p).await,
             _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "Method not found")),
         }
     }
@@ -800,9 +825,9 @@ impl Wallet {
     /// One pass (ycashd's GetWalletBalanceSplit, beta2 item 15): balance = the available credit
     /// of every trusted transaction, unconfirmed = that of every untrusted one in the mempool,
     /// each with its post-quantum part by scheme.
-    pub(crate) fn balance_split(&self) -> (i64, i64, [i64; 3], [i64; 3]) {
+    pub(crate) fn balance_split(&self) -> (i64, i64, [i64; 4], [i64; 4]) {
         let (mut balance, mut unconfirmed) = (0i64, 0i64);
-        let (mut pq_bal, mut pq_unc) = ([0i64; 3], [0i64; 3]);
+        let (mut pq_bal, mut pq_unc) = ([0i64; 4], [0i64; 4]);
         for t in self.st.wtx.keys() {
             let (sum, into) = if self.trusted(t, None) {
                 (&mut balance, &mut pq_bal)
@@ -824,9 +849,9 @@ impl Wallet {
     fn getwalletinfo(&self, p: &[Value]) -> Result<J, RpcError> {
         arity("getwalletinfo", p, 1)?;
         let (balance, unconfirmed, pq_bal, pq_unc) = self.balance_split();
-        let pq_total = |v: &[i64; 3]| v[1] + v[2];
+        let pq_total = pq_sum;
         let by_scheme = J::Arr(
-            PQ_BALANCE_SCHEMES
+            self.pq_balance_schemes()
                 .iter()
                 .map(|&s| {
                     J::obj()
@@ -1024,6 +1049,16 @@ impl Wallet {
         }
     }
 
+    /// Whether a Bonsai address may be made and paid at the next block (ycashd's
+    /// `IsPQFeatureUsable(BONSAI, next)`, `pqfeatures.bonsai.useheight`); never on mainnet.
+    pub(crate) fn bonsai_next(&self) -> bool {
+        self.network != yew_core::params::Network::Mainnet
+            && self
+                .chain
+                .bonsai_use
+                .is_some_and(|h| self.tip_height() as i64 + 1 >= i64::from(h))
+    }
+
     /// Hand out the next PQ key of `scheme`.
     pub(crate) fn new_pq(&mut self, scheme: u8) -> Result<PqKeyId, RpcError> {
         let index = self.st.pq_issued(scheme);
@@ -1073,7 +1108,7 @@ impl Wallet {
         arity("getnewaddress", p, 2)?;
         let second = p.get(1).filter(|v| !v.is_null());
         let typ = match p_str(p, 0)? {
-            Some(t @ ("p2pkh" | "pq" | "pqslh")) => {
+            Some(t @ ("p2pkh" | "pq" | "pqslh" | "pqbonsai")) => {
                 if second.is_some() {
                     return Err(invalid(
                         "the address type is given first, so there is no second argument (getnewaddress pq, or getnewaddress \"\" pq)",
@@ -1112,8 +1147,31 @@ impl Wallet {
             self.persist()?;
             return Ok(J::Str(addr));
         }
+        if typ == "pqbonsai" {
+            // beta7 (bonsai.md §4.4): a Bonsai (scheme 3) address; "pq" never means Bonsai
+            if !self.bonsai_next() {
+                return Err(invalid(
+                    "pqbonsai-not-active: Bonsai addresses can be made only once Bonsai is usable at the next block",
+                ));
+            }
+            let id = self.new_pq(yew_core::pq::SCHEME_BONSAI)?;
+            let addr = ykeys::encode_pq_yec(self.network, &id).ok_or_else(|| {
+                RpcError::new(code::WALLET_ERROR, "no Bonsai address on this network")
+            })?;
+            self.st.book.insert(
+                addr.clone(),
+                BookEntry {
+                    label: String::new(),
+                    purpose: "receive".into(),
+                },
+            );
+            self.persist()?;
+            return Ok(J::Str(addr));
+        }
         if typ != "p2pkh" {
-            return Err(invalid("type must be \"p2pkh\", \"pq\" or \"pqslh\""));
+            return Err(invalid(
+                "type must be \"p2pkh\", \"pq\", \"pqslh\" or \"pqbonsai\"",
+            ));
         }
         let h = self.new_external()?;
         let addr = ykeys::encode_p2pkh(self.network, &h);
@@ -2429,6 +2487,30 @@ impl Wallet {
             o.push("pqscheme", J::from(id.scheme as i64));
             o.push("pqschemename", J::Str(pq_scheme_name(id.scheme).into()));
             o.push("pqkeyhash", J::Str(hex::encode(id.hash)));
+        } else if let Ok(h) = ykeys::parse_pq_multisig_address(self.network, a) {
+            // beta7 N-3, MS §4.3 (ycash6 validateaddress): a Falcon multisig address; k and n are
+            // null where the wallet does not hold the policy
+            o.push("isvalid", J::Bool(true));
+            o.push("address", J::Str(a.into()));
+            o.push("address_type", J::Str("pqmultisig".into()));
+            o.push("type", J::Str("pqmultisig".into()));
+            o.push(
+                "ismine",
+                J::Bool(
+                    self.book
+                        .owns_script(&yew_core::script::pq_multisig_script(&h))
+                        .is_some(),
+                ),
+            );
+            o.push("isscript", J::Bool(false));
+            o.push("pqscheme", J::from(yew_core::pq::SCHEME_FN_DSA_512 as i64));
+            o.push(
+                "pqmultisig",
+                J::obj()
+                    .with("policyhash", hex::encode(h))
+                    .with("k", J::Null)
+                    .with("n", J::Null),
+            );
         } else if let Some(script) = parse_taddr_script(self.network, a)
             .filter(|_| ykeys::parse_pq_yec_address(self.network, a).is_err())
         {
@@ -2552,6 +2634,30 @@ pub(crate) fn yugen_deposit_pending(yugen: bool, expiry: u32, depth: i64, tip: u
 
 #[cfg(test)]
 mod tests {
+    /// CL-18 step 3: balances by type as the beta7 node counts them: Falcon multisig is
+    /// post-quantum (scheme 2), Bonsai is scheme 3, P2PKH is ECC.
+    #[test]
+    fn balances_by_type_count_multisig_as_falcon_and_bonsai_as_scheme_3() {
+        use yew_core::pq::{pqpkh_script, PqKeyId};
+        let mut split = yew_core::build::any_to_any::TypeSplit::default();
+        let key = |scheme| {
+            pqpkh_script(&PqKeyId {
+                scheme,
+                hash: [7; 32],
+            })
+            .unwrap()
+        };
+        split.add(&yew_core::script::p2pkh_script(&[1; 20]), 1);
+        split.add(&key(1), 10);
+        split.add(&key(2), 100);
+        split.add(&key(3), 1_000);
+        split.add(&yew_core::script::pq_multisig_script(&[2; 32]), 10_000);
+        let v = super::pq_by_scheme(&split);
+        assert_eq!(v, [0, 10, 10_100, 1_000]);
+        assert_eq!(super::pq_sum(&v), 11_110);
+        assert_eq!(split.transparent - super::pq_sum(&v), 1);
+    }
+
     #[test]
     fn a_skipped_deposit_is_pending_until_its_expiry() {
         let j = super::yugen_deposit_pending(true, 196, 0, 150).unwrap();

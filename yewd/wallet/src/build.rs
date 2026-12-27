@@ -54,6 +54,10 @@ pub struct Next {
     /// The Sapling no-deposit height the node reports (`getblockchaininfo.saplingNoDeposit`,
     /// [`crate::no_deposit`]); `None` where it has none.
     pub sapling_no_deposit: Option<u32>,
+    /// The next block may hold a shared post-quantum signature
+    /// (`getblockchaininfo.pqfeatures.sharedsignatures.nextblock`, beta7 SS §2.7): a client shares
+    /// only when the entry is present and true.
+    pub share: bool,
 }
 
 impl Next {
@@ -213,6 +217,7 @@ pub async fn next_block(node: &dyn Node) -> Result<Next, RpcError> {
         height,
         branch,
         sapling_no_deposit: crate::no_deposit::height_of(&info),
+        share: info["pqfeatures"]["sharedsignatures"]["nextblock"].as_bool() == Some(true),
     })
 }
 
@@ -692,6 +697,29 @@ impl Wallet {
         branch: u32,
         sapling: Option<yewd_proto::SaplingPart>,
     ) -> Result<String, RpcError> {
+        self.sign_inputs_hex_share(
+            tx, prevouts, keys, extra_own, path, cap, branch, sapling, false,
+        )
+        .await
+    }
+
+    /// [`Wallet::sign_inputs_hex`]; with `share`, the inputs of this wallet's post-quantum keys that
+    /// spend one script are signed with one shared signature (beta7 SS §2.8). The signer is asked to
+    /// share only when some such script has two or more inputs: a lone input is signed as before.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sign_inputs_hex_share(
+        &self,
+        tx: &Transaction,
+        prevouts: &[NodeCoin],
+        keys: &[KeyRef],
+        extra_own: &[OwnOutput],
+        path: GatePath,
+        cap: i64,
+        branch: u32,
+        sapling: Option<yewd_proto::SaplingPart>,
+        share: bool,
+    ) -> Result<String, RpcError> {
+        let share_pq = share && shares_a_script(prevouts, keys);
         let mut inputs = Vec::with_capacity(tx.vin.len());
         let mut signed = BTreeSet::new();
         for (i, (vin, p)) in tx.vin.iter().zip(prevouts).enumerate() {
@@ -749,6 +777,8 @@ impl Wallet {
             outflow_cap_zat: cap,
             preview,
             sapling,
+            share_pq,
+            bonsai_usable: self.bonsai_next(),
         };
         match self.signer.request(Request::Sign(req)) {
             Ok(Response::Signed(s)) => Ok(s.tx),
@@ -1218,6 +1248,19 @@ impl Wallet {
         }
     }
 
+    /// `FundScope::Kept` (ycash6 src/rpc/vault.cpp:817, used at :2530 and :2649, review LOW-2): a
+    /// build rebuilt after this wallet signed is not remembered, yet its fee coins stay locked as
+    /// every build's do, so the end of the call does not release them.
+    pub fn keep_fund_inputs(&mut self, tx: &Transaction) {
+        for i in &tx.vin {
+            let o = op_str(&i.prevout);
+            if let Some(scope) = self.fund_scope.as_mut() {
+                scope.remove(&o);
+            }
+            self.st.fund_scope.remove(&o);
+        }
+    }
+
     /// `RememberBuild`: the unsigned build of `templ` (the template input's scriptSig cleared).
     pub fn remember_build(&mut self, templ: &OutPoint, tx: &Transaction) -> Result<(), RpcError> {
         let mut t = tx.clone();
@@ -1240,6 +1283,27 @@ impl Wallet {
             .get(&op_str(templ))
             .and_then(|h| parse_hex_tx(h))
     }
+}
+
+/// Some post-quantum address is spent by two or more inputs, and every input that spends an address
+/// spent more than once is this wallet's key of it with an empty scriptSig still to sign (SS §2.2):
+/// groups the signer can share. A group already signed (a leader and its members given back) or
+/// with a foreign input is not asked for: its inputs are signed, or kept, one by one.
+pub fn shares_a_script(prevouts: &[NodeCoin], keys: &[KeyRef]) -> bool {
+    let mut groups: std::collections::BTreeMap<&[u8], (usize, bool)> = Default::default();
+    for (p, k) in prevouts.iter().zip(keys) {
+        if yew_core::pq::pq_coin_of(&p.script).is_some() {
+            let g = groups.entry(p.script.as_slice()).or_insert((0, true));
+            g.0 += 1;
+            let own = matches!(k, KeyRef::Pq { .. })
+                // Bonsai (scheme 3) shares too (the lead architect, 2026-12-26)
+                && yew_core::pq::pq_coin_of(&p.script)
+                    .is_some_and(|id| id.is_known() || id.scheme == yew_core::pq::SCHEME_BONSAI);
+            g.1 &= own;
+        }
+    }
+    let repeated: Vec<_> = groups.values().filter(|g| g.0 > 1).collect();
+    !repeated.is_empty() && repeated.iter().all(|g| g.1)
 }
 
 pub fn parse_hex_tx(h: &str) -> Option<Transaction> {
@@ -1300,5 +1364,65 @@ impl Wallet {
             all.extend(self.st.fund_scope.iter().cloned());
             self.end_fund_scope(all);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Pub(yewd_signer::Keystore);
+
+    impl crate::Signer for Pub {
+        fn public(
+            &self,
+            req: &yewd_proto::PublicRequest,
+        ) -> Result<yewd_proto::PublicBundle, String> {
+            self.0.public(req).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Review LOW-2 (ycash6 src/rpc/vault.cpp:2646-2649): the fee coins of a build rebuilt after
+    /// this wallet signed (not remembered) stay locked at the end of the call; any other coin the
+    /// call locked is released.
+    #[test]
+    fn a_kept_build_keeps_its_fee_coins_locked() {
+        let d = std::env::temp_dir().join(format!("yewd-kept-fee-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let net = yew_core::params::Network::Regtest;
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let mut w = Wallet::open(
+            &d,
+            net,
+            Box::new(Pub(yewd_signer::Keystore::from_mnemonic(net, phrase))),
+            0,
+        )
+        .unwrap();
+        let fee = OutPoint {
+            txid: [1; 32],
+            n: 0,
+        };
+        let other = OutPoint {
+            txid: [2; 32],
+            n: 1,
+        };
+        let mut tx = Transaction::new_v4();
+        tx.vin.push(TxIn::new(OutPoint {
+            txid: [3; 32],
+            n: 0,
+        }));
+        tx.vin.push(TxIn::new(fee));
+        {
+            let s = FundScope::open(&mut w);
+            for o in [fee, other] {
+                s.w.lock_coin(&o);
+                s.w.fund_scope.as_mut().unwrap().insert(op_str(&o));
+                s.w.st.fund_scope.insert(op_str(&o));
+            }
+            s.w.keep_fund_inputs(&tx);
+        }
+        assert!(w.st.locks.contains(&op_str(&fee)), "the kept fee coin");
+        assert!(!w.st.locks.contains(&op_str(&other)), "released");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

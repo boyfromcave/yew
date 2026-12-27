@@ -16,10 +16,7 @@ use yew_core::pq::PqKeyId;
 use crate::json::J;
 use crate::keys::{Owner, IMPORTED};
 use crate::node::Node;
-use crate::rpc::{
-    arity, format_money, invalid, p_bool, p_int, parse_taddr_script, pq_scheme_name,
-    PQ_BALANCE_SCHEMES,
-};
+use crate::rpc::{arity, format_money, invalid, p_bool, p_int, parse_taddr_script, pq_scheme_name};
 use crate::{code, RpcError, Wallet};
 
 pub const SERVED: &[&str] = &[
@@ -116,14 +113,14 @@ impl Wallet {
                 }
             }
         }
-        let (transparent, pq) = (split.transparent, split.pq);
+        let (transparent, pq) = (split.transparent, crate::rpc::pq_by_scheme(&split));
         let private: i64 = self
             .notes
             .iter()
             .filter(|n| !n.spent && self.depth(n.height) >= min)
             .map(|n| n.value as i64)
             .sum();
-        let pq_total = pq[1] + pq[2];
+        let pq_total = crate::rpc::pq_sum(&pq);
         Ok(J::obj()
             .with("transparent", format_money(transparent))
             .with("private", format_money(private))
@@ -133,7 +130,7 @@ impl Wallet {
             .with(
                 "pq_by_scheme",
                 J::Arr(
-                    PQ_BALANCE_SCHEMES
+                    self.pq_balance_schemes()
                         .iter()
                         .map(|&s| {
                             J::obj()

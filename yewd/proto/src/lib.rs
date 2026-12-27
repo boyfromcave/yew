@@ -100,6 +100,11 @@ pub const IMPORTED_CHAIN: u32 = 2;
 /// `index - IMPORTED_PQ_BASE` (`z_importpqkey`, a dump's `pqseed=` lines; S4), never a derivation.
 pub const IMPORTED_PQ_BASE: u32 = 0x8000_0000;
 
+/// A [`KeyRef::Pq`] index in `COSIGNER_PQ_BASE..IMPORTED_PQ_BASE` names the Falcon co-signer key
+/// `index - COSIGNER_PQ_BASE` (`pqmultisig_newkey`, MS 4.3): coins paid to its own `sqf…` address
+/// are the wallet's and spend as any post-quantum coin (ycash6 `PQKEY2_ROLE_COSIGNER`).
+pub const COSIGNER_PQ_BASE: u32 = 0x4000_0000;
+
 /// One transaction input as the signer sees it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignInput {
@@ -207,6 +212,17 @@ pub struct SignRequest {
     /// transparent digest covers it (ZIP-243's `hashShieldedSpends` / `hashShieldedOutputs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sapling: Option<SaplingPart>,
+    /// Shared post-quantum signatures (beta7 SS §2, ycash6 `src/script/pqshared.cpp`): the inputs
+    /// that spend one `TX_PQPKH` script are signed as one group, one signature for all of them.
+    /// The signer forms the groups again from the prevouts and signs only when every input of a
+    /// group is this wallet's key of that script; the bytes must carry empty scriptSigs there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_pq: bool,
+    /// Bonsai (scheme 3) is usable at the next block (ycashd's `IsPQFeatureUsable(BONSAI, next)`,
+    /// `getblockchaininfo.pqfeatures.bonsai.useheight`): without it a Bonsai input is refused
+    /// before its signature count is reserved, so a transaction the node would refuse uses none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bonsai_usable: bool,
 }
 
 /// The fee of a leaf transfer: `BASE_FEE + LEAF_PROOF_FEE` (yugen-spec 0.5.2 §2, §16.1; ycashd
@@ -534,6 +550,14 @@ pub enum DumpLine {
         index_text: String,
         rest: String,
     },
+    /// A Bonsai key, ycash6's line (`src/wallet/pqbonsai.cpp:387` `PQBonsaiDumpLine`):
+    /// `pqbonsai=3:<mode>:<index>:<seed hex> <time> pqsigcount=<used>:<exact> <comment>`, the key
+    /// text and the count filled in by the signer (`index` is the key reference's index).
+    PqBonsai {
+        index: u32,
+        time: String,
+        comment: String,
+    },
     /// `<the Sapling account's extended spending key> <rest>`.
     Sapling { rest: String },
     /// `# - recovery_phrase="<phrase>"`.
@@ -844,8 +868,72 @@ pub struct PqImportRequest {
     pub scheme: u8,
     /// The HD index the caller claims (`<scheme>:<index>:<seed>`), if any.
     pub index: Option<u32>,
-    /// 48 bytes, hex.
+    /// 48 bytes (60 for a Bonsai key, scheme 3), hex.
     pub seed: String,
+    /// A Bonsai key's mode (0 regular, 1 custody; ycash6 `DecodePQBonsaiKeyText`).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub mode: u8,
+    /// A Bonsai key's signatures used, as the line gives it (`pqsigcount=<used>:…`): the counter
+    /// starts above it and above any count the signer already holds, never lower.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigcount: Option<u64>,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// ycash6's `EncodePQBonsaiKeyText` (`src/pqkey.cpp:173`): `3:<mode>:<index>:<seed hex>`, the
+/// index `-1` for a key that is not this wallet's own derivation.
+pub fn encode_bonsai_key_text(mode: u8, index: Option<u32>, seed: &[u8]) -> String {
+    let i = index.map_or("-1".to_string(), |i| i.to_string());
+    format!("3:{mode}:{i}:{}", hex::encode(seed))
+}
+
+/// A Bonsai key text, ycash6's `DecodePQBonsaiKeyText` (`src/pqkey.cpp:188`).
+pub struct BonsaiKeyText {
+    pub mode: u8,
+    pub index: Option<u32>,
+    pub seed: Vec<u8>,
+}
+
+impl Drop for BonsaiKeyText {
+    fn drop(&mut self) {
+        for b in self.seed.iter_mut() {
+            // SAFETY: `b` is a valid, exclusively borrowed `u8`.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+    }
+}
+
+/// Parse `3:<mode>:<index>:<seed hex>` (ycash6 `src/pqkey.cpp:188`): its error texts.
+pub fn decode_bonsai_key_text(text: &str) -> Result<BonsaiKeyText, &'static str> {
+    let f: Vec<&str> = text.split(':').collect();
+    if f.len() != 4 {
+        return Err("a Bonsai key must be \"3:<mode>:<index>:<seed hex>\"");
+    }
+    if f[0] != "3" {
+        return Err("not a Bonsai key: the scheme must be 3");
+    }
+    let mode = match f[1] {
+        "0" => 0,
+        "1" => 1,
+        _ => return Err("the Bonsai mode must be 0 (regular) or 1 (custody)"),
+    };
+    let index = if f[2] == "-1" {
+        None
+    } else {
+        let ok = !f[2].is_empty() && f[2].bytes().all(|c| c.is_ascii_digit());
+        match f[2].parse::<u64>() {
+            Ok(i) if ok && i < u64::from(u32::MAX) => Some(i as u32),
+            _ => return Err("the Bonsai key index must be -1 or a number from 0 to 4294967294"),
+        }
+    };
+    if f[3].len() != 120 {
+        return Err("the Bonsai seed must be 60 bytes of hex");
+    }
+    let seed = hex::decode(f[3]).map_err(|_| "the Bonsai seed must be 60 bytes of hex")?;
+    Ok(BonsaiKeyText { mode, index, seed })
 }
 
 /// An imported post-quantum key.
@@ -1044,6 +1132,48 @@ pub enum Request {
     /// (not the signing core) with [`Response::Channel`]. A signer started with an inherited
     /// channel (`-channelfd`) refuses it on every socket connection.
     OpenChannel(OpenChannel),
+    /// `pqmultisig_newkey` and the key search of `pqmultisig_import` (beta7 CL-19, MS §4.4): the
+    /// public keys (hex) of the Falcon co-signer keys `from .. from + count`; answered with
+    /// [`Response::CosignerKeys`].
+    CosignerKeys(CosignerKeysRequest),
+    /// `pqmultisig_sign` (beta7 CL-19): the signer reads the container itself, checks its amounts
+    /// against the parents, refuses `preview-mismatch` when its own lines differ from `preview`,
+    /// and signs with its co-signer keys at `keys`; answered with [`Response::MultisigSigned`].
+    SignMultisig(MultisigSignRequest),
+}
+
+/// [`Request::CosignerKeys`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CosignerKeysRequest {
+    pub from: u32,
+    pub count: u32,
+}
+
+/// The most co-signer keys one [`Request::CosignerKeys`] derives.
+pub const MAX_COSIGNER_KEYS: u32 = 10_100;
+
+/// [`Request::SignMultisig`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultisigSignRequest {
+    /// The container, base64.
+    pub container: String,
+    /// The raw transactions (hex) that made the container's coins.
+    pub parents: Vec<String>,
+    /// The next block: height, branch ID, whether multisig is usable in it.
+    pub next_height: u64,
+    pub branch_id: u32,
+    pub multisig: bool,
+    /// The co-signer key indexes to sign with.
+    pub keys: Vec<u32>,
+    /// The lines the façade shows (`MultisigDraftView::lines`, amounts checked).
+    pub preview: Vec<String>,
+}
+
+/// [`Response::MultisigSigned`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultisigSigned {
+    pub container: String,
+    pub added: u32,
 }
 
 /// [`Request::OpenChannel`].
@@ -1129,6 +1259,9 @@ pub enum Response {
     YugenRecipientKey(YugenRecipient),
     /// [`Request::OpenChannel`] was granted.
     Channel(ChannelOpened),
+    /// [`Request::CosignerKeys`]: the public keys, hex, in index order.
+    CosignerKeys(Vec<String>),
+    MultisigSigned(MultisigSigned),
     Refused(Refusal),
 }
 

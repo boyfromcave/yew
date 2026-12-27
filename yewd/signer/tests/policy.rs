@@ -101,6 +101,8 @@ fn request(tx: &Transaction, inputs: Vec<SignInput>, own: Vec<OwnOutput>, cap: i
         outflow_cap_zat: cap,
         preview,
         sapling: None,
+        share_pq: false,
+        bonsai_usable: true,
     }
 }
 

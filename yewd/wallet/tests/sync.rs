@@ -878,3 +878,100 @@ async fn z_validateaddress_answers_a_post_quantum_address_as_ycashd() {
         }
     }
 }
+
+/// beta7 N-3 (MS §4.3): `z_validateaddress` of a Falcon multisig address (`sqk…`, `tqk…`, `rqk…`)
+/// answers ycashd's fields: `address_type` and `type` "pqmultisig", `isscript` false, scheme 2,
+/// and the policy hash with k and n null where the wallet does not hold the policy. Another
+/// network's prefix is not valid here.
+#[tokio::test]
+async fn z_validateaddress_answers_a_multisig_address() {
+    let h = [0x5cu8; 32];
+    let expect = |a: &str| {
+        format!(
+            r#"{{"isvalid":true,"address":"{a}","address_type":"pqmultisig","type":"pqmultisig","ismine":false,"isscript":false,"pqscheme":2,"pqmultisig":{{"policyhash":"{}","k":null,"n":null}}}}"#,
+            hex::encode(h)
+        )
+    };
+    for (net, prefix) in [
+        (Network::Mainnet, "sqk"),
+        (Network::Testnet, "tqk"),
+        (Network::Regtest, "rqk"),
+    ] {
+        let dn = dir(&format!("zvalidate-ms-{}", net.chain_name()));
+        let w = Wallet::open(
+            &dn,
+            net,
+            Box::new(TestSigner(yewd_signer::Keystore::from_mnemonic(
+                net, PHRASE,
+            ))),
+            0,
+        )
+        .unwrap();
+        let a = yew_core::keys::encode_pq_multisig(net, &h);
+        assert!(a.starts_with(prefix), "{a}");
+        assert_eq!(w.z_validateaddress(&[json!(a)]).unwrap().text(), expect(&a));
+        for other in [Network::Mainnet, Network::Testnet, Network::Regtest] {
+            if other != net {
+                let b = yew_core::keys::encode_pq_multisig(other, &h);
+                assert_eq!(
+                    w.z_validateaddress(&[json!(b)]).unwrap().text(),
+                    r#"{"isvalid":false}"#,
+                    "{b} on {}",
+                    net.chain_name()
+                );
+            }
+        }
+    }
+}
+
+/// beta7, ycash6's form (src/wallet/rpcdump.cpp:471-486): `z_importpqkey "3:<mode>:<index>:<seed>"`
+/// imports a Bonsai key, also as a whole ycashd dump line (`pqbonsai=`, time, `pqsigcount=`,
+/// `# owner=`); the old `3:<seed>` form and a line whose owner is another key are refused.
+#[tokio::test]
+async fn z_importpqkey_imports_a_bonsai_key() {
+    let node = MockNode::default();
+    genesis(&node);
+    let d = dir("pqimport-bonsai");
+    let mut w = Wallet::open(&d, Network::Regtest, core_signer(&d.join("signer")), 0).unwrap();
+    let seed = [0x6bu8; yew_core::bonsai::SEED_SIZE];
+    let id =
+        yew_core::bonsai::BonsaiKey::from_seed(&seed, yew_core::bonsai::BonsaiMode::Regular).id();
+    let owner = hex::encode(id.to_bytes());
+    let refused = [
+        format!("3:{}", hex::encode(seed)),
+        format!("3:-1:{}", hex::encode(seed)),
+        format!("3:2:-1:{}", hex::encode(seed)),
+        format!(
+            "pqbonsai=3:0:-1:{} # owner=03{}",
+            hex::encode(seed),
+            "00".repeat(32)
+        ),
+    ];
+    for l in &refused {
+        let e = w
+            .call(&node, "z_importpqkey", &[json!(l), json!(false)])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.message, "invalid Bonsai key: \"3:<mode>:<index>:<120 hex>\"",
+            "{l}"
+        );
+    }
+    let line = format!(
+        "pqbonsai=3:0:-1:{} 2026-12-20T10:00:00Z pqsigcount=4096:0 # owner={owner}",
+        hex::encode(seed)
+    );
+    let r = call_json(&mut w, &node, "z_importpqkey", &[json!(line), json!(false)]).await;
+    let yec = yew_core::keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+    assert_eq!(r["scheme"], 3, "{r}");
+    assert_eq!(r["address"], yec.as_str(), "{r}");
+    assert!(w.st.book.contains_key(&yec));
+    assert!(w.book.pq_by_id(&id).is_some());
+    let store =
+        yew_core::store::Store::open(&d.join("signer").join("bonsai.sqlite").to_string_lossy())
+            .unwrap();
+    assert_eq!(
+        store.pq_sig_counter(&id).unwrap().unwrap().used,
+        4096 + yew_core::wallet::BONSAI_RESTORE_MARGIN
+    );
+}

@@ -2484,8 +2484,8 @@ impl SseDecode for crate::api::Balances {
         let mut var_pqCoins = <Vec<String>>::sse_decode(deserializer);
         let mut var_yecPqSlhZat = <i64>::sse_decode(deserializer);
         let mut var_yecPqFalconZat = <i64>::sse_decode(deserializer);
-        let mut var_yecStagedForMintZat = <i64>::sse_decode(deserializer);
         let mut var_yecPqBonsaiZat = <i64>::sse_decode(deserializer);
+        let mut var_yecStagedForMintZat = <i64>::sse_decode(deserializer);
         let mut var_yecMultisigZat = <i64>::sse_decode(deserializer);
         let mut var_yecPqTotalZat = <i64>::sse_decode(deserializer);
         return crate::api::Balances {
@@ -2507,8 +2507,8 @@ impl SseDecode for crate::api::Balances {
             pq_coins: var_pqCoins,
             yec_pq_slh_zat: var_yecPqSlhZat,
             yec_pq_falcon_zat: var_yecPqFalconZat,
-            yec_staged_for_mint_zat: var_yecStagedForMintZat,
             yec_pq_bonsai_zat: var_yecPqBonsaiZat,
+            yec_staged_for_mint_zat: var_yecStagedForMintZat,
             yec_multisig_zat: var_yecMultisigZat,
             yec_pq_total_zat: var_yecPqTotalZat,
         };
@@ -4230,8 +4230,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::Balances {
             self.pq_coins.into_into_dart().into_dart(),
             self.yec_pq_slh_zat.into_into_dart().into_dart(),
             self.yec_pq_falcon_zat.into_into_dart().into_dart(),
-            self.yec_staged_for_mint_zat.into_into_dart().into_dart(),
             self.yec_pq_bonsai_zat.into_into_dart().into_dart(),
+            self.yec_staged_for_mint_zat.into_into_dart().into_dart(),
             self.yec_multisig_zat.into_into_dart().into_dart(),
             self.yec_pq_total_zat.into_into_dart().into_dart(),
         ]
@@ -5463,8 +5463,8 @@ impl SseEncode for crate::api::Balances {
         <Vec<String>>::sse_encode(self.pq_coins, serializer);
         <i64>::sse_encode(self.yec_pq_slh_zat, serializer);
         <i64>::sse_encode(self.yec_pq_falcon_zat, serializer);
-        <i64>::sse_encode(self.yec_staged_for_mint_zat, serializer);
         <i64>::sse_encode(self.yec_pq_bonsai_zat, serializer);
+        <i64>::sse_encode(self.yec_staged_for_mint_zat, serializer);
         <i64>::sse_encode(self.yec_multisig_zat, serializer);
         <i64>::sse_encode(self.yec_pq_total_zat, serializer);
     }

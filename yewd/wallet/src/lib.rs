@@ -34,6 +34,7 @@ pub mod legacy;
 pub mod lockfrom;
 pub mod merge;
 pub mod mint;
+pub mod multisig;
 pub mod no_deposit;
 pub mod node;
 pub mod raw;
@@ -247,6 +248,9 @@ pub struct ChainFacts {
     /// (`getblockchaininfo.pqfeatures.bonsai.height`, its activation height, not `useheight`).
     /// `None` from a node without Bonsai ([`Wallet::coinbase_waived`]).
     pub bonsai_activation: Option<u32>,
+    /// From this height the node makes and relays Bonsai transactions
+    /// (`getblockchaininfo.pqfeatures.bonsai.useheight`, `IsPQFeatureUsable`); `None` without Bonsai.
+    pub bonsai_use: Option<u32>,
     /// The tip height at which the step heights were last asked for, whatever the answer: asked
     /// at most once per tip.
     pub pq_coinbase_tried_at: Option<u32>,
@@ -899,7 +903,10 @@ impl Wallet {
         self.book
             .extend(INTERNAL, self.st.issued.internal + WINDOW)?;
         let mut req = PublicRequest::default();
-        for scheme in [1u8, 2] {
+        // Bonsai keys (scheme 3) where the node has Bonsai and the network has its addresses
+        let bonsai = self.chain.bonsai_activation.is_some() && self.network != Network::Mainnet;
+        let schemes: &[u8] = if bonsai { &[1, 2, 3] } else { &[1, 2] };
+        for &scheme in schemes {
             let have = self
                 .st
                 .public
@@ -938,9 +945,35 @@ impl Wallet {
                 .ok_or("an imported public key is not 33 bytes")?;
             self.book.add_imported(i as u32, pk);
         }
+        self.add_cosigner_keys()?;
         // a key derived or imported now may be one a watched script pays: the key wins
         // (ycashd's IsMineInner), so that script's coins move from the watched to the own ones
         if self.watched_own() != watched_own {
+            self.rebuild();
+        }
+        Ok(())
+    }
+
+    /// The co-signer keys handed out (`pqmultisig_newkey`, an import's seats) as the wallet's own
+    /// post-quantum keys, so coins paid to their `sqf…` addresses are its coins (MS 4.3, MS-6a).
+    pub(crate) fn add_cosigner_keys(&mut self) -> Result<(), String> {
+        let mut added = false;
+        for (i, pk) in self.st.cosigners.pks.clone() {
+            let index = yewd_proto::COSIGNER_PQ_BASE + i;
+            if self
+                .book
+                .pq_key(yew_core::pq::SCHEME_FN_DSA_512, index)
+                .is_none()
+            {
+                self.book.add_pq(&yewd_proto::PqPublic {
+                    scheme: yew_core::pq::SCHEME_FN_DSA_512,
+                    index,
+                    pk,
+                })?;
+                added = true;
+            }
+        }
+        if added {
             self.rebuild();
         }
         Ok(())
@@ -976,8 +1009,9 @@ impl Wallet {
                 true
             }
             // an imported PQ key (index from IMPORTED_PQ_BASE) is no hand-out of the seed's chain:
-            // counting it asked the signer for two billion keys (vault_pq_wallet.py's importwallet)
-            Owner::Pq(s, i) if i >= self.st.pq_issued(s) && i < yewd_proto::IMPORTED_PQ_BASE => {
+            // counting it asked the signer for two billion keys (vault_pq_wallet.py's importwallet);
+            // nor is a co-signer key (from COSIGNER_PQ_BASE), which has its own counter
+            Owner::Pq(s, i) if i >= self.st.pq_issued(s) && i < yewd_proto::COSIGNER_PQ_BASE => {
                 self.st.set_pq_issued(s, i + 1);
                 true
             }
@@ -1416,6 +1450,9 @@ impl Wallet {
             .as_u64()
             .map(|h| h as u32);
         self.chain.bonsai_activation = info["pqfeatures"]["bonsai"]["height"]
+            .as_u64()
+            .and_then(|h| u32::try_from(h).ok());
+        self.chain.bonsai_use = info["pqfeatures"]["bonsai"]["useheight"]
             .as_u64()
             .and_then(|h| u32::try_from(h).ok());
         self.chain.upgrades = Some(upgrades_spec(&info["upgrades"]));

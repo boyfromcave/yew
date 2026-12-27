@@ -196,7 +196,8 @@ impl KeyBook {
         if let Some(h) = yew_core::script::p2pkh_hash(script) {
             return self.by_hash(&h).map(|k| Owner::T(k.chain, k.index));
         }
-        let id = yew_core::pq::pqpkh_of(script)?;
+        // scheme 3 (Bonsai) included: the book holds a Bonsai key only where the network has them
+        let id = yew_core::pq::pq_coin_of(script)?;
         self.pq_by_id(&id).map(|p| Owner::Pq(p.scheme, p.index))
     }
 }
@@ -217,7 +218,8 @@ pub fn script_address(network: Network, script: &[u8]) -> Option<String> {
     if let Some(h) = yew_core::script::p2sh_hash(script) {
         return Some(keys::encode_p2sh(network, &h));
     }
-    let id = yew_core::pq::pqpkh_of(script)?;
+    // a Bonsai script has its address where the network has one (`sqb…` is not made on mainnet)
+    let id = yew_core::pq::pq_coin_of(script)?;
     keys::encode_pq_yec(network, &id)
 }
 
@@ -241,18 +243,22 @@ mod tests {
     use super::*;
     use yew_core::keys::{Chain, KeyRing};
 
-    /// ycashd prints an address for `TX_PQPKH` of schemes 1 and 2, none for scheme 3.
+    /// ycashd (beta7) prints an address for `TX_PQPKH` of schemes 1, 2 and 3 (Bonsai, `rqb…`, none
+    /// on mainnet); a Bonsai script has no Yellowback address.
     #[test]
-    fn a_scheme_3_script_has_no_address() {
-        for (op_n, prefix) in [(0x51, Some("rqs")), (0x52, Some("rqf")), (0x53, None)] {
+    fn a_scheme_3_script_has_a_bonsai_address_and_no_yed_address() {
+        for (op_n, prefix, yed) in [
+            (0x51, Some("rqs"), true),
+            (0x52, Some("rqf"), true),
+            (0x53, Some("rqb"), false),
+        ] {
             let spk = [&[0x20][..], &[7; 32], &[op_n, 0xc2]].concat();
             let a = script_address(Network::Regtest, &spk);
             assert_eq!(a.as_deref().map(|a| &a[..3]), prefix);
-            assert_eq!(
-                yed_address(Network::Regtest, &spk).is_some(),
-                prefix.is_some()
-            );
+            assert_eq!(yed_address(Network::Regtest, &spk).is_some(), yed);
         }
+        let bonsai = [&[0x20][..], &[7; 32], &[0x53, 0xc2]].concat();
+        assert_eq!(script_address(Network::Mainnet, &bonsai), None);
     }
 
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";

@@ -707,14 +707,14 @@ class Balances {
   /// [`Balances::yec_pq_zat`] at FN-DSA-512 keys (`sqf…`, the Falcon holders), zat.
   final PlatformInt64 yecPqFalconZat;
 
+  /// [`Balances::yec_pq_zat`] at Bonsai keys (scheme 3, post-quantum), zat.
+  final PlatformInt64 yecPqBonsaiZat;
+
   /// YEC staged for mints in progress (`build::mint::staged_for_mint_zat`): the staged funding
   /// output of a mint funded from a post-quantum address or the private balance, locked to its
   /// mint row until the MINT spends it or the row lapses or fails. In no balance and never in a
   /// spendable total; shown on its own row.
   final PlatformInt64 yecStagedForMintZat;
-
-  /// [`Balances::yec_pq_zat`] at Bonsai keys (`tqb…`/`rqb…`, scheme 3; test networks only), zat.
-  final PlatformInt64 yecPqBonsaiZat;
 
   /// YEC at the Falcon multisig addresses the wallet follows (`sqk…`), confirmed, zat. Spent only
   /// through [`multisig_draft_new`]; never in a spendable total.
@@ -744,8 +744,8 @@ class Balances {
     required this.pqCoins,
     required this.yecPqSlhZat,
     required this.yecPqFalconZat,
-    required this.yecStagedForMintZat,
     required this.yecPqBonsaiZat,
+    required this.yecStagedForMintZat,
     required this.yecMultisigZat,
     required this.yecPqTotalZat,
   });
@@ -773,8 +773,8 @@ class Balances {
       pqCoins.hashCode ^
       yecPqSlhZat.hashCode ^
       yecPqFalconZat.hashCode ^
-      yecStagedForMintZat.hashCode ^
       yecPqBonsaiZat.hashCode ^
+      yecStagedForMintZat.hashCode ^
       yecMultisigZat.hashCode ^
       yecPqTotalZat.hashCode;
 
@@ -801,8 +801,8 @@ class Balances {
           pqCoins == other.pqCoins &&
           yecPqSlhZat == other.yecPqSlhZat &&
           yecPqFalconZat == other.yecPqFalconZat &&
-          yecStagedForMintZat == other.yecStagedForMintZat &&
           yecPqBonsaiZat == other.yecPqBonsaiZat &&
+          yecStagedForMintZat == other.yecStagedForMintZat &&
           yecMultisigZat == other.yecMultisigZat &&
           yecPqTotalZat == other.yecPqTotalZat;
 }

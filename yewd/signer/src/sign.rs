@@ -93,6 +93,10 @@ pub struct SignerCore {
     pub(crate) dir: std::path::PathBuf,
     /// Where `dump`, `backup` and `import_dump` may write and read (Y-W13 §5.4).
     pub exchange: Exchange,
+    /// yew-core's store of the Bonsai signature counters (`bonsai.sqlite` in the signer's
+    /// directory), opened at the first Bonsai signature. The only counter of the signer's Bonsai
+    /// keys: each signature is counted on disk there before it is made.
+    pub(crate) bonsai_counter: Mutex<Option<yew_core::store::Store>>,
 }
 
 /// Where the signer reads and writes the files a request names (`dump`, `backup`,
@@ -179,6 +183,8 @@ impl std::fmt::Debug for SignerCore {
 pub(crate) enum Derived {
     T(SecretKey, [u8; 33]),
     Pq(PqKey),
+    /// A Bonsai key (scheme 3, beta7 CL-18): signed only through yew-core's signature counter.
+    Bonsai(yew_core::bonsai::BonsaiKey),
 }
 
 impl SignerCore {
@@ -217,6 +223,7 @@ impl SignerCore {
             otag: Mutex::new(crate::yugenotag::OtagBook::new(dir)),
             dir: dir.to_path_buf(),
             exchange: Exchange::default(),
+            bonsai_counter: Mutex::new(None),
         })
     }
 
@@ -477,6 +484,8 @@ impl SignerCore {
             Request::SignAttestation(a) => self.sign_attestation(a).map(Response::Attestation),
             Request::CancelCosign(c) => self.cancel_cosign(c).map(Response::Cosign),
             Request::SignMessage(m) => self.sign_message(m).map(Response::MessageSig),
+            Request::CosignerKeys(c) => self.cosigner_keys(c).map(Response::CosignerKeys),
+            Request::SignMultisig(m) => self.sign_multisig(m).map(Response::MultisigSigned),
             Request::ImportKey(i) => self
                 .import_key(&i.wif, i.members.as_deref())
                 .map(Response::ImportedKey),
@@ -581,6 +590,19 @@ impl SignerCore {
                 Ok(Some(Derived::T(sk, pk)))
             }
             KeyRef::Pq { scheme, index } | KeyRef::PqOwner { scheme, index, .. }
+                if (yewd_proto::COSIGNER_PQ_BASE..yewd_proto::IMPORTED_PQ_BASE)
+                    .contains(&index) =>
+            {
+                if scheme != yew_core::pq::SCHEME_FN_DSA_512 {
+                    return no(refuse::KEY_MISMATCH, "a co-signer key is FN-DSA-512");
+                }
+                let keys = self.keys()?;
+                let root = &keys.as_ref().expect("checked").pq_root;
+                Ok(Some(Derived::Pq(
+                    root.cosigner_key(index - yewd_proto::COSIGNER_PQ_BASE),
+                )))
+            }
+            KeyRef::Pq { scheme, index } | KeyRef::PqOwner { scheme, index, .. }
                 if index >= yewd_proto::IMPORTED_PQ_BASE =>
             {
                 drop(self.keys()?);
@@ -597,20 +619,43 @@ impl SignerCore {
                             format!("no imported post-quantum key {index}"),
                         )
                     })?;
-                let mut seed: [u8; 48] = hex::decode(&e.seed)
-                    .ok()
-                    .and_then(|b| b.try_into().ok())
-                    .ok_or_else(|| (refuse::FAILED, "an imported seed".to_string()))?;
                 if e.scheme != scheme {
                     return no(
                         refuse::KEY_MISMATCH,
                         "the imported key is of another scheme",
                     );
                 }
+                if scheme == yew_core::pq::SCHEME_BONSAI {
+                    // an imported Bonsai key: signed only through yew-core's counter, by its id
+                    if self.network == Network::Mainnet {
+                        return no(refuse::KEY_MISMATCH, "mainnet has no Bonsai key");
+                    }
+                    let seed = zeroize::Zeroizing::new(
+                        hex::decode(&e.seed)
+                            .map_err(|_| (refuse::FAILED, "an imported seed".to_string()))?,
+                    );
+                    let key = crate::pqimported::bonsai_of(&seed, e.mode)
+                        .map_err(|err| (refuse::FAILED, format!("imported key {index}: {err}")))?;
+                    return Ok(Some(Derived::Bonsai(key)));
+                }
+                let mut seed: [u8; 48] = hex::decode(&e.seed)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| (refuse::FAILED, "an imported seed".to_string()))?;
                 let key = PqKey::from_seed(scheme, &seed)
                     .map_err(|err| (refuse::KEY_MISMATCH, format!("imported key {index}: {err}")));
                 keys::wipe(&mut seed);
                 Ok(Some(Derived::Pq(key?)))
+            }
+            KeyRef::Pq { scheme, index } if scheme == yew_core::pq::SCHEME_BONSAI => {
+                if self.network == Network::Mainnet {
+                    return no(refuse::KEY_MISMATCH, "mainnet has no Bonsai key");
+                }
+                let keys = self.keys()?;
+                let root = &keys.as_ref().expect("checked").pq_root;
+                Ok(Some(Derived::Bonsai(yew_core::bonsai::BonsaiKey::derive(
+                    root, index,
+                ))))
             }
             KeyRef::Pq { scheme, index } | KeyRef::PqOwner { scheme, index, .. } => {
                 let keys = self.keys()?;
@@ -629,6 +674,105 @@ impl SignerCore {
                 Ok(Some(Derived::Pq(key?)))
             }
         }
+    }
+
+    /// yew-core's store of the Bonsai signature counters (`bonsai.sqlite`), opened at first use.
+    pub(crate) fn bonsai_store(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<yew_core::store::Store>>, Refused> {
+        let mut guard = self
+            .bonsai_counter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let path = self.dir.join("bonsai.sqlite");
+            let store = yew_core::store::Store::open(&path.to_string_lossy())
+                .map_err(|e| (refuse::FAILED, format!("the Bonsai counter: {e}")))?;
+            *guard = Some(store);
+        }
+        Ok(guard)
+    }
+
+    /// ycash6's `RestorePQBonsaiCount` (`src/wallet/pqbonsai.cpp:372`): the counter of `id` is
+    /// started if it has none, then lifted to `given` (a dump's `pqsigcount=`) plus the restore
+    /// margin, never lowered. Returns the counter.
+    pub(crate) fn restore_bonsai_count(
+        &self,
+        id: &yew_core::pq::PqKeyId,
+        given: Option<u64>,
+        limit: u64,
+    ) -> Result<yew_core::store::PqSigCounter, Refused> {
+        let guard = self.bonsai_store()?;
+        let store = guard.as_ref().expect("opened");
+        let fail = |e: String| (refuse::FAILED, format!("the Bonsai counter: {e}"));
+        yew_core::wallet::start_bonsai_counter_in(store, id).map_err(|e| fail(e.to_string()))?;
+        if let Some(g) = given {
+            let floor = g
+                .saturating_add(yew_core::wallet::BONSAI_RESTORE_MARGIN)
+                .min(limit);
+            store
+                .note_pq_signatures(id, &[], |_| floor)
+                .map_err(|e| fail(e.to_string()))?;
+        }
+        store
+            .pq_sig_counter(id)
+            .map_err(|e| fail(e.to_string()))?
+            .ok_or_else(|| fail("no counter".into()))
+    }
+
+    /// The counter of `id`, if it has one.
+    pub(crate) fn bonsai_count(
+        &self,
+        id: &yew_core::pq::PqKeyId,
+    ) -> Result<Option<yew_core::store::PqSigCounter>, Refused> {
+        let guard = self.bonsai_store()?;
+        guard
+            .as_ref()
+            .expect("opened")
+            .pq_sig_counter(id)
+            .map_err(|e| (refuse::FAILED, format!("the Bonsai counter: {e}")))
+    }
+
+    /// The Bonsai counter store, opened and checked when `derived` has a Bonsai key: the next block
+    /// has post-quantum signatures (`branch_id`), and every Bonsai key has a counter (started as
+    /// yew-core starts one) with a signature left for each of its inputs. `None` without one.
+    fn bonsai_counter_for(
+        &self,
+        derived: &[Option<Derived>],
+        branch_id: u32,
+        bonsai_usable: bool,
+    ) -> Result<Option<std::sync::MutexGuard<'_, Option<yew_core::store::Store>>>, Refused> {
+        let mut wanted: std::collections::BTreeMap<[u8; 32], (PqKeyId, usize)> = Default::default();
+        for d in derived.iter().flatten() {
+            if let Derived::Bonsai(k) = d {
+                let id = k.id();
+                wanted.entry(id.hash).or_insert((id, 0)).1 += 1;
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        if !yew_core::params::pq_active(branch_id) {
+            return no(
+                refuse::GATE,
+                "pqbonsai-not-active: the next block has no post-quantum signatures",
+            );
+        }
+        if !bonsai_usable {
+            // below `pqfeatures.bonsai.useheight`: refused before any count is reserved
+            return no(
+                refuse::GATE,
+                "pqbonsai-not-active: Bonsai is not usable at the next block (below its use height)",
+            );
+        }
+        let guard = self.bonsai_store()?;
+        let store = guard.as_ref().expect("opened");
+        for (id, n) in wanted.values() {
+            yew_core::wallet::start_bonsai_counter_in(store, id)
+                .and_then(|_| yew_core::wallet::bonsai_signatures_left_in(store, id, *n))
+                .map_err(|e| (refuse::FAILED, format!("Bonsai key: {e}")))?;
+        }
+        Ok(Some(guard))
     }
 
     /// The public key of a BIP32 reference (`None` for any other kind).
@@ -733,6 +877,9 @@ impl SignerCore {
                 (None, Some(Derived::Pq(k))) => {
                     yew_core::pq::pqpkh_script(&k.id()).as_deref() == Some(&out.script_pubkey[..])
                 }
+                (None, Some(Derived::Bonsai(k))) => {
+                    yew_core::pq::pqpkh_script(&k.id()).as_deref() == Some(&out.script_pubkey[..])
+                }
                 _ => false,
             };
             if !ok {
@@ -804,8 +951,33 @@ impl SignerCore {
         };
         let ecdsa = hybrid_sign::ecdsa;
         let mut sighashes = vec![None; tx.vin.len()];
+        // shared signatures: the groups from the prevouts, never from the caller
+        let groups = if r.share_pq {
+            share_groups(r, &tx, &prevouts, &derived)?
+        } else {
+            Vec::new()
+        };
+        let in_group = |i: usize| groups.iter().any(|g| g.contains(&i));
+        // Bonsai inputs: every key's counter has a signature for each of its inputs before the
+        // first is made (a refusal later would have used up the earlier ones)
+        let counter = self.bonsai_counter_for(&derived, r.branch_id, r.bonsai_usable)?;
+        let mut group_keys: std::collections::BTreeMap<usize, PqKey> = Default::default();
+        let mut group_bonsai: std::collections::BTreeMap<usize, yew_core::bonsai::BonsaiKey> =
+            Default::default();
         for (i, d) in derived.into_iter().enumerate() {
             let Some(d) = d else { continue };
+            if in_group(i) {
+                match d {
+                    Derived::Pq(k) => {
+                        group_keys.insert(i, k);
+                    }
+                    Derived::Bonsai(k) => {
+                        group_bonsai.insert(i, k);
+                    }
+                    Derived::T(..) => {}
+                }
+                continue;
+            }
             let script = prevouts[i].clone();
             let amount = r.inputs[i].prevout.amount_zat;
             let digest = match (&r.inputs[i].key, d) {
@@ -848,6 +1020,20 @@ impl SignerCore {
                     tx.vin[i].script_sig = ss;
                     digest
                 }
+                (KeyRef::Pq { .. }, Derived::Bonsai(k)) => {
+                    let digest = digest_of(&tx, i, &script, &script, amount)?;
+                    let store = counter
+                        .as_deref()
+                        .and_then(|c| c.as_ref())
+                        .ok_or_else(|| (refuse::FAILED, "no Bonsai counter".to_string()))?;
+                    let mut s = yew_core::wallet::sign_bonsai_counted(store, &k, &digest)
+                        .map_err(|e| (refuse::FAILED, format!("input {i}: {e}")))?;
+                    s.signature.push(SIGHASH_ALL as u8);
+                    tx.vin[i].script_sig =
+                        yew_core::pq::pqpkh_script_sig(&s.signature, &s.public_key)
+                            .map_err(|e| (refuse::FAILED, e.to_string()))?;
+                    digest
+                }
                 (KeyRef::PqOwner { selector, .. }, Derived::Pq(k)) => {
                     let digest = digest_of(&tx, i, &script, &script, amount)?;
                     let mut sig = k.sign(&digest);
@@ -859,6 +1045,70 @@ impl SignerCore {
                 _ => return no(refuse::FAILED, "key kind and derivation disagree"),
             };
             sighashes[i] = Some(hex::encode(digest));
+        }
+        if !groups.is_empty() {
+            let spent: Vec<yew_core::tx::TxOut> = r
+                .inputs
+                .iter()
+                .zip(&prevouts)
+                .map(|(inp, script)| yew_core::tx::TxOut {
+                    value: inp.prevout.amount_zat,
+                    script_pubkey: script.clone(),
+                })
+                .collect();
+            // the message covers the proven Sapling part, which `tx` has not while it is signed
+            let mut whole = tx.clone();
+            if let Some(h) = &hybrid {
+                whole.shielded = h.shielded_summary()?;
+            }
+            let failed = |e: yew_core::tx::TxError| (refuse::FAILED, e.to_string());
+            for g in &groups {
+                if let Some(key) = group_bonsai.get(&g[0]) {
+                    let store = counter
+                        .as_deref()
+                        .and_then(|c| c.as_ref())
+                        .ok_or_else(|| (refuse::FAILED, "no Bonsai counter".to_string()))?;
+                    sign_bonsai_group(&mut whole, &spent, g, key, store, r.branch_id)?;
+                    continue;
+                }
+                let key = group_keys
+                    .get(&g[0])
+                    .ok_or_else(|| (refuse::FAILED, "a group without its key".to_string()))?;
+                yew_core::pq_shared::sign_group(&mut whole, &spent, key, r.branch_id)
+                    .map_err(failed)?;
+            }
+            // every leader checked again on the whole transaction
+            let shared = yew_core::pq_shared::compute(&whole, &spent)
+                .map_err(|e| (refuse::FAILED, e.to_string()))?
+                .ok_or_else(|| (refuse::FAILED, "no group after signing".to_string()))?;
+            for g in &groups {
+                if shared.roles[g[0]] != yew_core::pq_shared::PqShareRole::Leader
+                    || g[1..].iter().any(|&m| !shared.is_member(m))
+                {
+                    return no(
+                        refuse::FAILED,
+                        "the signed groups are not the requested ones",
+                    );
+                }
+                if group_bonsai.contains_key(&g[0]) {
+                    verify_bonsai_leader(&whole, &shared, g[0], &prevouts[g[0]], r.branch_id)?;
+                } else {
+                    yew_core::pq_shared::verify_leader(
+                        &whole,
+                        &shared,
+                        g[0],
+                        &prevouts[g[0]],
+                        r.branch_id,
+                    )
+                    .map_err(failed)?;
+                }
+                let d = yew_core::pq_shared::digest(&whole, &shared, &prevouts[g[0]], r.branch_id)
+                    .map_err(|e| (refuse::FAILED, e.to_string()))?;
+                for &i in g {
+                    sighashes[i] = Some(hex::encode(d));
+                }
+            }
+            tx.vin = whole.vin;
         }
         let out = hybrid_sign::finish_signed(hybrid, &tx, rand_core::OsRng)?;
         Ok(Signed {
@@ -1589,6 +1839,13 @@ pub(crate) fn owns_input(
                 Err("the script is not the TX_PQPKH of the named key".into())
             }
         }
+        (KeyRef::Pq { .. }, Derived::Bonsai(key)) => {
+            if yew_core::pq::pq_coin_of(script) == Some(key.id()) {
+                Ok(())
+            } else {
+                Err("the script is not the TX_PQPKH of the named Bonsai key".into())
+            }
+        }
         (KeyRef::PqOwner { selector, .. }, Derived::Pq(key)) => {
             let id: PqKeyId = key.id();
             if let Some(v) = vault::parse_vault(script) {
@@ -1619,7 +1876,144 @@ pub(crate) fn owns_input(
     }
 }
 
+/// `pq_shared::verify_leader` for a Bonsai leader (yew-core's checks schemes 1 and 2 only): the
+/// leader's public key is the script's, and its signature, marked `SIGHASH_PQ_SHARED`, verifies over
+/// the group's digest.
+fn verify_bonsai_leader(
+    tx: &Transaction,
+    shared: &yew_core::pq_shared::PqSharedData,
+    i: usize,
+    script: &[u8],
+    branch_id: u32,
+) -> Result<(), Refused> {
+    let bad = || {
+        (
+            refuse::FAILED,
+            format!("the Bonsai group's signature at input {i} does not verify"),
+        )
+    };
+    let (sig, pk) = yew_core::pq::parse_pqpkh_script_sig(&tx.vin[i].script_sig).ok_or_else(bad)?;
+    let id = yew_core::pq::pq_coin_of(script).ok_or_else(bad)?;
+    let (hash_type, sig) = sig.split_last().ok_or_else(bad)?;
+    if *hash_type != yew_core::pq_shared::SIGHASH_PQ_SHARED
+        || yew_core::pq::PqKeyId::of(id.scheme, &pk) != id
+    {
+        return Err(bad());
+    }
+    let digest = yew_core::pq_shared::digest(tx, shared, script, branch_id)
+        .map_err(|e| (refuse::FAILED, e.to_string()))?;
+    if yew_core::bonsai::verify(&pk, sig, &digest) != Ok(true) {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// `pq_shared::sign_group` for a Bonsai key: the group's one signature, counted in yew-core's
+/// counter before it is made, marked `SIGHASH_PQ_SHARED` on the leader `g[0]`, the members empty.
+fn sign_bonsai_group(
+    tx: &mut Transaction,
+    spent: &[yew_core::tx::TxOut],
+    g: &[usize],
+    key: &yew_core::bonsai::BonsaiKey,
+    store: &yew_core::store::Store,
+    branch_id: u32,
+) -> Result<(), Refused> {
+    fn failed(e: impl std::fmt::Display) -> Refused {
+        (refuse::FAILED, e.to_string())
+    }
+    let script = yew_core::pq::pqpkh_script(&key.id())
+        .ok_or_else(|| (refuse::FAILED, "no Bonsai script".to_string()))?;
+    let mut signed = tx.clone();
+    for (n, &i) in g.iter().enumerate() {
+        signed.vin[i].script_sig = if n == 0 {
+            vec![yew_core::script::op::OP_1]
+        } else {
+            Vec::new()
+        };
+    }
+    let shared = yew_core::pq_shared::compute(&signed, spent)
+        .map_err(failed)?
+        .filter(|s| s.roles[g[0]] == yew_core::pq_shared::PqShareRole::Leader)
+        .ok_or_else(|| (refuse::FAILED, "the Bonsai group has no leader".to_string()))?;
+    let digest =
+        yew_core::pq_shared::digest(&signed, &shared, &script, branch_id).map_err(failed)?;
+    let mut s = yew_core::wallet::sign_bonsai_counted(store, key, &digest)
+        .map_err(|e| (refuse::FAILED, format!("Bonsai group: {e}")))?;
+    s.signature.push(yew_core::pq_shared::SIGHASH_PQ_SHARED);
+    signed.vin[g[0]].script_sig = yew_core::pq::pqpkh_script_sig(&s.signature, &s.public_key)
+        .map_err(|e| (refuse::FAILED, e.to_string()))?;
+    verify_bonsai_leader(&signed, &shared, g[0], &script, branch_id)?;
+    *tx = signed;
+    Ok(())
+}
+
 /// The owner scriptSig of a V (selector 2 or 3) or an I (selector 3) around `sig ‖ hashtype`.
+/// The groups of a shared request (beta7 SS §2): the inputs of each `TX_PQPKH` script with two
+/// or more inputs, in input order, the lowest first (the leader). Formed from the bound prevouts,
+/// never from the caller. Refused: a path other than a YEC payment, a scriptSig already in the
+/// bytes of a group's input, a group input not signed with this wallet's key of that script (a
+/// foreign input), and a request with no group.
+fn share_groups(
+    r: &SignRequest,
+    tx: &Transaction,
+    prevouts: &[Vec<u8>],
+    derived: &[Option<Derived>],
+) -> Result<Vec<Vec<usize>>, Refused> {
+    if r.gate_path != GatePath::Yec {
+        return no(
+            refuse::GATE,
+            format!(
+                "shared signatures on the {:?} path: only a YEC payment shares",
+                r.gate_path
+            ),
+        );
+    }
+    let mut by_script: std::collections::BTreeMap<&[u8], Vec<usize>> = Default::default();
+    for (i, script) in prevouts.iter().enumerate() {
+        // Bonsai (scheme 3) shares too, from the Bonsai height (bonsai.md, PQ_BONSAI)
+        if yew_core::pq::pq_coin_of(script).is_some() {
+            by_script.entry(script.as_slice()).or_default().push(i);
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = by_script.into_values().filter(|g| g.len() > 1).collect();
+    groups.sort();
+    if groups.is_empty() {
+        return no(
+            refuse::MALFORMED,
+            "shared signatures asked, but no two inputs spend one post-quantum address",
+        );
+    }
+    for g in &groups {
+        for &i in g {
+            let owned = match (&r.inputs[i].key, &derived[i]) {
+                (KeyRef::Pq { .. }, Some(Derived::Pq(k))) => {
+                    yew_core::pq::pqpkh_script(&k.id()).as_deref() == Some(&prevouts[i][..])
+                }
+                (KeyRef::Pq { .. }, Some(Derived::Bonsai(k))) => {
+                    yew_core::pq::pqpkh_script(&k.id()).as_deref() == Some(&prevouts[i][..])
+                }
+                _ => false,
+            };
+            if !owned {
+                return no(
+                    refuse::FOREIGN_INPUT,
+                    format!(
+                        "input {i} ({}) spends a shared group's address but is not signed with this wallet's key of it",
+                        r.inputs[i].prevout.outpoint
+                    ),
+                );
+            }
+            if !tx.vin[i].script_sig.is_empty() {
+                return no(
+                    refuse::MALFORMED,
+                    format!("input {i} of a shared group has a scriptSig"),
+                );
+            }
+        }
+    }
+    Ok(groups)
+}
+
 pub fn owner_script_sig(
     script: &[u8],
     selector: u8,

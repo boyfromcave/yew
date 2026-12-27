@@ -31,7 +31,7 @@ export interface Balances {
   priceCents: string | null; priceMicroUsd: string | null; heldCount: number; syncHeight: number; yedSendMinZat: string;
   shieldedZat: string; shieldedSpendableZat: string; shieldedPendingZat: string; shieldedScannedHeight: number; shieldedSendable: boolean;
   /** YEC at the wallet's own post-quantum keys (in neither balance above), and its split by scheme (beta2 D-8). */
-  pqZat: string; pqSlhZat: string; pqFalconZat: string;
+  pqZat: string; pqSlhZat: string; pqFalconZat: string; pqBonsaiZat: string;
   /** YEC staged for mints in progress: locked to the mint, never in a spendable total. */
   stagedForMintZat: string;
   /** Why the server's fee terms were refused; while set, the FN-DSA-512 and YED balances cannot be computed (WEB-REAL LOW-5). */

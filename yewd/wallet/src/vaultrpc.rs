@@ -1801,6 +1801,8 @@ impl Wallet {
         }
         if !keep_signed {
             self.remember_build(&op, &tx)?;
+        } else {
+            self.keep_fund_inputs(&tx);
         }
         let required = set_view(node, &vp.set_id)
             .await?
@@ -2229,6 +2231,8 @@ impl Wallet {
         }
         if !keep_signed {
             self.remember_build(op, &tx)?;
+        } else {
+            self.keep_fund_inputs(&tx);
         }
         let sighash = sighash_set(&tx, 0, &coin, next.branch)?;
         let required = set_view(node, &ip.cancel_set_id)

@@ -17,7 +17,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use yew_core::keys;
-use yew_core::pq::{PqKey, SEED_SIZE};
+use yew_core::pq::SEED_SIZE;
 use yew_core::shielded_keys::SaplingAccount;
 use yewd_proto::{
     refuse, BackupRequest, DumpLine, DumpRequest, ImportDumpRequest, ImportDumpResult, ImportedKey,
@@ -138,13 +138,24 @@ fn read_dump(file: &Path, confined: bool) -> std::io::Result<String> {
 }
 
 /// `PqSeedRoot::derive` returns the keygen seed of `(scheme, index)`.
-fn own_seed(core: &SignerCore, scheme: u8, index: u32) -> Result<[u8; SEED_SIZE], Refused> {
+fn own_seed(
+    core: &SignerCore,
+    scheme: u8,
+    index: u32,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, Refused> {
     let keys = core.keys()?;
-    Ok(keys
-        .as_ref()
-        .expect("checked")
-        .pq_root
-        .derive(scheme, index))
+    let root = &keys.as_ref().expect("checked").pq_root;
+    if scheme == yew_core::pq::SCHEME_BONSAI {
+        let mut s = yew_core::bonsai::derive_seed(root, index)
+            .map_err(|e| (refuse::FAILED, e.to_string()))?;
+        let out = zeroize::Zeroizing::new(s.to_vec());
+        keys::wipe(&mut s);
+        return Ok(out);
+    }
+    let mut s: [u8; SEED_SIZE] = root.derive(scheme, index);
+    let out = zeroize::Zeroizing::new(s.to_vec());
+    keys::wipe(&mut s);
+    Ok(out)
 }
 
 impl SignerCore {
@@ -164,7 +175,7 @@ impl SignerCore {
     }
 
     /// The keygen seed of a post-quantum key reference (own or imported).
-    fn pq_seed_of(&self, scheme: u8, index: u32) -> Result<[u8; SEED_SIZE], Refused> {
+    fn pq_seed_of(&self, scheme: u8, index: u32) -> Result<zeroize::Zeroizing<Vec<u8>>, Refused> {
         if index >= IMPORTED_PQ_BASE {
             drop(self.keys()?);
             let store = self.pq_imported.lock().unwrap_or_else(|e| e.into_inner());
@@ -172,9 +183,16 @@ impl SignerCore {
                 .keys
                 .get((index - IMPORTED_PQ_BASE) as usize)
                 .ok_or_else(|| (refuse::KEY_NOT_HELD, format!("no imported key {index}")))?;
+            if e.scheme != scheme {
+                return no(
+                    refuse::KEY_MISMATCH,
+                    "the imported key is of another scheme",
+                );
+            }
             return hex::decode(&e.seed)
                 .ok()
-                .and_then(|b| b.try_into().ok())
+                .filter(|b| b.len() == crate::pqimported::seed_size(scheme))
+                .map(zeroize::Zeroizing::new)
                 .ok_or_else(|| (refuse::FAILED, "an imported seed".to_string()));
         }
         own_seed(self, scheme, index)
@@ -197,12 +215,41 @@ impl SignerCore {
                     index_text,
                     rest,
                 } => {
-                    let mut seed = self.pq_seed_of(*scheme, *index)?;
-                    out.push_str(&format!(
-                        "pqseed={scheme}:{index_text}:{} {rest}",
-                        hex::encode(seed)
+                    let seed = self.pq_seed_of(*scheme, *index)?;
+                    let h = zeroize::Zeroizing::new(hex::encode(&*seed));
+                    out.push_str(&format!("pqseed={scheme}:{index_text}:{} {rest}", *h));
+                }
+                DumpLine::PqBonsai {
+                    index,
+                    time,
+                    comment,
+                } => {
+                    let scheme = yew_core::pq::SCHEME_BONSAI;
+                    let seed = self.pq_seed_of(scheme, *index)?;
+                    let (mode, hd) = if *index >= IMPORTED_PQ_BASE {
+                        let store = self.pq_imported.lock().unwrap_or_else(|e| e.into_inner());
+                        let m = store
+                            .keys
+                            .get((*index - IMPORTED_PQ_BASE) as usize)
+                            .map_or(0, |e| e.mode);
+                        (m, None)
+                    } else {
+                        (0, Some(*index))
+                    };
+                    let id = crate::pqimported::bonsai_of(&seed, mode)
+                        .map_err(|e| (refuse::FAILED, e))?
+                        .id();
+                    let count = self.bonsai_count(&id)?;
+                    let text = zeroize::Zeroizing::new(yewd_proto::encode_bonsai_key_text(
+                        mode, hd, &seed,
                     ));
-                    keys::wipe(&mut seed);
+                    // ycash6 `PQBonsaiDumpLine` (src/wallet/pqbonsai.cpp:387)
+                    out.push_str(&format!(
+                        "pqbonsai={} {time} pqsigcount={}:{} {comment}",
+                        *text,
+                        count.map_or(0, |c| c.used),
+                        u8::from(count.is_some_and(|c| c.exact)),
+                    ));
                 }
                 DumpLine::Sapling { rest } => {
                     let ks = self.keystore();
@@ -230,25 +277,63 @@ impl SignerCore {
     /// One post-quantum key from its seed (`ImportPQKeySeed`): this seed's own key at `index`
     /// keeps its index; any other is stored as imported.
     fn add_pq(&self, scheme: u8, index: Option<u32>, seed: &[u8]) -> Result<PqImported, Refused> {
-        if seed.len() != SEED_SIZE {
+        if scheme == yew_core::pq::SCHEME_BONSAI {
+            // a Bonsai key carries its mode and count: only ycash6's `3:<mode>:<index>:<seed>`
             return no(
                 refuse::MALFORMED,
-                format!("the seed must be {SEED_SIZE} bytes of hex"),
+                "invalid Bonsai key: \"3:<mode>:<index>:<120 hex>\"",
             );
         }
-        let key = PqKey::from_seed(scheme, seed).map_err(|_| {
+        self.add_pq_key(scheme, 0, index, seed, None)
+    }
+
+    /// [`Self::add_pq`] of any scheme; a Bonsai key (`mode`, `sigcount`) gets its counter as
+    /// ycash6's `ImportPQBonsai` does (`src/wallet/pqbonsai.cpp:545`): started, then lifted above
+    /// the line's count, never lowered.
+    fn add_pq_key(
+        &self,
+        scheme: u8,
+        mode: u8,
+        index: Option<u32>,
+        seed: &[u8],
+        sigcount: Option<u64>,
+    ) -> Result<PqImported, Refused> {
+        let bonsai = scheme == yew_core::pq::SCHEME_BONSAI;
+        if bonsai && self.network == yew_core::params::Network::Mainnet {
+            return no(refuse::MALFORMED, "mainnet has no Bonsai key");
+        }
+        let size = crate::pqimported::seed_size(scheme);
+        if seed.len() != size {
+            return no(
+                refuse::MALFORMED,
+                format!("the seed must be {size} bytes of hex"),
+            );
+        }
+        let pkb = crate::pqimported::public_of(scheme, mode, seed).map_err(|_| {
             (
                 refuse::MALFORMED,
                 "invalid post-quantum key seed or index".to_string(),
             )
         })?;
-        let pk = hex::encode(key.public_key());
-        if let Some(i) = index.filter(|i| *i < IMPORTED_PQ_BASE) {
-            let mut own = own_seed(self, scheme, i)?;
-            let same = own[..] == seed[..];
-            keys::wipe(&mut own);
-            if same {
-                return Ok(PqImported {
+        let pk = hex::encode(&pkb);
+        let restore = |q: PqImported| -> Result<PqImported, Refused> {
+            if bonsai {
+                let limit = if mode == 1 {
+                    yew_core::bonsai::BonsaiMode::Custody
+                } else {
+                    yew_core::bonsai::BonsaiMode::Regular
+                }
+                .signature_limit();
+                let id = yew_core::pq::PqKeyId::of(scheme, &pkb);
+                self.restore_bonsai_count(&id, sigcount, limit)?;
+            }
+            Ok(q)
+        };
+        // the index is kept only where this seed makes this key at it (ycash6 quantum review F-1)
+        if let Some(i) = index.filter(|i| *i < IMPORTED_PQ_BASE && mode == 0) {
+            let own = own_seed(self, scheme, i)?;
+            if own[..] == seed[..] {
+                return restore(PqImported {
                     scheme,
                     index: i,
                     own: true,
@@ -261,14 +346,14 @@ impl SignerCore {
             .pq_imported
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .add(scheme, seed)
+            .add_mode(scheme, mode, seed)
             .map_err(|e| {
                 (
                     refuse::FAILED,
                     format!("Error adding the post-quantum key to the wallet: {e}"),
                 )
             })?;
-        Ok(PqImported {
+        restore(PqImported {
             scheme,
             index: IMPORTED_PQ_BASE + i,
             own: false,
@@ -283,10 +368,17 @@ impl SignerCore {
         let mut seed = hex::decode(&r.seed).map_err(|_| {
             (
                 refuse::MALFORMED,
-                format!("the seed must be {SEED_SIZE} bytes of hex"),
+                format!(
+                    "the seed must be {} bytes of hex",
+                    crate::pqimported::seed_size(r.scheme)
+                ),
             )
         })?;
-        let out = self.add_pq(r.scheme, r.index, &seed);
+        let out = if r.scheme == yew_core::pq::SCHEME_BONSAI {
+            self.add_pq_key(r.scheme, r.mode, r.index, &seed, r.sigcount)
+        } else {
+            self.add_pq(r.scheme, r.index, &seed)
+        };
         keys::wipe(&mut seed);
         out
     }
@@ -376,6 +468,57 @@ impl SignerCore {
                 };
                 if !own {
                     out.skipped_zkeys += 1;
+                }
+                continue;
+            }
+            if let Some(body) = w.strip_prefix("pqbonsai=") {
+                // ycash6 `ImportPQBonsai` (src/wallet/pqbonsai.cpp:545): the key, an optional time,
+                // an optional `pqsigcount=<used>:<0|1>`
+                let mut given = None;
+                let mut ok = true;
+                for (i, t) in v.iter().enumerate().skip(1) {
+                    if t.starts_with('#') {
+                        break;
+                    }
+                    if let Some(c) = t.strip_prefix("pqsigcount=") {
+                        match c.split_once(':') {
+                            Some((u, e)) if (e == "0" || e == "1") && given.is_none() => {
+                                match u.parse::<u64>() {
+                                    Ok(u) => given = Some(u),
+                                    Err(_) => ok = false,
+                                }
+                            }
+                            _ => ok = false,
+                        }
+                    } else if i != 1 {
+                        ok = false;
+                    }
+                }
+                // a comment's owner= must name the line's key (ycash6 review B-3)
+                let owner = v
+                    .iter()
+                    .skip_while(|t| !t.starts_with('#'))
+                    .find_map(|t| t.strip_prefix("owner="));
+                let named = |k: &yewd_proto::BonsaiKeyText| {
+                    owner.is_none_or(|o| {
+                        crate::pqimported::bonsai_of(&k.seed, k.mode)
+                            .is_ok_and(|b| hex::encode(b.id().to_bytes()) == o)
+                    })
+                };
+                match (ok, yewd_proto::decode_bonsai_key_text(body)) {
+                    (true, Ok(k)) if named(&k) => {
+                        match self.add_pq_key(
+                            yew_core::pq::SCHEME_BONSAI,
+                            k.mode,
+                            k.index,
+                            &k.seed,
+                            given,
+                        ) {
+                            Ok(q) => out.pq.push(q),
+                            Err(_) => bad = true,
+                        }
+                    }
+                    _ => bad = true,
                 }
                 continue;
             }

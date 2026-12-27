@@ -1293,9 +1293,16 @@ impl Wallet {
             .collect();
         // the explicit fee against the cap and the recipients against the policy come before
         // any coin is looked at (an empty candidate list answers the same)
-        if let Err(e) =
-            plan::plan_pq_source::<KeyRef>(&[], source, &planned, fee, policy, rate, cap)
-        {
+        if let Err(e) = plan::plan_pq_source_sharing::<KeyRef>(
+            &[],
+            source,
+            &planned,
+            fee,
+            policy,
+            rate,
+            cap,
+            next.share,
+        ) {
             if e != PlanError::NoCoins {
                 return Err(plan_err(e));
             }
@@ -1353,7 +1360,9 @@ impl Wallet {
         let coinbase_value: i64 = coinbase_coins.iter().map(|c| c.value).sum();
         let short =
             |e: &PlanError| matches!(e, PlanError::NoCoins | PlanError::Insufficient { .. });
-        let mut first = plan::plan_pq_source(&coins, source, &planned, fee, policy, rate, cap);
+        let mut first = plan::plan_pq_source_sharing(
+            &coins, source, &planned, fee, policy, rate, cap, next.share,
+        );
         // the mature coinbase left out of this send (0 once it has joined the candidates)
         let mut coinbase_excluded = coinbase_value;
         if first.as_ref().is_err_and(short) && shielded_only && !coinbase_coins.is_empty() {
@@ -1361,7 +1370,9 @@ impl Wallet {
             // joins the candidates and the fee is settled anew
             coins.append(&mut coinbase_coins);
             coinbase_excluded = 0;
-            first = plan::plan_pq_source(&coins, source, &planned, fee, policy, rate, cap);
+            first = plan::plan_pq_source_sharing(
+                &coins, source, &planned, fee, policy, rate, cap, next.share,
+            );
         }
         let p = match first {
             Ok(p) => p,
@@ -1517,7 +1528,8 @@ impl Wallet {
             })
             .collect();
         let keys: Vec<KeyRef> = inputs.iter().map(|i| i.3).collect();
-        self.sign_inputs_hex(
+        // z_sendmany, z_mergetoaddress and z_shieldcoinbase share by themselves (N-5)
+        self.sign_inputs_hex_share(
             &tx,
             &prevouts,
             &keys,
@@ -1526,6 +1538,7 @@ impl Wallet {
             cap,
             next.branch,
             sapling,
+            next.share,
         )
         .await
     }

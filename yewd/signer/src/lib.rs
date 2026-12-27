@@ -15,6 +15,7 @@
 
 pub mod attest;
 pub mod imported;
+pub mod multisig;
 pub mod operator;
 pub mod pqimported;
 pub mod sapling;
@@ -512,12 +513,23 @@ pub fn public_from_seed(
             ));
         }
         for index in from..from.saturating_add(count) {
-            let key = PqKey::from_seed(scheme, &root.derive(scheme, index))
-                .map_err(|e| SignerError(format!("yewd-signer: scheme {scheme}: {e}")))?;
+            let pk = if scheme == yew_core::pq::SCHEME_BONSAI {
+                if network == Network::Mainnet {
+                    return err("yewd-signer: mainnet has no Bonsai key");
+                }
+                yew_core::bonsai::BonsaiKey::derive(&root, index)
+                    .public_key()
+                    .to_vec()
+            } else {
+                PqKey::from_seed(scheme, &root.derive(scheme, index))
+                    .map_err(|e| SignerError(format!("yewd-signer: scheme {scheme}: {e}")))?
+                    .public_key()
+                    .to_vec()
+            };
             pq.push(PqPublic {
                 scheme,
                 index,
-                pk: hex::encode(key.public_key()),
+                pk: hex::encode(pk),
             });
         }
     }

@@ -15,8 +15,9 @@
 //! form on [`Account`]. **Adapted** from yugen-ref `wallet.rs` (spec §4.5's address table, one
 //! hash earlier: the witness needs `rkh_d` itself).
 //!
-//! [`Account::from_seed`] builds the full account from a seed: test fixtures and the
-//! specification's vectors only. The engine binary never has a seed.
+//! [`Account::from_seed`] builds the full account from a seed: the engine ycashd runs (build
+//! feature `node-seed`, `-seedfd=N`), test fixtures and the specification's vectors. yewd's
+//! engine (the default build) never has a seed.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -169,8 +170,9 @@ pub struct Account {
 }
 
 impl Account {
-    /// Account 0 of `seed` on `network` (spec NET_*), with every key: **test fixtures and the
-    /// specification's vectors only**. `None` for a seed the spec refuses.
+    /// Account 0 of `seed` on `network` (spec NET_*), with every key: ycashd's engine (feature
+    /// `node-seed`), test fixtures and the specification's vectors. `None` for a seed the spec
+    /// refuses.
     pub fn from_seed(seed: &[u8], network: u8) -> Option<Self> {
         let k = keys::derive_account(seed, network, 0)?;
         let signer = Signer::from_seed(&k.falcon_seed);

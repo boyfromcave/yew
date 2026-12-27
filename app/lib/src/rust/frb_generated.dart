@@ -2558,8 +2558,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       pqCoins: dco_decode_list_String(arr[15]),
       yecPqSlhZat: dco_decode_i_64(arr[16]),
       yecPqFalconZat: dco_decode_i_64(arr[17]),
-      yecStagedForMintZat: dco_decode_i_64(arr[18]),
-      yecPqBonsaiZat: dco_decode_i_64(arr[19]),
+      yecPqBonsaiZat: dco_decode_i_64(arr[18]),
+      yecStagedForMintZat: dco_decode_i_64(arr[19]),
       yecMultisigZat: dco_decode_i_64(arr[20]),
       yecPqTotalZat: dco_decode_i_64(arr[21]),
     );
@@ -3714,8 +3714,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_pqCoins = sse_decode_list_String(deserializer);
     var var_yecPqSlhZat = sse_decode_i_64(deserializer);
     var var_yecPqFalconZat = sse_decode_i_64(deserializer);
-    var var_yecStagedForMintZat = sse_decode_i_64(deserializer);
     var var_yecPqBonsaiZat = sse_decode_i_64(deserializer);
+    var var_yecStagedForMintZat = sse_decode_i_64(deserializer);
     var var_yecMultisigZat = sse_decode_i_64(deserializer);
     var var_yecPqTotalZat = sse_decode_i_64(deserializer);
     return Balances(
@@ -3737,8 +3737,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       pqCoins: var_pqCoins,
       yecPqSlhZat: var_yecPqSlhZat,
       yecPqFalconZat: var_yecPqFalconZat,
-      yecStagedForMintZat: var_yecStagedForMintZat,
       yecPqBonsaiZat: var_yecPqBonsaiZat,
+      yecStagedForMintZat: var_yecStagedForMintZat,
       yecMultisigZat: var_yecMultisigZat,
       yecPqTotalZat: var_yecPqTotalZat,
     );
@@ -5301,8 +5301,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_list_String(self.pqCoins, serializer);
     sse_encode_i_64(self.yecPqSlhZat, serializer);
     sse_encode_i_64(self.yecPqFalconZat, serializer);
-    sse_encode_i_64(self.yecStagedForMintZat, serializer);
     sse_encode_i_64(self.yecPqBonsaiZat, serializer);
+    sse_encode_i_64(self.yecStagedForMintZat, serializer);
     sse_encode_i_64(self.yecMultisigZat, serializer);
     sse_encode_i_64(self.yecPqTotalZat, serializer);
   }

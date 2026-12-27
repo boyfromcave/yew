@@ -1216,7 +1216,7 @@ mod tests {
         };
         w.store.replace_utxos(std::slice::from_ref(&row)).unwrap();
         let split = w.balances().unwrap().yec_pq_by_scheme;
-        assert_eq!((split.scheme(3), split.pq_total()), (4_000_000, 0));
+        assert_eq!((split.scheme(3), split.pq_total()), (4_000_000, 4_000_000));
         let e = build_pq_coin_move(&w, &coin, 500, 0x6d5b_7a31).unwrap_err();
         assert!(e.to_string().contains("no signature counter"), "{e}");
         // not before Bonsai's first block, and that is said before the coin is looked at closer:

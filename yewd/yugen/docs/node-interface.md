@@ -99,3 +99,23 @@ Not yet run end to end: ycash6's `yugen_wallet.py`, `yugen_wallet_encrypted.py`,
 `yugen_wallet_rescan.py` and `yugen_wallet_stock.py` with yewd + koganyd in place of the ycashd wallet
 need the mixed regtest harness (kogany Yugen M5 Y13); the rules above are unit-tested on a fixture
 state (`yugen_account::tests`).
+
+## N-SEED: the engine under ycashd (beta7 CL-9)
+
+ycashd runs `yewd-yugen` built with the feature `node-seed`, one process per call:
+`-datadir -network -node -rpccookiefile [-yugenhosts] [-yugenbundlerwait] -seedfd=3 <method> <json>`,
+the command line of yew `ab5007fa`, with the same methods and the error object `{"error": message}`
+(exit status 1). In this mode:
+
+- the account seed comes on fd 3 (hex, one line); the engine derives every key and signs itself;
+- `YEWD_YUGEN_BUNDLERS` is ignored: ycashd forwards each `submittransfer` of the engine to its
+  bundlers, so the engine gives a transfer to the node once (route `leaf`);
+- a state file written by `ab5007fa` opens; the fields added since have defaults
+  (test `the_recorded_ab5007fa_state_opens_with_the_same_balance`, recorded in
+  `wallet/tests/data/node_seed`);
+- ycashd's `ReleasePendingSpend` clears `notes[].pending` of a transfer that can no longer be
+  mined. At open the engine ends that transfer's `submitted` record (`unmined`), releases its
+  other notes and drops its `held_pending` entries, so the release is not undone.
+
+The default build refuses `-seedfd` (yewd's engine takes viewing keys only, `-keysfd`).
+
