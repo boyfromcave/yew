@@ -673,30 +673,25 @@ impl Wallet {
         };
         let vout_total: i64 = px.tx.vout.iter().map(|o| o.value).sum();
         let vb = px.tx.shielded.value_balance;
-        // ycashd (Y6-FEE-DISPLAY): a send funded from the wallet's Sapling notes alone is from the wallet
-        // too; its fee is the transparent value in (every input's funding transaction known) plus the
-        // Sapling value balance less the transparent outputs, and its amount is the credit less
-        // GetValueOut (transparent outputs and value into Sapling)
-        let (own_nfs, transparent_in) = if debit > 0 {
-            (false, None)
-        } else {
+        // ycashd gettransaction (Y6-FEE-DISPLAY): a transaction is from the wallet when it spends a
+        // wallet coin or note; its amount is the credit less GetValueOut (transparent outputs and
+        // value into Sapling), its fee the transparent value in (every input's funding transaction
+        // known, else no fee is listed) plus the Sapling value balance less the transparent outputs
+        let from_me = debit > 0 || {
             let (_, nfs) = self.own_sets();
-            let t_in: Option<i64> = px
-                .tx
-                .vin
-                .iter()
-                .map(|i| {
-                    self.parsed(&txid_hex(&i.prevout.txid))
-                        .and_then(|t| t.tx.vout.get(i.prevout.n as usize))
-                        .map(|o| o.value)
-                })
-                .sum();
-            (px.nullifiers.iter().any(|n| nfs.contains(n)), t_in)
+            px.nullifiers.iter().any(|n| nfs.contains(n))
         };
-        let (fee, amount, fee_known) = if debit > 0 {
-            let fee = debit - vout_total + vb;
-            (fee, credit - debit + fee, true)
-        } else if own_nfs {
+        let transparent_in: Option<i64> = px
+            .tx
+            .vin
+            .iter()
+            .map(|i| {
+                self.parsed(&txid_hex(&i.prevout.txid))
+                    .and_then(|t| t.tx.vout.get(i.prevout.n as usize))
+                    .map(|o| o.value)
+            })
+            .sum();
+        let (fee, amount, fee_known) = if from_me {
             (
                 transparent_in.unwrap_or(0) + vb - vout_total,
                 credit - vout_total - (-vb).max(0),

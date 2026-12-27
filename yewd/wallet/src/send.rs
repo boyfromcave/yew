@@ -42,6 +42,10 @@ const DUST: i64 = 54;
 /// plus the input that spends it, the input a post-quantum spend for `TX_PQPKH`, 148 bytes otherwise
 /// (`CTxOut::GetDustThreshold`: 54 zat for P2PKH).
 pub(crate) fn dust_threshold(script: &[u8]) -> i64 {
+    // a Falcon multisig output is priced at its largest spend (ycash6 PQMultisigDustInputSize)
+    if yew_core::script::pq_multisig_hash(script).is_some() {
+        return yew_core::multisig_send::multisig_dust(yew_core::params::RELAY_FLOOR_ZAT_PER_KB);
+    }
     yew_core::build::any_to_any::dust_threshold(script)
 }
 

@@ -479,7 +479,8 @@ impl Wallet {
                     "Invalid parameter, duplicated recipient address: {a}"
                 )));
             }
-            if pq.is_some() && obj.get("memo").is_some_and(|m| !m.is_null()) {
+            let pq_out = matches!(&dest, Dest::T(s) if crate::send::is_pq_output(s));
+            if pq_out && obj.get("memo").is_some_and(|m| !m.is_null()) {
                 return Err(invalid("Memos cannot be sent to transparent addresses."));
             }
             let memo = match obj.get("memo") {
@@ -512,8 +513,9 @@ impl Wallet {
             if amount < 0 {
                 return Err(invalid("Invalid parameter, amount must be positive"));
             }
-            if let (Some(_), Dest::T(s)) = (pq, &dest) {
-                // EnsurePQAmountNotDust: the dust threshold of a PQ output at its real spend size
+            if let (true, Dest::T(s)) = (pq_out, &dest) {
+                // EnsurePQAmountNotDust: the dust threshold of a PQ or multisig output at its real
+                // spend size
                 let dust = crate::send::dust_threshold(s);
                 if amount < dust {
                     return Err(invalid(format!(

@@ -3355,3 +3355,209 @@ async fn z_sendmany_and_merge_pay_a_falcon_multisig_address() {
         "merged into the multisig address"
     );
 }
+
+/// Review of #111: a Falcon multisig recipient of `z_sendmany` and `z_mergetoaddress` gets ycashd's
+/// checks: its dust threshold priced at its largest spend (PQMultisigDustInputSize, 2,541 zat at
+/// the relay floor), no memo, and `pq-multisig-not-yet` while multisig is not usable at the next
+/// block.
+#[tokio::test]
+async fn falcon_multisig_recipient_dust_memo_and_not_yet() {
+    let mut f = fixture("multisig-checks").await;
+    let h = [0x78; 32];
+    let to = yew_core::keys::encode_pq_multisig(Network::Regtest, &h);
+    let s = yew_core::script::pq_multisig_script(&h);
+    let ecc = f.ecc.clone();
+    let zaddr = f.zaddr.clone();
+    // listed but not usable at the next block
+    {
+        let mut c = f.node.0.lock().unwrap();
+        c.multisig = true;
+        c.multisig_not_yet = true;
+    }
+    let e = f
+        .send(&ecc, &[(to.as_str(), COIN / 10)], None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e,
+        (
+            -5,
+            "pq-multisig-not-yet: a Falcon multisig address can be paid only once multisig is usable at the next block".to_string()
+        )
+    );
+    f.node.0.lock().unwrap().multisig_not_yet = false;
+    assert_eq!(
+        yew_core::multisig_send::multisig_dust(yew_core::params::RELAY_FLOOR_ZAT_PER_KB),
+        2_541
+    );
+    // z_sendmany: one zat below the threshold refused, the threshold paid
+    let e = f
+        .send(&ecc, &[(to.as_str(), 2_540)], None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e,
+        (
+            -8,
+            "Invalid parameter, amount 0.0000254 is below the dust threshold 0.00002541 of a post-quantum output".to_string()
+        )
+    );
+    f.send(&ecc, &[(to.as_str(), 2_541)], None, None)
+        .await
+        .unwrap();
+    let (tx, _) = f.last_sent();
+    assert!(tx
+        .vout
+        .iter()
+        .any(|o| o.script_pubkey == s && o.value == 2_541));
+    f.mine_sync().await;
+    // a memo to a multisig address: ycashd's text
+    f.send(&ecc, &[(&zaddr, COIN)], None, None).await.unwrap();
+    f.mine_sync().await;
+    let e =
+        f.w.call(
+            &f.node,
+            "z_sendmany",
+            &[
+                json!(zaddr),
+                json!([{"address": to, "amount": 0.1, "memo": "00"}]),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.code, e.message.as_str()),
+        (-8, "Memos cannot be sent to transparent addresses.")
+    );
+    // z_mergetoaddress: a coin of 3,540 / 3,541 zat at its own address, merged at a 1,000 zat fee
+    let merge = |from: &str| {
+        vec![
+            json!([from]),
+            json!(to),
+            json!(0.00001),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!("NoPrivacy"),
+        ]
+    };
+    for (value, refused) in [(3_540, true), (3_541, false)] {
+        let a = text_of(f.w.call(&f.node, "getnewaddress", &[]).await.unwrap());
+        f.send(&ecc, &[(a.as_str(), value)], None, None)
+            .await
+            .unwrap();
+        f.mine_sync().await;
+        let r = f.w.call(&f.node, "z_mergetoaddress", &merge(&a)).await;
+        if refused {
+            let e = r.unwrap_err();
+            assert_eq!(
+                (e.code, e.message.as_str()),
+                (-8, "Invalid parameter, amount 0.0000254 is below the dust threshold 0.00002541 of a post-quantum output")
+            );
+            continue;
+        }
+        let r: Value = serde_json::from_str(&r.unwrap().text()).unwrap();
+        let opid = r["opid"].as_str().unwrap().to_string();
+        let res = call_json(&mut f.w, &f.node, "z_getoperationresult", &[json!([opid])]).await;
+        assert_eq!(res[0]["status"], "success", "{res}");
+        let (tx, _) = f.last_sent();
+        assert_eq!(tx.vout.len(), 1);
+        assert_eq!(
+            (tx.vout[0].script_pubkey.clone(), tx.vout[0].value),
+            (s.clone(), 2_541)
+        );
+    }
+}
+
+/// Review of #111 (ycashd gettransaction): a merge of ECC coins and Sapling notes into a foreign
+/// address (a positive Sapling value balance) lists the amount as the credit less GetValueOut,
+/// and a transaction with an input whose funding transaction the wallet does not hold lists no fee.
+#[tokio::test]
+async fn gettransaction_amount_and_fee_as_ycashd() {
+    let mut f = fixture("gettx-ycashd").await;
+    let zaddr = f.zaddr.clone();
+    let ecc = f.ecc.clone();
+    f.send(&ecc, &[(&zaddr, 2 * COIN)], None, None)
+        .await
+        .unwrap();
+    // the note at the merge's anchor depth
+    for _ in 0..3 {
+        f.mine_sync().await;
+    }
+    let to = yew_core::keys::encode_p2pkh(Network::Regtest, &[0x34; 20]);
+    let r = call_json(
+        &mut f.w,
+        &f.node,
+        "z_mergetoaddress",
+        &[
+            json!([ecc, zaddr]),
+            json!(to),
+            json!(0.00002),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!("AllowFullyTransparent"),
+        ],
+    )
+    .await;
+    let opid = r["opid"].as_str().unwrap().to_string();
+    let res = call_json(&mut f.w, &f.node, "z_getoperationresult", &[json!([opid])]).await;
+    assert_eq!(res[0]["status"], "success", "{res}");
+    let txid = res[0]["result"]["txid"].as_str().unwrap().to_string();
+    let (tx, _) = f.last_sent();
+    assert!(tx.shielded.value_balance > 0 && !tx.vin.is_empty(), "{r}");
+    assert_eq!(tx.vout.len(), 1);
+    let out = tx.vout[0].value;
+    f.mine_sync().await;
+    let g = call_json(&mut f.w, &f.node, "gettransaction", &[json!(txid)]).await;
+    assert_eq!(g["amountZat"].as_i64(), Some(-out), "{g}");
+    assert_eq!(g["fee"].as_f64(), Some(-0.00002), "{g}");
+    // a wallet coin and another party's coin in one transaction: no fee
+    let ecc2 = text_of(f.w.call(&f.node, "getnewaddress", &[]).await.unwrap());
+    let fund = payment(
+        yew_core::tx::OutPoint {
+            txid: [0xcd; 32],
+            n: 0,
+        },
+        addr_script(&ecc2),
+        COIN,
+    );
+    let h = f.node.0.lock().unwrap().blocks.len() as u32;
+    f.node.mine(vec![coinbase(h, vec![0x51], 0), fund], 0);
+    f.w.sync(&f.node).await.unwrap();
+    let coin =
+        f.w.coins
+            .iter()
+            .find(|c| c.script == addr_script(&ecc2))
+            .unwrap()
+            .clone();
+    let mut id: [u8; 32] = hex::decode(&coin.txid).unwrap().try_into().unwrap();
+    id.reverse();
+    let mut t = Transaction::new_v4();
+    for op in [
+        yew_core::tx::OutPoint {
+            txid: id,
+            n: coin.vout,
+        },
+        yew_core::tx::OutPoint {
+            txid: [0xab; 32],
+            n: 0,
+        },
+    ] {
+        let mut i = yew_core::tx::TxIn::new(op);
+        i.script_sig = vec![0x51];
+        t.vin.push(i);
+    }
+    t.vout.push(yew_core::tx::TxOut {
+        value: 3 * COIN,
+        script_pubkey: addr_script(&to),
+    });
+    let raw = t.serialize().unwrap();
+    let joint = yew_core::tx::txid_hex(&Transaction::parse(&raw).unwrap().1);
+    let h = f.node.0.lock().unwrap().blocks.len() as u32;
+    f.node.mine(vec![coinbase(h, vec![0x51], 0), raw], 0);
+    f.w.sync(&f.node).await.unwrap();
+    let g = call_json(&mut f.w, &f.node, "gettransaction", &[json!(joint)]).await;
+    assert!(g.get("fee").is_none(), "{g}");
+    assert_eq!(g["amountZat"].as_i64(), Some(-3 * COIN), "{g}");
+}
