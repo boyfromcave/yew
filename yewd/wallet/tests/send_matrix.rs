@@ -3200,3 +3200,158 @@ async fn mainnet_has_no_bonsai_whatever_the_use_height() {
     );
     assert!(node.0.lock().unwrap().sent.is_empty());
 }
+
+/// beta7 payment matrix: an ECC source pays a Bonsai address once the node lists Bonsai's use
+/// height (`z_sendmany` and `z_mergetoaddress`): the wallet builds the 35-byte post-quantum output
+/// itself, as for SLH-DSA and FN-DSA, and its fee counts the larger output.
+#[tokio::test]
+async fn ecc_pays_a_bonsai_address() {
+    let mut f = fixture("ecc-bonsai").await;
+    for _ in 0..60 {
+        f.mine();
+    }
+    f.w.sync(&f.node).await.unwrap();
+    let tip = f.w.tip_height() as u64 + 1;
+    f.node.0.lock().unwrap().bonsai_height = Some(tip - 50);
+    f.mine_sync().await;
+    let to = yew_core::keys::encode_pq_yec(
+        Network::Regtest,
+        &PqKeyId {
+            scheme: yew_core::pq::SCHEME_BONSAI,
+            hash: [0x66; 32],
+        },
+    )
+    .unwrap();
+    assert!(to.starts_with("rqb"), "{to}");
+    let s = addr_script(&to);
+    assert!(yew_core::pq::pq_coin_of(&s).is_some() && yew_core::pq::pqpkh_of(&s).is_none());
+    let ecc = f.ecc.clone();
+    let amount = COIN / 10;
+    f.send(&ecc, &[(to.as_str(), amount)], None, None)
+        .await
+        .unwrap_or_else(|e| panic!("ECC -> Bonsai: {e:?}"));
+    let (tx, _) = f.last_sent();
+    assert!(
+        tx.vout
+            .iter()
+            .any(|o| o.script_pubkey == s && o.value == amount),
+        "the Bonsai output"
+    );
+    f.mine_sync().await;
+    // every ECC coin merged into the Bonsai address
+    let r = call_json(
+        &mut f.w,
+        &f.node,
+        "z_mergetoaddress",
+        &[
+            json!(["ANY_TADDR"]),
+            json!(to),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!("NoPrivacy"),
+        ],
+    )
+    .await;
+    let opid = r["opid"].as_str().unwrap().to_string();
+    let res = call_json(&mut f.w, &f.node, "z_getoperationresult", &[json!([opid])]).await;
+    assert_eq!(res[0]["status"], "success", "{res}");
+    let (tx, _) = f.last_sent();
+    assert_eq!(tx.vout.len(), 1);
+    assert_eq!(
+        tx.vout[0].script_pubkey, s,
+        "merged into the Bonsai address"
+    );
+}
+
+/// beta7 payment matrix: `gettransaction` of a send funded by this wallet's Sapling notes lists
+/// the fee (ycashd's form): the transparent and Sapling values in, less every value out.
+#[tokio::test]
+async fn gettransaction_lists_the_fee_of_a_sapling_funded_send() {
+    let mut f = fixture("sapling-fee").await;
+    let zaddr = f.zaddr.clone();
+    let ecc = f.ecc.clone();
+    f.send(&ecc, &[(&zaddr, 2 * COIN)], None, None)
+        .await
+        .unwrap();
+    f.mine_sync().await;
+    let to = yew_core::keys::encode_p2pkh(Network::Regtest, &[0x33; 20]);
+    let amount = COIN / 10;
+    let txid = f
+        .send(&zaddr, &[(to.as_str(), amount)], None, None)
+        .await
+        .unwrap();
+    let (tx, _) = f.last_sent();
+    let out: i64 = tx.vout.iter().map(|o| o.value).sum();
+    let fee = tx.shielded.value_balance - out;
+    assert!(fee > 0, "fee {fee}");
+    f.mine_sync().await;
+    let g = call_json(&mut f.w, &f.node, "gettransaction", &[json!(txid)]).await;
+    assert_eq!(g["fee"].as_f64(), Some(-(fee as f64) / COIN as f64), "{g}");
+}
+
+/// beta7 payment matrix (ycashd MS-6a): `z_sendmany` from an ECC and from a Sapling source, and
+/// `z_mergetoaddress`, pay a Falcon multisig address once the node lists multisig usable; a node
+/// without the multisig forms reads no such address.
+#[tokio::test]
+async fn z_sendmany_and_merge_pay_a_falcon_multisig_address() {
+    let mut f = fixture("pay-multisig").await;
+    let h = [0x77; 32];
+    let to = yew_core::keys::encode_pq_multisig(Network::Regtest, &h);
+    assert!(to.starts_with("rqk"), "{to}");
+    let s = yew_core::script::pq_multisig_script(&h);
+    let ecc = f.ecc.clone();
+    let amount = COIN / 10;
+    let e = f
+        .send(&ecc, &[(to.as_str(), amount)], None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        e.1.starts_with("Invalid parameter, unknown address format"),
+        "{e:?}"
+    );
+    f.node.0.lock().unwrap().multisig = true;
+    let zaddr = f.zaddr.clone();
+    f.send(&ecc, &[(&zaddr, 2 * COIN)], None, None)
+        .await
+        .unwrap();
+    f.mine_sync().await;
+    for src in [ecc.clone(), zaddr.clone()] {
+        f.send(&src, &[(to.as_str(), amount)], None, None)
+            .await
+            .unwrap_or_else(|e| panic!("{src} -> multisig: {e:?}"));
+        let (tx, _) = f.last_sent();
+        assert!(
+            tx.vout
+                .iter()
+                .any(|o| o.script_pubkey == s && o.value == amount),
+            "{src}: the multisig output"
+        );
+        f.mine_sync().await;
+    }
+    let r = call_json(
+        &mut f.w,
+        &f.node,
+        "z_mergetoaddress",
+        &[
+            json!(["ANY_TADDR"]),
+            json!(to),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!("NoPrivacy"),
+        ],
+    )
+    .await;
+    let opid = r["opid"].as_str().unwrap().to_string();
+    let res = call_json(&mut f.w, &f.node, "z_getoperationresult", &[json!([opid])]).await;
+    assert_eq!(res[0]["status"], "success", "{res}");
+    let (tx, _) = f.last_sent();
+    assert_eq!(tx.vout.len(), 1);
+    assert_eq!(
+        tx.vout[0].script_pubkey, s,
+        "merged into the multisig address"
+    );
+}

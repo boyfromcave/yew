@@ -672,17 +672,44 @@ impl Wallet {
                 .sum()
         };
         let vout_total: i64 = px.tx.vout.iter().map(|o| o.value).sum();
-        let fee = if debit > 0 {
-            debit - vout_total + px.tx.shielded.value_balance
+        let vb = px.tx.shielded.value_balance;
+        // ycashd (Y6-FEE-DISPLAY): a send funded from the wallet's Sapling notes alone is from the wallet
+        // too; its fee is the transparent value in (every input's funding transaction known) plus the
+        // Sapling value balance less the transparent outputs, and its amount is the credit less
+        // GetValueOut (transparent outputs and value into Sapling)
+        let (own_nfs, transparent_in) = if debit > 0 {
+            (false, None)
         } else {
-            0
+            let (_, nfs) = self.own_sets();
+            let t_in: Option<i64> = px
+                .tx
+                .vin
+                .iter()
+                .map(|i| {
+                    self.parsed(&txid_hex(&i.prevout.txid))
+                        .and_then(|t| t.tx.vout.get(i.prevout.n as usize))
+                        .map(|o| o.value)
+                })
+                .sum();
+            (px.nullifiers.iter().any(|n| nfs.contains(n)), t_in)
         };
-        let amount = credit - debit + fee;
+        let (fee, amount, fee_known) = if debit > 0 {
+            let fee = debit - vout_total + vb;
+            (fee, credit - debit + fee, true)
+        } else if own_nfs {
+            (
+                transparent_in.unwrap_or(0) + vb - vout_total,
+                credit - vout_total - (-vb).max(0),
+                transparent_in.is_some(),
+            )
+        } else {
+            (0, credit, false)
+        };
         let mut o = J::obj()
             .with("version", px.tx.version() as i64)
             .with("amount", J::Amount(amount))
             .with("amountZat", amount);
-        if debit > 0 {
+        if fee_known {
             o.push("fee", J::Amount(-fee));
         }
         o.push("confirmations", J::Int(depth));

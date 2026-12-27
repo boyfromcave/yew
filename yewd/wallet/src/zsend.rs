@@ -461,6 +461,12 @@ impl Wallet {
             } else if let Some(s) = crate::rpc::parse_taddr_script(self.network, a) {
                 has_t = true;
                 Dest::T(s)
+            } else if let Some(s) =
+                crate::multisig::multisig_recipient(node, self.network, a).await?
+            {
+                // beta7 MS-6a: a Falcon multisig address is paid like a post-quantum key
+                has_t = true;
+                Dest::T(s)
             } else if yew_core::shielded_keys::is_sapling_address(self.network, a) {
                 Dest::Z(a.to_string())
             } else {
@@ -662,10 +668,12 @@ impl Wallet {
             .filter(|r| matches!(r.0, Dest::T(_)))
             .count();
         let n_z_out = recipients.len() - n_t_out;
-        // a TX_PQPKH output's 35-byte script: 10 bytes more than ZIP-317's 34-byte output each
+        // a post-quantum output's 35-byte script (Bonsai's and Falcon multisig's too): 10 bytes more
+        // than ZIP-317's 34-byte output each, and built here rather than by librustzcash's builder,
+        // which pays P2PKH/P2SH only
         let n_pq_out = recipients
             .iter()
-            .filter(|r| matches!(&r.0, Dest::T(s) if yew_core::pq::pqpkh_of(s).is_some()))
+            .filter(|r| matches!(&r.0, Dest::T(s) if crate::send::is_pq_output(s)))
             .count();
         let pq_extra = n_pq_out * 10;
         let tip = self.tip_height();

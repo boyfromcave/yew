@@ -163,6 +163,13 @@ pub(crate) async fn pq_fee_params(node: &dyn Node) -> (i64, i64) {
     }
 }
 
+/// A 35-byte post-quantum output (a key of any scheme, or a Falcon multisig policy), which
+/// librustzcash's builder cannot pay.
+pub(crate) fn is_pq_output(script: &[u8]) -> bool {
+    yew_core::pq::pq_coin_of(script).is_some()
+        || yew_core::script::pq_multisig_hash(script).is_some()
+}
+
 impl Wallet {
     /// ycashd's `EnsurePQRecipientPayable` (`wallet/rpcwallet.cpp`): a post-quantum recipient only
     /// once the vault upgrade, and for FN-DSA-512 Falcon, is active at the next block.
