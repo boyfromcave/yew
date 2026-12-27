@@ -86,18 +86,18 @@ fn node_containers_and_the_core_refusals() {
     });
     let e = parse(&twice);
     println!("REFUSED signer twice: {e}");
-    assert!(e.starts_with("pqmultisig-container-malformed"), "{e}");
+    assert_eq!(e, "pqmultisig-container-malformed: its signers");
     let place = one.as_bytes()[record.start + 1];
     let e = parse(&changed(&one, |b| b[record.start + 1] = (place + 1) % 3));
     println!("REFUSED signer at another place: {e}");
-    assert!(e.starts_with("pqmultisig-container-malformed"), "{e}");
+    assert_eq!(e, "pqmultisig-container-malformed: its signers");
     let e = parse(&changed(&one, |b| {
         for x in &mut b[record.start + 2..][..897] {
             *x ^= 0x5a;
         }
     }));
     println!("REFUSED a key outside the set: {e}");
-    assert!(e.starts_with("pqmultisig-container-malformed"), "{e}");
+    assert_eq!(e, "pqmultisig-container-malformed: its signers");
 
     // k - 1 signatures
     let v = one.view();
