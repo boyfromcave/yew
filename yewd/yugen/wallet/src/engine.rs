@@ -412,7 +412,9 @@ impl Engine {
         let size = self.st.size_at(f) as usize;
         let last = self.st.scanned.unwrap_or(f);
         // pending spends of notes found above the fork are held until those notes are found again
-        for n in self.st.notes.iter().filter(|n| !(n.height <= f && (n.pos as usize) < size) && n.pending.is_some() && n.spent_in.is_none()) {
+        // a note is kept by its leaf, not by its recorded height: a leaf below the kept size
+        // is in a block at or below `f`, and the scan resumes above it, so it is never found again
+        for n in self.st.notes.iter().filter(|n| (n.pos as usize) >= size && n.pending.is_some() && n.spent_in.is_none()) {
             if !self.st.held_pending.iter().any(|x| x.0 == n.nf) {
                 self.st.held_pending.push((n.nf.clone(), n.pending.clone().unwrap_or_default(), Some(held_expiry(n.pending_expiry, last))));
             }
@@ -420,7 +422,14 @@ impl Engine {
         self.st.leaves.truncate(size);
         self.st.sizes.retain(|h, _| *h <= f);
         self.st.hashes.retain(|h, _| *h <= f);
-        self.st.notes.retain(|n| n.height <= f && (n.pos as usize) < size);
+        self.st.notes.retain(|n| (n.pos as usize) < size);
+        // a recorded height above `f` is corrected to the block that holds the leaf
+        let heights: Vec<Option<u32>> = self.st.notes.iter().map(|n| if n.height > f { self.st.output_at(n.pos, 0).map(|o| o.0) } else { None }).collect();
+        for (n, h) in self.st.notes.iter_mut().zip(heights) {
+            if let Some(h) = h {
+                n.height = h.min(f);
+            }
+        }
         for n in self.st.notes.iter_mut().filter(|n| n.spent_height.is_some_and(|h| h > f)) {
             n.spent_in = None;
             n.spent_height = None;

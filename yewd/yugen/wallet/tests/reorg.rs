@@ -213,3 +213,49 @@ fn a_reorg_to_a_shorter_chain_is_rewound_not_taken_for_a_node_behind() {
     assert_eq!(e.st.hashes.get(&120).map(String::as_str), Some(chain.lock().unwrap().hash(120).as_str()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A note recorded above the fork whose leaf is below the kept tree size (its block is at or
+/// below the fork) stays through the rewind, at the height of its block: the scan resumes
+/// above the fork and would never find it again. (Fails before: the note is dropped.)
+#[test]
+fn a_rewind_keeps_a_note_whose_leaf_is_below_the_fork() {
+    let dir = std::env::temp_dir().join(format!("yewd-yugen-reorg-keep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seed = [7u8; 32];
+    let (_, _, _, built) = common::leaf_transfer();
+    let t = hex::encode(built.transfer.encode());
+    let chain = Arc::new(Mutex::new(Chain { tip: 130, fork: 130, branch: 'a', with_transfer: vec![125] }));
+    let (mut e, _) = engine(&dir, &seed, &chain, &t);
+    e.chain_scan().unwrap();
+    let found = e.st.notes.len();
+    assert!(found > 0, "the transfer's change is this wallet's");
+    let bal = e.st.balance();
+    for n in e.st.notes.iter_mut() {
+        n.height = 128;
+    }
+    e.rewind(126, ACTIVATION);
+    assert_eq!(e.st.notes.len(), found, "no note lost");
+    assert!(e.st.notes.iter().all(|n| n.height == 125));
+    assert_eq!(e.st.balance(), bal);
+    // the height the node-side wallet test records for a block it has no hash of
+    for n in e.st.notes.iter_mut() {
+        n.height = u32::MAX;
+    }
+    e.rewind(126, ACTIVATION);
+    assert_eq!(e.st.notes.len(), found, "no note lost at height u32::MAX");
+    assert!(e.st.notes.iter().all(|n| n.height == 125));
+    assert_eq!(e.st.balance(), bal);
+    // a kept note with a pending spend stays pending, is not held, and is not spendable
+    let nf = e.st.notes[0].nf.clone();
+    let v0 = e.st.notes[0].v;
+    e.st.notes[0].height = u32::MAX;
+    e.st.notes[0].pending = Some("ab".repeat(32));
+    e.st.notes[0].pending_expiry = Some(200);
+    e.rewind(126, ACTIVATION);
+    let n = e.st.notes.iter().find(|n| n.nf == nf).expect("the pending note is kept");
+    assert_eq!(n.pending, Some("ab".repeat(32)));
+    assert_eq!(n.height, 125);
+    assert!(!e.st.held_pending.iter().any(|x| x.0 == nf), "a kept note is not held");
+    assert_eq!(e.st.balance(), bal - v0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
