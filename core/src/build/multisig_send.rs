@@ -3056,7 +3056,7 @@ mod tests {
         w.set_regtest_multisig_height(None).unwrap();
         assert!(!at(&w, 500, "50515231"));
 
-        for (network, first) in [(Network::Testnet, Some(510_400)), (Network::Mainnet, None)] {
+        for (network, first) in [(Network::Testnet, Some(543_210)), (Network::Mainnet, None)] {
             let w = Wallet::from_parts(Store::open_in_memory().unwrap(), network, &[1; 64], None)
                 .unwrap();
             let e = w.set_regtest_multisig_height(Some(1)).unwrap_err();
@@ -3064,8 +3064,8 @@ mod tests {
             assert_eq!(w.multisig_first_use_height(), first, "{network:?}");
             assert!(w.pq_terms().falcon_at(510_400), "{network:?}");
             let vault = format!("{:08x}", params::VAULT_BRANCH_ID);
-            assert!(!at(&w, 510_398, &vault), "{network:?}: next block 510,399");
-            assert_eq!(at(&w, 510_399, &vault), first.is_some(), "{network:?}");
+            assert!(!at(&w, 543_208, &vault), "{network:?}: next block 543,209");
+            assert_eq!(at(&w, 543_209, &vault), first.is_some(), "{network:?}");
             assert_eq!(at(&w, 600_000, &vault), first.is_some(), "{network:?}");
         }
     }
