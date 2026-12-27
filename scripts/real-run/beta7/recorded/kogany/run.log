@@ -1,0 +1,138 @@
+heavy: slot 1 after 0 s
+Initializing test directory $SCRATCH/kg4/t/245
+yewd column: kogany + yewd pairs ($SCRATCH/bin/koganyd-0f168b3e3)
+STEP 1 PASS N-1 recorded on 4 nodes; N-4 newkey/getkey/create/import/list compared
+  ycashd-2 FN-DSA-512 1 coins: 1693 bytes fee 5500 0.02s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+  ycashd-2 FN-DSA-512 10 coins: 2062 bytes fee 7000 0.02s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+  ycashd-2 FN-DSA-512 50 coins: 3702 bytes fee 12500 0.01s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+  ycashd-2 SLH-DSA-SHA2-128s 1 coins: 8054 bytes fee 27000 0.26s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+  ycashd-2 SLH-DSA-SHA2-128s 10 coins: 8423 bytes fee 28000 0.25s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+  ycashd-2 SLH-DSA-SHA2-128s 50 coins: 10063 bytes fee 33500 0.26s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+  yewd-kogany FN-DSA-512 1 coins: 1693 bytes fee 5500 0.02s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+  yewd-kogany FN-DSA-512 10 coins: 2062 bytes fee 7000 0.11s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+  yewd-kogany FN-DSA-512 50 coins: 3702 bytes fee 12500 0.43s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+  yewd-kogany SLH-DSA-SHA2-128s 1 coins: 8054 bytes fee 27000 0.63s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+  yewd-kogany SLH-DSA-SHA2-128s 10 coins: 8423 bytes fee 28000 1.20s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+  yewd-kogany SLH-DSA-SHA2-128s 50 coins: 10063 bytes fee 33500 3.72s 1 full signature(s) {'ycashd-0': True, 'yewd-kogany': True, 'ycashd-2': True, 'ycash-dd': True}
+STEP 3 PASS 12 merges recorded; node 1 backend koganyd
+  ycashd-0 six sends in 0.52s, confirmations [1, 1, 1, 1, 1, 1], held in the mempools {'ycashd-0': 6, 'yewd-kogany': 6, 'ycashd-2': 6, 'ycash-dd': 6}
+  DEFECT 5: yewd-kogany send 4 of 6 refused: 64: too-long-mempool-chain
+  yewd-kogany six sends in 0.14s, confirmations [1, 1, 1], held in the mempools {'ycashd-0': 3, 'yewd-kogany': 3, 'ycashd-2': 3, 'ycash-dd': 3}
+  ycashd-2 six sends in 0.48s, confirmations [1, 1, 1, 1, 1, 1], held in the mempools {'ycashd-0': 6, 'yewd-kogany': 3, 'ycashd-2': 6, 'ycash-dd': 6}
+  DEFECT 5: ycashd-2 sends: mempools held {'ycashd-0': 6, 'yewd-kogany': 3, 'ycashd-2': 6, 'ycash-dd': 6} of 6
+  ycash-dd six sends in 0.32s, confirmations [1, 1, 1, 1, 1, 1], held in the mempools {'ycashd-0': 6, 'yewd-kogany': 3, 'ycashd-2': 6, 'ycash-dd': 6}
+  DEFECT 5: ycash-dd sends: mempools held {'ycashd-0': 6, 'yewd-kogany': 3, 'ycashd-2': 6, 'ycash-dd': 6} of 6
+STEP 5 FAIL six sendtoaddress per wallet, one block
+  ycash-dd stopped before the multisig and Bonsai steps
+  2-of-3 built by ycashd-0, signed yewd-kogany then ycashd-2: 497bbd714a8bd8455bdafe5c792e7fd81a49fc4f6e1dc2c37b419209da46c818 conf 1
+  2-of-3 built by ycashd-0, signed ycashd-2 then yewd-kogany: 8a6955298abb87c2635b7030e5d1f4c421cb8e07c1452167b8fe57f3c78ffa33 conf 1
+  2-of-3 built by yewd-kogany, signed ycashd-0 then ycashd-2: 5a42cdc10e1530c03f30b1731953b4fbd75f7f5a97ecb5ee75986ddcc6fae1f1 conf 1
+  2-of-3 built by yewd-kogany, signed ycashd-2 then ycashd-0: d4d3b30f2b3253a2bb2948b780a587c6edd7d99118f394098a767ba89c49358f conf 1
+  2-of-3 built by ycashd-2, signed ycashd-0 then yewd-kogany: a8fecc6f150d62299524902e9173e8904253238678a9b21bc1b5f72fc5e70509 conf 1
+  2-of-3 built by ycashd-2, signed yewd-kogany then ycashd-0: 8716398ef2c0ec4e757450f6c73ca24b71145cc7e5b47953f0b15338e85417f5 conf 1
+  REFUSED ycashd-2 pqmultisig_finalize 2: pqmultisig-incomplete: 1 of 2 signatures
+  REFUSED ycashd-2 pqmultisig_finalize 2: pqmultisig-incomplete: 1 of 2 signatures
+  REFUSED ycashd-2 pqmultisig_combine 2: pqmultisig-container-mismatch: the containers hold different transactions
+  REFUSED yewd-kogany pqmultisig_newtx 2: pqmultisig-unknown-policy: this wallet has no policy record of rqk3kqPHaGRNF9NWSxHZfkbvji9zfgtVhbBicYm8VudYANjrBpigH (pq
+  REFUSED ycashd-0 pqmultisig_sign 2: pqmultisig-expired: expiry height 191, next block 192
+  REFUSED ycashd-2 pqmultisig_create 2: pqmultisig-k-not-relayable: no node relays a spend with k above 5
+  REFUSED ycashd-2 pqmultisig_decode 2: pqmultisig-amount-mismatch: input 0, 0378cd8f260f488fbe92a7e20de8155fc7b474174a0be0c714f70bc473890df2:1, holds 2.00 at a
+  REFUSED ycashd-2 pqmultisig_sign 2: pqmultisig-amount-mismatch: input 0, 0378cd8f260f488fbe92a7e20de8155fc7b474174a0be0c714f70bc473890df2:1, holds 2.00 at a
+  REFUSED ycashd-2 pqmultisig_sign 2: pqmultisig-amounts-unknown: this node did not find every coin of the container, so it cannot check the amounts; it does 
+  REFUSED yewd-kogany pqmultisig_decode 2: pqmultisig-amount-mismatch: input 0, 0378cd8f260f488fbe92a7e20de8155fc7b474174a0be0c714f70bc473890df2:1, holds 2.00 at a
+  REFUSED yewd-kogany pqmultisig_sign 2: pqmultisig-amount-mismatch: input 0, 0378cd8f260f488fbe92a7e20de8155fc7b474174a0be0c714f70bc473890df2:1, holds 2.00 at a
+  REFUSED yewd-kogany pqmultisig_sign 2: pqmultisig-amounts-unknown: this node did not find every coin of the container, so it cannot check the amounts; it does 
+  REFUSED yewd-kogany pqmultisig_sign 2: pqmultisig-no-key: this wallet has none of the keys
+  REFUSED ycashd-2 pqmultisig_combine 2: pqmultisig-signature-invalid: rqf4JnPySHyTZmipRMAzjz7i6BzJ1Lk1iJGXne6YjLYWeKDGJLRgh
+  REFUSED yewd-kogany pqmultisig_combine 2: pqmultisig-signature-invalid: rqf4JnPySHyTZmipRMAzjz7i6BzJ1Lk1iJGXne6YjLYWeKDGJLRgh
+  REFUSED ycashd-2 pqmultisig_sign 2: Error: Please enter the wallet passphrase with walletpassphrase first.
+STEP 2 PASS 6 spends, every maker and order, ycashd and yewd-kogany; seat 0 is ycashd-0
+  ycashd-2 Bonsai rqb2ExFWphmm scheme 3 signatures {'used': 0, 'limit': 2097152, 'mode': 'regular', 'exact': True}
+  ycashd-2 Bonsai spend of 3 coins b4beb60e345841d2546152f13af345f573e4962ed6e539b8c9572413ea0ae234: 8090 bytes fee 27000 0.09s, signatures used 1
+  yewd-kogany Bonsai rqb1TUp3u8by scheme 3 signatures None
+  DEFECT 4: yewd-kogany Bonsai address rqb1TUp3u8byvv7e15zLqwM5S8uj8L3rKCMYYdgZgjXnjtpP9gDqb validate {'account': '', 'address': 'rqb1TUp3u8byvv7e15zLqwM5S8uj8L3rKCMYYdgZgjXnjtpP9gDqb', 'ismine': True, 'isscript': False, 'isvalid': True, 'iswatchonly': False, 'pqkeyhash': '1fa55bb335491e9db4c87b02dd0f1324b282879e20bf014aee74378fd8d4f2bc', 'pqscheme': 3, 'pqschemename': 'unknown', 'scriptPubKey': '201fa55bb335491e9db4c87b02dd0f1324b282879e20bf014aee74378fd8d4f2bc53c2'}
+  yewd-kogany Bonsai spend of 3 coins 37dba9b599e8d5217e36e3c014371fcb210b161b2daaa145bbae25e226299686: 8090 bytes fee 79500 0.23s, signatures used None
+  DEFECT 4: yewd-kogany Bonsai spend: signature count None, mined True
+  ycashd-4 Bonsai spend of 3 coins 7f728f8bc6317ffa82b56620ee5637f0e4b1952ba70d6e9ef246a5799a0608a8: 8090 bytes fee 27000 0.08s, signatures used 1
+  restored ycashd-4: next Bonsai rqb1gMoWditk (first was rqb2UmbgopL8), first key {'used': 1024, 'limit': 2097152, 'mode': 'regular', 'exact': False}
+  DEFECT 4: CL-18 Bonsai merge of 3 coins: yewd-kogany (8090, 79500), ycashd (8090, 27000) (bytes, fee)
+  DEFECT 4: restore: the first Bonsai key counts 1024 after one signature on the chain; bonsai.md BZ-4 step 4 says chain count + 1,024 = 1,025
+STEP 4 FAIL receive + spend on ycashd and yewd; restore on ycashd-4; limit field shown (the half-limit warning needs a test limit, not reachable on a node)
+  REFUSED ycashd-0 getcoinbasetemplatefor 6: a multisig address cannot receive a coinbase
+  N-2 rqk3Na2DChrg: 8 utxos, 14 txids, balance 1449934000 received 2649934000
+  N-2 rqb2UmbgopL8: 0 utxos, 4 txids, balance 0 received 150000000
+Starting insecure server
+  CL-22 GetAddressUtxos rqk3Na2DChrg: exit 0, 8 items (node 8)
+  CL-22 GetTaddressTxids rqk3Na2DChrg: exit 0, 14 items (node 14)
+  CL-22 GetAddressUtxos rqb2UmbgopL8: exit 0, 0 items (node 0)
+  CL-22 GetTaddressTxids rqb2UmbgopL8: exit 0, 4 items (node 4)
+STEP 6 PASS CL-23e template for rqb..., rqk... refused; N-2 lookups on node 0; CL-22 with LWD_BIN
+Stopping nodes
+Traceback (most recent call last):
+  File "$Y6/qa/rpc-tests/test_framework/authproxy.py", line 111, in _request
+    self.__conn.request(method, path, postdata, headers)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/http/client.py", line 1338, in request
+    self._send_request(method, url, body, headers, encode_chunked)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/http/client.py", line 1384, in _send_request
+    self.endheaders(body, encode_chunked=encode_chunked)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/http/client.py", line 1333, in endheaders
+    self._send_output(message_body, encode_chunked=encode_chunked)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/http/client.py", line 1093, in _send_output
+    self.send(msg)
+    ~~~~~~~~~^^^^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/http/client.py", line 1057, in send
+    self.sock.sendall(data)
+    ~~~~~~~~~~~~~~~~~^^^^^^
+BrokenPipeError: [Errno 32] Broken pipe
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "$YEW/scripts/real-run/beta7/cl24_run.py", line 610, in <module>
+    CL24().main()
+    ~~~~~~~~~~~^^
+  File "$Y6/qa/rpc-tests/test_framework/test_framework.py", line 180, in main
+    stop_nodes(self.nodes)
+    ~~~~~~~~~~^^^^^^^^^^^^
+  File "$Y6/qa/rpc-tests/test_framework/util.py", line 743, in stop_nodes
+    node.stop()
+    ~~~~~~~~~^^
+  File "$Y6/qa/rpc-tests/test_framework/coverage.py", line 50, in __call__
+    return_val = self.auth_service_proxy_instance.__call__(*args, **kwargs)
+  File "$Y6/qa/rpc-tests/test_framework/authproxy.py", line 136, in __call__
+    response = self._request('POST', self.__url.path, postdata)
+  File "$Y6/qa/rpc-tests/test_framework/authproxy.py", line 122, in _request
+    self.__conn.request(method, path, postdata, headers)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/http/client.py", line 1338, in request
+    self._send_request(method, url, body, headers, encode_chunked)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/http/client.py", line 1384, in _send_request
+    self.endheaders(body, encode_chunked=encode_chunked)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/http/client.py", line 1333, in endheaders
+    self._send_output(message_body, encode_chunked=encode_chunked)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/http/client.py", line 1093, in _send_output
+    self.send(msg)
+    ~~~~~~~~~^^^^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/http/client.py", line 1037, in send
+    self.connect()
+    ~~~~~~~~~~~~^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/http/client.py", line 1003, in connect
+    self.sock = self._create_connection(
+                ~~~~~~~~~~~~~~~~~~~~~~~^
+        (self.host,self.port), self.timeout, self.source_address)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/socket.py", line 864, in create_connection
+    raise exceptions[0]
+  File "$HOME/.pyenv/versions/3.13.2/lib/python3.13/socket.py", line 849, in create_connection
+    sock.connect(sa)
+    ~~~~~~~~~~~~^^^^
+ConnectionRefusedError: [Errno 61] Connection refused
+yewd column: stopped; fed_pair_txs=0, fed_txs=0, founders_added=0, mempool_points=0, peer_mirrored=0, peer_points=0, peer_relinked=0, solved_blocks=0, statehash_vault=53, statehash_yed=0, sync_points=53
+exit 1
