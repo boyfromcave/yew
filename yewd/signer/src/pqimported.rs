@@ -10,8 +10,8 @@
 //!
 //! In an encrypted wallet the seeds are sealed under the wallet passphrase as `imported.json`'s
 //! keys are (`crate::seal`); the public keys stay beside the seal so a locked signer can still name
-//! them. A plain file found in an encrypted wallet (written before this rule) is sealed at the
-//! next unlock.
+//! them. The store is sealed on every unlock of an encrypted wallet: a plain file found there,
+//! or no file, becomes a sealed one.
 
 use std::path::{Path, PathBuf};
 
@@ -190,16 +190,23 @@ impl PqImported {
             }
             return Ok(());
         }
+        let first = crate::seal::seal(pass, b"[]")?;
         self.pass = Some(yew_core::keys::SecretString::new(pass.to_string()));
-        self.sealed = Some(crate::seal::seal(pass, b"[]")?);
-        self.save()
+        self.sealed = Some(first);
+        // not written: the store stays as the file is, so a retry starts from the file's keys
+        if let Err(e) = self.save() {
+            self.sealed = None;
+            self.pass = None;
+            return Err(e);
+        }
+        Ok(())
     }
 
-    /// Open the sealed store (`walletpassphrase`); false for a wrong passphrase. A plain store in
-    /// an encrypted wallet (`wallet_encrypted`) is sealed here.
+    /// Open the sealed store (`walletpassphrase`); false for a wrong passphrase. In an encrypted
+    /// wallet (`wallet_encrypted`) a store that is not sealed, empty or not, is sealed here.
     pub fn unlock(&mut self, pass: &str, wallet_encrypted: bool) -> Result<bool, String> {
         let Some(s) = &self.sealed else {
-            if wallet_encrypted && !self.keys.is_empty() {
+            if wallet_encrypted {
                 self.encrypt(pass)?;
             }
             return Ok(true);

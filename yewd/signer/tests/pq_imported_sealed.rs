@@ -77,6 +77,72 @@ fn plain_file_in_encrypted_wallet_is_sealed_at_unlock() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The store is sealed on every unlock of an encrypted wallet: with no file yet, the first
+/// import after the unlock is written sealed, and a lock forgets it.
+#[test]
+fn first_import_without_a_store_is_sealed() {
+    let dir = tmp("nofile");
+    let mut s = PqImported::load(&dir).unwrap();
+    assert!(s.unlock("pw", true).unwrap());
+    s.add(yew_core::pq::SCHEME_FN_DSA_512, &SEED).unwrap();
+    no_plain(&dir);
+    s.lock();
+    assert!(s.keys.is_empty(), "a lock forgets the seeds");
+    let mut s = PqImported::load(&dir).unwrap();
+    assert!(s.locked());
+    assert!(!s.unlock("wrong", true).unwrap());
+    assert!(s.unlock("pw", true).unwrap());
+    assert_eq!(s.keys[0].seed, hex::encode(SEED));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same through the signer: `walletpassphrase`, then `z_importpqkey`, in an encrypted wallet
+/// whose signer directory has neither imported-key file.
+#[test]
+fn signer_seals_the_imported_key_stores_on_unlock() {
+    use yew_core::params::Network;
+    use yewd_proto::{EncryptRequest, Envelope, PqImportRequest, Request, Response, UnlockRequest};
+    use yewd_signer::{sign::SignerCore, Keystore};
+    const PHRASE: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let dir = tmp("signer");
+    yewd_signer::init(&dir, Network::Regtest, Some(PHRASE), 0).unwrap();
+    let open = || SignerCore::open(Keystore::load(&dir, Network::Regtest).unwrap(), &dir).unwrap();
+    let c = open();
+    let r = c.handle(&Envelope::new(Request::Encrypt(EncryptRequest {
+        passphrase: "pw".to_string().into(),
+        pq: vec![],
+    })));
+    assert!(matches!(r, Response::WalletState(_)), "{r:?}");
+    drop(c);
+    for f in ["pqimported.json", "imported.json"] {
+        std::fs::remove_file(dir.join(f)).unwrap();
+    }
+    let c = open();
+    let r = c.handle(&Envelope::new(Request::Unlock(UnlockRequest {
+        passphrase: "pw".to_string().into(),
+        timeout: 600,
+    })));
+    assert!(matches!(r, Response::WalletState(_)), "{r:?}");
+    for f in ["pqimported.json", "imported.json"] {
+        let t = std::fs::read_to_string(dir.join(f)).unwrap();
+        assert!(
+            t.contains("\"sealed\""),
+            "{f} is not sealed after the unlock"
+        );
+    }
+    let r = c.handle(&Envelope::new(Request::ImportPq(PqImportRequest {
+        scheme: yew_core::pq::SCHEME_FN_DSA_512,
+        index: None,
+        seed: hex::encode(SEED),
+        mode: 0,
+        sigcount: None,
+    })));
+    assert!(matches!(r, Response::ImportedPq(_)), "{r:?}");
+    no_plain(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Round-2 review S2: an `encryptwallet` that failed after this store was sealed, then a restart
 /// (sealed, locked) and a retry: the retry must never seal an empty key list over the keys.
 #[test]

@@ -130,19 +130,30 @@ impl Imported {
                     }
                 };
             }
-            if !self.unlock(pass)? {
+            if !self.unlock(pass, true)? {
                 return Err("the imported keys are already sealed under another passphrase".into());
             }
             return Ok(());
         }
+        let first = crate::seal::seal(pass, b"[]")?;
         self.pass = Some(yew_core::keys::SecretString::new(pass.to_string()));
-        self.sealed = Some(crate::seal::seal(pass, b"[]")?);
-        self.save()
+        self.sealed = Some(first);
+        // not written: the store stays as the file is, so a retry starts from the file's keys
+        if let Err(e) = self.save() {
+            self.sealed = None;
+            self.pass = None;
+            return Err(e);
+        }
+        Ok(())
     }
 
-    /// Open the sealed store (`walletpassphrase`); false for a wrong passphrase.
-    pub fn unlock(&mut self, pass: &str) -> Result<bool, String> {
+    /// Open the sealed store (`walletpassphrase`); false for a wrong passphrase. In an encrypted
+    /// wallet (`wallet_encrypted`) a store that is not sealed, empty or not, is sealed here.
+    pub fn unlock(&mut self, pass: &str, wallet_encrypted: bool) -> Result<bool, String> {
         let Some(s) = &self.sealed else {
+            if wallet_encrypted {
+                self.encrypt(pass)?;
+            }
             return Ok(true);
         };
         let Some(plain) = crate::seal::open(pass, s) else {
@@ -223,6 +234,24 @@ impl Imported {
         f.write_all(&text)
             .and_then(|_| f.sync_all())
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| format!("{}: {e}", self.path.display()))
+        // the file being replaced by a sealed one is overwritten once the new one is in place
+        let old = if self.sealed.is_some() {
+            crate::pqimported::open_old(&self.path)
+        } else {
+            None
+        };
+        std::fs::rename(&tmp, &self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        if let Some(mut f) = old {
+            use std::io::{Seek, SeekFrom};
+            let n = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+            let _ = f
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| f.write_all(&vec![0u8; n]))
+                .and_then(|_| f.sync_all());
+        }
+        Ok(())
     }
 }

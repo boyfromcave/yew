@@ -372,7 +372,7 @@ impl SignerCore {
             }
             ks.phrase().unwrap_or_default().to_string()
         };
-        match self.imports().unlock(&r.passphrase) {
+        match self.imports().unlock(&r.passphrase, true) {
             Ok(true) => {}
             Ok(false) => {
                 self.do_lock();
