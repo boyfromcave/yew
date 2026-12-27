@@ -2538,7 +2538,7 @@ async fn sapling_no_deposit_refusals() {
     assert_eq!(w, next + 1);
     let named = |amount: &str| {
         format!(
-            "Sapling no-deposit: from height {w} no transaction may add value to the Sapling pool, and this one would add {amount} (bad-txns-sapling-no-deposit). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."
+            "Sapling no longer accepts new funds: from height {w} no transaction may add value to the Sapling pool, and this one would add {amount} YEC (bad-txns-sapling-no-deposit). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."
         )
     };
     let sent_before = f.node.0.lock().unwrap().sent.len();
@@ -2564,14 +2564,14 @@ async fn sapling_no_deposit_refusals() {
     assert_eq!(e.code, -8);
     assert!(
         e.message.starts_with(&format!(
-            "Sapling no-deposit: from height {w} no transaction may add value"
+            "Sapling no longer accepts new funds: from height {w} no transaction may add value"
         )) && e.message.contains("(bad-txns-sapling-no-deposit)"),
         "{}",
         e.message
     );
     // a YED spend or a bond withdrawal paying a Sapling `to`: refused at the call
     let to_named = format!(
-        "bad-address: to: Sapling no-deposit: from height {w} no transaction may add value to the Sapling pool, so this cannot pay the Sapling address {zaddr} (bad-txns-sapling-no-deposit); give a transparent address as `to`"
+        "bad-address: to: Sapling no longer accepts new funds: from height {w} no transaction may add value to the Sapling pool, so this cannot pay the Sapling address {zaddr} (bad-txns-sapling-no-deposit); give a transparent address as `to`"
     );
     let vault = "11".repeat(32);
     for (m, p) in [
@@ -2650,7 +2650,7 @@ async fn a_parked_claim_to_sapling_meets_the_no_deposit_height() {
         (
             -8,
             format!(
-                "bad-address: to: Sapling no-deposit: from height {w} no transaction may add value to the Sapling pool, so this cannot pay the Sapling address {zaddr} (bad-txns-sapling-no-deposit); give a transparent address as `to`"
+                "bad-address: to: Sapling no longer accepts new funds: from height {w} no transaction may add value to the Sapling pool, so this cannot pay the Sapling address {zaddr} (bad-txns-sapling-no-deposit); give a transparent address as `to`"
             )
         )
     );
@@ -2699,7 +2699,7 @@ async fn pq_shieldcoinbase_into_sapling_meets_the_no_deposit_height() {
     assert_eq!(e.code, -8);
     assert!(
         e.message.starts_with(&format!(
-            "Sapling no-deposit: from height {w} no transaction may add value to the Sapling pool, and this one would add 4.9"
+            "Sapling no longer accepts new funds: from height {w} no transaction may add value to the Sapling pool, and this one would add 4.9"
         )) && e.message.ends_with("(bad-txns-sapling-no-deposit). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."),
         "{}",
         e.message

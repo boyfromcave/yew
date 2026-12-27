@@ -38,8 +38,8 @@ pub fn active(w: Option<u32>, next: u32) -> bool {
 /// ycashd `SaplingNoDepositMessage(consensus, added)`.
 pub fn message(w: u32, added: i64) -> String {
     format!(
-        "Sapling no-deposit: from height {w} no transaction may add value to the Sapling pool, and this one \
-         would add {} (bad-txns-sapling-no-deposit). Send to a transparent, post-quantum or Yugen address; \
+        "Sapling no longer accepts new funds: from height {w} no transaction may add value to the Sapling pool, and this one \
+         would add {} YEC (bad-txns-sapling-no-deposit). Send to a transparent, post-quantum or Yugen address; \
          Sapling notes can still be spent, with Sapling change.",
         crate::rpc::format_money(added)
     )
@@ -58,7 +58,7 @@ pub fn refusal(w: Option<u32>, next: u32, sapling_out: i64, sapling_spent: i64) 
 /// `to` (its inputs are transparent).
 pub fn bad_address_to(w: u32, to: &str) -> String {
     format!(
-        "bad-address: to: Sapling no-deposit: from height {w} no transaction may add value to the Sapling pool, so \
+        "bad-address: to: Sapling no longer accepts new funds: from height {w} no transaction may add value to the Sapling pool, so \
          this cannot pay the Sapling address {to} (bad-txns-sapling-no-deposit); give a transparent address as `to`"
     )
 }
@@ -147,11 +147,11 @@ mod tests {
     fn the_texts_are_ycashds() {
         assert_eq!(
             message(20, 150_000_000),
-            "Sapling no-deposit: from height 20 no transaction may add value to the Sapling pool, and this one would add 1.50 (bad-txns-sapling-no-deposit). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."
+            "Sapling no longer accepts new funds: from height 20 no transaction may add value to the Sapling pool, and this one would add 1.50 YEC (bad-txns-sapling-no-deposit). Send to a transparent, post-quantum or Yugen address; Sapling notes can still be spent, with Sapling change."
         );
         assert_eq!(
             bad_address_to(7, "ys1x"),
-            "bad-address: to: Sapling no-deposit: from height 7 no transaction may add value to the Sapling pool, so this cannot pay the Sapling address ys1x (bad-txns-sapling-no-deposit); give a transparent address as `to`"
+            "bad-address: to: Sapling no longer accepts new funds: from height 7 no transaction may add value to the Sapling pool, so this cannot pay the Sapling address ys1x (bad-txns-sapling-no-deposit); give a transparent address as `to`"
         );
     }
 }
