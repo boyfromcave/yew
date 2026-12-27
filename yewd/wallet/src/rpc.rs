@@ -82,6 +82,7 @@ pub fn served(method: &str) -> bool {
         || crate::merge::SERVED.contains(&method)
         || crate::bytype::SERVED.contains(&method)
         || crate::watch::SERVED.contains(&method)
+        || crate::multisig::SERVED.contains(&method)
 }
 
 /// Every served wallet method, S1's reads and S2's builders.
@@ -100,6 +101,7 @@ pub fn all_served() -> Vec<&'static str> {
         .chain(crate::merge::SERVED)
         .chain(crate::bytype::SERVED)
         .chain(crate::watch::SERVED)
+        .chain(crate::multisig::SERVED)
         .copied()
         .collect()
 }
@@ -236,7 +238,7 @@ pub(crate) use yew_core::build::any_to_any::PQ_BALANCE_SCHEMES;
 /// `PQSchemeOfScript`): Falcon multisig in scheme 2 (every signature of its spend is Falcon), Bonsai
 /// in scheme 3.
 pub(crate) fn pq_by_scheme(s: &yew_core::build::any_to_any::TypeSplit) -> [i64; 4] {
-    [0, s.pq[1], s.pq[2] + s.multisig, s.bonsai]
+    [0, s.pq[1], s.pq[2], s.bonsai]
 }
 
 /// The post-quantum part of [`pq_by_scheme`]: schemes 1, 2 and 3.
@@ -499,6 +501,7 @@ impl Wallet {
             m if crate::legacy::SERVED.contains(&m) => self.legacy_call(node, m, p).await,
             m if crate::bytype::SERVED.contains(&m) => self.bytype_call(node, m, p).await,
             m if crate::watch::SERVED.contains(&m) => self.watch_call(node, m, p).await,
+            m if crate::multisig::SERVED.contains(&m) => self.multisig_call(node, m, p).await,
             _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "Method not found")),
         }
     }
