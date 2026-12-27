@@ -46,8 +46,10 @@ of the YED it backs, others can claim it. The YEC/USD price comes from mining po
   SLH-DSA on mainnet; `tqf…`/`tqs…` on testnet), sends to them and spends from them (the **From**
   chooser); Home shows the balance by type. Private (Sapling) YEC is not post-quantum.
 - **Mining rewards: do not use a YEW address as a mining payout.** Consensus spends a coinbase
-  output only after 100 blocks and only into a transaction with no transparent output, so a reward
-  must first be shielded into Sapling at the exact amount (the reward less the fee, no change). Pay
+  output only after 100 blocks. Where the post-quantum coinbase rule is not in force (mainnet
+  today) it also allows no transparent output, so a reward must first be shielded into Sapling at
+  the exact amount (the reward less the fee, no change); from step 1 of that rule a post-quantum
+  reward needs no shielding, and from the Sapling no-deposit height a send to Sapling is invalid. Pay
   rewards, post-quantum ones above all, to a `ycashd` or `yewd` wallet address. A reward that
   already reached a YEW address is shown apart from every balance as "Mining reward — shield first"
   (immature ones with the blocks left until the 101st confirmation) and is in no ordinary send. The
