@@ -134,6 +134,8 @@ enum Fault {
     BoundaryBehind,
     /// Package lists are answered with null.
     NullPackages,
+    /// The node gives its transfers no txid, or one that is not 32 bytes of hex.
+    NodeTxid(&'static str),
     /// The hosts do not get past the boundary before the session's.
     Stuck,
     /// The lists of this mailbox epoch are refused, with this text.
@@ -221,7 +223,11 @@ impl World {
             "getblockhash" => json!(format!("{h:064}")),
             "yugen_getblockdata" => {
                 let mined = [Some((self.mined, &self.transfer)), self.spend.as_ref().map(|(at, t)| (*at, t))];
-                let mut ts: Vec<Value> = mined.into_iter().flatten().filter(|(at, _)| *at == h).map(|(_, t)| json!({"txid": format!("{h:064}"), "transfer": hex::encode(t.encode())})).collect();
+                let mut ts: Vec<Value> = mined.into_iter().flatten().filter(|(at, _)| *at == h).map(|(_, t)| match self.fault {
+                    Fault::NodeTxid("") => json!({"transfer": hex::encode(t.encode())}),
+                    Fault::NodeTxid(x) => json!({"txid": x, "transfer": hex::encode(t.encode())}),
+                    _ => json!({"txid": format!("{h:064}"), "transfer": hex::encode(t.encode())}),
+                }).collect();
                 if let Some(c) = self.crowd.as_ref().filter(|c| h == c.block) {
                     ts = c.transfers.iter().map(|(txid, t)| json!({"txid": txid, "transfer": hex::encode(t.encode())})).collect();
                 }
@@ -298,6 +304,7 @@ impl World {
                         Some("txid") => it["txid"] = json!("x".repeat(1 << 20)),
                         Some("another txid") => it["txid"] = json!("0".repeat(64)),
                         Some("no txid") => drop(it.as_object_mut().unwrap().remove("txid")),
+                        Some("height") => it["height"] = json!(self.mined + 7),
                         Some("words") => (it["txid"], it["height"]) = (json!(7), json!(-1.5)),
                         Some("nf1") => it["nf1"] = json!("0".repeat(64)),
                         Some("path") => it["path"] = json!("0".repeat(it["path"].as_str().unwrap().len())),
@@ -953,15 +960,34 @@ fn a_slow_host_does_not_hold_the_run() {
     assert!(p.roots().unwrap_err().contains("no time left"));
 }
 
+/// A transfer the node gave no txid, or one that is not 32 bytes of hex: the package of its output
+/// is refused with a reason, nothing is credited, and the status shows it.
+#[test]
+fn a_scanned_transfer_without_a_txid_is_not_credited() {
+    for (k, txid) in ["", "7", "zz", "00"].into_iter().enumerate() {
+        let (dir, world, hosts) = setup(&format!("nodetxid{k}"));
+        let mut e = receiver(&dir, &world, &hosts);
+        world.lock().unwrap().fault = Fault::NodeTxid(txid);
+        for _ in 0..2 {
+            let m = sync_at(&world, &mut e, EDGE + 17).expect_err("no txid");
+            assert!(m.starts_with("node fault: the scan of block") && m.contains("holds no txid"), "{txid}: {m}");
+            assert_eq!(held(&e), [], "{txid}");
+            assert_eq!(e.sync_status().unwrap()["sync_incomplete"], json!(m));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// What the hosts are asked, and where a session ends, is the same whether a package is the
 /// wallet's or a stranger's: with a sound one in every list of its epoch, and with one wrong in
-/// any field that is read. What a host states of a package's txid and height is not read: the
-/// note is found with the txid of the wallet's own scan.
+/// any field that is read. What a host states of a package's txid and height is not read (another
+/// txid, none, another block's height, other types): the note is found with the txid and the
+/// height of the wallet's own scan.
 #[test]
 fn the_hosts_cannot_tell_whose_a_package_is() {
     let (dir, world, hosts) = setup("whose");
-    for rig in ["", "another txid", "no txid", "words", "txid", "nf1", "j", "path"] {
-        let sound = ["", "another txid", "no txid", "words"].contains(&rig);
+    for rig in ["", "another txid", "no txid", "height", "words", "txid", "nf1", "j", "path"] {
+        let sound = ["", "another txid", "no txid", "height", "words"].contains(&rig);
         let mut seen = Vec::new();
         for (seed, own) in [(RECEIVER, true), ([42u8; 32], false)] {
             let _ = std::fs::remove_dir_all(&dir);
@@ -969,7 +995,7 @@ fn the_hosts_cannot_tell_whose_a_package_is() {
             world.lock().unwrap().fault = Fault::Rigged(rig);
             let out = sync_at(&world, &mut e, EDGE + 17).map(|v| v["session"].clone());
             assert_eq!(held(&e).len(), (own && sound) as usize, "{rig}");
-            assert!(e.st.notes.iter().all(|n| n.txid == format!("{:064}", EDGE + 5)), "{rig}");
+            assert!(e.st.notes.iter().all(|n| n.txid == format!("{:064}", EDGE + 5) && n.height == EDGE + 5), "{rig}");
             let mut lists = world.lock().unwrap().lists.clone();
             let last = lists.iter().filter(|x| **x == lists[lists.len() - 1]).count();
             // (how many lists an epoch takes depends on the drawn covers)

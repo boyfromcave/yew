@@ -1076,7 +1076,8 @@ impl Engine {
     /// The height and txid of a package entry's output, by this wallet's own scan: the entry's
     /// commitment is the leaf at its position, and its output number and first nullifier are
     /// those of the transfer that appended it, in a block a package of `epoch` can be in. What a
-    /// host states of the height and the txid is not read.
+    /// host states of the height and the txid is not read. A scanned transfer whose txid is not
+    /// 32 bytes of hex (the node gave none) is refused: no note is credited without its txid.
     fn place(&self, x: &crate::hosts::Entry, epoch: u32) -> Result<(u32, String), String> {
         let fault = |m: &str| format!("host fault: {m}");
         let (height, k, j) = self.st.output_at(x.pos, epoch.saturating_mul(MAILBOX_EPOCH_BLOCKS)).filter(|_| self.st.leaves.get(x.pos as usize).is_some_and(|l| *l == hx(&x.cm))).ok_or_else(|| fault("a package is not in the note tree at its position"))?;
@@ -1087,7 +1088,11 @@ impl Engine {
         // the row: the transfer's txid, then the kept characters of its two nullifiers
         let row = self.st.spends.get(&height).and_then(|b| b.get(k)).and_then(|r| r.split_at_checked(r.len().checked_sub(2 * crate::store::NF_KEPT)?));
         match row {
-            Some((txid, nfs)) if j == x.j && nfs.starts_with(&hx(&x.nf1)[..crate::store::NF_KEPT]) => Ok((height, txid.to_string())),
+            // (a node that gave the transfer no txid: nothing is credited without one)
+            Some((txid, nfs)) if j == x.j && nfs.starts_with(&hx(&x.nf1)[..crate::store::NF_KEPT]) => match hex::decode(txid) {
+                Ok(t) if t.len() == 32 => Ok((height, txid.to_string())),
+                _ => Err(format!("node fault: the scan of block {height} holds no txid for a transfer; scan again from activation (yugen_rescan)")),
+            },
             _ => Err(fault(&format!("a package of block {height} does not name its transfer"))),
         }
     }

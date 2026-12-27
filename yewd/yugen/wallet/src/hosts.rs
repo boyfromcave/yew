@@ -337,7 +337,7 @@ impl Pair {
     /// when it ends, must not depend on whose the packages are: open `own` only after the call.
     ///
     /// Memory is bounded by the outputs `place` accepts, each kept once per list.
-    pub fn epoch_lists(&self, r: &ListRoots, l: &mut HostLists, place: &dyn Fn(&Entry) -> Result<(u32, String), String>, own: &mut Vec<(Entry, u32)>, more: &dyn Fn() -> bool) -> Result<(), ListError> {
+    pub fn epoch_lists(&self, r: &ListRoots, l: &mut HostLists, place: &Place, own: &mut Vec<(Entry, u32)>, more: &dyn Fn() -> bool) -> Result<(), ListError> {
         while let Some(&bucket) = l.lists.get(l.next) {
             let mut seen = std::collections::HashSet::new();
             let mut kept = Vec::new();
@@ -405,6 +405,9 @@ impl Pair {
         Ok(out)
     }
 }
+
+/// The height and the txid of an entry's output by the wallet's own scan, or why it is refused.
+pub type Place<'a> = dyn Fn(&Entry) -> Result<(u32, String), String> + 'a;
 
 /// An entry of a package list: the output it belongs to, all public, and the sealed package.
 pub struct Entry {
