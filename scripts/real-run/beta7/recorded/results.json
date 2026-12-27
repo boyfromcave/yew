@@ -6,7 +6,7 @@
   },
   "3": {
    "pass": true,
-   "note": "12 merges recorded; kogany TODO-RUN"
+   "note": "12 merges recorded; node 1 backend ycashd -disablewallet"
   },
   "5": {
    "pass": true,

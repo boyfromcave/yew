@@ -13,7 +13,7 @@ STEP 1 PASS N-1 recorded on 4 nodes; N-4 newkey/getkey/create/import/list compar
   yewd SLH-DSA-SHA2-128s 1 coins: 8054 bytes fee 27000 0.83s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
   yewd SLH-DSA-SHA2-128s 10 coins: 8423 bytes fee 28000 1.64s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
   yewd SLH-DSA-SHA2-128s 50 coins: 10063 bytes fee 33500 5.38s 1 full signature(s) {'ycashd-0': True, 'yewd': True, 'ycashd-2': True, 'ycash-dd': True}
-STEP 3 PASS 12 merges recorded; kogany TODO-RUN
+STEP 3 PASS 12 merges recorded; node 1 backend ycashd -disablewallet
   ycashd-0 six sends in 0.47s, confirmations [1, 1, 1, 1, 1, 1]
   yewd six sends in 0.37s, confirmations [1, 1, 1, 1, 1, 1]
   ycashd-2 six sends in 0.46s, confirmations [1, 1, 1, 1, 1, 1]
