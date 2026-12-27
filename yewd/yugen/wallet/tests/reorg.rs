@@ -237,5 +237,25 @@ fn a_rewind_keeps_a_note_whose_leaf_is_below_the_fork() {
     assert_eq!(e.st.notes.len(), found, "no note lost");
     assert!(e.st.notes.iter().all(|n| n.height == 125));
     assert_eq!(e.st.balance(), bal);
+    // the height the node-side wallet test records for a block it has no hash of
+    for n in e.st.notes.iter_mut() {
+        n.height = u32::MAX;
+    }
+    e.rewind(126, ACTIVATION);
+    assert_eq!(e.st.notes.len(), found, "no note lost at height u32::MAX");
+    assert!(e.st.notes.iter().all(|n| n.height == 125));
+    assert_eq!(e.st.balance(), bal);
+    // a kept note with a pending spend stays pending, is not held, and is not spendable
+    let nf = e.st.notes[0].nf.clone();
+    let v0 = e.st.notes[0].v;
+    e.st.notes[0].height = u32::MAX;
+    e.st.notes[0].pending = Some("ab".repeat(32));
+    e.st.notes[0].pending_expiry = Some(200);
+    e.rewind(126, ACTIVATION);
+    let n = e.st.notes.iter().find(|n| n.nf == nf).expect("the pending note is kept");
+    assert_eq!(n.pending, Some("ab".repeat(32)));
+    assert_eq!(n.height, 125);
+    assert!(!e.st.held_pending.iter().any(|x| x.0 == nf), "a kept note is not held");
+    assert_eq!(e.st.balance(), bal - v0);
     let _ = std::fs::remove_dir_all(&dir);
 }
