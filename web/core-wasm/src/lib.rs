@@ -2480,7 +2480,7 @@ pub fn pq_features() -> Result<JsValue, JsValue> {
             height,
         };
         let shared = w.network.pq_first_use_height(PqFeature::SharedSignatures);
-        let multisig = w.network.pq_first_use_height(PqFeature::Multisig);
+        let multisig = w.multisig_first_use_height();
         let multisig_active = yew_core::multisig_send::NextBlock::of(w, None)
             .map(|n| n.multisig)
             .unwrap_or(false);

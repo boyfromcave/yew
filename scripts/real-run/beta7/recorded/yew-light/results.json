@@ -1,0 +1,61 @@
+{
+ "steps": {
+  "2y": {
+   "pass": true,
+   "note": "6 spends with the YEW light wallet in seat 0, every maker and order"
+  }
+ },
+ "sizes": [],
+ "defects": [],
+ "backend": "ycashd -disablewallet",
+ "yew_light": [
+  {
+   "spend": "s1",
+   "maker": "yew-light",
+   "first": "yewd",
+   "second": "ycashd-2",
+   "txid": "f41c4fcb71b6f8e98507a7a26451df0c01198a62c80a95f87b1ea64cd7f3e6d0",
+   "conf": 1
+  },
+  {
+   "spend": "s2",
+   "maker": "yew-light",
+   "first": "ycashd-2",
+   "second": "yewd",
+   "txid": "da0b4e9c89a3095b714d3eb12efb62f657d639a9e13b1440390fef83c966e830",
+   "conf": 1
+  },
+  {
+   "spend": "s3",
+   "maker": "yewd",
+   "first": "yew-light",
+   "second": "ycashd-2",
+   "txid": "541d66de3be08fe531d07df2b02c990705c2b762960314f31e56a0b1c7830aee",
+   "conf": 1
+  },
+  {
+   "spend": "s4",
+   "maker": "yewd",
+   "first": "ycashd-2",
+   "second": "yew-light",
+   "txid": "77aa113722c508f9852c76bd21161ed9d4277b21afb2229b3d638bfd442da856",
+   "conf": 1
+  },
+  {
+   "spend": "s5",
+   "maker": "ycashd-2",
+   "first": "yew-light",
+   "second": "yewd",
+   "txid": "55601d3f7a60213c150fa705465980eb443664845871270f08a650e5ef2a6da6",
+   "conf": 1
+  },
+  {
+   "spend": "s6",
+   "maker": "ycashd-2",
+   "first": "yewd",
+   "second": "yew-light",
+   "txid": "e132f188b8fc8dc9d4170a7f5e36f9f5fc3c67bf40379ce18630565992696cae",
+   "conf": 1
+  }
+ ]
+}

@@ -4401,8 +4401,8 @@ pub struct PqFeatures {
 }
 
 /// The feature states for the block after the last sync (no network call). The heights are this
-/// build's table (`params::Network::pq_first_use_height`); regtest's Bonsai height is the one the
-/// wallet was told. Screens offer a feature only when it is [`FeatureState::Active`] (multisig
+/// build's table (`params::Network::pq_first_use_height`); regtest's Bonsai and multisig heights
+/// are the ones the wallet was told. Screens offer a feature only when it is [`FeatureState::Active`] (multisig
 /// also while an account exists).
 pub fn pq_features() -> Result<PqFeatures, YewError> {
     with_open(|o| Ok(pq_features_of(&o.wallet, synced_tip(o)?)))
@@ -4426,7 +4426,7 @@ fn pq_features_of(w: &Wallet, tip: u64) -> PqFeatures {
         height: height.map(|h| h as i64),
     };
     let shared = w.network.pq_first_use_height(PqFeature::SharedSignatures);
-    let multisig = w.network.pq_first_use_height(PqFeature::Multisig);
+    let multisig = w.multisig_first_use_height();
     let multisig_active = crate::multisig_send::NextBlock::of(w, None)
         .map(|n| n.multisig)
         .unwrap_or(false);

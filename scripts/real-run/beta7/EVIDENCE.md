@@ -59,7 +59,7 @@ ycashd-2 (the YecWallet node), ycash-dd, ycashd-4 (restore, from the vector phra
 | step | result | what ran |
 |---|---|---|
 | 1 N-1, N-4 | PASS | `pqfeatures` before and from H_U identical on ycashd-0, yewd, ycashd-2; same shape as every fixture answer of yew `core/tests/fixtures/beta7_blockchaininfo.json` and yecwallet `tests/data/blockchaininfo/beta7-regtest-*.json`. ycash-dd answers `sharedsignatures` and `multisig`, no `bonsai`. The ten `pqmultisig_*` answers of ycashd and yewd have the same keys; against yecwallet `tests/data/multisig/*.json` one difference, fixed: defect 4 |
-| 2 2-of-3 | PASS (ycashd and yewd seats) | each of ycashd-0, yewd, ycashd-2 builds, the other two sign in both orders, combine, finalize: 6 spends mined. Seat 0 is ycashd-0: the YEW app cannot hold a seat (below, "YEW light seat") |
+| 2 2-of-3 | PASS (ycashd and yewd seats) | each of ycashd-0, yewd, ycashd-2 builds, the other two sign in both orders, combine, finalize: 6 spends mined. Seat 0 is ycashd-0 here; the YEW light wallet holds it in step 2y (below, "YEW light seat") |
 | 3 shared signatures | PASS | 1, 10, 50 coins, both schemes, yewd and ycashd: one full signature each, mined by ycashd-0 and in the tip block of yewd, ycashd-2 and ycash-dd. yewd's size and fee equal ycashd's in all 6 cells (CL-18) |
 | 4 Bonsai | FAIL (defects 1 to 3, with fix agents) | ycashd receive, spend (one signature, count 1) and restore from the phrase pass; yewd receives and spends, but defects 1 and 2; restore count: defect 3. The half-limit warning needs a test limit (`CPQBonsaiCounters` `limitForTests`): not reachable on a node; the limit is shown (`pqsignatures.limit` 2,097,152) |
 | 5 scenarios, quick sends | PASS (1, 2, 3, 4, 6) | six `sendtoaddress` each on ycashd-0, yewd, ycashd-2, ycash-dd, one block. YecWallet scenarios 1, 2, 3, 4, 6: every check passes, `multisig_live_test` 3/3 against this ycashd. Scenario 5 (fast-testnet profile) is not a regtest scenario; 7 is in the kogany leg below |
@@ -198,13 +198,41 @@ Observed, not a defect of the ycash6 release: ycash-dd (no Bonsai) rejects the f
 
 ## YEW light seat and the rest of CL-24
 
-- **YEW light seat of step 2: not possible in this build.** The YEW app refuses every multisig call on every network:
-  `core/src/params.rs:690-694` `Network::pq_first_use_height` is `None` for multisig on mainnet, testnet and regtest,
-  and the app API passes no node-stated height (`core/src/api.rs:4875`, `:4919`, `:4963`
-  `NextBlock::of(&o.wallet, None)`), so `NextBlock.multisig` is false and `multisig_draft_new`, `multisig_sign` and
-  `multisig_send` answer `pqmultisig-not-active` (`core/src/build/multisig_send.rs:765`, `:1450`). Bonsai has a regtest
-  setter (`Wallet::set_regtest_bonsai_height`), multisig has none. Seat 0 of step 2 is ycashd-0; the YEW core's
-  container checks run on the node-made containers of both legs (`beta7_recorded.rs`).
+- **YEW light seat (step 2y): PASS** (`recorded/yew-light/`). The YEW core had no multisig first-use height on any
+  network and the app passed none (`NextBlock::of(&wallet, None)`), so every multisig call answered
+  `pqmultisig-not-active`. Fixed on yew `b7/yew-multisig-heights`: `Network::pq_first_use_height` gives multisig the
+  nodes' height (`max(PQREADY, pqFalconHeight, nPQFeaturesUseHeight)`: none on mainnet, 510,400 on testnet-yb-fast,
+  none compiled on regtest), `Wallet::set_regtest_multisig_height` mirrors the Bonsai setter, and `NextBlock::of`
+  falls back to `Wallet::multisig_first_use_height` (the app API, the web core and `yew-cli`, whose
+  `--multisig-height` now goes through the setter). The multisig recipient check now reads
+  `Wallet::bonsai_first_use_height`, so a told regtest Bonsai height counts there too.
+  The rerun: `CL24_STEPS=2y`, seat 0 = `yew-cli` (the YEW core) syncing from lightwalletd-dd on node 0 with
+  `--yellowback`; Vault at 20 and a YED attestor set (`set_create`, then every node restarted with
+  `-yellowbackattestorset`), because lightwalletd-dd serves its Yellowback service, which the YEW light wallet reads,
+  only then. Keys: YEW `multisig-key`, yewd and ycashd-2 `pqmultisig_newkey`; ycashd-2 creates the 2-of-3, all three
+  import, 8 × 2 YEC paid in. Each of YEW, yewd and ycashd-2 builds twice, the other two sign in both orders, the
+  maker combines and sends: 6 spends, all mined (`results.json` `yew_light`). YEW signs only after it compared the
+  coins with the chain through lightwalletd; it refuses a container with a false amount (`pqmultisig-amount-mismatch`)
+  and one whose coin is not on the chain (`pqmultisig-amounts-unknown`).
+  Builds of the rerun:
+
+  | tree | commit | binary |
+  |---|---|---|
+  | ycash6 `b7/batch-1` | `4b4b1a751984e08da07e7a4afbc0115baaa4a0be` | `src/ycashd` (`v6.25.0-beta6-4b4b1a751`, rpcversion 15: lightwalletd's "Yellowback service started (node rpcversion 15, network regtest)", `recorded/yew-light/lightwalletd.log`) |
+  | yew `b7/yew-multisig-heights` (this branch) | its tree | `yew-cli`, `yewd`, `yewd-signer` (debug) |
+  | lightwalletd-dd `upgrade/pqready` | `0ae6a6a0347948584576d8d2da9481f1669d6f9e` | `lightwalletd` (`gitCommit` in `lightwalletd.log`) |
+  | kogany `b7/batch-1` | `0f168b3e355c64df129661de7edc47fe092a5d20` | not in this rerun (the kogany leg above) |
+
+  ```bash
+  CL24_STEPS=2y LWD_BIN=$BIN/lightwalletd YEW_CLI=$BIN/yew-cli YCASH6_QA=$Y6/qa/rpc-tests ZCASHD=$Y6/src/ycashd \
+    YEWD_BIN_PAIR=$BIN/yewd CL24_OUT=$OUT $WORKSPACE/.venv/bin/python -u scripts/real-run/beta7/cl24_run.py \
+    --tmpdir=$OUT/t --portseed=255 --nocleanup
+  ```
+
+  `core/tests/beta7_recorded.rs` `yew_light_seat` reads it: step 2y passed, 6 spends mined (two per maker); the
+  containers YEW built carry no signer and the 0.25 YEC output, the core combines the two node signatures into the
+  signers of the container it sent; each YEW signature of a node-built container has one signer and is in the node's
+  combine whose finalize gave the mined txid; both YEW refusals are recorded.
 - **CL-23f** is in x402-ycash: a payment to `rqb…` is covered at the checker level
   (`packages/ycash/src/exact/facilitator/verify.ts`; x402-ycash #36, #39, #40, on the node's Bonsai vectors at ycash6
   55f5f42b8). Its devnet suite (`scripts/devnet.sh up 6 <seed>`, then `npm run test:devnet`) needs a Vault devnet with
