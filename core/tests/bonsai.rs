@@ -471,8 +471,8 @@ fn a_restore_counts_the_chain_and_adds_the_margin() {
     assert_eq!(number, BONSAI_RESTORE_MARGIN + 4);
     // reading the same history again neither lowers nor raises it
     assert_eq!(w.start_bonsai_counter(&id, &chain).unwrap().used, number);
-    // two stores that never meet stay within the key's limit together
-    assert_eq!(2 * (LIMIT - BONSAI_RESTORE_MARGIN), LIMIT);
+    // ycash6's margin: restores of the same phrase leave the key far from its limit
+    const { assert!(2 * BONSAI_RESTORE_MARGIN < LIMIT / 100) };
 }
 
 /// The count does not take a server's word for a signature. An input that names the key counts
