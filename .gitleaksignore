@@ -101,3 +101,6 @@ c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_vectors.js
 c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_vectors.json:generic-api-key:100
 c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_kat.json:generic-api-key:18
 c3d89b435f7c8db557dd06a75a70dce97a1eb3dd:core/tests/vectors/pq_bonsai_kat.json:generic-api-key:438
+# yewd/yugen/wallet/tests/data/node_seed: a regtest wallet fixture for the yewd Yugen tests; "auth" is a
+# note field of a test note, never funded on any network (checked 2026-12-26).
+a6e1fbece882f316013582893fc1690951275898:yewd/yugen/wallet/tests/data/node_seed/ab5007fa-wallet.json:generic-api-key:61

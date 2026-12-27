@@ -634,6 +634,9 @@ impl Wallet {
             .cloned()
             .collect();
         pq.sort_by_key(|k| (k.index >= IMPORTED_PQ_BASE, k.scheme, k.index));
+        let (bonsai, pq): (Vec<PqPublic>, Vec<PqPublic>) = pq
+            .into_iter()
+            .partition(|k| k.scheme == yew_core::pq::SCHEME_BONSAI);
         for k in pq {
             let Some(own) = self.book.pq_key(k.scheme, k.index) else {
                 continue;
@@ -653,6 +656,29 @@ impl Wallet {
                     yew_core::keys::encode_pq_yellowback(self.network, &id).unwrap_or_default(),
                     yew_core::keys::encode_pq_yec(self.network, &id).unwrap_or_default()
                 ),
+            });
+        }
+        lines.push(text(String::new()));
+        // ycash6 `ExportPQBonsai` (src/wallet/pqbonsai.cpp:515): one `pqbonsai=` line a key, its
+        // count filled in by the signer
+        lines.push(text("# Bonsai keys (pqbonsai=3:<mode>:<index>:<seed> <time> pqsigcount=<used>:<exact>); a restored count is".into()));
+        lines.push(text(
+            "#   raised by the restore margin and marked not exact. Two copies of one seed count separately: use one at a time.".into(),
+        ));
+        for k in bonsai {
+            let Some(own) = self.book.pq_key(k.scheme, k.index) else {
+                continue;
+            };
+            let id = own.id;
+            let addr = yew_core::keys::encode_pq_yec(self.network, &id).unwrap_or_default();
+            lines.push(DumpLine::PqBonsai {
+                index: k.index,
+                time: created.clone(),
+                comment: if addr.is_empty() {
+                    format!("# owner={}", pqkeyid_hex(&id))
+                } else {
+                    format!("# owner={} addr={addr}", pqkeyid_hex(&id))
+                },
             });
         }
         lines.push(text(String::new()));
@@ -883,6 +909,15 @@ impl Wallet {
         if let Some(a) = arg.strip_prefix("pqseed=") {
             arg = a;
         }
+        // beta7 (ycash6 src/wallet/rpcdump.cpp:471-486): a Bonsai key is "3:<mode>:<index>:<seed>",
+        // read as Bonsai's import reads a dump line
+        if arg
+            .strip_prefix("pqbonsai=")
+            .unwrap_or(arg)
+            .starts_with("3:")
+        {
+            return self.z_importpqkey_bonsai(node, p, &line).await;
+        }
         let mut expect: BTreeMap<&str, String> = BTreeMap::new();
         for w in words.iter().skip(1) {
             for k in ["owner=", "addr=", "yecaddr="] {
@@ -921,11 +956,8 @@ impl Wallet {
         if !expect.is_empty() {
             // the line's fields must name the key its seed makes (the seed is in this process
             // already: it is the RPC argument; the key made from it is dropped here)
-            let mut seed = hex::decode(hexs).unwrap_or_default();
-            let probe = yew_core::pq::PqKey::from_seed(scheme, &seed)
-                .map_err(|_| invalid("invalid post-quantum key seed or index"));
-            yew_core::keys::wipe(&mut seed);
-            let id = probe?.id();
+            let id = seed_key_id(scheme, hexs)
+                .ok_or_else(|| invalid("invalid post-quantum key seed or index"))?;
             let have: BTreeMap<&str, String> = [
                 ("owner", pqkeyid_hex(&id)),
                 (
@@ -978,11 +1010,8 @@ impl Wallet {
         // ImportPQKeySeed: a seed of a key this wallet already holds (its own chain, the
         // lookahead included) keeps that key's index and adds nothing
         let index = index.or_else(|| {
-            let mut seed = hex::decode(hexs).ok()?;
-            let key = yew_core::pq::PqKey::from_seed(scheme, &seed).ok();
-            yew_core::keys::wipe(&mut seed);
             self.book
-                .pq_by_id(&key?.id())
+                .pq_by_id(&seed_key_id(scheme, hexs)?)
                 .map(|k| k.index)
                 .filter(|i| *i < yewd_proto::IMPORTED_PQ_BASE)
         });
@@ -990,6 +1019,8 @@ impl Wallet {
             scheme,
             index,
             seed: hexs.to_string(),
+            mode: 0,
+            sigcount: None,
         })) {
             Ok(Response::ImportedPq(q)) => q,
             Ok(Response::Refused(r)) if r.code == refuse::MALFORMED => {
@@ -997,6 +1028,18 @@ impl Wallet {
             }
             other => return Err(signer_error(other)),
         };
+        self.finish_pq_import(node, q, scheme, label, rescan).await
+    }
+
+    /// The end of `z_importpqkey`: the key watched, its address in the book, a rescan if new.
+    async fn finish_pq_import(
+        &mut self,
+        node: &dyn Node,
+        q: yewd_proto::PqImported,
+        scheme: u8,
+        label: String,
+        rescan: bool,
+    ) -> Result<J, RpcError> {
         self.absorb_imports(&[], std::slice::from_ref(&q))?;
         let pk = hex::decode(&q.pk).unwrap_or_default();
         let id = yew_core::pq::PqKeyId::of(scheme, &pk);
@@ -1029,6 +1072,94 @@ impl Wallet {
                 },
             )
             .with("added", q.added))
+    }
+
+    /// `z_importpqkey "3:<mode>:<index>:<seed hex>" ( rescan "label" )`, ycash6's Bonsai import
+    /// (src/wallet/rpcdump.cpp:471-486 with `ImportPQBonsai`, src/wallet/pqbonsai.cpp:545): an
+    /// optional `pqbonsai=` prefix, time and `pqsigcount=<used>:<0|1>`; a comment's `owner=` and
+    /// `addr=` must name the key. The signer starts its counter above the line's count.
+    async fn z_importpqkey_bonsai(
+        &mut self,
+        node: &dyn Node,
+        p: &[Value],
+        line: &str,
+    ) -> Result<J, RpcError> {
+        let bad = || invalid("invalid Bonsai key: \"3:<mode>:<index>:<120 hex>\"");
+        if self.network == yew_core::params::Network::Mainnet {
+            return Err(bad());
+        }
+        let (body, comment) = line.split_once('#').unwrap_or((line, ""));
+        let words: Vec<&str> = body.split_whitespace().collect();
+        let first = words.first().copied().unwrap_or("");
+        let text = first.strip_prefix("pqbonsai=").unwrap_or(first);
+        let text = text.strip_prefix("pqseed=").unwrap_or(text);
+        let mut sigcount = None;
+        for (i, w) in words.iter().enumerate().skip(1) {
+            if let Some(c) = w.strip_prefix("pqsigcount=") {
+                match c.split_once(':') {
+                    Some((u, e)) if (e == "0" || e == "1") && sigcount.is_none() => {
+                        sigcount = Some(u.parse::<u64>().map_err(|_| bad())?)
+                    }
+                    _ => return Err(bad()),
+                }
+            } else if i != 1 || !w.ends_with('Z') {
+                return Err(bad());
+            }
+        }
+        let k = yewd_proto::decode_bonsai_key_text(text).map_err(|_| bad())?;
+        let mode = match k.mode {
+            1 => yew_core::bonsai::BonsaiMode::Custody,
+            _ => yew_core::bonsai::BonsaiMode::Regular,
+        };
+        let mut s = [0u8; yew_core::bonsai::SEED_SIZE];
+        s.copy_from_slice(&k.seed);
+        let id = yew_core::bonsai::BonsaiKey::from_seed(&s, mode).id();
+        yew_core::keys::wipe(&mut s);
+        for w in comment.split_whitespace() {
+            if let Some(v) = w.strip_prefix("owner=") {
+                if v != pqkeyid_hex(&id) {
+                    return Err(bad());
+                }
+            }
+            if let Some(v) = w.strip_prefix("addr=") {
+                let a = yew_core::keys::encode_pq_yec(self.network, &id).unwrap_or_default();
+                if !a.is_empty() && v != a {
+                    return Err(bad());
+                }
+            }
+        }
+        let rescan = match param(p, 1) {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(RpcError::new(
+                    code::MISC_ERROR,
+                    "JSON value is not a boolean as expected",
+                ))
+            }
+        };
+        let label = match param(p, 2) {
+            None | Some(Value::Null) => String::new(),
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| {
+                    RpcError::new(code::MISC_ERROR, "JSON value is not a string as expected")
+                })?
+                .to_string(),
+        };
+        let q = match self.signer.request(Request::ImportPq(PqImportRequest {
+            scheme: yew_core::pq::SCHEME_BONSAI,
+            index: k.index,
+            seed: hex::encode(&k.seed),
+            mode: k.mode,
+            sigcount,
+        })) {
+            Ok(Response::ImportedPq(q)) => q,
+            Ok(Response::Refused(r)) if r.code == refuse::MALFORMED => return Err(bad()),
+            other => return Err(signer_error(other)),
+        };
+        self.finish_pq_import(node, q, yew_core::pq::SCHEME_BONSAI, label, rescan)
+            .await
     }
 
     /// `addmultisigaddress nrequired ["key",...] ( "" )` (`_createmultisig_redeemScript`): the
@@ -1254,6 +1385,16 @@ impl Wallet {
             None => (-1, -1, 0),
         }
     }
+}
+
+/// The key id a keygen seed (hex) of `scheme` (1 or 2) makes.
+fn seed_key_id(scheme: u8, hexs: &str) -> Option<yew_core::pq::PqKeyId> {
+    let mut seed = hex::decode(hexs).ok()?;
+    let id = yew_core::pq::PqKey::from_seed(scheme, &seed)
+        .ok()
+        .map(|k| k.id());
+    yew_core::keys::wipe(&mut seed);
+    id
 }
 
 #[cfg(test)]

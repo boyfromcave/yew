@@ -206,6 +206,73 @@ pub struct BonsaiSignature {
     pub number: u64,
 }
 
+/// Refuses unless the Bonsai key `id` has `wanted` signatures left in the counter of `store`
+/// ([`Wallet::bonsai_signatures_left`]; a key holder without a [`Wallet`], as yewd's signer, uses
+/// the same counter through this).
+pub fn bonsai_signatures_left_in(
+    store: &Store,
+    id: &crate::pq::PqKeyId,
+    wanted: usize,
+) -> Result<(), WalletError> {
+    let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+    let counter = store
+        .pq_sig_counter(id)?
+        .ok_or(StoreError::SignatureLimit("it has no signature counter"))?;
+    if limit.saturating_sub(counter.used) < wanted as u64 {
+        return Err(StoreError::SignatureLimit(
+            "it has not enough signatures left for every input",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Start the counter of the Bonsai key `id` in `store` for a key holder that reads no history (yewd's
+/// signer): at [`BONSAI_RESTORE_MARGIN`] above the signatures `store` was shown, as
+/// [`Wallet::start_bonsai_counter`] starts a key. A counter that exists is kept, never lowered.
+pub fn start_bonsai_counter_in(
+    store: &Store,
+    id: &crate::pq::PqKeyId,
+) -> Result<PqSigCounter, WalletError> {
+    if id.scheme != crate::pq::SCHEME_BONSAI {
+        return Err(WalletError::Other("not a Bonsai key".into()));
+    }
+    let seen = store.note_pq_signatures(id, &[], Wallet::bonsai_floor)?;
+    let start = PqSigCounter {
+        used: Wallet::bonsai_floor(seen),
+        exact: false,
+    };
+    store.start_pq_sig_counter(id, start)?;
+    Ok(store.pq_sig_counter(id)?.unwrap_or(start))
+}
+
+/// Sign the 32-byte sighash `digest` with `key`, counted first in the counter of `store` (the
+/// number is on disk before the signature is made; refused without a counter or at the limit).
+/// The one counted path: [`Wallet::sign_bonsai_digest`] signs through it too.
+pub fn sign_bonsai_counted(
+    store: &Store,
+    key: &crate::bonsai::BonsaiKey,
+    digest: &[u8; 32],
+) -> Result<BonsaiSignature, WalletError> {
+    counted_bonsai_signature(store, key, |k| k.sign(digest))
+}
+
+fn counted_bonsai_signature(
+    store: &Store,
+    key: &crate::bonsai::BonsaiKey,
+    signer: impl FnOnce(&crate::bonsai::BonsaiKey) -> Result<Vec<u8>, crate::bonsai::SignerFault>,
+) -> Result<BonsaiSignature, WalletError> {
+    let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
+    // Nothing between here and the signature may give the number back, an error included.
+    let number = store.reserve_pq_signature(&key.id(), limit)?;
+    let signature = signer(key).map_err(|e| WalletError::Other(e.to_string()))?;
+    Ok(BonsaiSignature {
+        signature,
+        public_key: key.public_key(),
+        number,
+    })
+}
+
 /// The wrapping key, wiped on drop (`Wallet` itself stays `Drop`-free so a test can move its
 /// store out).
 struct WrapSecret([u8; 32]);
@@ -858,18 +925,7 @@ impl Wallet {
         id: &crate::pq::PqKeyId,
         wanted: usize,
     ) -> Result<(), WalletError> {
-        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
-        let counter = self
-            .store
-            .pq_sig_counter(id)?
-            .ok_or(StoreError::SignatureLimit("it has no signature counter"))?;
-        if limit.saturating_sub(counter.used) < wanted as u64 {
-            return Err(StoreError::SignatureLimit(
-                "it has not enough signatures left for every input",
-            )
-            .into());
-        }
-        Ok(())
+        bonsai_signatures_left_in(&self.store, id, wanted)
     }
 
     /// Sign the 32-byte sighash `digest` with the own Bonsai key `id`, for the block after `tip`:
@@ -900,15 +956,7 @@ impl Wallet {
         if key.id() != *id {
             return Err(Wallet::wrong_cached_bonsai_id(index));
         }
-        let limit = crate::bonsai::BonsaiMode::Regular.signature_limit();
-        // Nothing between here and the signature may give the number back, an error included.
-        let number = self.store.reserve_pq_signature(id, limit)?;
-        let signature = signer(&key).map_err(|e| WalletError::Other(e.to_string()))?;
-        Ok(BonsaiSignature {
-            signature,
-            public_key: key.public_key(),
-            number,
-        })
+        counted_bonsai_signature(&self.store, &key, signer)
     }
 
     /// Sign input `index` of `tx` (no shielded part), which spends a coin of `amount` zat at the own

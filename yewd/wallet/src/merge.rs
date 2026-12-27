@@ -287,11 +287,25 @@ impl Wallet {
         let mut sigops = 1usize;
         let mut maxed = false;
         let mut sel: Vec<Cand> = Vec::new();
+        // a further coin of a selected post-quantum script shares its signature (SS §2.6): 41 bytes,
+        // no signature check of its own
+        let mut shared_scripts: BTreeSet<Vec<u8>> = BTreeSet::new();
         for c in cands {
             counter_t += 1;
             if !maxed {
-                let increase = c.pq.map_or(CTXIN_SPEND_P2PKH_SIZE, plan::pq_input_size);
-                let ops = if c.pq.is_some() { PQ_SIGOP_COST } else { 0 };
+                let member = next.share
+                    && c.pq.is_some_and(yew_core::pq::is_known_scheme)
+                    && shared_scripts.contains(&c.script);
+                let increase = if member {
+                    yew_core::pq_shared::MEMBER_INPUT_SIZE
+                } else {
+                    c.pq.map_or(CTXIN_SPEND_P2PKH_SIZE, plan::pq_input_size)
+                };
+                let ops = if c.pq.is_some() && !member {
+                    PQ_SIGOP_COST
+                } else {
+                    0
+                };
                 if estimated + increase >= MAX_TX_SIZE
                     || (utxo_limit > 0 && counter_t as i64 > utxo_limit)
                     || (c.pq.is_some() && n_pq >= MAX_PQ_INPUTS_PER_TX)
@@ -303,6 +317,9 @@ impl Wallet {
                     merged_t += c.value;
                     sigops += ops;
                     n_pq += usize::from(c.pq.is_some());
+                    if c.pq.is_some() {
+                        shared_scripts.insert(c.script.clone());
+                    }
                     sel.push(c);
                     continue;
                 }
@@ -366,12 +383,13 @@ impl Wallet {
         let fee_zat = if n_pq > 0 {
             // ycash6 PQBuilderFee(fee or LEGACY_DEFAULT_FEE, the shape): the default raised to it,
             // an explicit fee below it refused; never above the post-quantum cap
-            let (bytes, conventional) = plan::shape_size(
-                sel.iter().map(|c| c.script.as_slice()),
-                &t_outs,
-                sel_z.len(),
-                z_outs,
-            );
+            // shared signatures (SS §2.8 step 4) when the next block takes them
+            let scripts: Vec<&[u8]> = sel.iter().map(|c| c.script.as_slice()).collect();
+            let (bytes, conventional) = if next.share {
+                plan::shape_size_shared(&scripts, &t_outs, sel_z.len(), z_outs)
+            } else {
+                plan::shape_size(scripts.iter().copied(), &t_outs, sel_z.len(), z_outs)
+            };
             if let Some(f) = fee {
                 if f > cap {
                     return Err(plan_error(PlanError::FeeAboveCap { fee: f, cap }));

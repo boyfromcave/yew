@@ -157,8 +157,9 @@ impl Hybrid {
     }
 
     /// The proven Sapling part as [`yew_core::tx::Transaction::parse`] reports a transaction's: what
-    /// a shared signature commits to of it. The hashes are those of [`Hybrid::digest`].
-    fn shielded_summary(&self) -> Result<ShieldedSummary, Refused> {
+    /// a shared signature commits to of it. The hashes are those of [`Hybrid::digest`]. Public
+    /// for yewd's signer, which signs a group of inputs over the part it proved.
+    pub fn shielded_summary(&self) -> Result<ShieldedSummary, Refused> {
         let bundle = self
             .data
             .sapling_bundle()

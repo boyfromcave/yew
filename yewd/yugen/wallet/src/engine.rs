@@ -182,6 +182,80 @@ impl Engine {
         }
         Ok(e)
     }
+    /// Opens `dir` on the account seed, as ycashd runs the engine (`-seedfd=N`, build feature
+    /// `node-seed`; CL-9): the engine derives every key and signs its own transfers. A state
+    /// file of the same seed opens whatever engine wrote it (an earlier engine's, the seed still
+    /// in it, too: the seed is checked and the file rewritten without it). The seed itself stays
+    /// in the caller's wiped buffer; the account keeps the keys derived from it.
+    #[cfg(feature = "node-seed")]
+    pub fn open_seed(dir: &Path, node: Rpc, network: u8, seed: &[u8]) -> Result<Self, String> {
+        let fp = crate::store::seed_fingerprint(seed);
+        let mut st = match Store::load(dir) {
+            Some(s) => s,
+            None => Store { network, ..Default::default() },
+        };
+        if st.network != network {
+            return Err("the wallet state is of another network".into());
+        }
+        if !st.legacy_seed.is_empty() {
+            let legacy = Zeroizing::new(hex::decode(&st.legacy_seed.0).map_err(|_| "the wallet state holds a malformed seed".to_string())?);
+            if !crate::store::ct_eq(legacy.as_slice(), seed) {
+                return Err("the wallet state holds another seed".into());
+            }
+        }
+        if st.seed_fp.is_empty() {
+            st.seed_fp = fp;
+        } else if st.seed_fp != fp {
+            return Err("the supplied seed is not this Yugen account's seed".into());
+        }
+        let migrate = !st.legacy_seed.is_empty() || !Store::path(dir).exists();
+        let acct = Account::from_seed(seed, network).ok_or("seed refused (spec §4)")?;
+        let mut e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS, must_spend: Vec::new(),
+            bundlers: Vec::new(), bundler_wait: yewd_bundler_client::DEFAULT_WAIT_BLOCKS, last_route: None, session_budget: SESSION_BUDGET, hosts_deadline: HOSTS_DEADLINE };
+        let released = e.follow_node_release();
+        if migrate || released > 0 {
+            e.save()?;
+            e.st.legacy_seed.clear();
+        }
+        Ok(e)
+    }
+
+    /// ycashd clears `notes[].pending` of a transfer that can no longer be mined, in the state
+    /// file between engine runs (`yugenwallet::ReleasePendingSpend`). An open submitted record
+    /// one of whose notes is unspent, not pending and not held through a rewind was released so:
+    /// it ends `unmined`, its other notes and held spends are released with it, its bytes are
+    /// removed. The engine itself never leaves such a note (it marks the notes before the
+    /// record and puts a held spend back before the record is read). Answers the records ended.
+    pub fn follow_node_release(&mut self) -> usize {
+        let held: std::collections::BTreeSet<String> = self.st.held_pending.iter().map(|x| x.0.clone()).collect();
+        let released: Vec<String> = self
+            .st
+            .submitted
+            .iter()
+            .filter(|s| s.state == "submitted")
+            .filter(|s| self.st.notes.iter().any(|n| s.nfs.contains(&n.nf) && n.spent_in.is_none() && n.pending.is_none() && !held.contains(&n.nf)))
+            .map(|s| s.txid.clone())
+            .collect();
+        let scanned = self.st.scanned;
+        for txid in &released {
+            for n in self.st.notes.iter_mut().filter(|n| n.pending.as_deref() == Some(txid.as_str()) && n.spent_in.is_none()) {
+                n.pending = None;
+                n.pending_expiry = None;
+            }
+            self.st.held_pending.retain(|x| &x.1 != txid);
+            if let Some(s) = self.st.submitted.iter_mut().find(|s| &s.txid == txid && s.state == "submitted") {
+                s.state = "unmined".into();
+                s.decided = scanned;
+                s.node_state = Some("released-by-node".into());
+            }
+            for p in self.st.pending_sends.iter_mut().filter(|p| p.txid.as_deref() == Some(txid.as_str())) {
+                p.state = "unmined".into();
+                p.error = Some(format!("its transfer {txid} can no longer be mined (the node released its notes): it was not paid; send it again"));
+            }
+            let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{txid}.hex")));
+        }
+        released.len()
+    }
     /// Uses the host pair: static address 0 names the two hosts, and static-address payments are
     /// found only through them.
     pub fn set_hosts(&mut self, p: crate::hosts::Pair) {

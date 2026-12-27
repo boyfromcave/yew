@@ -5,7 +5,7 @@
 //! `yewd-yugen`: the Yugen wallet engine yewd runs for its `yugen_*` RPCs.
 //!
 //!   yewd-yugen [-datadir=D] [-node=host:port] [-rpcuser=U -rpcpassword=P | -rpccookiefile=F]
-//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M]] [-yugenhosts=h1,h2 (https://host[:port] or host:port)] [-yugenbundlerwait=N] [-mustspend=nf[,nf]] <method> [json params array]
+//!              [-network=regtest|testnet|main] [-keysfd=N [-relayfd=M] | -seedfd=N (node-seed)] [-yugenhosts=h1,h2 (https://host[:port] or host:port)] [-yugenbundlerwait=N] [-mustspend=nf[,nf]] <method> [json params array]
 //!   yewd-yugen prove a|b      statement JSON {public, witness} on stdin; proof hex on stdout
 //!   yewd-yugen verify a|b     {public, proof} JSON on stdin; exit 0 iff the proof verifies
 //!
@@ -23,7 +23,12 @@
 //! environment or a file. Without it every wallet method is refused (the caller's wallet is
 //! locked). `-relayfd=M` is an inherited socket to the caller, which relays two requests to the
 //! signer: `rkh_d` of address identifiers, and the signature of a transfer this engine states
-//! by its parts (the caller adds the user's intent). `-seedfd` and `-seed` are refused.
+//! by its parts (the caller adds the user's intent). `-seed` is refused in every build.
+//!
+//! Built with the feature `node-seed` (ycashd's engine, CL-9) it also takes `-seedfd=N`: the
+//! account seed (hex, one line) on an inherited descriptor, as ycashd passes it; the engine then
+//! signs its own transfers, ignores `YEWD_YUGEN_BUNDLERS` (ycashd forwards its submissions to
+//! the bundlers) and opens a state file of an earlier engine. A default build refuses `-seedfd`.
 //!
 //! The Yugen bundlers (decision record yugen-bundler-first) come from the environment variable
 //! `YEWD_YUGEN_BUNDLERS` (`url[,url]`, credentials in a URL's user part), never the command
@@ -139,23 +144,28 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
         _ => 2,
     };
     let dir = std::path::PathBuf::from(o.get("datadir").cloned().unwrap_or_else(|| ".".into()));
-    if o.contains_key("seed") || o.contains_key("seedfd") {
-        return Err("-seed and -seedfd are refused: this engine takes viewing keys only (-keysfd=N), never a seed".into());
+    if o.contains_key("seed") {
+        return Err("-seed= is refused: pass the seed on an inherited descriptor (-seedfd=N)".into());
     }
-    // decision record Y-W13 §5.1: the viewing keys on -keysfd, the line to the signer (through
-    // the façade) on -relayfd; the engine holds no seed
-    let n = o.get("keysfd").ok_or("the account's viewing keys were not supplied (-keysfd=N): the wallet is locked")?;
-    let line = yewd_yugen::store::read_line_fd(n.parse().map_err(|_| "-keysfd: a descriptor number")?, 1 << 14)?;
-    let mut v: Value = serde_json::from_slice(&line).map_err(|_| "-keysfd: not a key bundle".to_string())?;
-    let view = yewd_yugen::account::ViewKeys::from_json(&v);
-    wipe_json(&mut v);
-    let mut e = Engine::open_view(&dir, node, network, &view?, relay)?;
+    let mut e = if o.contains_key("seedfd") {
+        open_seed(o, &dir, node, network, relay.is_some())?
+    } else {
+        // decision record Y-W13 §5.1: the viewing keys on -keysfd, the line to the signer (through
+        // the façade) on -relayfd; the engine holds no seed
+        let n = o.get("keysfd").ok_or("the account's viewing keys were not supplied (-keysfd=N): the wallet is locked")?;
+        let line = yewd_yugen::store::read_line_fd(n.parse().map_err(|_| "-keysfd: a descriptor number")?, 1 << 14)?;
+        let mut v: Value = serde_json::from_slice(&line).map_err(|_| "-keysfd: not a key bundle".to_string())?;
+        let view = yewd_yugen::account::ViewKeys::from_json(&v);
+        wipe_json(&mut v);
+        let mut e = Engine::open_view(&dir, node, network, &view?, relay)?;
+        // decision record yugen-bundler-first: YEWD_YUGEN_BUNDLERS=<url>[,<url>] and -yugenbundlerwait=<blocks>
+        if let Ok(bs) = std::env::var(yewd_bundler_client::BUNDLERS_ENV) {
+            e.bundlers = yewd_bundler_client::parse_list(&bs)?;
+        }
+        e
+    };
     if let Some(hs) = o.get("yugenhosts").filter(|s| !s.is_empty()) {
         e.set_hosts(yewd_yugen::hosts::Pair::new(hs)?);
-    }
-    // decision record yugen-bundler-first: YEWD_YUGEN_BUNDLERS=<url>[,<url>] and -yugenbundlerwait=<blocks>
-    if let Ok(bs) = std::env::var(yewd_bundler_client::BUNDLERS_ENV) {
-        e.bundlers = yewd_bundler_client::parse_list(&bs)?;
     }
     if let Some(w) = o.get("yugenbundlerwait").filter(|s| !s.is_empty()) {
         e.bundler_wait = w.parse().map_err(|_| "-yugenbundlerwait: a number of blocks")?;
@@ -219,4 +229,23 @@ fn run(o: &std::collections::HashMap<String, String>, method: &str, p: Value) ->
         "status" => e.node.call("gettransferstatus", json!([s(0).unwrap_or_default()])).map_err(|e| e.to_string()),
         _ => Err(format!("unknown method {method}")),
     }
+}
+
+/// ycashd's engine (CL-9): the account seed on the inherited descriptor `-seedfd=N`. The seed
+/// buffer is wiped when this returns. ycashd exports `YEWD_YUGEN_BUNDLERS` and hands every
+/// `submittransfer` of the engine to a bundler itself, so this engine ignores the variable and
+/// gives each transfer to the node once. A build without the feature `node-seed` refuses it.
+#[cfg(feature = "node-seed")]
+fn open_seed(o: &std::collections::HashMap<String, String>, dir: &std::path::Path, node: Rpc, network: u8, relayed: bool) -> Result<Engine, String> {
+    if relayed || o.contains_key("keysfd") {
+        return Err("-seedfd is taken alone: not with -keysfd or -relayfd".into());
+    }
+    let n = o.get("seedfd").map(String::as_str).unwrap_or("");
+    let seed = yewd_yugen::store::read_seed_fd(n.parse().map_err(|_| "-seedfd: a descriptor number")?)?;
+    Engine::open_seed(dir, node, network, &seed)
+}
+
+#[cfg(not(feature = "node-seed"))]
+fn open_seed(_: &std::collections::HashMap<String, String>, _: &std::path::Path, _: Rpc, _: u8, _: bool) -> Result<Engine, String> {
+    Err("-seedfd is refused: this engine takes viewing keys only (-keysfd=N), never a seed (ycashd's engine is built with the feature node-seed)".into())
 }

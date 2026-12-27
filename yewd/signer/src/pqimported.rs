@@ -3,7 +3,8 @@
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
 //! The signer's imported post-quantum keys (`z_importpqkey`, a dump's `pqseed=` lines; S4): keys
-//! that are not this seed's own derivation, kept by their 48-byte keygen seed (ycash6 stores them
+//! that are not this seed's own derivation, kept by their keygen seed (48 bytes; 60 for a Bonsai
+//! key, scheme 3, beta7) (ycash6 stores them
 //! with `PQ_INDEX_NONE`). `<signer dir>/pqimported.json`, mode 0600, written atomically. Key `i` is
 //! named `KeyRef::Pq { scheme, index: IMPORTED_PQ_BASE + i }`.
 //!
@@ -23,8 +24,11 @@ pub const FORMAT: &str = "yewd-signer-pqimported-1";
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub scheme: u8,
-    /// The keygen seed, hex (48 bytes).
+    /// The keygen seed, hex ([`seed_size`] bytes of `scheme`).
     pub seed: String,
+    /// A Bonsai key's mode (0 regular, 1 custody); 0 for the other schemes.
+    #[serde(default)]
+    pub mode: u8,
 }
 
 impl Drop for Entry {
@@ -64,16 +68,47 @@ pub struct PqImported {
     pass: Option<yew_core::keys::SecretString>,
 }
 
+/// The keygen seed size of `scheme`: `pq::BONSAI_SEED_SIZE` (60) for Bonsai, else
+/// `pq::SEED_SIZE` (48).
+pub fn seed_size(scheme: u8) -> usize {
+    if scheme == yew_core::pq::SCHEME_BONSAI {
+        yew_core::bonsai::SEED_SIZE
+    } else {
+        yew_core::pq::SEED_SIZE
+    }
+}
+
+/// The Bonsai key of a 60-byte seed in `mode` (0 regular, 1 custody; ycashd's `CPQKey::SetBonsai`).
+pub fn bonsai_of(seed: &[u8], mode: u8) -> Result<yew_core::bonsai::BonsaiKey, String> {
+    let s: zeroize::Zeroizing<[u8; yew_core::bonsai::SEED_SIZE]> = zeroize::Zeroizing::new(
+        seed.try_into()
+            .map_err(|_| "a Bonsai seed is 60 bytes".to_string())?,
+    );
+    let mode = match mode {
+        0 => yew_core::bonsai::BonsaiMode::Regular,
+        1 => yew_core::bonsai::BonsaiMode::Custody,
+        _ => return Err("the Bonsai mode must be 0 (regular) or 1 (custody)".into()),
+    };
+    Ok(yew_core::bonsai::BonsaiKey::from_seed(&s, mode))
+}
+
+/// The public key a keygen seed of `scheme` makes (`mode`: a Bonsai key's).
+pub fn public_of(scheme: u8, mode: u8, seed: &[u8]) -> Result<Vec<u8>, String> {
+    if scheme == yew_core::pq::SCHEME_BONSAI {
+        return Ok(bonsai_of(seed, mode)?.public_key().to_vec());
+    }
+    let k = yew_core::pq::PqKey::from_seed(scheme, seed)
+        .map_err(|_| "an imported post-quantum seed".to_string())?;
+    Ok(k.public_key().to_vec())
+}
+
 fn pub_of(e: &Entry) -> Result<PubEntry, String> {
-    let mut seed = zeroize::Zeroizing::new(
+    let seed = zeroize::Zeroizing::new(
         hex::decode(&e.seed).map_err(|_| "an imported post-quantum seed is not hex")?,
     );
-    let k = yew_core::pq::PqKey::from_seed(e.scheme, &seed)
-        .map_err(|_| "an imported post-quantum seed")?;
-    seed.zeroize();
     Ok(PubEntry {
         scheme: e.scheme,
-        pk: hex::encode(k.public_key()),
+        pk: hex::encode(public_of(e.scheme, e.mode, &seed)?),
     })
 }
 
@@ -194,6 +229,11 @@ impl PqImported {
 
     /// Add a key unless held: its store index and whether it was new.
     pub fn add(&mut self, scheme: u8, seed: &[u8]) -> Result<(u32, bool), String> {
+        self.add_mode(scheme, 0, seed)
+    }
+
+    /// [`Self::add`] of a key in `mode` (a Bonsai key's).
+    pub fn add_mode(&mut self, scheme: u8, mode: u8, seed: &[u8]) -> Result<(u32, bool), String> {
         if self.locked() {
             return Err("the wallet is locked".into());
         }
@@ -201,13 +241,14 @@ impl PqImported {
         if let Some(i) = self
             .keys
             .iter()
-            .position(|e| e.scheme == scheme && e.seed == *h)
+            .position(|e| e.scheme == scheme && e.mode == mode && e.seed == *h)
         {
             return Ok((i as u32, false));
         }
         let e = Entry {
             scheme,
             seed: h.to_string(),
+            mode,
         };
         let p = pub_of(&e)?;
         self.keys.push(e);

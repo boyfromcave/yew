@@ -228,6 +228,32 @@ pub fn shape_size<'a>(
     shape_of(n_in, in_bytes, outputs, spends, outs)
 }
 
+/// [`shape_size`] with one signature per post-quantum address (beta7 SS §2.8 step 4): each further
+/// input of a `TX_PQPKH` script of a scheme the wallet signs with is
+/// [`crate::pq_shared::MEMBER_INPUT_SIZE`] bytes; any other input as in [`shape_size`]. With no
+/// repeated script this is [`shape_size`].
+pub fn shape_size_shared(
+    input_scripts: &[&[u8]],
+    outputs: &[(Vec<u8>, i64)],
+    spends: usize,
+    outs: usize,
+) -> (usize, i64) {
+    let mut seen = std::collections::HashSet::new();
+    let in_bytes: usize = input_scripts
+        .iter()
+        .map(|s| {
+            let shares = pq::pq_coin_of(s).is_some_and(|id| pq::is_known_scheme(id.scheme));
+            if shares && !seen.insert(*s) {
+                crate::pq_shared::MEMBER_INPUT_SIZE
+            } else {
+                let n = script_sig_size(s);
+                36 + compact(n) + n + 4
+            }
+        })
+        .sum();
+    shape_of(input_scripts.len(), in_bytes, outputs, spends, outs)
+}
+
 /// [`shape_size`] of post-quantum coins with one signature per address: 41 bytes for each further
 /// input of a group ([`crate::pq_shared::group_input_bytes`]).
 fn shared_shape_size(
@@ -579,7 +605,7 @@ pub fn plan_pq_source<K: Clone>(
 /// [`plan_pq_source`]; with `share`, priced for one signature per address
 /// ([`crate::pq_shared`]) instead of one per input. The caller must then sign so.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_pq_source_sharing<K: Clone>(
+pub fn plan_pq_source_sharing<K: Clone>(
     coins: &[PqCoin<K>],
     source: &[u8],
     recipients: &[PlanRecipient],
