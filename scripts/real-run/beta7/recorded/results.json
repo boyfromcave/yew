@@ -1,0 +1,285 @@
+{
+ "steps": {
+  "1": {
+   "pass": true,
+   "note": "N-1 recorded on 4 nodes; N-4 newkey/getkey/create/import/list compared"
+  },
+  "3": {
+   "pass": true,
+   "note": "12 merges recorded; kogany TODO-RUN"
+  },
+  "5": {
+   "pass": true,
+   "note": "six sendtoaddress per wallet, one block"
+  },
+  "2": {
+   "pass": true,
+   "note": "6 spends, every maker and order, ycashd and yewd; YEW light seat taken by ycashd-0"
+  },
+  "4": {
+   "pass": false,
+   "note": "receive + spend on ycashd and yewd; restore on ycashd-4; limit field shown (the half-limit warning needs a test limit, not reachable on a node)"
+  },
+  "6": {
+   "pass": true,
+   "note": "CL-23e template for rqb..., rqk... refused; N-2 lookups on node 0; CL-22 with LWD_BIN"
+  }
+ },
+ "sizes": [
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "FN-DSA-512",
+   "coins": 1,
+   "bytes": 1693,
+   "fee": 5500,
+   "signing_s": "0.01",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "a79e05ec89995ccdc5649a595f7f18c8601a18087d72bbf4f919e565f3046497"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "FN-DSA-512",
+   "coins": 10,
+   "bytes": 2062,
+   "fee": 7000,
+   "signing_s": "0.02",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "af7c125a5921946ea0907c145519e7174c57c9cd44ce482e8081f145cced588c"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "FN-DSA-512",
+   "coins": 50,
+   "bytes": 3702,
+   "fee": 12500,
+   "signing_s": "0.01",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "6d5da965c7ea0e035c2936e2e4b39049a08c440d9b70cbdbbb380d9e6280efce"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 1,
+   "bytes": 8054,
+   "fee": 27000,
+   "signing_s": "0.25",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "cde525751b2bc30b4ff716918c2fc8f73e7df3f89d6823890a83919947486e61"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 10,
+   "bytes": 8423,
+   "fee": 28000,
+   "signing_s": "0.25",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "0ef64d49e3c5b8ab522a0db69c86a1f14d64c1ac6c428b9c4b6494806aa258b1"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "ycashd-2",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 50,
+   "bytes": 10063,
+   "fee": 33500,
+   "signing_s": "0.25",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "181386aaec2c289d3448bb0098d73f09d1eec380253a342d29d6224fe25ee8fc"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd",
+   "scheme": "FN-DSA-512",
+   "coins": 1,
+   "bytes": 1693,
+   "fee": 5500,
+   "signing_s": "0.02",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "f247c7697e90d11765d7471f3959e9ec707e7a638aee97778692f079907e4ed6"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd",
+   "scheme": "FN-DSA-512",
+   "coins": 10,
+   "bytes": 2062,
+   "fee": 7000,
+   "signing_s": "0.07",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "9deac22828af91da4f8f2e413f21d7c37959ef714ab4d0ad190db41391b6bd0a"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd",
+   "scheme": "FN-DSA-512",
+   "coins": 50,
+   "bytes": 3702,
+   "fee": 12500,
+   "signing_s": "0.28",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "ffa3d7494e19063a8368601bd4c09409140920d986f6d965323250b3c925b11d"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 1,
+   "bytes": 8054,
+   "fee": 27000,
+   "signing_s": "0.64",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "acd5fc9522961fb593049499c62f18c4f3800d081ccc0ecb4e6baf7e16413e73"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 10,
+   "bytes": 8423,
+   "fee": 28000,
+   "signing_s": "1.22",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "b63ff5433f953de85c60a1f23d3bc802a091acbdced50dd574ca552ce2c52a34"
+  },
+  {
+   "op_secs_reported": true,
+   "wallet": "yewd",
+   "scheme": "SLH-DSA-SHA2-128s",
+   "coins": 50,
+   "bytes": 10063,
+   "fee": 33500,
+   "signing_s": "3.82",
+   "full_signatures": 1,
+   "accepted": {
+    "ycashd-0": true,
+    "yewd": true,
+    "ycashd-2": true,
+    "ycash-dd": true
+   },
+   "txid": "62dc477783aefa3353bc0e5c4fd760416096a3137bdbdcd25539997d2b2a244e"
+  },
+  {
+   "wallet": "ycashd-2",
+   "scheme": "Bonsai",
+   "coins": 3,
+   "bytes": 8090,
+   "fee": 27000,
+   "signing_s": "0.09",
+   "full_signatures": 1,
+   "accepted": true,
+   "txid": "f60f5fd2ce77716ed12f7569f63493b831c03d98ed8561ed5cc7a416fe9ad429"
+  },
+  {
+   "wallet": "yewd",
+   "scheme": "Bonsai",
+   "coins": 3,
+   "bytes": 8090,
+   "fee": 79500,
+   "signing_s": "0.36",
+   "full_signatures": 1,
+   "accepted": true,
+   "txid": "fb35e4aab9fd18a1193f6a2aec4dfabf9d6316f8f474165351cd48fa41a533d6"
+  },
+  {
+   "wallet": "ycashd-4",
+   "scheme": "Bonsai",
+   "coins": 3,
+   "bytes": 8090,
+   "fee": 27000,
+   "signing_s": "0.09",
+   "full_signatures": 1,
+   "accepted": true,
+   "txid": "9251153bb389ad1ddd6da9413c115b145be0557c97dc019755230a3d5e9656fd"
+  }
+ ],
+ "defects": [
+  {
+   "step": "4",
+   "text": "yewd Bonsai address rqb1nPeajHyawruX7meXQSXaBECvbWUHo62DHZoUb8ESqdkCvL7R1 validate {'account': '', 'address': 'rqb1nPeajHyawruX7meXQSXaBECvbWUHo62DHZoUb8ESqdkCvL7R1', 'ismine': True, 'isscript': False, 'isvalid': True, 'iswatchonly': False, 'pqkeyhash': '4a95eb3a0a9940e257cd19a6a2ce7cd8816aadacdc90c4ca7fa269e9b90a3c6c', 'pqscheme': 3, 'pqschemename': 'Bonsai', 'scriptPubKey': '204a95eb3a0a9940e257cd19a6a2ce7cd8816aadacdc90c4ca7fa269e9b90a3c6c53c2'}"
+  },
+  {
+   "step": "4",
+   "text": "yewd Bonsai spend: signature count None, mined True"
+  },
+  {
+   "step": "4",
+   "text": "CL-18 Bonsai merge of 3 coins: yewd (8090, 79500), ycashd (8090, 27000) (bytes, fee)"
+  },
+  {
+   "step": "4",
+   "text": "restore: the first Bonsai key counts 1024 after one signature on the chain; bonsai.md BZ-4 step 4 says chain count + 1,024 = 1,025"
+  }
+ ]
+}
