@@ -17,7 +17,7 @@ ycashd and, as its scenario 7, on koganyd + yewd.
 | yew `b7/batch-1` | `ee60e0f413ac5b53c5e7e4abefec4e17bec5802a` | `yewd/target/debug/{yewd,yewd-signer}` (a debug build: its signing times are upper bounds) |
 | yecwallet-dd `b7/batch-1` | `55973c0cd321407467cd2aed2b9a4d36fd886246` | `build/bin/yecwallet.app`, `build/bin/multisig_live_test` (Debug) |
 | lightwalletd-dd `upgrade/pqready` (CL-22 merged, #33) | `0ae6a6a0347948584576d8d2da9481f1669d6f9e` | `lightwalletd` |
-| kogany `b7/batch-1` | `0f168b3e355c5d94a1bc4dd5c9ec3baa6a0779bd` | `koganyd` (`cargo build --release --locked -p kogany --bin koganyd --features "default-release-binaries ycash yugen"`, the release workflow's features; `koganyd 1.9.0-ycash.beta6+kogany.925.g0f168b3e355c`) |
+| kogany `b7/batch-1` | `0f168b3e355c64df129661de7edc47fe092a5d20` | `koganyd` (`cargo build --release --locked -p kogany --bin koganyd --features "default-release-binaries ycash yugen"`, the release workflow's features; `koganyd 1.9.0-ycash.beta6+kogany.925.g0f168b3e355c`) |
 
 The kogany leg and YecWallet's scenario 7 ran the same ycashd, yewd (debug, `ee60e0f`) and lightwalletd binaries as
 the ycash6 leg. The ycash6 leg ran `cl24_run.py` as of `4b569ab`; the kogany leg ran this revision, whose step 5
