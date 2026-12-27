@@ -158,7 +158,7 @@
    "fingerprint": "6d826bc943a4d305",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1112,
+   "line": 1134,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -166,7 +166,7 @@
    "fingerprint": "b5d09888da778c72",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1161,
+   "line": 1183,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -174,7 +174,7 @@
    "fingerprint": "0f41ed94c3c81987",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1507,
+   "line": 1529,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -182,7 +182,7 @@
    "fingerprint": "c0471a8df3bf090d",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1522,
+   "line": 1544,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -190,7 +190,7 @@
    "fingerprint": "bfafa9de15e961cb",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1721,
+   "line": 1743,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -198,7 +198,7 @@
    "fingerprint": "8ffcbaf216400a9b",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 1893,
+   "line": 1915,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -206,7 +206,7 @@
    "fingerprint": "f22134bf3d6378f6",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/wallet/src/rpc.rs",
-   "line": 2333,
+   "line": 2355,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
