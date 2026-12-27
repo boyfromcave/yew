@@ -18,7 +18,7 @@ Regtest: Vault 16, Yugen 32, step 2 of the post-quantum coinbase rule 40, W 160;
   below W   a transparent -> Sapling send is built and mined (nextblock false)
   from W    (the tip at W - 1) z_sendmany from a transparent, a post-quantum or ANY_TADDR source to
             Sapling, and z_mergetoaddress of transparent coins into Sapling, are refused at the call
-            (-8, "Sapling no-deposit: ... (bad-txns-sapling-no-deposit)"); nothing reaches the
+            (-8, "Sapling no longer accepts new funds: ... (bad-txns-sapling-no-deposit)"); nothing reaches the
             node; Sapling -> transparent (with Sapling change) and Sapling -> Sapling are accepted by
             node 1 and mined in W and W + 1, each with a positive Sapling value balance
 
@@ -62,6 +62,8 @@ FUNDED = 140    # node 1's first coinbase coins are mature (101 confirmations)
 YEWD = bool(os.environ.get('YEWD_BIN'))
 # The names of the rule a wallet may use: yewd always the new one, a ycashd wallet its own.
 NAMES = ['no-deposit'] if YEWD else ['no-deposit', 'withdraw-only']
+# The refusal's lead-in: "Sapling no longer accepts new funds" from 6.25.0-beta7, "Sapling <name>" before it.
+LEADS = ['no longer accepts new funds'] + ([] if YEWD else NAMES)
 ARGS = list(YCASH_UPGRADE_ARGS) + [
     nuparams(VAULT_BRANCH_ID, 16), nuparams(YUGEN_BRANCH_ID, 32),
     '-yugenverifier=' + yugen_helper('YUGEN_LEAFVERIFY', 'yugen-leafverify'),
@@ -126,8 +128,8 @@ class YewdSaplingNoDeposit(BitcoinTestFramework):
             msg = e.error['message']
             assert_equal(e.error['code'], -8)
             assert any(msg.startswith('Sapling %s: from height %d no transaction may add value to the Sapling pool'
-                                      % (name, W)) and 'bad-txns-sapling-%s' % name in msg
-                       for name in NAMES), '%s: %r' % (label, msg)
+                                      % (lead, W)) for lead in LEADS) and any('bad-txns-sapling-%s' % name in msg
+                                                                             for name in NAMES), '%s: %r' % (label, msg)
             print('    refused   %s: %s' % (label, msg[:110]))
             return
         raise AssertionError('%s: not refused at the call' % label)
