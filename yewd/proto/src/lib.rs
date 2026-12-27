@@ -223,6 +223,12 @@ pub struct SignRequest {
     /// before its signature count is reserved, so a transaction the node would refuse uses none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bonsai_usable: bool,
+    /// The signatures on the chain of each Bonsai key the inputs spend from (hash hex, count;
+    /// ycash6 `CountPQBonsaiSignaturesInWallet`): before it signs, the signer raises the key's
+    /// counter to that count plus the restore margin, so a restored seed never signs a number
+    /// the chain shows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bonsai_chain: Vec<(String, u64)>,
 }
 
 /// The fee of a leaf transfer: `BASE_FEE + LEAF_PROOF_FEE` (yugen-spec 0.5.2 §2, §16.1; ycashd
@@ -1140,6 +1146,31 @@ pub enum Request {
     /// against the parents, refuses `preview-mismatch` when its own lines differ from `preview`,
     /// and signs with its co-signer keys at `keys`; answered with [`Response::MultisigSigned`].
     SignMultisig(MultisigSignRequest),
+    /// `validateaddress`'s `pqsignatures` of an own Bonsai key (bonsai.md §4.4): its counter,
+    /// started if it has none and raised to the chain's count plus the restore margin as
+    /// [`SignRequest::bonsai_chain`] does; answered with [`Response::BonsaiCount`].
+    BonsaiCount(BonsaiCountRequest),
+}
+
+/// [`Request::BonsaiCount`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BonsaiCountRequest {
+    /// The key's index (at or above [`IMPORTED_PQ_BASE`] an imported key).
+    pub index: u32,
+    /// The key's 32-byte hash, hex.
+    pub hash: String,
+    /// Its signatures on the chain.
+    pub chain: u64,
+}
+
+/// [`Response::BonsaiCount`]: ycash6 `PQBonsaiSignaturesJSON`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BonsaiCount {
+    pub used: u64,
+    pub limit: u64,
+    /// `regular` or `custody`.
+    pub mode: String,
+    pub exact: bool,
 }
 
 /// [`Request::CosignerKeys`].
@@ -1262,6 +1293,7 @@ pub enum Response {
     /// [`Request::CosignerKeys`]: the public keys, hex, in index order.
     CosignerKeys(Vec<String>),
     MultisigSigned(MultisigSigned),
+    BonsaiCount(BonsaiCount),
     Refused(Refusal),
 }
 

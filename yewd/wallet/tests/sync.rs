@@ -975,3 +975,63 @@ async fn z_importpqkey_imports_a_bonsai_key() {
         4096 + yew_core::wallet::BONSAI_RESTORE_MARGIN
     );
 }
+
+/// beta7 (bonsai.md §4.4, ycashd `misc.cpp`): `validateaddress` of an own Bonsai key answers its
+/// signature counter as `pqsignatures: {used, limit, mode, exact}`; another key's has none.
+#[tokio::test]
+async fn validateaddress_answers_the_signatures_of_an_own_bonsai_key() {
+    let node = MockNode::default();
+    genesis(&node);
+    let d = dir("validate-bonsai");
+    let mut w = Wallet::open(&d, Network::Regtest, core_signer(&d.join("signer")), 0).unwrap();
+    let seed = [0x6cu8; yew_core::bonsai::SEED_SIZE];
+    let id =
+        yew_core::bonsai::BonsaiKey::from_seed(&seed, yew_core::bonsai::BonsaiMode::Regular).id();
+    let line = format!(
+        "pqbonsai=3:0:-1:{} 2026-12-20T10:00:00Z pqsigcount=7:0 # owner={}",
+        hex::encode(seed),
+        hex::encode(id.to_bytes())
+    );
+    call_json(&mut w, &node, "z_importpqkey", &[json!(line), json!(false)]).await;
+    let validate = |a: &str, hash: [u8; 32]| {
+        json!({"isvalid": true, "address": a, "isscript": false, "pqscheme": 3,
+               "pqschemename": "Bonsai", "pqkeyhash": hex::encode(hash)})
+        .to_string()
+    };
+    let yec = yew_core::keys::encode_pq_yec(Network::Regtest, &id).unwrap();
+    let r: serde_json::Value = serde_json::from_str(
+        &w.augment(
+            &node,
+            "validateaddress",
+            &[json!(yec)],
+            &validate(&yec, id.hash),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r["ismine"], true, "{r}");
+    assert_eq!(
+        r["pqsignatures"],
+        json!({"used": 7 + yew_core::wallet::BONSAI_RESTORE_MARGIN, "limit": 2_097_152,
+               "mode": "regular", "exact": false}),
+        "{r}"
+    );
+    let other = yew_core::pq::PqKeyId {
+        scheme: yew_core::pq::SCHEME_BONSAI,
+        hash: [9; 32],
+    };
+    let oa = yew_core::keys::encode_pq_yec(Network::Regtest, &other).unwrap();
+    let r: serde_json::Value = serde_json::from_str(
+        &w.augment(
+            &node,
+            "validateaddress",
+            &[json!(oa)],
+            &validate(&oa, other.hash),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(r.get("pqsignatures").is_none(), "{r}");
+}

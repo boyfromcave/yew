@@ -521,6 +521,44 @@ impl Wallet {
         Ok(r)
     }
 
+    /// ycash6 `CountPQBonsaiSignaturesInWallet`: the inputs of the wallet's transactions whose
+    /// scriptSig ends in the push of the Bonsai key `pk` and `OP_1` (a group member, with an empty
+    /// scriptSig, made no signature of its own).
+    pub(crate) fn bonsai_chain_signatures(&self, pk: &[u8]) -> u64 {
+        if pk.len() != yew_core::pq::pub_key_size(yew_core::pq::SCHEME_BONSAI) {
+            return 0;
+        }
+        let mut tail = vec![pk.len() as u8];
+        tail.extend_from_slice(pk);
+        tail.push(0x51);
+        self.parsed_all()
+            .flat_map(|(_, p)| p.tx.vin.iter())
+            .filter(|i| i.script_sig.len() > tail.len() && i.script_sig.ends_with(&tail))
+            .count() as u64
+    }
+
+    /// [`SignRequest::bonsai_chain`] of `prevouts`: each own Bonsai key they spend from, with its
+    /// signatures on the chain.
+    fn bonsai_chain_of(&self, prevouts: &[NodeCoin]) -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = Vec::new();
+        for c in prevouts {
+            let Some(id) = yew_core::pq::pq_coin_of(&c.script) else {
+                continue;
+            };
+            if id.scheme != yew_core::pq::SCHEME_BONSAI {
+                continue;
+            }
+            let h = hex::encode(id.hash);
+            if out.iter().any(|(k, _)| *k == h) {
+                continue;
+            }
+            if let Some(k) = self.book.pq_by_id(&id) {
+                out.push((h, self.bonsai_chain_signatures(&k.pk)));
+            }
+        }
+        out
+    }
+
     /// The outputs a wallet transaction's own Yellowback payload keeps out of plain YEC where the
     /// node's index has not judged it (the C++ lines' `YellowbackInputRefusal`: unconfirmed, or
     /// Yellowback not live, `index_height` `None`; also confirmed above the index's height):
@@ -779,6 +817,7 @@ impl Wallet {
             sapling,
             share_pq,
             bonsai_usable: self.bonsai_next(),
+            bonsai_chain: self.bonsai_chain_of(prevouts),
         };
         match self.signer.request(Request::Sign(req)) {
             Ok(Response::Signed(s)) => Ok(s.tx),

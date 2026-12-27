@@ -294,7 +294,7 @@ impl Wallet {
             counter_t += 1;
             if !maxed {
                 let member = next.share
-                    && c.pq.is_some_and(yew_core::pq::is_known_scheme)
+                    && c.pq.is_some_and(yew_core::pq::is_plain_scheme)
                     && shared_scripts.contains(&c.script);
                 let increase = if member {
                     yew_core::pq_shared::MEMBER_INPUT_SIZE

@@ -318,14 +318,13 @@ impl SignerCore {
         let pk = hex::encode(&pkb);
         let restore = |q: PqImported| -> Result<PqImported, Refused> {
             if bonsai {
-                let limit = if mode == 1 {
+                let mode = if mode == 1 {
                     yew_core::bonsai::BonsaiMode::Custody
                 } else {
                     yew_core::bonsai::BonsaiMode::Regular
-                }
-                .signature_limit();
+                };
                 let id = yew_core::pq::PqKeyId::of(scheme, &pkb);
-                self.restore_bonsai_count(&id, sigcount, limit)?;
+                self.restore_bonsai_count(&id, sigcount, mode)?;
             }
             Ok(q)
         };

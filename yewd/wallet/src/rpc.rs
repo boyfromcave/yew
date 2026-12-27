@@ -1049,6 +1049,28 @@ impl Wallet {
         }
     }
 
+    /// `validateaddress`'s `pqsignatures` of the own Bonsai key at `index`: `{used, limit, mode,
+    /// exact}` from the signer's counter (ycash6 `PQBonsaiSignaturesJSON`); `None` where the key or
+    /// the signer gives none.
+    pub(crate) fn bonsai_signatures_json(&self, index: u32) -> Option<J> {
+        let k = self.book.pq_key(yew_core::pq::SCHEME_BONSAI, index)?;
+        let req = yewd_proto::BonsaiCountRequest {
+            index,
+            hash: hex::encode(k.id.hash),
+            chain: self.bonsai_chain_signatures(&k.pk),
+        };
+        match self.signer.request(yewd_proto::Request::BonsaiCount(req)) {
+            Ok(yewd_proto::Response::BonsaiCount(c)) => Some(
+                J::obj()
+                    .with("used", J::Int(c.used as i64))
+                    .with("limit", J::Int(c.limit as i64))
+                    .with("mode", J::Str(c.mode))
+                    .with("exact", J::Bool(c.exact)),
+            ),
+            _ => None,
+        }
+    }
+
     /// Whether a Bonsai address may be made and paid at the next block (ycashd's
     /// `IsPQFeatureUsable(BONSAI, next)`, `pqfeatures.bonsai.useheight`); never on mainnet.
     pub(crate) fn bonsai_next(&self) -> bool {
@@ -2301,6 +2323,12 @@ impl Wallet {
                         .is_some_and(|s| yew_core::script::p2sh_hash(s).is_some());
                     o.entry("isscript".into())
                         .or_insert_with(|| isscript.to_string());
+                    // an own Bonsai key: its signature counter (ycashd misc.cpp, bonsai.md §4.4)
+                    if let Some(Owner::Pq(yew_core::pq::SCHEME_BONSAI, i)) = owner {
+                        if let Some(v) = self.bonsai_signatures_json(i) {
+                            o.insert("pqsignatures".into(), v.text());
+                        }
+                    }
                     if let Some(Owner::T(c, i)) = owner {
                         let k = self.book.key(c, i).expect("held");
                         o.insert("pubkey".into(), J::Str(hex::encode(k.pubkey)).text());

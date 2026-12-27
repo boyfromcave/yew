@@ -539,6 +539,7 @@ fn the_bond_is_spent_on_its_cltv_path() {
             sapling: None,
             share_pq: false,
             bonsai_usable: true,
+            bonsai_chain: Vec::new(),
         }
     };
     // the wrong locktime does not own the script
