@@ -213,3 +213,29 @@ fn a_reorg_to_a_shorter_chain_is_rewound_not_taken_for_a_node_behind() {
     assert_eq!(e.st.hashes.get(&120).map(String::as_str), Some(chain.lock().unwrap().hash(120).as_str()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A note recorded above the fork whose leaf is below the kept tree size (its block is at or
+/// below the fork) stays through the rewind, at the height of its block: the scan resumes
+/// above the fork and would never find it again. (Fails before: the note is dropped.)
+#[test]
+fn a_rewind_keeps_a_note_whose_leaf_is_below_the_fork() {
+    let dir = std::env::temp_dir().join(format!("yewd-yugen-reorg-keep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seed = [7u8; 32];
+    let (_, _, _, built) = common::leaf_transfer();
+    let t = hex::encode(built.transfer.encode());
+    let chain = Arc::new(Mutex::new(Chain { tip: 130, fork: 130, branch: 'a', with_transfer: vec![125] }));
+    let (mut e, _) = engine(&dir, &seed, &chain, &t);
+    e.chain_scan().unwrap();
+    let found = e.st.notes.len();
+    assert!(found > 0, "the transfer's change is this wallet's");
+    let bal = e.st.balance();
+    for n in e.st.notes.iter_mut() {
+        n.height = 128;
+    }
+    e.rewind(126, ACTIVATION);
+    assert_eq!(e.st.notes.len(), found, "no note lost");
+    assert!(e.st.notes.iter().all(|n| n.height == 125));
+    assert_eq!(e.st.balance(), bal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
