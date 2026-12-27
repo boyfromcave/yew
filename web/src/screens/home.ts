@@ -64,8 +64,9 @@ export function syncedLine(at: number, tip: number | null): string {
 /** beta7: the shared addresses' balance (post-quantum) and Bonsai's, and their entries, only where the feature is
  *  in use or an account or key exists (`ms.offered`, `ms.bonsaiOffered`: never Bonsai on mainnet). */
 function beta7Rows(b: { multisigZat: string; pqBonsaiZat: string } | null, ms: MultisigVm | undefined): (HTMLElement | null)[] {
-  if (!ms) return [];
-  const shared = ms.offered || (!!b && BigInt(b.multisigZat) !== 0n), bonsai = ms.bonsaiOffered || (!!b && BigInt(b.pqBonsaiZat) !== 0n);
+  const bonsaiHeld = !!b && BigInt(b.pqBonsaiZat) !== 0n;
+  if (!ms) return [bonsaiHeld ? h("div", { class: "row", "data-balance": "bonsai" }, h("span", null, BONSAI_LABEL), h("span", { class: "yec" }, `${formatYec(b!.pqBonsaiZat)} YEC`)) : null];
+  const shared = ms.offered || (!!b && BigInt(b.multisigZat) !== 0n), bonsai = ms.bonsaiOffered || bonsaiHeld;
   return [
     shared ? h("div", { class: "row", "data-balance": "multisig" }, h("span", null, localize("PQ · Shared address (sqk…)")), h("span", { class: "yec" }, b ? `${formatYec(b.multisigZat)} YEC` : "—")) : null,
     bonsai ? h("div", { class: "row", "data-balance": "bonsai" }, h("span", null, BONSAI_LABEL), h("span", { class: "yec" }, b ? `${formatYec(b.pqBonsaiZat)} YEC` : "—")) : null,

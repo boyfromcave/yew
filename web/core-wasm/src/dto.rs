@@ -74,8 +74,6 @@ pub struct Balances {
     /// above cannot be trusted while this is set (real-stack run WEB-REAL LOW-5): the screens
     /// show the reason, never 0.
     pub terms_refused: Option<String>,
-    /// [`Balances::pq_zat`] at Bonsai keys (beta7, test networks only).
-    pub pq_bonsai_zat: String,
     /// YEC at the Falcon multisig addresses the wallet follows (`api::Balances::yec_multisig_zat`):
     /// post-quantum, in no spendable total.
     pub multisig_zat: String,
@@ -96,10 +94,10 @@ pub fn balances(
         .yec_pq_by_scheme
         .scheme(yew_core::pq::SCHEME_SLH_DSA_SHA2_128S);
     let falcon = b.yec_pq_by_scheme.scheme(yew_core::pq::SCHEME_FN_DSA_512);
+    let bonsai = b.yec_pq_by_scheme.scheme(yew_core::pq::SCHEME_BONSAI);
     Balances {
-        pq_bonsai_zat: amt(b.yec_pq_by_scheme.scheme(yew_core::pq::SCHEME_BONSAI)),
         multisig_zat: amt(multisig_zat),
-        pq_total_zat: amt(slh + falcon + multisig_zat),
+        pq_total_zat: amt(slh + falcon + bonsai + multisig_zat),
         yec_zat: amt(b.yec_zat),
         yec_reserved_zat: amt(b.yec_reserved_zat),
         yec_pending_zat: amt(b.yec_pending_zat),
@@ -120,7 +118,7 @@ pub fn balances(
             .yec_pq_by_scheme
             .scheme(yew_core::pq::SCHEME_SLH_DSA_SHA2_128S)),
         pq_falcon_zat: amt(b.yec_pq_by_scheme.scheme(yew_core::pq::SCHEME_FN_DSA_512)),
-        pq_bonsai_zat: amt(b.yec_pq_by_scheme.scheme(yew_core::pq::SCHEME_BONSAI)),
+        pq_bonsai_zat: amt(bonsai),
         staged_for_mint_zat: amt(staged_for_mint_zat),
         terms_refused,
     }

@@ -384,9 +384,8 @@ pub struct Balances {
     /// YEC at the Falcon multisig addresses the wallet follows (`sqk…`), confirmed, zat. Spent only
     /// through [`multisig_draft_new`]; never in a spendable total.
     pub yec_multisig_zat: i64,
-    /// Every post-quantum YEC the wallet shows: SLH-DSA, FN-DSA-512 and Falcon multisig, zat (a
-    /// multisig coin counts as post-quantum, the lead architect's ruling for beta7). Bonsai, which
-    /// the node counts as ECC, is apart in [`Balances::yec_pq_bonsai_zat`].
+    /// Every post-quantum YEC the wallet shows: SLH-DSA, FN-DSA-512, Bonsai (scheme 3) and Falcon
+    /// multisig, zat (a multisig coin counts as post-quantum, the lead architect's ruling for beta7).
     pub yec_pq_total_zat: i64,
 }
 
@@ -4656,6 +4655,7 @@ fn pq_total_zat(w: &Wallet, b: &crate::wallet::Balances) -> Result<i64, YewError
     Ok(b.yec_pq_by_scheme
         .scheme(crate::pq::SCHEME_SLH_DSA_SHA2_128S)
         + b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_FN_DSA_512)
+        + b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_BONSAI)
         + multisig_total(w)?)
 }
 

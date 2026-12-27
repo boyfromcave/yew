@@ -170,6 +170,7 @@ describe("Bonsai and the shared address in Receive and Home", () => {
     renderHome(root, home, ms); await flush();
     expect(root.querySelector('[data-balance="multisig"]')?.textContent).toContain("PQ · Shared address");
     expect(root.querySelector('[data-bonsai="signatures"]')?.textContent).toContain("2097140 of 2097152 signatures left");
+    expect(root.querySelectorAll('[data-balance="bonsai"]').length).toBe(1);
     expect(root.querySelector('[data-go="multisig"]')).not.toBeNull();
   });
 });

@@ -720,9 +720,8 @@ class Balances {
   /// through [`multisig_draft_new`]; never in a spendable total.
   final PlatformInt64 yecMultisigZat;
 
-  /// Every post-quantum YEC the wallet shows: SLH-DSA, FN-DSA-512 and Falcon multisig, zat (a
-  /// multisig coin counts as post-quantum, the lead architect's ruling for beta7). Bonsai, which
-  /// the node counts as ECC, is apart in [`Balances::yec_pq_bonsai_zat`].
+  /// Every post-quantum YEC the wallet shows: SLH-DSA, FN-DSA-512, Bonsai (scheme 3) and Falcon
+  /// multisig, zat (a multisig coin counts as post-quantum, the lead architect's ruling for beta7).
   final PlatformInt64 yecPqTotalZat;
 
   const Balances({
