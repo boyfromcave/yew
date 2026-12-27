@@ -4650,7 +4650,7 @@ pub struct MultisigDraftInfo {
     pub fee_note: Option<String>,
 }
 
-/// The post-quantum total: SLH-DSA and Falcon coins plus the Falcon multisig accounts' coins.
+/// The post-quantum total: SLH-DSA, Falcon and Bonsai coins plus the Falcon multisig accounts' coins.
 fn pq_total_zat(w: &Wallet, b: &crate::wallet::Balances) -> Result<i64, YewError> {
     Ok(b.yec_pq_by_scheme
         .scheme(crate::pq::SCHEME_SLH_DSA_SHA2_128S)
@@ -6302,6 +6302,35 @@ mod tests {
         w.store.replace_utxos(&[coin]).unwrap();
         let b = w.balances().unwrap();
         assert_eq!(pq_total_zat(&w, &b).unwrap(), 4_000_000);
+    }
+
+    /// Bonsai coins (scheme 3) count in the post-quantum total.
+    #[test]
+    fn bonsai_coins_count_as_post_quantum() {
+        let mut w = plain_wallet(Network::Regtest, 1);
+        let coin = crate::coins::Utxo {
+            outpoint: crate::tx::OutPoint {
+                txid: [8; 32],
+                n: 0,
+            },
+            address: String::new(),
+            script: crate::pq::pqpkh_script(&crate::pq::PqKeyId {
+                scheme: crate::pq::SCHEME_BONSAI,
+                hash: [3; 32],
+            })
+            .unwrap(),
+            value: 2_500_000,
+            height: 10,
+            class: crate::coins::UtxoClass::PqOwned,
+            cents: 0,
+        };
+        w.store.replace_utxos(&[coin]).unwrap();
+        let b = w.balances().unwrap();
+        assert_eq!(
+            b.yec_pq_by_scheme.scheme(crate::pq::SCHEME_BONSAI),
+            2_500_000
+        );
+        assert_eq!(pq_total_zat(&w, &b).unwrap(), 2_500_000);
     }
 
     /// A feature is active exactly at its first-use height, not one block before.

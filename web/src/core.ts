@@ -30,15 +30,15 @@ export interface Balances {
   /** Price in cents per YEC (the server's `GetPrice.pMint`); null when undefined. */
   priceCents: string | null; priceMicroUsd: string | null; heldCount: number; syncHeight: number; yedSendMinZat: string;
   shieldedZat: string; shieldedSpendableZat: string; shieldedPendingZat: string; shieldedScannedHeight: number; shieldedSendable: boolean;
-  /** YEC at the wallet's own post-quantum keys (in neither balance above), and its split by scheme (beta2 D-8). */
+  /** YEC at the wallet's own post-quantum keys (in neither balance above), and its split by scheme (beta2 D-8): SLH-DSA, FN-DSA-512, Bonsai (scheme 3, test networks only). */
   pqZat: string; pqSlhZat: string; pqFalconZat: string; pqBonsaiZat: string;
   /** YEC staged for mints in progress: locked to the mint, never in a spendable total. */
   stagedForMintZat: string;
   /** Why the server's fee terms were refused; while set, the FN-DSA-512 and YED balances cannot be computed (WEB-REAL LOW-5). */
   termsRefused?: string | null;
-  /** beta7: YEC at Bonsai keys (test networks only); at the Falcon multisig addresses the wallet follows (post-quantum,
-   *  in no spendable total); SLH-DSA + FN-DSA-512 + multisig, every post-quantum YEC shown. */
-  pqBonsaiZat: string; multisigZat: string; pqTotalZat: string;
+  /** beta7: YEC at the Falcon multisig addresses the wallet follows (post-quantum, in no spendable total); SLH-DSA +
+   *  FN-DSA-512 + Bonsai + multisig, every post-quantum YEC shown. */
+  multisigZat: string; pqTotalZat: string;
 }
 /** beta7 (CL-14): a post-quantum feature for the block after the last sync. */
 export type FeatureState = "unavailable" | "off" | "scheduled" | "active";
