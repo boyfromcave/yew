@@ -10,8 +10,8 @@
 //!
 //! In an encrypted wallet the seeds are sealed under the wallet passphrase as `imported.json`'s
 //! keys are (`crate::seal`); the public keys stay beside the seal so a locked signer can still name
-//! them. A plain file found in an encrypted wallet (written before this rule) is sealed at the
-//! next unlock.
+//! them. The store is sealed on every unlock of an encrypted wallet: a plain file found there,
+//! or no file, becomes a sealed one.
 
 use std::path::{Path, PathBuf};
 
@@ -132,6 +132,16 @@ pub(crate) fn open_old(path: &Path) -> Option<std::fs::File> {
     m.is_file().then_some(f)
 }
 
+/// Remove a temporary file an interrupted save left behind, its content overwritten first.
+pub(crate) fn remove_stale(tmp: &Path) {
+    if let Some(mut f) = open_old(tmp) {
+        use std::io::Write;
+        let n = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+        let _ = f.write_all(&vec![0u8; n]).and_then(|_| f.sync_all());
+    }
+    let _ = std::fs::remove_file(tmp);
+}
+
 impl PqImported {
     pub fn load(dir: &Path) -> Result<PqImported, String> {
         let path = dir.join(FILE);
@@ -190,16 +200,23 @@ impl PqImported {
             }
             return Ok(());
         }
+        let first = crate::seal::seal(pass, b"[]")?;
         self.pass = Some(yew_core::keys::SecretString::new(pass.to_string()));
-        self.sealed = Some(crate::seal::seal(pass, b"[]")?);
-        self.save()
+        self.sealed = Some(first);
+        // not written: the store stays as the file is, so a retry starts from the file's keys
+        if let Err(e) = self.save() {
+            self.sealed = None;
+            self.pass = None;
+            return Err(e);
+        }
+        Ok(())
     }
 
-    /// Open the sealed store (`walletpassphrase`); false for a wrong passphrase. A plain store in
-    /// an encrypted wallet (`wallet_encrypted`) is sealed here.
+    /// Open the sealed store (`walletpassphrase`); false for a wrong passphrase. In an encrypted
+    /// wallet (`wallet_encrypted`) a store that is not sealed, empty or not, is sealed here.
     pub fn unlock(&mut self, pass: &str, wallet_encrypted: bool) -> Result<bool, String> {
         let Some(s) = &self.sealed else {
-            if wallet_encrypted && !self.keys.is_empty() {
+            if wallet_encrypted {
                 self.encrypt(pass)?;
             }
             return Ok(true);
@@ -284,7 +301,7 @@ impl PqImported {
         };
         let text = zeroize::Zeroizing::new(serde_json::to_vec(&d).map_err(|e| e.to_string())?);
         let tmp = self.path.with_extension("json.tmp");
-        let _ = std::fs::remove_file(&tmp);
+        remove_stale(&tmp);
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]
