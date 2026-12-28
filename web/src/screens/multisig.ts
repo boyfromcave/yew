@@ -8,12 +8,10 @@ import { MultisigVm } from "../vm/multisig";
 import { SHARED_SAVE_FIRST, sharedRule, sharedTitle } from "../plain";
 import { errorCard, qr, row } from "../widgets";
 
-/** Offer `text` as a file download (no network: an object URL of the page's own memory). */
+/** Offer `text` as a file download (no network: a data: URL of the text, which the hosted CSP allows where it refuses object URLs). */
 export function saveAsFile(name: string, text: string) {
-  const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-  const a = h("a", { href: url, download: name });
+  const a = h("a", { href: "data:text/plain;charset=utf-8," + encodeURIComponent(text), download: name });
   document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /** A text box with "Open file…": the file's text goes into the box, nothing else reads it. */

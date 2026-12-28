@@ -9,7 +9,7 @@ import { cwd } from "node:process";
 import { describe, expect, it } from "vitest";
 import { MOCK_BONSAI, MOCK_COSIGNER, MOCK_MULTISIG, MOCK_OTHER_KEYS, MOCK_SEED, MockCore } from "../src/mock";
 import { MultisigVm } from "../src/vm/multisig";
-import { renderMultisig } from "../src/screens/multisig";
+import { renderMultisig, saveAsFile } from "../src/screens/multisig";
 import { renderReceive } from "../src/screens/receive";
 import { ReceiveVm } from "../src/vm/receive";
 import { renderHome } from "../src/screens/home";
@@ -47,6 +47,18 @@ describe("shared addresses", () => {
     const core = await opened(); core.featureHeight = null;
     const vm = new MultisigVm(core); await vm.load();
     expect(vm.offered).toBe(false); expect(vm.active).toBe(false); expect(vm.bonsaiOffered).toBe(false);
+  });
+
+  it("saves a file as a data: URL download (the hosted CSP refuses object URLs), text unchanged", () => {
+    const text = 'yew-account:{"keys":["a b"],"n":2}\n#%&?+ é';
+    let href = "", name = "";
+    const click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) { href = this.getAttribute("href") ?? ""; name = this.download; };
+    try { saveAsFile("shared-payment.txt", text); } finally { HTMLAnchorElement.prototype.click = click; }
+    expect(name).toBe("shared-payment.txt");
+    expect(href.startsWith("data:text/plain;charset=utf-8,")).toBe(true);
+    expect(decodeURIComponent(href.slice("data:text/plain;charset=utf-8,".length))).toBe(text);
+    expect(document.querySelector("a[download]")).toBeNull();
   });
 
   it("create: the address is shown only after the account file was saved, as a download", async () => {
