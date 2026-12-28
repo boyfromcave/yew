@@ -270,7 +270,7 @@
    "fingerprint": "7e320c7ad845ba19-13",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4256,
+   "line": 4263,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -278,7 +278,7 @@
    "fingerprint": "7e320c7ad845ba19-14",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4280,
+   "line": 4287,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -286,7 +286,7 @@
    "fingerprint": "7e320c7ad845ba19-15",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4340,
+   "line": 4347,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -294,7 +294,7 @@
    "fingerprint": "ff32dfbad7d7a495",
    "rule": "yew.net.unwrap-on-server-response",
    "path": "core/src/shielded.rs",
-   "line": 1996,
+   "line": 2136,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -302,7 +302,7 @@
    "fingerprint": "03be9cb271130124-1",
    "rule": "yew.net.unwrap-on-server-response",
    "path": "core/src/shielded.rs",
-   "line": 1998,
+   "line": 2138,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -310,7 +310,7 @@
    "fingerprint": "8991b82248c75668",
    "rule": "yew.net.unwrap-on-server-response",
    "path": "core/src/shielded.rs",
-   "line": 2021,
+   "line": 2162,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -318,7 +318,7 @@
    "fingerprint": "544e9512fae7ca36-1",
    "rule": "yew.net.unwrap-on-server-response",
    "path": "core/src/shielded.rs",
-   "line": 2089,
+   "line": 2230,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -326,7 +326,7 @@
    "fingerprint": "b207364b8202e57f-1",
    "rule": "yew.net.unwrap-on-server-response",
    "path": "core/src/shielded.rs",
-   "line": 2090,
+   "line": 2231,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -334,7 +334,7 @@
    "fingerprint": "bf594906f9138c60",
    "rule": "yew.net.unwrap-on-server-response",
    "path": "core/src/shielded.rs",
-   "line": 2092,
+   "line": 2233,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -366,7 +366,7 @@
    "fingerprint": "eb383301ca6697e5-13",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "web/core-wasm/src/lib.rs",
-   "line": 2293,
+   "line": 2301,
    "first_seen": "2026-11-12",
    "due": "2027-02-10"
   },
@@ -582,7 +582,7 @@
    "fingerprint": "7579d10a0d3e0fa8",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/engine.rs",
-   "line": 861,
+   "line": 977,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -590,7 +590,7 @@
    "fingerprint": "5d7adc8555e3b9ab",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/engine.rs",
-   "line": 874,
+   "line": 990,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -598,7 +598,7 @@
    "fingerprint": "7b54ad2e6a7a6344",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/yugen/wallet/src/engine.rs",
-   "line": 1987,
+   "line": 2099,
    "first_seen": "2026-12-21",
    "due": "2027-03-21"
   },
@@ -670,7 +670,7 @@
    "fingerprint": "bdc1a9fc4e0353c7",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5762,
+   "line": 5769,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -678,7 +678,7 @@
    "fingerprint": "11aae5fd11e72b2b",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5765,
+   "line": 5772,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -686,7 +686,7 @@
    "fingerprint": "dd845252874764d2",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5776,
+   "line": 5783,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -694,7 +694,7 @@
    "fingerprint": "effd0c7a0744e6a8",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5777,
+   "line": 5784,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -726,7 +726,7 @@
    "fingerprint": "d563c6eb7481d91c-1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4901,
+   "line": 4908,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -734,7 +734,7 @@
    "fingerprint": "d563c6eb7481d91c-2",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4921,
+   "line": 4928,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -742,7 +742,7 @@
    "fingerprint": "7e320c7ad845ba19-16",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 4966,
+   "line": 4973,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -774,7 +774,7 @@
    "fingerprint": "90e29344f7accec1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "web/core-wasm/src/lib.rs",
-   "line": 2654,
+   "line": 2662,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -782,7 +782,7 @@
    "fingerprint": "90e29344f7accec1-1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "web/core-wasm/src/lib.rs",
-   "line": 2674,
+   "line": 2682,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -790,7 +790,7 @@
    "fingerprint": "eb383301ca6697e5-14",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "web/core-wasm/src/lib.rs",
-   "line": 2725,
+   "line": 2733,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -865,6 +865,38 @@
    "line": 147,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
+  },
+  {
+   "fingerprint": "544e9512fae7ca36-2",
+   "rule": "yew.net.unwrap-on-server-response",
+   "path": "core/src/shielded.rs",
+   "line": 2246,
+   "first_seen": "2026-12-28",
+   "due": "2027-03-28"
+  },
+  {
+   "fingerprint": "c6e0b4712e93ad09",
+   "rule": "yew.net.unwrap-on-server-response",
+   "path": "core/src/shielded.rs",
+   "line": 2247,
+   "first_seen": "2026-12-28",
+   "due": "2027-03-28"
+  },
+  {
+   "fingerprint": "544e9512fae7ca36-3",
+   "rule": "yew.net.unwrap-on-server-response",
+   "path": "core/src/shielded.rs",
+   "line": 2253,
+   "first_seen": "2026-12-28",
+   "due": "2027-03-28"
+  },
+  {
+   "fingerprint": "b207364b8202e57f-2",
+   "rule": "yew.net.unwrap-on-server-response",
+   "path": "core/src/shielded.rs",
+   "line": 2254,
+   "first_seen": "2026-12-28",
+   "due": "2027-03-28"
   }
  ]
 }
