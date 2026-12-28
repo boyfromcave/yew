@@ -148,6 +148,22 @@ fn run(dir: &Path, node: &str, method: &str, params: Value) -> (bool, Value) {
     run_bin(env!("CARGO_BIN_EXE_yewd-yugen"), dir, node, &[], method, params, Some(SEED), &[])
 }
 
+/// ycashd's `ReleasePendingSpend`: `notes[].pending` of transfer `txid` set to null, nothing
+/// else. Answers the notes released.
+#[cfg(feature = "node-seed")]
+fn release(dir: &Path, txid: &str) -> usize {
+    let mut st = state(dir);
+    let mut released = 0;
+    for note in st["notes"].as_array_mut().unwrap() {
+        if note["pending"].as_str() == Some(txid) {
+            note["pending"] = Value::Null;
+            released += 1;
+        }
+    }
+    std::fs::write(dir.join("yugen/wallet.json"), serde_json::to_vec_pretty(&st).unwrap()).unwrap();
+    released
+}
+
 fn state(dir: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(dir.join("yugen/wallet.json")).unwrap()).unwrap()
 }
@@ -255,17 +271,13 @@ fn sync_and_send_once_and_a_node_release_is_followed() {
     assert_eq!(c.lock().unwrap().submits.len(), 1, "not submitted again");
     let txid = l[0]["txid"].as_str().unwrap().to_string();
     assert_eq!(l[0]["state"], "submitted");
-    // ycashd's ReleasePendingSpend: notes[].pending of the transfer set to null, nothing else
-    let mut st = state(&dir);
-    let mut released = 0;
-    for note in st["notes"].as_array_mut().unwrap() {
-        if note["pending"].as_str() == Some(txid.as_str()) {
-            note["pending"] = Value::Null;
-            released += 1;
-        }
-    }
-    assert!(released > 0);
-    std::fs::write(dir.join("yugen/wallet.json"), serde_json::to_vec_pretty(&st).unwrap()).unwrap();
+    // ycashd's ReleasePendingSpend: notes[].pending of the transfer set to null, nothing else;
+    // ycashd does it past the expiry height and its margin of 10 blocks
+    c.lock().unwrap().tip = l[0]["expiry"].as_u64().unwrap() as u32 + yewd_yugen::engine::NODE_RELEASE_MARGIN + 1;
+    let (ok, s) = run_bin(bin, &dir, &n, &[], "sync", json!([]), Some(SEED), &env);
+    assert!(ok, "{s}");
+    assert_eq!(state(&dir)["submitted"][0]["state"], "submitted");
+    assert_eq!(release(&dir, &txid), 1);
     let (ok, b) = run_bin(bin, &dir, &n, &[], "getbalances", json!([]), Some(SEED), &env);
     assert!(ok, "{b}");
     let st = state(&dir);
@@ -275,6 +287,35 @@ fn sync_and_send_once_and_a_node_release_is_followed() {
     let (ok, bal) = run_bin(bin, &dir, &n, &[], "getbalance", json!([]), Some(SEED), &env);
     assert!(ok && bal == json!(3.0), "the released note is spendable again: {bal}");
     assert_eq!(c.lock().unwrap().submits.len(), 1);
+}
+
+/// A record an earlier engine ended as `failed` with its notes free is open again while it can
+/// be mined, as on viewing keys: its free notes are no release by the node, which gives a
+/// transfer up only past its expiry height and its margin.
+#[cfg(feature = "node-seed")]
+#[test]
+fn an_earlier_engines_ended_transfer_is_open_again_and_no_node_release() {
+    let dir = fresh("reopened");
+    let c = chain();
+    let n = node(c.clone());
+    let (ok, s) = run(&dir, &n, "sync", json!([]));
+    assert!(ok, "{s}");
+    let to = hex::encode(yewd_yugen::account::Account::from_seed(&[9u8; 32], 2).unwrap().static_address(0).to_bytes());
+    let (ok, r) = run(&dir, &n, "send", json!([to, 0.5]));
+    assert!(ok, "{r}");
+    let mut st = state(&dir);
+    let txid = st["submitted"][0]["txid"].as_str().unwrap().to_string();
+    assert!(st["scanned"].as_u64().unwrap() <= st["submitted"][0]["expiry"].as_u64().unwrap());
+    st["submitted"][0]["state"] = json!("failed");
+    st["submitted"][0]["route"] = json!("bundler");
+    std::fs::write(dir.join("yugen/wallet.json"), serde_json::to_vec_pretty(&st).unwrap()).unwrap();
+    assert_eq!(release(&dir, &txid), 1);
+    for _ in 0..2 {
+        let (ok, b) = run(&dir, &n, "getbalances", json!([]));
+        assert!(ok, "{b}");
+        let (ok, l) = run(&dir, &n, "listsubmitted", json!([]));
+        assert!(ok && l[0]["state"] == "submitted", "open while it can be mined: {l}");
+    }
 }
 
 /// A reorganisation that drops the paying block: the balance follows (3, then 0).
