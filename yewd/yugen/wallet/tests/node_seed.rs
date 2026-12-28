@@ -187,6 +187,24 @@ fn addresses_equal_those_of_ab5007fa() {
     assert_eq!(b, rec["getaddress_onetime"]);
 }
 
+/// A state file that cannot be read is refused and left as it is, and the engine holds the
+/// directory's lock while it runs, as the engine opened on viewing keys does.
+#[cfg(feature = "node-seed")]
+#[test]
+fn an_unreadable_state_is_refused_and_the_directory_is_locked() {
+    let dir = fresh("unreadable");
+    let n = node(chain());
+    let (ok, a) = run(&dir, &n, "getaddress", json!([]));
+    assert!(ok, "{a}");
+    assert!(dir.join("yugen/engine.lock").exists());
+    let file = dir.join("yugen/wallet.json");
+    std::fs::write(&file, b"{ not a state").unwrap();
+    let (ok, v) = run(&dir, &n, "getaddress", json!([]));
+    assert!(!ok, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("cannot be read: nothing was changed"), "{v}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"{ not a state");
+}
+
 /// The state file the `ab5007fa` engine wrote (its seed moved out, as ycashd's migration leaves
 /// it) opens with the same balance, and the file it rewrites still opens.
 #[cfg(feature = "node-seed")]

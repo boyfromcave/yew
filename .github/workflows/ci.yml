@@ -72,7 +72,7 @@ jobs:
   core-linux:
     name: core (ubuntu)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -331,6 +331,10 @@ jobs:
           sh scripts/deps.sh
           rustup show active-toolchain || rustup toolchain install
           cargo test --locked
+      # ycashd builds the engine with the feature `node-seed` (`-seedfd=N`), which the tests above do not compile.
+      - name: Yugen engine as ycashd builds it (feature node-seed)
+        working-directory: yewd/yugen/wallet
+        run: cargo check --locked --all-targets --features node-seed
 
   yewd-bin:
     name: yewd bin (ubuntu-24.04)

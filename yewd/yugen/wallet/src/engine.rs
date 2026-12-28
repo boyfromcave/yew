@@ -149,6 +149,30 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 }
 
 impl Engine {
+    /// The first step of both ways to open `dir`: takes its lock, then reads its state. A state
+    /// file that cannot be read is refused, never replaced by a new account: the queue and the
+    /// open transfers are in it.
+    fn load(dir: &Path, network: u8) -> Result<(std::fs::File, Store), String> {
+        let lock = crate::store::lock(dir)?;
+        match Store::load(dir) {
+            Some(s) => Ok((lock, s)),
+            None if Store::path(dir).exists() => Err(format!("{} cannot be read: nothing was changed", Store::path(dir).display())),
+            None => Ok((lock, Store { network, ..Default::default() })),
+        }
+    }
+
+    /// The last step of both: the engine on the state and the account, with the records an
+    /// earlier run left settled ([`Engine::reopen_ended`], [`Engine::date_marks`],
+    /// [`Engine::settle_queued`]).
+    fn opened(dir: &Path, node: Rpc, st: Store, acct: Account, lock: std::fs::File) -> Result<Self, String> {
+        let mut e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS, must_spend: Vec::new(),
+            bundlers: Vec::new(), bundler_wait: yewd_bundler_client::DEFAULT_WAIT_BLOCKS, capacity_retry: yewd_bundler_client::CAPACITY_RETRY, last_route: None, session_budget: SESSION_BUDGET, hosts_deadline: HOSTS_DEADLINE, _lock: lock };
+        e.reopen_ended();
+        e.date_marks();
+        e.settle_queued();
+        Ok(e)
+    }
+
     /// Opens `dir` on the account's viewing keys (decision record Y-W13 §5.1): the engine can
     /// scan and build, and signs no spend. `relay` is its line to the signer through the façade
     /// (`rkh_d` of new addresses, the signature of a transfer). The state keeps the account
@@ -159,13 +183,7 @@ impl Engine {
         if view.network != network {
             return Err("the key bundle is of another network".into());
         }
-        let lock = crate::store::lock(dir)?;
-        let mut st = match Store::load(dir) {
-            Some(s) => s,
-            // never a new account in its place: the queue and the open transfers are in it
-            None if Store::path(dir).exists() => return Err(format!("{} cannot be read: nothing was changed", Store::path(dir).display())),
-            None => Store { network, ..Default::default() },
-        };
+        let (lock, mut st) = Self::load(dir, network)?;
         if !st.legacy_seed.is_empty() {
             return Err("the wallet state still holds a seed of an earlier yewd: it moves into the signer first".into());
         }
@@ -183,11 +201,7 @@ impl Engine {
         let fresh = !Store::path(dir).exists();
         let acct = Account::from_view(view, table, relay);
         acct.ensure(&[AddrId::stat(0)])?;
-        let mut e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS, must_spend: Vec::new(),
-            bundlers: Vec::new(), bundler_wait: yewd_bundler_client::DEFAULT_WAIT_BLOCKS, capacity_retry: yewd_bundler_client::CAPACITY_RETRY, last_route: None, session_budget: SESSION_BUDGET, hosts_deadline: HOSTS_DEADLINE, _lock: lock };
-        e.reopen_ended();
-        e.date_marks();
-        e.settle_queued();
+        let e = Self::opened(dir, node, st, acct, lock)?;
         if fresh {
             e.save()?;
         }
@@ -201,10 +215,7 @@ impl Engine {
     #[cfg(feature = "node-seed")]
     pub fn open_seed(dir: &Path, node: Rpc, network: u8, seed: &[u8]) -> Result<Self, String> {
         let fp = crate::store::seed_fingerprint(seed);
-        let mut st = match Store::load(dir) {
-            Some(s) => s,
-            None => Store { network, ..Default::default() },
-        };
+        let (lock, mut st) = Self::load(dir, network)?;
         if st.network != network {
             return Err("the wallet state is of another network".into());
         }
@@ -221,8 +232,7 @@ impl Engine {
         }
         let migrate = !st.legacy_seed.is_empty() || !Store::path(dir).exists();
         let acct = Account::from_seed(seed, network).ok_or("seed refused (spec §4)")?;
-        let mut e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS, must_spend: Vec::new(),
-            bundlers: Vec::new(), bundler_wait: yewd_bundler_client::DEFAULT_WAIT_BLOCKS, last_route: None, session_budget: SESSION_BUDGET, hosts_deadline: HOSTS_DEADLINE };
+        let mut e = Self::opened(dir, node, st, acct, lock)?;
         let released = e.follow_node_release();
         if migrate || released > 0 {
             e.save()?;
