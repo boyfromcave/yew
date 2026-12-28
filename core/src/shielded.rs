@@ -2434,6 +2434,20 @@ pub fn light_endpoint(host: &str, port: u16, plain: bool) -> String {
 mod tests {
     use super::*;
 
+    /// The light client's sync does not believe a server tip past the clock's bound: right after
+    /// the last block, a payment's expiry (tip + `TX_EXPIRY_DELTA`) cannot be reached by a claim.
+    #[test]
+    fn a_server_tip_past_a_payments_expiry_is_not_believed() {
+        use x402_ycash_light::sync::{believed_tip, TARGET_SPACING};
+        let (h, now) = (3_100_000u32, 1_800_000_000i64);
+        let expiry = h + crate::params::TX_EXPIRY_DELTA;
+        let tip = believed_tip(h + 1_000, Some((h, now)), now, TARGET_SPACING);
+        assert!(tip < expiry, "{tip}");
+        // an honest tip an hour later is believed
+        let later = believed_tip(h + 48, Some((h, now)), now + 3_600, TARGET_SPACING);
+        assert_eq!(later, h + 48);
+    }
+
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     fn tmp(name: &str) -> PathBuf {
