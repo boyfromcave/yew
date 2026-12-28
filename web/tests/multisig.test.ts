@@ -9,7 +9,7 @@ import { cwd } from "node:process";
 import { describe, expect, it } from "vitest";
 import { MOCK_BONSAI, MOCK_COSIGNER, MOCK_MULTISIG, MOCK_OTHER_KEYS, MOCK_SEED, MockCore } from "../src/mock";
 import { MultisigVm } from "../src/vm/multisig";
-import { renderMultisig, saveAsFile } from "../src/screens/multisig";
+import { SAVE_TOO_LARGE, SAVE_URL_LIMIT, renderMultisig, saveAsFile } from "../src/screens/multisig";
 import { renderReceive } from "../src/screens/receive";
 import { ReceiveVm } from "../src/vm/receive";
 import { renderHome } from "../src/screens/home";
@@ -59,6 +59,18 @@ describe("shared addresses", () => {
     expect(href.startsWith("data:text/plain;charset=utf-8,")).toBe(true);
     expect(decodeURIComponent(href.slice("data:text/plain;charset=utf-8,".length))).toBe(text);
     expect(document.querySelector("a[download]")).toBeNull();
+  });
+
+  it("refuses to save a file whose data: URL would pass Chrome's URL limit, offering nothing", () => {
+    let clicked = false;
+    const click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { clicked = true; };
+    try {
+      expect(() => saveAsFile("shared-payment.txt", "+".repeat(Math.ceil(SAVE_URL_LIMIT / 3)))).toThrow(SAVE_TOO_LARGE);
+      expect(clicked).toBe(false);
+      saveAsFile("shared-payment.txt", "A".repeat(SAVE_URL_LIMIT - 100));
+      expect(clicked).toBe(true);
+    } finally { HTMLAnchorElement.prototype.click = click; }
   });
 
   it("create: the address is shown only after the account file was saved, as a download", async () => {
