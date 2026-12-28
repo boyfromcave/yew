@@ -62,7 +62,7 @@
    "fingerprint": "5119b355b1a56dec",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 586,
+   "line": 604,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -70,7 +70,7 @@
    "fingerprint": "5fc0a8d341ccbe81",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 690,
+   "line": 708,
    "first_seen": "2026-11-03",
    "due": "2027-02-01"
   },
@@ -814,7 +814,7 @@
    "fingerprint": "2efa306cb0fe92f3",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 628,
+   "line": 646,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -822,7 +822,7 @@
    "fingerprint": "2efa306cb0fe92f3-1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 683,
+   "line": 701,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -830,7 +830,7 @@
    "fingerprint": "16c3d32f863ffa25",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 734,
+   "line": 752,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -838,7 +838,7 @@
    "fingerprint": "16c3d32f863ffa25-1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 779,
+   "line": 797,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -846,7 +846,7 @@
    "fingerprint": "405348cdca8f6fee",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 800,
+   "line": 818,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -854,7 +854,7 @@
    "fingerprint": "16c3d32f863ffa25-2",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "yewd/signer/src/sign.rs",
-   "line": 844,
+   "line": 862,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
