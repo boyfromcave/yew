@@ -335,7 +335,8 @@ pub fn yec_preview(
     }
 }
 
-/// The node's dry run of a preview (`api::DryRun`).
+/// The node's dry run of a preview (`api::DryRun`), of a copy without signatures: `valid` is
+/// always false and not to be shown.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DryRun {
@@ -356,7 +357,7 @@ pub fn dry_run(v: &Validation) -> DryRun {
         would_be_rejected: v.would_be_rejected,
         yed_in_cents: amt(v.yed_in),
         yed_out_cents: amt(v.yed_out),
-        accepted: yew_core::gate::accept(v, 0).is_ok(),
+        accepted: yew_core::gate::accept_preview(v),
     }
 }
 

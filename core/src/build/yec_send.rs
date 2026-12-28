@@ -190,10 +190,13 @@ pub async fn broadcast(
     let path = send_path(wallet.network, &preview.to)?;
     gate::refuse_held_absent(validator, path, wallet.has_held_yed()?)?;
     gate::check_network(wallet.network, &preview.raw)?;
-    gate::confirm(validator, path, &preview.raw, |op| {
-        wallet.store.utxo_class(op).ok().flatten()
-    })
-    .await?;
+    gate::check_local(
+        validator,
+        path,
+        &preview.raw,
+        |op| wallet.store.utxo_class(op).ok().flatten(),
+        |_| None,
+    )?;
     // layer 3: no input carries YED by its creating transaction (review YEW-REVIEW-3)
     gate::confirm_provenance(
         client,
@@ -203,22 +206,22 @@ pub async fn broadcast(
         |op| wallet.store.utxo_txout(op).ok().flatten(),
     )
     .await?;
-    let reply = client.send_transaction(preview.raw.clone()).await?;
-    let txid_str = txid_hex(&preview.txid);
-    if !reply.is_empty() && reply != txid_str {
-        return Err(WalletError::Other(format!(
-            "server replied {reply} for txid {txid_str}"
-        )));
-    }
-    let reason = format!("spent-by:{txid_str}");
-    for u in &preview.inputs {
-        wallet
-            .store
-            .lock(&u.outpoint, &reason, preview.expiry_height as u64)?;
-    }
-    wallet
-        .store
-        .insert_pending_tx(&preview.txid, &preview.raw, preview.expiry_height as u64)?;
+    super::mint::send_recorded(
+        wallet,
+        &preview.txid,
+        &preview.raw,
+        preview.expiry_height,
+        &preview.inputs,
+        || record(wallet, preview),
+        || Ok(()),
+        super::mint::try_and_send(client, validator, &preview.raw, &preview.txid, 0),
+    )
+    .await?;
+    Ok(txid_hex(&preview.txid))
+}
+
+/// The rows of a send, beside its locks and its pending record.
+fn record(wallet: &Wallet, preview: &YecSendPreview) -> Result<(), WalletError> {
     let spent: i64 = preview.inputs.iter().map(|u| u.value).sum();
     wallet.store.upsert_history(&HistoryRow {
         txid: preview.txid,
@@ -246,7 +249,7 @@ pub async fn broadcast(
             )?;
         }
     }
-    Ok(txid_str)
+    Ok(())
 }
 
 #[cfg(test)]

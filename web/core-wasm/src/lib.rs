@@ -1602,10 +1602,18 @@ pub async fn send_yed_preview(to: String, cents: JsValue) -> Result<JsValue, JsV
                 .validator
                 .client_mut()
                 .ok_or_else(|| err("gate", GateError::YellowbackAbsent))?;
-            let v = yb.validate_raw(p.raw.clone()).await.map_err(net_err)?;
+            let v = yed_transfer::preview_dry_run(yb, &p)
+                .await
+                .map_err(wallet_err)?;
             let id = txid_hex(&p.txid);
             let out = dto::yed_preview(id.clone(), &p, &v);
-            s.previews.insert(id, Preview::Yed(p));
+            // a refused preview cannot be confirmed, nor the same one from before (it has the same id):
+            // its coins would be held for nothing
+            if out.dry_run.accepted {
+                s.previews.insert(id, Preview::Yed(p));
+            } else {
+                s.previews.remove(&id);
+            }
             to_js(&out)
         })
     })

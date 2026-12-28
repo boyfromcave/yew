@@ -1269,9 +1269,9 @@ class DefaultEndpoint {
           plain == other.plain;
 }
 
-/// The node's dry run of a preview (`ValidateRawTransaction`).
+/// The node's dry run of a preview (`ValidateRawTransaction`), of a copy without signatures.
 class DryRun {
-  /// `valid`.
+  /// `valid`, as received: always false, as the copy has no signatures. Not to be shown.
   final bool valid;
 
   /// `verdict`.
@@ -1289,7 +1289,8 @@ class DryRun {
   /// `yedOut`, cents.
   final PlatformInt64 yedOutCents;
 
-  /// `true` when the gate would accept this validation.
+  /// `gate::accept_preview`: false, and the preview cannot be confirmed. The signatures are
+  /// checked at the confirm.
   final bool accepted;
 
   const DryRun({

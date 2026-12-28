@@ -480,10 +480,13 @@ pub async fn confirm_shield(
     // the has-held-YED guard (beta2 item 32): a wallet that held YED spends transparent YEC
     // only where Yellowback tells its YED outputs apart
     gate::refuse_held_absent(validator, GatePath::Shield, wallet.has_held_yed()?)?;
-    gate::confirm(validator, GatePath::Shield, &built.raw, |op| {
-        wallet.store.utxo_class(op).ok().flatten()
-    })
-    .await?;
+    gate::check_local(
+        validator,
+        GatePath::Shield,
+        &built.raw,
+        |op| wallet.store.utxo_class(op).ok().flatten(),
+        |_| None,
+    )?;
     // layer 3: no input carries YED by its creating transaction (review YEW-REVIEW-3)
     gate::confirm_provenance(
         client,
@@ -493,25 +496,29 @@ pub async fn confirm_shield(
         |op| wallet.store.utxo_txout(op).ok().flatten(),
     )
     .await?;
-    let reply = client.send_transaction(built.raw.clone()).await?;
-    let txid = txid_hex(&built.txid);
-    if !reply.is_empty() && reply != txid {
-        return Err(WalletError::Other(format!(
-            "server replied {reply} for txid {txid}"
-        )));
-    }
-    let reason = format!("spent-by:{txid}");
-    for u in &plan.inputs {
-        wallet
-            .store
-            .lock(&u.outpoint, &reason, built.expiry_height as u64)?;
-    }
-    wallet
-        .store
-        .insert_pending_tx(&built.txid, &built.raw, built.expiry_height as u64)?;
+    super::mint::send_recorded(
+        wallet,
+        &built.txid,
+        &built.raw,
+        built.expiry_height,
+        &plan.inputs,
+        || record(wallet, plan, &built.txid),
+        || Ok(()),
+        super::mint::try_and_send(client, validator, &built.raw, &built.txid, 0),
+    )
+    .await?;
+    Ok(Confirmed {
+        txid: txid_hex(&built.txid),
+        params_millis: built.params_millis,
+        prove_millis: built.prove_millis,
+    })
+}
+
+/// The rows of a move, beside its locks and its pending record.
+fn record(wallet: &Wallet, plan: &ShieldPlan, txid: &[u8; 32]) -> Result<(), WalletError> {
     let spent: i64 = plan.inputs.iter().map(|u| u.value).sum();
     wallet.store.upsert_history(&HistoryRow {
-        txid: built.txid,
+        txid: *txid,
         height: 0,
         yec_delta: plan.change - spent,
         has_payload: false,
@@ -526,20 +533,11 @@ pub async fn confirm_shield(
     if let Some((_, h)) = &plan.change_address {
         wallet.store.mark_used(h)?;
         // The builder writes the one transparent output (the change) at index 0.
-        wallet.store.insert_own_output(
-            &OutPoint {
-                txid: built.txid,
-                n: 0,
-            },
-            plan.change,
-            h,
-        )?;
+        wallet
+            .store
+            .insert_own_output(&OutPoint { txid: *txid, n: 0 }, plan.change, h)?;
     }
-    Ok(Confirmed {
-        txid,
-        params_millis: built.params_millis,
-        prove_millis: built.prove_millis,
-    })
+    Ok(())
 }
 
 #[cfg(test)]

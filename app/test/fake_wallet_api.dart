@@ -71,7 +71,7 @@ class FakeWalletApi implements WalletApi {
   Object? yedPreviewError;
   Object? yedConfirmError;
   Object? yecPreviewError;
-  DryRun dryRun = const DryRun(valid: true, verdict: 'ok', burnedCents: 0, wouldBeRejected: false, yedInCents: 5000, yedOutCents: 5000, accepted: true);
+  DryRun dryRun = const DryRun(valid: false, verdict: 'ok', burnedCents: 0, wouldBeRejected: false, yedInCents: 5000, yedOutCents: 5000, accepted: true);
   AddressPair address = const AddressPair(ye: fakeYe, s: fakeS, path: "m/44'/347'/0'/0/0", coveredBySeed: true, address: fakeS, kind: ReceiveKind.transparent);
   int fresh = 0;
 

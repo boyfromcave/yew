@@ -30,7 +30,7 @@ hardening; **Info** = a property worth recording. Every finding says what was do
 | Z-2 | shielded / params | Integrity of the 52 MB proving parameters fetched on first private send (S0-2) | Info | **by design**: length + SHA-256 pins, `.part` then rename, re-verified once per session before the prover loads; no URL compiled in |
 | Z-3 | shielded / TLS | The light library opens its own connection for the scan with the platform roots: a pinned certificate (S-3b) cannot be honoured there and iOS has no native-roots backend | Medium | **Closed 2026-10-04**: the scan and registration run over YEW's own channel (`Options::channel`, x402-ycash `lightchan`), so iOS gets the webpki roots and a pinned certificate applies to the private scan; the S2 refusal of private sync while a pin is set was removed on the owner's decision (`yec_private::tests::pinned_server_syncs_privately_over_the_pinned_channel`) |
 | Z-4 | shielded / gate | A shielded spend must not reach any transparent output class | Info | **fixed by construction**: gate path `Shielded` refuses any transparent input, JoinSplit, `OP_RETURN` or `TOKEN_VALUE` output; the node's `ValidateRawTransaction` answered `ok` on both lines |
-| Z-5 | shielded / notes | A built spend is recorded (its notes count as spent) before the gate and `SendTransaction`; a refused broadcast leaves them unavailable until expiry (target + 40 blocks) | Low | accepted (the library's semantics; `zcash_client_sqlite` has no "forget this unmined transaction") |
+| Z-5 | shielded / notes | A built spend is recorded (its notes count as spent) before the gate and `SendTransaction`; a refused broadcast leaves them unavailable until the payment expires (target + 40 blocks, and 2.5 hours) | Low | accepted (the library's semantics; `zcash_client_sqlite` has no "forget this unmined transaction") |
 | Z-6 | shielded / server | What the server can do to the private side | Info | recorded (below) |
 | Z-7 | dependencies | `cargo audit`: RUSTSEC-2026-0009 (`time` 0.3.37, RFC 2822 parsing DoS); the fix is unreachable while librustzcash6's `zcash_client_backend` pins `time-core =0.1.2` | Low | **resolved**: the locks now carry `time` 0.3.55 (fixed in 0.3.47), so the exception was removed from `scripts/audit-exceptions.txt` and `osv-scanner.toml` (2026-12-13) |
 | Z-8 | shielded / signing | Shield (S4 move to private) signs transparent inputs with the librustzcash6 builder (`transparent-inputs`, secp256k1 0.29), not YEW's ZIP-243 signer: YEW's serializer makes no Sapling outputs | Info | **by design**: YEW selects the coins (`select_yec`, class `YEC` only, no reserve override) and hands the builder only those keys for one call (wiped after); gate path `Shield` admits class `YEC` inputs only, a Sapling output, no spend, no payload, no token-valued output; the node's `ValidateRawTransaction` checks the exact bytes; the built fee must equal the previewed one |
@@ -104,15 +104,21 @@ calls it or `SendTransaction` directly:
 
 | Call site | Guarded by, in the same function, before the send |
 |---|---|
-| `build/yec_send.rs` `broadcast` | `gate::confirm(Path::Yec)` |
-| `build/yed_transfer.rs` `broadcast` | `gate::confirm(Path::YedTransfer)`, then `YellowbackAbsent` unless the node answered |
-| `build/mint.rs` `send` (private helper), called from `carrier_step` | `gate::confirm(Path::Carrier)` |
-| … from `finish` (MINT) | `gate::confirm(Path::Mint)` |
-| … from `sweep` | `gate::confirm(Path::Sweep)` |
-| … from `build/redeem.rs` `broadcast` | `gate::confirm_burning(Path::Redeem / Release, planned burn)` |
-| … from `build/claim.rs` `broadcast` (`mint::send`) | `gate::confirm_burning(Path::Claim(vault), planned burn)` |
+| `build/mint.rs` `try_and_send`, called from `carrier_step`, `finish` (MINT) and `sweep` | `gate::check_local(Path::Carrier / CarrierFromPq / Mint / Sweep)`, then `gate::dry_run` |
+| … from `build/mint_sapling.rs` `carrier_step_sapling` | `gate::check_local(Path::CarrierFromSapling)`, `gate::dry_run` |
+| … from `build/yec_send.rs`, `build/yed_transfer.rs` `broadcast`, `build/yec_move.rs` `confirm_shield`, `build/yec_private.rs` `confirm_yec_send` | `gate::check_local(Path::Yec / YecToPq / YedTransfer / Shield / Shielded)`, `gate::dry_run` |
+| … from `build/release.rs` `broadcast` | `gate::check_local(Path::IntentRelease / PqSweep)`, `gate::dry_run` |
+| … from `build/redeem.rs` `broadcast` and `build/claim.rs` `finish` | `gate::check_local(Path::Redeem / Release / Claim(vault))`, `gate::dry_run` with the planned burn |
+| `build/mint.rs` `plain_send`, called from `build/pq_send.rs` and `build/sapling_pq.rs` `broadcast` | `gate::check_local(Path::PqSpend / PqToSapling / SaplingToPq)`, `gate::dry_run` |
 
-`gate::confirm_burning` runs the local layer (`check`) and, unless the `Validator` is
+**Recorded before it leaves.** Between the two layers the transaction and the locks of its coins are
+written (`mint::send_recorded`, the private store). From then on its coins are held until
+it is mined or has expired, whatever a server answers; a mined payment keeps its record and its locks
+until its block is 100 deep. The
+preview of a YED transfer is dry-run as a copy without signatures and judged by `accept_preview`
+(`accept` without `valid`, and no unconfirmed input); a refused preview cannot be confirmed.
+
+`check_local` is the local layer (`check`); `dry_run` is, unless the `Validator` is
 `Absent`, the node's `ValidateRawTransaction` with `accept` (`valid && verdict == "ok" &&
 burned == planned && !wouldBeRejected`). `Absent` refuses every path that `needs_yellowback()`
 and lets only the YEC path through on the local layer. There is no `cfg(test)`, `cfg(feature)`
@@ -153,7 +159,7 @@ chain. Concretely, acted on **without a local check**:
 |---|---|---|
 | `GetLightdInfo.chainName`, `taddrSupport` | refuse a server for another chain | none (refusal only) |
 | `GetLightdInfo.consensusBranchId` | the ZIP-243 signature, **only if it is a Ycash epoch** (`params.rs` `branch_ids`, audit G-5) | a wrong Ycash id makes every signature invalid: refusal by the node, no loss; a Zcash id is refused before signing |
-| `GetLatestBlock`, `blockHeight` | `nExpiryHeight = tip + 40`, mint windows, lock heights | a stale tip expires transactions early or judges a window wrongly; no loss |
+| `GetLatestBlock`, `blockHeight` | `nExpiryHeight = tip + 40`, mint windows, lock heights | a stale tip expires transactions early or judges a window wrongly. The coins of a payment stay held until it is mined or has expired; a refused payment shows as pending for at least 2.5 hours; the YED preview is checked without signatures |
 | `GetAddressUtxos`, `GetTaddressTxids` | the UTXO set and the history | hidden coins (shown balance too low), phantom coins (a spend of them is refused by the node) |
 | `GetAddressTokens` | **the only source of the TOKEN class** (D-W-8) | hidden YED; a listed non-token is refused by the node's dry run and, if it were relayed, would be a burn — this is exactly why the dry run is mandatory and why HELD is never spent. A token the server hides is still caught by layer 3, which needs no Yellowback service: every own plain coin's (`YEC`, `PQ_OWNED`) creating transaction is fetched (txid recomputed) and its payload read, at sync (a coin that payload assigns YED, or whose parent cannot be fetched and verified, is HELD, and a YED-carrying one sets the has-held-YED marker) and again at broadcast (`InputCarriesYed`), so a server without the service, or one hiding it, cannot get YED spent as plain YEC |
 | `GetTxInfo` | history labels | wrong labels only |

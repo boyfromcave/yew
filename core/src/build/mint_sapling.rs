@@ -21,12 +21,10 @@
 //! - **Gate**: [`gate::Path::CarrierFromSapling`] with the outputs read back from the record
 //!   ([`mint::recorded_carrier_outputs`]); the node's dry run is mandatory.
 //! - **Recorded before it is sent** (`mint::send_recorded`): the row, the staged output (locked to
-//!   the row), the pending transaction. Once the server has it (or its fate is unknown) the
-//!   private store records it, so its notes count as spent until it is mined or expires.
+//!   the row), the pending transaction, and in the private store the notes, which count as spent
+//!   until it is mined or expires.
 //!
 //! The MINT then spends the staged output first as a plain `YEC` input (`mint::finish`).
-
-use std::cell::RefCell;
 
 use crate::build::hybrid;
 use crate::gate::{self, Validator};
@@ -100,8 +98,7 @@ pub async fn start_from_sapling(
     )
     .await?;
     let side = SaplingSide::of(wallet, params_dir)?;
-    let sent = RefCell::new(None);
-    let r = carrier_step_sapling(
+    let id = carrier_step_sapling(
         wallet,
         client,
         validator,
@@ -109,18 +106,8 @@ pub async fn start_from_sapling(
         (cents, lock_blocks, tip, branch_id),
         staged,
         (&picked, &fetched, &side),
-        &sent,
     )
-    .await;
-    if let Some(raw) = sent.take() {
-        let recorded = wallet.shielded_mut()?.record_sent(&raw, branch_id);
-        if let (Ok(_), Err(e)) = (&r, recorded) {
-            return Err(other(format!(
-                "the carrier funding was sent, but recording it in the private wallet failed: {e}; sync before sending from the private balance again"
-            )));
-        }
-    }
-    let id = r?;
+    .await?;
     mint::note_fee_ack(wallet, id, &p.est.fee_guard)?;
     Ok(id)
 }
@@ -147,12 +134,11 @@ pub(crate) fn note_lookup_settled(wallet: &Wallet, allow: bool) -> Result<(), Wa
     }
 }
 
-/// Build, check, record and send the carrier funding from the private balance (see the module
-/// doc). `sent` receives the raw transaction once it was handed to the server or its fate is
-/// unknown (the caller records it in the private store).
+/// Build, check, record (the private store too) and send the carrier funding from the private
+/// balance (see the module doc).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn carrier_step_sapling(
-    wallet: &Wallet,
+    wallet: &mut Wallet,
     client: &mut crate::net::CompactClient,
     validator: &mut Validator,
     p: &Prepared,
@@ -163,7 +149,6 @@ pub(crate) async fn carrier_step_sapling(
         &std::collections::HashMap<[u8; 32], Vec<u8>>,
         &SaplingSide,
     ),
-    sent: &RefCell<Option<Vec<u8>>>,
 ) -> Result<i64, WalletError> {
     let ref_height = p.est.ref_height;
     let expiry_height = ref_height + REF_WINDOW;
@@ -189,27 +174,23 @@ pub(crate) async fn carrier_step_sapling(
         (tip, branch_id, expiry_height),
     )?;
     let path = gate::Path::CarrierFromSapling(want);
-    let (_, validation) = gate::confirm(validator, path, &raw, |op| {
-        wallet.store.utxo_class(op).ok().flatten()
-    })
-    .await?;
-    let validation = validation.ok_or(gate::GateError::YellowbackAbsent)?;
+    gate::check_local(
+        validator,
+        path,
+        &raw,
+        |op| wallet.store.utxo_class(op).ok().flatten(),
+        |_| None,
+    )?;
     // no transparent input: nothing for layer 3 (provenance) to fetch
     let step = CarrierStep {
         txid,
         carrier_hash160: carrier_row.hash160,
         expiry_height,
-        validation,
     };
     let row_id = std::cell::Cell::new(None);
-    let send = async {
-        let r = mint::send(client, &raw, &txid).await;
-        if !matches!(&r, Err(e) if mint::send_refused(e)) {
-            *sent.borrow_mut() = Some(raw.clone());
-        }
-        r
-    };
-    mint::send_recorded(
+    // its notes first: the private store has a file of its own
+    wallet.shielded_mut()?.record_sent(&raw, branch_id)?;
+    let r = mint::send_recorded(
         wallet,
         &txid,
         &raw,
@@ -238,9 +219,21 @@ pub(crate) async fn carrier_step_sapling(
             Ok(())
         },
         || mint::undo_staged_output(wallet, row_id.get(), &txid),
-        send,
+        mint::try_and_send(client, validator, &raw, &txid, 0),
     )
-    .await?;
+    .await;
+    if let Err(e) = r {
+        // rolled back: nothing left this device
+        if wallet
+            .store
+            .pending_txs()?
+            .iter()
+            .all(|(t, _, _)| *t != txid)
+        {
+            wallet.shielded_mut()?.not_sent(&txid)?;
+        }
+        return Err(e);
+    }
     row_id
         .get()
         .ok_or_else(|| other("carrier row not recorded"))

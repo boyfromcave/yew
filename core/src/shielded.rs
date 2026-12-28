@@ -547,6 +547,26 @@ pub struct Shielded {
     prover: Option<(PathBuf, LocalTxProver)>,
 }
 
+/// The own payments are kept out of the store's expiry, which takes the chain's height from the
+/// server alone: until a payment is due ([`Shielded::due_sent`]) its transaction has the expiry
+/// height 0 (never) there, and its own height in this table. A row is made when the payment is
+/// built, or found in a file of an older build (one that has expired there stays so); a send time
+/// in the future means that the clock was set back since, and counts from now.
+const HOLD_SENT: &str = "BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS ext_yew_sent (txid BLOB PRIMARY KEY, expiry INTEGER NOT NULL,
+  since INTEGER NOT NULL, released INTEGER NOT NULL DEFAULT 0);
+INSERT OR IGNORE INTO ext_yew_sent (txid, expiry, since)
+  SELECT txid, expiry_height, :now FROM transactions
+  WHERE expiry_height > 0
+    AND id_tx IN (SELECT transaction_id FROM sapling_received_note_spends)
+    AND (mined_height IS NOT NULL
+      OR expiry_height > (SELECT COALESCE(MAX(height), 0) FROM blocks));
+UPDATE ext_yew_sent SET since = :now WHERE since > :now;
+UPDATE transactions SET expiry_height = 0
+  WHERE mined_height IS NULL AND expiry_height > 0
+    AND txid IN (SELECT txid FROM ext_yew_sent WHERE released = 0);
+COMMIT;";
+
 /// The `prover` tag of a prover built from bytes rather than a directory.
 const PROVER_FROM_BYTES: &str = "<bytes>";
 
@@ -601,7 +621,7 @@ impl Shielded {
         }
         let params = ycash_network(network);
         let db = open_db(dir, params)?;
-        let s = Shielded {
+        let mut s = Shielded {
             network,
             params,
             upgrades: None,
@@ -613,7 +633,113 @@ impl Shielded {
             prover: None,
         };
         s.check_account()?;
+        s.hold_sent()?;
         Ok(s)
+    }
+
+    /// Run `f` on a plain connection to the store file. In the browser, one connection per file:
+    /// the others are closed for it, and the light client reconnects at the next sync.
+    fn with_conn<T>(
+        &mut self,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, ShieldedError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.light = None;
+            self.db = None;
+        }
+        let r = rusqlite::Connection::open(self.dir.join("wallet.sqlite")).and_then(|conn| {
+            conn.busy_timeout(std::time::Duration::from_secs(10))?;
+            f(&conn)
+        });
+        self.reopen_db()?;
+        r.map_err(store_err)
+    }
+
+    /// Hold what the own payments spend ([`HOLD_SENT`]).
+    pub(crate) fn hold_sent(&mut self) -> Result<(), ShieldedError> {
+        let now = crate::wallet::unix_secs();
+        self.with_conn(|c| c.execute_batch(&HOLD_SENT.replace(":now", &now.to_string())))
+    }
+
+    /// Free what the recorded payment `txid` spends: it never left this device.
+    pub(crate) fn not_sent(&mut self, txid: &[u8; 32]) -> Result<(), ShieldedError> {
+        self.with_conn(|c| {
+            let t = c.unchecked_transaction()?;
+            t.execute(
+                "UPDATE transactions SET expiry_height = 1 WHERE txid = ?1 AND mined_height IS NULL",
+                [txid],
+            )?;
+            t.execute(
+                "UPDATE ext_yew_sent SET released = 1 WHERE txid = ?1",
+                [txid],
+            )?;
+            t.commit()
+        })
+    }
+
+    /// The held payments whose last block was scanned and that were sent at least `wait` seconds
+    /// before `now`.
+    fn due_sent(&mut self, now: i64, wait: i64) -> Result<Vec<[u8; 32]>, ShieldedError> {
+        self.with_conn(|c| {
+            c.prepare(
+                "SELECT s.txid FROM ext_yew_sent s JOIN transactions t ON t.txid = s.txid
+                 WHERE s.released = 0 AND t.mined_height IS NULL AND ?1 - s.since >= ?2
+                   AND s.expiry < (SELECT MAX(height) FROM blocks)",
+            )?
+            .query_map([now, wait], |r| r.get(0))?
+            .collect()
+        })
+    }
+
+    /// Ask for the payments that are due, once every block is scanned.
+    pub(crate) async fn settle_due(
+        &mut self,
+        client: &mut CompactClient,
+        now: i64,
+        wait: i64,
+    ) -> Result<(), ShieldedError> {
+        if !self.balance()?.sendable {
+            return Ok(());
+        }
+        for txid in self.due_sent(now, wait)? {
+            // no answer: asked again by the next sync
+            if let Ok(answer) = client.place_of(&txid).await {
+                self.settle_sent(&txid, answer)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What the server says of a payment that is due: its block, 0 in its mempool (it stays held),
+    /// or `None`, it does not have it (it expires).
+    fn settle_sent(&mut self, txid: &[u8; 32], answer: Option<u64>) -> Result<(), ShieldedError> {
+        let Some(height) = answer else {
+            return self.with_conn(|c| {
+                let t = c.unchecked_transaction()?;
+                t.execute(
+                    "UPDATE transactions SET expiry_height =
+                       (SELECT expiry FROM ext_yew_sent s WHERE s.txid = transactions.txid)
+                     WHERE txid = ?1",
+                    [txid],
+                )?;
+                t.execute(
+                    "UPDATE ext_yew_sent SET released = 1 WHERE txid = ?1",
+                    [txid],
+                )?;
+                t.commit()
+            });
+        };
+        match u32::try_from(height) {
+            Ok(h) if h != 0 => self
+                .store_mut()?
+                .set_transaction_status(
+                    TxId::from_bytes(*txid),
+                    TransactionStatus::Mined(BlockHeight::from_u32(h)),
+                )
+                .map_err(store_err),
+            _ => Ok(()),
+        }
     }
 
     /// The store: YEW's own handle, or the light client's while that is open and ours is
@@ -877,6 +1003,8 @@ impl Shielded {
         drop(stop_guard);
         #[cfg(not(target_arch = "wasm32"))]
         let _ = ticker.await;
+        // A payment that a reorganisation put back among the unmined ones.
+        self.hold_sent()?;
         let r = match r {
             Ok(r) => r,
             Err(e) => {
@@ -903,6 +1031,9 @@ impl Shielded {
         let (enhanced, statuses) = self.enhance(client, report.tip).await?;
         report.enhanced = enhanced;
         report.statuses = statuses;
+        let wait = crate::sync::network_expiry_wait(self.network);
+        self.settle_due(client, crate::wallet::unix_secs(), wait)
+            .await?;
         let b = self.balance()?;
         report.scanned_height = b.scanned_height;
         report.sendable = b.sendable;
@@ -1257,6 +1388,7 @@ impl Shielded {
             )));
         }
         let txid: TxId = created.head;
+        self.hold_sent()?;
         let tx = self
             .store()?
             .get_transaction(txid)
@@ -1755,7 +1887,7 @@ impl Shielded {
     }
 
     /// Record a transaction this wallet built outside the store's own builder (the hybrid
-    /// builder's Sapling -> post-quantum send) once it has been handed to the server: the store
+    /// builder's Sapling -> post-quantum send) before a server gets it: the store
     /// decrypts it with the account's keys as it does a fetched transaction (the memo enhancement
     /// path, `decrypt_and_store_transaction`), so its notes count as spent and its Sapling change
     /// as pending until it is mined or expires.
@@ -1766,7 +1898,15 @@ impl Shielded {
         let tx = ZTransaction::read(raw, branch).map_err(store_err)?;
         let params = self.params;
         decrypt_and_store_transaction(&params, self.store_mut()?, &tx, None).map_err(store_err)?;
-        Ok(())
+        // sent again: held again
+        let txid = *tx.txid().as_ref();
+        self.with_conn(|c| {
+            c.execute(
+                "DELETE FROM ext_yew_sent WHERE txid = ?1 AND released = 1",
+                [txid],
+            )
+        })?;
+        self.hold_sent()
     }
 }
 
@@ -1978,7 +2118,7 @@ impl Shielded {
 
     /// Continue [`Shielded::receive_for_test`]'s chain: `raw` (a transaction this wallet built,
     /// e.g. a first send leaving Sapling change) mined in the block at `at`, empty blocks up to
-    /// `tip`. `earlier` are the transactions already mined on this chain, in order (the
+    /// `tip`; only empty blocks if `raw` is empty. `earlier` are the transactions already mined on this chain, in order (the
     /// `receive_for_test` paying transaction first): they give the commitment tree's frontier
     /// at `at - 1`. Every block at or below `at - 1` must already be scanned.
     pub(crate) fn mine_for_test(&mut self, earlier: &[&[u8]], at: u32, tip: u32, raw: &[u8]) {
@@ -2017,7 +2157,8 @@ impl Shielded {
             zcash_primitives::block::BlockHash(hash(at - 1)),
             frontier,
         );
-        let ztx = parse(raw);
+        let none = raw.is_empty();
+        let ztx = parse(if none { earlier[0] } else { raw });
         let bundle = ztx.sapling_bundle().expect("sapling");
         let outputs: Vec<cf::CompactSaplingOutput> = bundle
             .shielded_outputs()
@@ -2038,7 +2179,7 @@ impl Shielded {
         let mut blocks = Vec::new();
         for h in at..=tip {
             let mut vtx = Vec::new();
-            if h == at {
+            if h == at && !none {
                 size += outputs.len() as u32;
                 vtx.push(cf::CompactTx {
                     index: 1,
@@ -2098,6 +2239,20 @@ impl Shielded {
             (tip - at + 1) as usize,
         )
         .expect("scan");
+    }
+
+    /// The store's own rewind: the blocks above `height` were replaced.
+    pub(crate) fn rewind_for_test(&mut self, height: u32) {
+        let db = self.store_mut().expect("store");
+        db.truncate_to_height(BlockHeight::from_u32(height))
+            .expect("rewind");
+    }
+
+    /// The chain is known to reach `tip`; its blocks are not scanned yet.
+    pub(crate) fn tip_for_test(&mut self, tip: u32) {
+        let db = self.store_mut().expect("store");
+        db.update_chain_tip(BlockHeight::from_u32(tip))
+            .expect("tip");
     }
 }
 
@@ -2447,6 +2602,13 @@ mod tests {
             let built = s
                 .build(&plan, &params)
                 .unwrap_or_else(|e| panic!("send {}: {e}", round + 1));
+            let held: bool = s
+                .with_conn(|c| {
+                    let q = "SELECT expiry_height = 0 FROM transactions WHERE txid = ?1";
+                    c.query_row(q, [built.txid], |r| r.get(0))
+                })
+                .unwrap();
+            assert!(held, "a payment is held from the moment it is built");
             let earlier: Vec<&[u8]> = mined.iter().map(|r| r.as_slice()).collect();
             s.mine_for_test(&earlier, height + 1, height + 20, &built.raw);
             height += 20;

@@ -605,6 +605,8 @@ CREATE TABLE IF NOT EXISTS history (
   labelled INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS found_txs (id INTEGER PRIMARY KEY, txid BLOB NOT NULL UNIQUE, height INTEGER NOT NULL, shielded INTEGER NOT NULL, tx BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_txs (txid BLOB PRIMARY KEY, raw BLOB NOT NULL, expiry_height INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pending_since (txid BLOB PRIMARY KEY, secs INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS mined_txs (txid BLOB PRIMARY KEY, raw BLOB NOT NULL, expiry_height INTEGER NOT NULL, height INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS own_outputs (txid BLOB NOT NULL, n INTEGER NOT NULL, value INTEGER NOT NULL, hash160 BLOB NOT NULL, PRIMARY KEY (txid, n));
 CREATE TABLE IF NOT EXISTS own_tokens (txid BLOB NOT NULL, n INTEGER NOT NULL, cents INTEGER NOT NULL, PRIMARY KEY (txid, n));
 CREATE TABLE IF NOT EXISTS spent_outputs (txid BLOB NOT NULL, n INTEGER NOT NULL, spender BLOB NOT NULL, PRIMARY KEY (txid, n, spender));
@@ -1483,7 +1485,105 @@ impl Store {
             "INSERT OR REPLACE INTO pending_txs (txid, raw, expiry_height) VALUES (?1, ?2, ?3)",
             params![txid.as_slice(), raw, expiry_height as i64],
         )?;
+        self.conn.execute(
+            "DELETE FROM mined_txs WHERE txid = ?1",
+            params![txid.as_slice()],
+        )?;
+        self.set_pending_since(txid, crate::wallet::unix_secs())
+    }
+
+    /// A pending transaction was seen in a block at `height`: its record is kept as mined there,
+    /// with its expiry and send time. Whether there was a record. (Called inside the sync's
+    /// transaction.)
+    pub fn set_mined(&self, txid: &[u8; 32], height: u64) -> Result<bool, StoreError> {
+        let t = txid.as_slice();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO mined_txs (txid, raw, expiry_height, height)
+             SELECT txid, raw, expiry_height, ?2 FROM pending_txs WHERE txid = ?1",
+            params![t, height as i64],
+        )?;
+        self.conn
+            .execute("DELETE FROM pending_txs WHERE txid = ?1", params![t])?;
+        let known = self.conn.execute(
+            "UPDATE mined_txs SET height = ?2 WHERE txid = ?1",
+            params![t, height as i64],
+        )?;
+        Ok(known != 0)
+    }
+
+    /// The block of a mined record is gone: it is pending again, as it was. Whether there was one.
+    pub fn set_unmined(&self, txid: &[u8; 32]) -> Result<bool, StoreError> {
+        let t = txid.as_slice();
+        let moved = self.conn.execute(
+            "INSERT OR REPLACE INTO pending_txs (txid, raw, expiry_height)
+             SELECT txid, raw, expiry_height FROM mined_txs WHERE txid = ?1",
+            params![t],
+        )?;
+        self.conn
+            .execute("DELETE FROM mined_txs WHERE txid = ?1", params![t])?;
+        Ok(moved != 0)
+    }
+
+    /// Own transactions seen mined whose record is still kept: `(txid, expiry_height, height)`.
+    pub fn mined_txs(&self) -> Result<Vec<([u8; 32], u64, u64)>, StoreError> {
+        let mut st = self
+            .conn
+            .prepare("SELECT txid, expiry_height, height FROM mined_txs")?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (t, e, h) = row?;
+            let txid: [u8; 32] = t
+                .as_slice()
+                .try_into()
+                .map_err(|_| StoreError::Corrupt("txid length".into()))?;
+            out.push((txid, e.max(0) as u64, h.max(0) as u64));
+        }
+        Ok(out)
+    }
+
+    /// Drop a mined record (its block is buried).
+    pub fn remove_mined_tx(&self, txid: &[u8; 32]) -> Result<(), StoreError> {
+        let t = txid.as_slice();
+        self.conn
+            .execute("DELETE FROM mined_txs WHERE txid = ?1", params![t])?;
+        self.conn
+            .execute("DELETE FROM pending_since WHERE txid = ?1", params![t])?;
         Ok(())
+    }
+
+    fn set_pending_since(&self, txid: &[u8; 32], secs: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO pending_since (txid, secs) VALUES (?1, ?2)",
+            params![txid.as_slice(), secs],
+        )?;
+        Ok(())
+    }
+
+    /// How long ago, by this device's clock, `txid` was sent. The count starts now for one an older
+    /// build sent, and for one sent in the future: the clock was set back since.
+    pub fn pending_age(&self, txid: &[u8; 32], now: i64) -> Result<i64, StoreError> {
+        let since: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT secs FROM pending_since WHERE txid = ?1",
+                params![txid.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match since.filter(|s| *s <= now) {
+            Some(s) => Ok(now.saturating_sub(s)),
+            None => {
+                self.set_pending_since(txid, now)?;
+                Ok(0)
+            }
+        }
     }
 
     /// Pending transactions: `(txid, raw, expiry_height)`.
@@ -1689,6 +1789,10 @@ impl Store {
             "DELETE FROM pending_txs WHERE txid = ?1",
             params![txid.as_slice()],
         )?;
+        self.conn.execute(
+            "DELETE FROM pending_since WHERE txid = ?1",
+            params![txid.as_slice()],
+        )?;
         Ok(())
     }
 
@@ -1701,6 +1805,8 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         let t = txid.as_slice();
         tx.execute("DELETE FROM pending_txs WHERE txid = ?1", params![t])?;
+        tx.execute("DELETE FROM pending_since WHERE txid = ?1", params![t])?;
+        tx.execute("DELETE FROM mined_txs WHERE txid = ?1", params![t])?;
         tx.execute("DELETE FROM history WHERE txid = ?1", params![t])?;
         tx.execute("DELETE FROM own_outputs WHERE txid = ?1", params![t])?;
         tx.execute("DELETE FROM own_tokens WHERE txid = ?1", params![t])?;

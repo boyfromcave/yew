@@ -933,15 +933,13 @@ pub async fn finish(
     mint::check_main_fee(wallet, m.id, network_fee, &priced, accept_unusual_fee)?;
     let raw = tx.serialize()?;
     let txid = tx.txid()?;
-    let (_, validation) = gate::confirm_burning(
+    gate::check_local(
         validator,
         gate::Path::Claim(vault_out),
         &raw,
         |op| wallet.store.utxo_class(op).ok().flatten(),
-        plan.burn_cents,
-    )
-    .await?;
-    let validation = validation.ok_or(gate::GateError::YellowbackAbsent)?;
+        |_| None,
+    )?;
     // layer 3 on the YEC fee inputs (not the named vault, the TOKENs or the carrier): no input spent as plain YEC carries YED by its creating transaction
     gate::confirm_provenance(
         client,
@@ -1053,7 +1051,7 @@ pub async fn finish(
             .set_mint_state(m.id, MintState::MainSent, Some(&txid), None, &m.note)?;
         Ok(())
     };
-    mint::send_recorded(
+    let validation = mint::send_recorded(
         wallet,
         &txid,
         &raw,
@@ -1061,9 +1059,10 @@ pub async fn finish(
         &locked,
         persist,
         || mint::restore_step(wallet, m),
-        mint::send(client, &raw, &txid),
+        mint::try_and_send(client, validator, &raw, &txid, plan.burn_cents),
     )
-    .await?;
+    .await?
+    .ok_or(gate::GateError::YellowbackAbsent)?;
     Ok(Finished {
         txid: txid_hex(&txid),
         validation,

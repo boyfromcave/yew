@@ -1026,13 +1026,10 @@ fn check_signed_locally(
     Ok(())
 }
 
-/// Both gate layers on the preview ([`gate::Path::PqSpend`]: the node must say `ok, burned 0`
-/// when the server offers Yellowback; without it the local layer, the held-YED guard and layer 3,
-/// W-P1; the validation is then `None`), then record (inputs locked until it confirms or expires, the
-/// pending transaction, the history row) and `SendTransaction`. A send the server certainly
-/// refused is undone and its error returned; any other failure leaves the record for the sync
-/// to settle and says so: `…; status unknown, txid <txid>: check before sending again` (yewd's
-/// wording, review M1).
+/// The local gate layer on the preview ([`gate::Path::PqSpend`]) and layer 3, then the record
+/// (inputs locked until it confirms or expires, the pending transaction, the history row), then the
+/// node's dry run when the server offers Yellowback (it must say `ok, burned 0`; without it, W-P1,
+/// the validation is `None`) and `SendTransaction` ([`mint::send_recorded`]: what a failure leaves).
 pub async fn broadcast(
     wallet: &Wallet,
     client: &mut CompactClient,
@@ -1046,14 +1043,13 @@ pub async fn broadcast(
     // YED at another value than TOKEN_VALUE could not be told apart from plain YEC
     gate::refuse_held_absent(validator, p.path, wallet.has_held_yed()?)?;
     gate::check_network(wallet.network, &p.raw)?;
-    let (_, validation) = gate::confirm_with_scripts(
+    gate::check_local(
         validator,
         p.path,
         &p.raw,
         |op| wallet.store.utxo_class(op).ok().flatten(),
         |op| script_of(wallet, op),
-    )
-    .await?;
+    )?;
     // layer 3: no input carries YED by its creating transaction (review YEW-REVIEW-3)
     gate::confirm_provenance(
         client,
@@ -1063,14 +1059,6 @@ pub async fn broadcast(
         |op| wallet.store.utxo_txout(op).ok().flatten(),
     )
     .await?;
-    // review YEW-REVIEW-3 L6: the dry run's `feeZat` is the Yellowback enforcement fee, which a
-    // plain YEC send never pays (its network fee is not in the answer: the local check covers it)
-    if let Some(v) = validation.as_ref().filter(|v| v.fee_zat != 0) {
-        return Err(other(format!(
-            "the node's dry run reports a Yellowback fee of {} zat on a plain YEC send; nothing was sent",
-            v.fee_zat
-        )));
-    }
     let txid = txid_hex(&p.txid);
     let spent: i64 = p.inputs.iter().map(|u| u.value).sum();
     let persist = || -> Result<(), WalletError> {
@@ -1099,7 +1087,7 @@ pub async fn broadcast(
         })?;
         Ok(())
     };
-    match mint::send_recorded(
+    let validation = mint::send_recorded(
         wallet,
         &p.txid,
         &p.raw,
@@ -1107,16 +1095,10 @@ pub async fn broadcast(
         &p.inputs,
         persist,
         || Ok(()),
-        mint::send(client, &p.raw, &p.txid),
+        mint::plain_send(client, validator, &p.raw, &p.txid),
     )
-    .await
-    {
-        Ok(()) => Ok((txid, validation)),
-        Err(e) if mint::send_refused(&e) => Err(e),
-        Err(e) => Err(other(format!(
-            "{e}; status unknown, txid {txid}: check before sending again"
-        ))),
-    }
+    .await?;
+    Ok((txid, validation))
 }
 
 #[cfg(test)]

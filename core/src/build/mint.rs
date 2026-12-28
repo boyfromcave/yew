@@ -367,8 +367,6 @@ pub struct CarrierStep {
     pub carrier_hash160: [u8; 20],
     /// `R + REF_WINDOW`.
     pub expiry_height: u32,
-    /// The node's validation of the funding transaction.
-    pub validation: Validation,
 }
 
 /// The protocol fee's payee for `(R, selector)`, from `GetFeePayee` (rpcversion 8: the RPC quotes no
@@ -1085,8 +1083,8 @@ pub(crate) fn fresh_external(wallet: &Wallet) -> Result<AddressRow, WalletError>
 /// key, `nExpiryHeight = R + REF_WINDOW`, both gate layers, broadcast, locks, pending record.
 ///
 /// `persist_row` records the caller's `mints` row for the step and returns its id; it runs
-/// before `SendTransaction` (DigiByte v9.26.7 38895edb's order), so the bundle the carrier's
-/// script commits to is on disk before the carrier can reach the chain. A refused send deletes
+/// before the dry run and `SendTransaction` (DigiByte v9.26.7 38895edb's order), so the bundle the carrier's
+/// script commits to is on disk before the carrier can reach the chain. A send that reached no server deletes
 /// the row again ([`send_recorded`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn carrier_step<R>(
@@ -1168,11 +1166,13 @@ where
     sign_p2pkh_inputs(wallet, &mut tx, &inputs, 0, branch_id)?;
     let raw = tx.serialize()?;
     let txid = tx.txid()?;
-    let (_, validation) = gate::confirm(validator, gate::Path::Carrier(want), &raw, |op| {
-        wallet.store.utxo_class(op).ok().flatten()
-    })
-    .await?;
-    let validation = validation.ok_or(gate::GateError::YellowbackAbsent)?;
+    gate::check_local(
+        validator,
+        gate::Path::Carrier(want),
+        &raw,
+        |op| wallet.store.utxo_class(op).ok().flatten(),
+        |_| None,
+    )?;
     // layer 3 on the YEC inputs (every input of the carrier funding): no input spent as plain YEC carries YED by its creating transaction
     gate::confirm_provenance(
         client,
@@ -1186,7 +1186,6 @@ where
         txid,
         carrier_hash160: carrier_row.hash160,
         expiry_height,
-        validation,
     };
     let row_id = std::cell::Cell::new(None);
     send_recorded(
@@ -1221,7 +1220,7 @@ where
             Some(id) => Ok(wallet.store.delete_mint(id)?),
             None => Ok(()),
         },
-        send(client, &raw, &txid),
+        try_and_send(client, validator, &raw, &txid, 0),
     )
     .await?;
     let id = row_id
@@ -1625,15 +1624,13 @@ where
             .map(|o| o.script_pubkey)
     };
     let path = gate::Path::CarrierFromPq(id, want);
-    let (_, validation) = gate::confirm_with_scripts(
+    gate::check_local(
         validator,
         path,
         &raw,
         |op| wallet.store.utxo_class(op).ok().flatten(),
         scripts,
-    )
-    .await?;
-    let validation = validation.ok_or(gate::GateError::YellowbackAbsent)?;
+    )?;
     // layer 3 on every post-quantum input
     gate::confirm_provenance(
         client,
@@ -1647,7 +1644,6 @@ where
         txid,
         carrier_hash160: carrier_row.hash160,
         expiry_height,
-        validation,
     };
     let inputs: Vec<Utxo> = p.selected.iter().map(|c| c.key.clone()).collect();
     let selected: i64 = inputs.iter().map(|u| u.value).sum();
@@ -1681,7 +1677,7 @@ where
             Ok(())
         },
         || undo_staged_output(wallet, row_id.get(), &txid),
-        send(client, &raw, &txid),
+        try_and_send(client, validator, &raw, &txid, 0),
     )
     .await?;
     let id = row_id
@@ -2071,6 +2067,39 @@ pub(crate) async fn send(
     Ok(())
 }
 
+/// The dry run on the node, then `SendTransaction`: what [`send_recorded`] awaits. Both give the
+/// server the signed transaction.
+pub(crate) async fn try_and_send(
+    client: &mut CompactClient,
+    validator: &mut Validator,
+    raw: &[u8],
+    txid: &[u8; 32],
+    planned_burn: i64,
+) -> Result<Option<Validation>, WalletError> {
+    let v = gate::dry_run(validator, raw, planned_burn).await?;
+    send(client, raw, txid).await?;
+    Ok(v)
+}
+
+/// [`try_and_send`] of a plain YEC payment: the dry run's `feeZat` is the Yellowback enforcement
+/// fee, which it never pays (review YEW-REVIEW-3 L6; its network fee is the local check's).
+pub(crate) async fn plain_send(
+    client: &mut CompactClient,
+    validator: &mut Validator,
+    raw: &[u8],
+    txid: &[u8; 32],
+) -> Result<Option<Validation>, WalletError> {
+    let v = gate::dry_run(validator, raw, 0).await?;
+    if let Some(v) = v.as_ref().filter(|v| v.fee_zat != 0) {
+        return Err(WalletError::Other(format!(
+            "the node's dry run reports a Yellowback fee of {} zat on a plain YEC send",
+            v.fee_zat
+        )));
+    }
+    send(client, raw, txid).await?;
+    Ok(v)
+}
+
 /// Lock the inputs until the transaction confirms or expires, and record it pending.
 pub(crate) fn record_broadcast(
     wallet: &Wallet,
@@ -2091,49 +2120,57 @@ pub(crate) fn record_broadcast(
     Ok(())
 }
 
-/// Whether a failed `SendTransaction` certainly put nothing on the network: the server refused
-/// the transaction (`SendRejected`, the node's verdict), the connection never carried the
-/// request (`Transport`), or the server refused the call itself (a gRPC status such as a rate
-/// limit or a malformed request). A timeout, a cancel, an unavailable or internal status, or a
-/// reply naming another txid may follow a broadcast that reached the node: what was recorded
-/// then stays, and the sync settles it (the transaction confirms, or its expiry releases it).
-pub(crate) fn send_refused(e: &WalletError) -> bool {
-    use tonic::Code;
+/// Whether a failed dry run or `SendTransaction` never reached a server: no connection was made
+/// ([`CompactClient::connect`] failed inside the send). A call that fails on an existing channel
+/// is a status, whether or not it left the device, and is not undone: a server may have the
+/// transaction and may pass it on.
+pub(crate) fn never_sent(e: &WalletError) -> bool {
     match e {
-        WalletError::Net(NetError::SendRejected { .. }) => true,
         // The browser's gRPC-web client has no transport error type (NetError::Transport is native).
         #[cfg(not(target_arch = "wasm32"))]
         WalletError::Net(NetError::Transport(_)) => true,
-        WalletError::Net(NetError::Status(s)) => matches!(
-            s.code(),
-            Code::InvalidArgument
-                | Code::FailedPrecondition
-                | Code::ResourceExhausted
-                | Code::PermissionDenied
-                | Code::Unauthenticated
-                | Code::Unimplemented
-                | Code::OutOfRange
-                | Code::NotFound
-        ),
         _ => false,
     }
+}
+
+/// What the user reads when `txid` may have been handed to a server and the send failed with `e`:
+/// its coins stay held, and until when (the sync's rule for an own payment that is not mined).
+pub(crate) fn held(
+    network: crate::params::Network,
+    e: WalletError,
+    txid: &[u8; 32],
+    expiry_height: u32,
+) -> WalletError {
+    let wait = crate::sync::network_expiry_wait(network);
+    let wait = if wait == 0 {
+        String::new()
+    } else {
+        format!(", at the earliest {} hours from now", wait as f64 / 3600.0)
+    };
+    WalletError::Other(format!(
+        "{e}; status unknown, txid {}: check before sending again. A server may have this payment \
+         and may pass it on, whatever it answered. Its coins are held until it can no longer be confirmed: \
+         after block {expiry_height}{wait}",
+        txid_hex(txid)
+    ))
 }
 
 /// Record, then send (cf. DigiByte v9.26.7 38895edb: the mint is written before it is
 /// broadcast, and a failed write sends nothing). Locks the inputs and records the transaction
 /// pending ([`record_broadcast`]), runs `persist` (the builder's own rows: history, own outputs,
 /// pre-locked change, the `mints` row or its step), and only then awaits `send` — the
-/// `SendTransaction` future, which does nothing until it is polled. An app killed at any point
+/// dry run and `SendTransaction` ([`try_and_send`]), which does nothing until it is polled. An app killed at any point
 /// therefore leaves either nothing sent or a complete record the sync settles (the transaction
 /// confirms; or its expiry releases the locks and fails or lapses the row): never a carrier on
 /// the chain whose bundle the wallet lost, nor inputs the next send could pick again.
 ///
-/// A write that fails, or a send the server certainly refused ([`send_refused`]), is undone: the
+/// A write that fails, or a send that reached no server ([`never_sent`]), is undone: the
 /// inputs' locks are put back as they were, [`crate::store::Store::forget_tx`] drops the
-/// transaction's rows, and `undo` reverses the builder's change to its `mints` row. The error is
-/// returned either way.
+/// transaction's rows, and `undo` reverses the builder's change to its `mints` row. After any other
+/// failure, a refusal by the server too, everything stays and the error says so ([`held`]). So does
+/// the record of a transaction that was sent before.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_recorded<P, U, S>(
+pub(crate) async fn send_recorded<P, U, S, T>(
     wallet: &Wallet,
     txid: &[u8; 32],
     raw: &[u8],
@@ -2142,11 +2179,11 @@ pub(crate) async fn send_recorded<P, U, S>(
     persist: P,
     undo: U,
     send: S,
-) -> Result<(), WalletError>
+) -> Result<T, WalletError>
 where
     P: FnOnce() -> Result<(), WalletError>,
     U: FnOnce() -> Result<(), WalletError>,
-    S: std::future::Future<Output = Result<(), WalletError>>,
+    S: std::future::Future<Output = Result<T, WalletError>>,
 {
     let ops: std::collections::HashSet<OutPoint> = inputs.iter().map(|u| u.outpoint).collect();
     let before: Vec<crate::store::LockRow> = wallet
@@ -2155,7 +2192,24 @@ where
         .into_iter()
         .filter(|l| ops.contains(&l.outpoint))
         .collect();
+    // A coin in another payment that has a record stays with it: one lock per coin.
+    let reason = format!("spent-by:{}", txid_hex(txid));
+    if let Some(l) =
+        (before.iter()).find(|l| l.reason.starts_with("spent-by:") && l.reason != reason)
+    {
+        return Err(WalletError::Other(format!(
+            "a coin of this payment is in another payment that is pending ({}); nothing was sent. \
+             Make a new preview",
+            &l.reason["spent-by:".len()..]
+        )));
+    }
+    // sent before, and now again: that record stays
+    let known = (wallet.store.pending_txs()?.iter()).any(|(t, _, _)| t == txid)
+        || (wallet.store.mined_txs()?.iter()).any(|(t, _, _)| t == txid);
     let rollback = |undo: U, cause: WalletError| -> WalletError {
+        if known {
+            return held(wallet.network, cause, txid, expiry_height);
+        }
         let undone = (|| -> Result<(), WalletError> {
             for u in inputs {
                 wallet.store.unlock(&u.outpoint)?;
@@ -2180,14 +2234,14 @@ where
         return Err(rollback(undo, e));
     }
     match send.await {
-        Ok(()) => Ok(()),
-        Err(e) if send_refused(&e) => Err(rollback(undo, e)),
-        Err(e) => Err(e),
+        Ok(v) => Ok(v),
+        Err(e) if never_sent(&e) => Err(rollback(undo, e)),
+        Err(e) => Err(held(wallet.network, e, txid, expiry_height)),
     }
 }
 
-/// Put a two-step row's step back as `m` had it (the undo of a `set_mint_state` whose broadcast
-/// was refused).
+/// Put a two-step row's step back as `m` had it (the undo of a `set_mint_state` whose transaction
+/// was not sent).
 pub(crate) fn restore_step(wallet: &Wallet, m: &MintRow) -> Result<(), WalletError> {
     wallet
         .store
@@ -2457,11 +2511,13 @@ pub async fn finish(
     )?;
     let raw = tx.serialize()?;
     let txid = tx.txid()?;
-    let (_, validation) = gate::confirm(validator, gate::Path::Mint, &raw, |op| {
-        wallet.store.utxo_class(op).ok().flatten()
-    })
-    .await?;
-    let validation = validation.ok_or(gate::GateError::YellowbackAbsent)?;
+    gate::check_local(
+        validator,
+        gate::Path::Mint,
+        &raw,
+        |op| wallet.store.utxo_class(op).ok().flatten(),
+        |_| None,
+    )?;
     // layer 3 on the YEC fee inputs (not the carrier at vin[last]): no input spent as plain YEC carries YED by its creating transaction
     gate::confirm_provenance(
         client,
@@ -2484,7 +2540,7 @@ pub async fn finish(
     // PreLock: vout[1] is the minted cents, pending until the server lists it.
     let token_script = mint_token_script(wallet, &m)?;
     let change_n = (tx.vout.len() - 1) as u32;
-    send_recorded(
+    let validation = send_recorded(
         wallet,
         &txid,
         &raw,
@@ -2531,9 +2587,10 @@ pub async fn finish(
             Ok(())
         },
         || restore_step(wallet, &m),
-        send(client, &raw, &txid),
+        try_and_send(client, validator, &raw, &txid, 0),
     )
-    .await?;
+    .await?
+    .ok_or(gate::GateError::YellowbackAbsent)?;
     Ok(Finished {
         txid: txid_hex(&txid),
         validation,
@@ -2606,11 +2663,13 @@ pub async fn sweep(
     sign_carrier_input(&mut tx, 0, &carrier_key, &redeem, &m.bundle, branch_id)?;
     let raw = tx.serialize()?;
     let txid = tx.txid()?;
-    let (_, validation) = gate::confirm(validator, gate::Path::Sweep, &raw, |op| {
-        wallet.store.utxo_class(op).ok().flatten()
-    })
-    .await?;
-    let validation = validation.ok_or(gate::GateError::YellowbackAbsent)?;
+    gate::check_local(
+        validator,
+        gate::Path::Sweep,
+        &raw,
+        |op| wallet.store.utxo_class(op).ok().flatten(),
+        |_| None,
+    )?;
     // layer 3 on the carrier, swept back to plain YEC
     gate::confirm_provenance(
         client,
@@ -2629,7 +2688,7 @@ pub async fn sweep(
         class: UtxoClass::Carrier,
         cents: 0,
     };
-    send_recorded(
+    let validation = send_recorded(
         wallet,
         &txid,
         &raw,
@@ -2658,15 +2717,20 @@ pub async fn sweep(
             Ok(())
         },
         || restore_step(wallet, &m),
-        send(client, &raw, &txid),
+        try_and_send(client, validator, &raw, &txid, 0),
     )
-    .await?;
+    .await?
+    .ok_or(gate::GateError::YellowbackAbsent)?;
     Ok(Finished {
         txid: txid_hex(&txid),
         validation,
         raw,
     })
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "refusal_tests.rs"]
+mod refusal_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3595,7 +3659,7 @@ mod tests {
                     &inputs,
                     persist(&w, &id),
                     undo(&w, &id),
-                    std::future::pending(),
+                    std::future::pending::<Result<(), WalletError>>(),
                 ),
             )
             .await;
@@ -3604,12 +3668,13 @@ mod tests {
             assert!(w.spendable_utxos().unwrap().is_empty());
         }
 
-        /// A refusal by the node (`SendRejected`) undoes everything: no pending record, history,
-        /// own output or `mints` row, the spent-by locks gone and the earlier lock back.
+        /// Only a send that reached no server undoes everything: no pending record, history, own
+        /// output or `mints` row, the spent-by locks gone and the earlier lock back.
         #[tokio::test]
-        async fn a_refused_send_is_rolled_back() {
+        async fn a_send_without_a_connection_is_rolled_back() {
             let (w, inputs) = setup();
             let id = Cell::new(None);
+            let none = tonic::transport::Endpoint::from_static("http://127.0.0.1:1");
             let e = send_recorded(
                 &w,
                 &TXID,
@@ -3619,15 +3684,13 @@ mod tests {
                 persist(&w, &id),
                 undo(&w, &id),
                 async {
-                    Err(WalletError::Net(NetError::SendRejected {
-                        code: -26,
-                        message: "bad-txns-inputs-spent".into(),
-                    }))
+                    none.connect().await.map_err(NetError::Transport)?;
+                    Ok(())
                 },
             )
             .await
             .unwrap_err();
-            assert!(e.to_string().contains("bad-txns-inputs-spent"), "{e}");
+            assert!(!e.to_string().contains("status unknown"), "{e}");
             assert!(!recorded(&w));
             assert!(w.store.mints().unwrap().is_empty());
             let locks = w.store.locks().unwrap();
@@ -3637,35 +3700,52 @@ mod tests {
                 (inputs[1].outpoint, "carrier:9")
             );
             assert_eq!(w.spendable_utxos().unwrap(), vec![inputs[0].clone()]);
-            // A server refusing the call itself (rate limit) is as certain.
-            let id = Cell::new(None);
-            let _ = send_recorded(
-                &w,
-                &TXID,
-                &[1],
-                518,
-                &inputs,
-                persist(&w, &id),
-                undo(&w, &id),
-                async {
-                    Err(WalletError::Net(NetError::Status(
-                        tonic::Status::resource_exhausted("slow down"),
-                    )))
-                },
-            )
-            .await
-            .unwrap_err();
-            assert!(!recorded(&w));
+            // the same transaction again after a send that may have reached the network
+            for reached in [true, false] {
+                let send = async {
+                    if reached {
+                        return Err(NetError::from(tonic::Status::unavailable("reset")).into());
+                    }
+                    none.connect().await.map_err(NetError::Transport)?;
+                    Ok(())
+                };
+                let r = send_recorded(
+                    &w,
+                    &TXID,
+                    &[1],
+                    518,
+                    &inputs,
+                    || match reached {
+                        true => persist(&w, &id)(),
+                        false => Ok(()),
+                    },
+                    undo(&w, &id),
+                    send,
+                );
+                let e = r.await.unwrap_err();
+                assert!(e.to_string().contains("status unknown"), "{e}");
+                assert!(recorded(&w), "reached: {reached}");
+            }
         }
 
-        /// A failure that may follow a broadcast (a timeout) keeps the record: the sync settles
-        /// it, as for a kill.
+        /// Any other failure, a refusal too, may follow a broadcast: the record stays, the sync
+        /// settles it as for a kill, and the error says until when.
         #[tokio::test]
-        async fn an_ambiguous_failure_keeps_the_record() {
-            for status in [
-                tonic::Status::deadline_exceeded("timeout"),
-                tonic::Status::unavailable("reset"),
-                tonic::Status::unknown("?"),
+        async fn any_answer_keeps_the_record() {
+            let rejected = NetError::SendRejected {
+                code: -26,
+                message: "bad-txns-inputs-spent".into(),
+            };
+            for (e, says) in [
+                (rejected, "bad-txns-inputs-spent"),
+                (
+                    tonic::Status::resource_exhausted("slow down").into(),
+                    "slow",
+                ),
+                (tonic::Status::invalid_argument("bad").into(), "bad"),
+                (tonic::Status::deadline_exceeded("timeout").into(), "time"),
+                (tonic::Status::unavailable("reset").into(), "reset"),
+                (tonic::Status::unknown("?").into(), "?"),
             ] {
                 let (w, inputs) = setup();
                 let id = Cell::new(None);
@@ -3677,12 +3757,19 @@ mod tests {
                     &inputs,
                     persist(&w, &id),
                     undo(&w, &id),
-                    async { Err(WalletError::Net(NetError::Status(status))) },
+                    async { Err::<(), _>(WalletError::Net(e)) },
                 )
                 .await;
-                assert!(r.is_err());
-                assert!(recorded(&w));
+                let e = r.unwrap_err().to_string();
+                let id = format!("status unknown, txid {}", txid_hex(&TXID));
+                assert!(e.contains(says) && e.contains(&id), "{e}");
+                assert!(e.ends_with("after block 518"), "no wait on regtest: {e}");
+                assert!(recorded(&w), "{e}");
+                assert!(w.spendable_utxos().unwrap().is_empty());
             }
+            let e = held(Network::Mainnet, WalletError::Other("no".into()), &TXID, 9);
+            let end = "after block 9, at the earliest 2.5 hours from now";
+            assert!(e.to_string().ends_with(end), "{e}");
         }
 
         /// A write that fails sends nothing ("Nothing was sent") and leaves nothing behind.

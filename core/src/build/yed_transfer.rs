@@ -428,11 +428,13 @@ pub async fn broadcast(
 ) -> Result<(String, Validation), WalletError> {
     // YEW-PORT-6 item 2: a flagged fee is never confirmed by the normal button
     super::terms::require_ack(&preview.fee_guard, accept_unusual_fee)?;
-    let (_, validation) = gate::confirm(validator, gate::Path::YedTransfer, &preview.raw, |op| {
-        wallet.store.utxo_class(op).ok().flatten()
-    })
-    .await?;
-    let validation = validation.ok_or(gate::GateError::YellowbackAbsent)?;
+    gate::check_local(
+        validator,
+        gate::Path::YedTransfer,
+        &preview.raw,
+        |op| wallet.store.utxo_class(op).ok().flatten(),
+        |_| None,
+    )?;
     // layer 3 on the YEC fee inputs (not the TOKEN inputs, spent as YED): no input spent as plain YEC carries YED by its creating transaction
     gate::confirm_provenance(
         client,
@@ -442,27 +444,46 @@ pub async fn broadcast(
         |op| wallet.store.utxo_txout(op).ok().flatten(),
     )
     .await?;
-    let reply = client.send_transaction(preview.raw.clone()).await?;
-    let txid_str = txid_hex(&preview.txid);
-    if !reply.is_empty() && reply != txid_str {
-        return Err(WalletError::Other(format!(
-            "server replied {reply} for txid {txid_str}"
-        )));
+    let inputs: Vec<Utxo> = (preview.yed_inputs.iter())
+        .chain(&preview.yec_inputs)
+        .cloned()
+        .collect();
+    let validation = super::mint::send_recorded(
+        wallet,
+        &preview.txid,
+        &preview.raw,
+        preview.expiry_height,
+        &inputs,
+        || record(wallet, preview),
+        || Ok(()),
+        super::mint::try_and_send(client, validator, &preview.raw, &preview.txid, 0),
+    )
+    .await?
+    .ok_or(gate::GateError::YellowbackAbsent)?;
+    Ok((txid_hex(&preview.txid), validation))
+}
+
+/// The node's dry run for the preview, before the user confirmed: of a copy without its signatures,
+/// which nobody can pass on. The answer is as received, so `valid` is false: judge it with
+/// [`gate::accept_preview`]. The signed transaction is checked at the confirm.
+pub async fn preview_dry_run(
+    yb: &mut crate::net::YellowbackClient,
+    preview: &YedTransferPreview,
+) -> Result<Validation, WalletError> {
+    let mut tx = Transaction::parse(&preview.raw)?.0;
+    for i in &mut tx.vin {
+        i.script_sig.clear();
     }
-    let reason = format!("spent-by:{txid_str}");
-    for u in preview.yed_inputs.iter().chain(preview.yec_inputs.iter()) {
-        wallet
-            .store
-            .lock(&u.outpoint, &reason, preview.expiry_height as u64)?;
-    }
+    Ok(yb.validate_raw(tx.serialize()?).await?)
+}
+
+/// The rows of a transfer, beside its locks and its pending record.
+fn record(wallet: &Wallet, preview: &YedTransferPreview) -> Result<(), WalletError> {
     for u in &preview.yed_inputs {
         wallet
             .store
             .insert_spent_token(&preview.txid, &u.outpoint, u.cents)?;
     }
-    wallet
-        .store
-        .insert_pending_tx(&preview.txid, &preview.raw, preview.expiry_height as u64)?;
     // PreLock (wallet.cpp:410-427): the payload's own assignments become PENDING_TOKEN rows
     // now, so the balance shows them as pending before the next sync.
     let (tx, _) = Transaction::parse(&preview.raw)?;
@@ -535,7 +556,7 @@ pub async fn broadcast(
             }
         }
     }
-    Ok((txid_str, validation))
+    Ok(())
 }
 
 /// The address a holder output is listed under: the `s…` form of a P2PKH, the 53-character

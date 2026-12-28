@@ -551,10 +551,10 @@ pub struct ParamsProgress {
     pub error: String,
 }
 
-/// The node's dry run of a preview (`ValidateRawTransaction`).
+/// The node's dry run of a preview (`ValidateRawTransaction`), of a copy without signatures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DryRun {
-    /// `valid`.
+    /// `valid`, as received: always false, as the copy has no signatures. Not to be shown.
     pub valid: bool,
     /// `verdict`.
     pub verdict: String,
@@ -566,7 +566,8 @@ pub struct DryRun {
     pub yed_in_cents: i64,
     /// `yedOut`, cents.
     pub yed_out_cents: i64,
-    /// `true` when the gate would accept this validation.
+    /// `gate::accept_preview`: false, and the preview cannot be confirmed. The signatures are
+    /// checked at the confirm.
     pub accepted: bool,
 }
 
@@ -3178,7 +3179,7 @@ pub fn send_yed_preview(recipients: Vec<Recipient>) -> Result<YedPreview, YewErr
                     GateError::YellowbackAbsent.to_string(),
                 )
             })?;
-            let v = yb.validate_raw(p.raw.clone()).await?;
+            let v = yed_transfer::preview_dry_run(yb, &p).await?;
             let txid = txid_hex(&p.txid);
             let out = YedPreview {
                 preview_id: txid.clone(),
@@ -3203,13 +3204,19 @@ pub fn send_yed_preview(recipients: Vec<Recipient>) -> Result<YedPreview, YewErr
                     would_be_rejected: v.would_be_rejected,
                     yed_in_cents: v.yed_in,
                     yed_out_cents: v.yed_out,
-                    accepted: crate::gate::accept(&v, 0).is_ok(),
+                    accepted: crate::gate::accept_preview(&v),
                 },
                 fee_note: p.fee_guard.note.clone(),
                 unusual_fee_ack: p.fee_guard.ack.clone(),
                 fee_price_micro_usd: price_opt(p.fee_guard.reported_price_micro_usd),
             };
-            o.previews.insert(txid, Preview::Yed(p));
+            // a refused preview cannot be confirmed, nor the same one from before (it has the same id):
+            // its coins would be held for nothing
+            if out.dry_run.accepted {
+                o.previews.insert(txid, Preview::Yed(p));
+            } else {
+                o.previews.remove(&txid);
+            }
             Ok(out)
         })
     })

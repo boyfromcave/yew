@@ -1,7 +1,7 @@
 import { mount } from "../dom";
 import { clear, go, h, keepingFocus } from "../dom";
 import { formatSigning, formatYec, formatYed, shorten } from "../format";
-import type { PqSendPreview, PqSendRebuilt } from "../core";
+import type { PqSendPreview, PqSendRebuilt, YedPreview } from "../core";
 import { SendVm } from "../vm/send";
 import { errorCard, downloadControls, feeLine, resultCard, reviewCard, showDownload, slideToConfirm, unusualFeeCard } from "../widgets";
 import { localize } from "../prefixes";
@@ -37,9 +37,10 @@ export function renderSend(root: HTMLElement, vm: SendVm, behindNote: () => stri
       s.asset === "yec" && vm.toPrivate ? [h("label", null, `Message (${vm.memoBytes} / 512 bytes)`), memo] : null,
       errorCard(s.error, s.errorKind, vm.paramsMissing),
       !previewing ? h("div", { class: "actions" }, h("button", { disabled: s.busy || !!vm.blockedReason, on: { click: () => vm.preview() } }, s.busy ? "Asking the node…" : "Preview")) : null,
-      s.yed ? [reviewCard(`Send ${formatYed(s.yed.cents)}`, [["To", s.yed.to], ["Fee", feeLine(s.yed.feeZat)], ["YED inputs", String(s.yed.inputs)], ["Node verdict", s.yed.verdict]]),
+      s.yed ? [reviewCard(`Send ${formatYed(s.yed.cents)}`, [["To", s.yed.to], ["Fee", feeLine(s.yed.feeZat)], ["YED inputs", String(s.yed.inputs)], ["Node check before signing", yedCheck(s.yed)],
+          ...(s.yed.dryRun.accepted ? [["", "The node checks the signed payment when you send it"] as [string, string]] : [])]),
         unusualFeeCard(s.yed.feeNote, s.feeAccepted, () => vm.acceptFee()),
-        slideToConfirm("Slide to send", () => vm.confirm(), s.busy || (!!s.yed.unusualFeeAck && !s.feeAccepted), !!s.yed.unusualFeeAck && !s.feeAccepted && "fee-why"), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null,
+        slideToConfirm("Slide to send", () => vm.confirm(), s.busy || !s.yed.dryRun.accepted || (!!s.yed.unusualFeeAck && !s.feeAccepted), !!s.yed.unusualFeeAck && !s.feeAccepted && "fee-why"), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null,
       s.yec ? [reviewCard(`Send ${formatYec(s.yec.amountZat)} YEC`, [["To", s.yec.to], ...(s.yec.memo ? [["Message", s.yec.memo] as [string, string]] : []), ["Fee", feeLine(s.yec.fee)], ["Change", `${formatYec(s.yec.change)} YEC`], ["Paid from", s.yec.funding === "shielded" ? "your private balance" : "your public balance"]],
           s.yec.revealsShielded ? "This payment leaves your private balance for a public address: its amount will be visible on the chain."
             : s.yec.funding !== "shielded" && s.yecToPrivate ? publicToPrivateNote : undefined),
@@ -61,6 +62,14 @@ function paramsCard(vm: SendVm): HTMLElement | null {
     h("p", { class: "small", id: "params-why" }, "A private payment needs the private sending files, downloaded once and kept in this browser."),
     h("p", { class: "small", "data-params": "from" }, `Source: ${vm.paramsFrom}`),
     downloadControls("Download the private sending files (52 MB)", vm.state.downloading ? vm.state.fetching : null, () => vm.downloadParams(), () => vm.cancelDownload()));
+}
+
+/** The node's answer on a YED preview, whose copy has no signatures (never `dryRun.valid`). */
+export function yedCheck(p: YedPreview): string {
+  const d = p.dryRun;
+  if (d.accepted) return `verdict ${d.verdict}`;
+  if (d.verdict === "ok" && d.burnedCents === "0" && !d.wouldBeRejected) return "refused: the node does not have one of the coins in a block";
+  return `refused: verdict ${d.verdict}, burned ${formatYed(d.burnedCents)}${d.wouldBeRejected ? ", would be rejected" : ""}`;
 }
 
 /** A private (ys1…) recipient paid from the public balance (WEB-REAL MEDIUM-4): what the chain shows. */

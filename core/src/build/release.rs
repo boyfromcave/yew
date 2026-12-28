@@ -563,11 +563,13 @@ async fn broadcast_pq_sweep(
         n: 0,
     };
     gate::check_network(wallet.network, &p.raw)?;
-    let (tx, validation) = gate::confirm(validator, gate::Path::PqSweep(coin), &p.raw, |op| {
-        wallet.store.utxo_class(op).ok().flatten()
-    })
-    .await?;
-    let validation = validation.ok_or(gate::GateError::YellowbackAbsent)?;
+    let tx = gate::check_local(
+        validator,
+        gate::Path::PqSweep(coin),
+        &p.raw,
+        |op| wallet.store.utxo_class(op).ok().flatten(),
+        |_| None,
+    )?;
     // layer 3 on the named coin, moved as plain YEC; its value and script are the intent row's
     // (what build_pq_sweep signed over), compared with the release that created it
     let named = TxOut {
@@ -588,6 +590,16 @@ async fn broadcast_pq_sweep(
         },
     )
     .await?;
+    // the sync lists it as an own coin (`PQ_OWNED`)
+    let locked = Utxo {
+        outpoint: coin,
+        address: String::new(),
+        script: row.recipient_script.clone(),
+        value: row.value,
+        height: 0,
+        class: coins::UtxoClass::PqOwned,
+        cents: 0,
+    };
     let original = row.clone();
     let persist = || -> Result<(), WalletError> {
         if let Some(h) = tx
@@ -627,17 +639,18 @@ async fn broadcast_pq_sweep(
         })?;
         Ok(())
     };
-    mint::send_recorded(
+    let validation = mint::send_recorded(
         wallet,
         &p.txid,
         &p.raw,
         p.expiry_height,
-        &[],
+        std::slice::from_ref(&locked),
         persist,
         || Ok(wallet.store.upsert_intent(&original)?),
-        mint::send(client, &p.raw, &p.txid),
+        mint::try_and_send(client, validator, &p.raw, &p.txid, 0),
     )
-    .await?;
+    .await?
+    .ok_or(gate::GateError::YellowbackAbsent)?;
     Ok((txid_hex(&p.txid), validation))
 }
 
@@ -662,11 +675,13 @@ async fn broadcast_pq_coin_move(
             ))
         })?;
     gate::check_network(wallet.network, &p.raw)?;
-    let (tx, validation) = gate::confirm(validator, gate::Path::PqSweep(coin), &p.raw, |op| {
-        wallet.store.utxo_class(op).ok().flatten()
-    })
-    .await?;
-    let validation = validation.ok_or(gate::GateError::YellowbackAbsent)?;
+    let tx = gate::check_local(
+        validator,
+        gate::Path::PqSweep(coin),
+        &p.raw,
+        |op| wallet.store.utxo_class(op).ok().flatten(),
+        |_| None,
+    )?;
     // layer 3 on the named coin, moved as plain YEC
     gate::confirm_provenance(
         client,
@@ -706,7 +721,7 @@ async fn broadcast_pq_coin_move(
         })?;
         Ok(())
     };
-    mint::send_recorded(
+    let validation = mint::send_recorded(
         wallet,
         &p.txid,
         &p.raw,
@@ -714,9 +729,10 @@ async fn broadcast_pq_coin_move(
         std::slice::from_ref(&u),
         persist,
         || Ok(()),
-        mint::send(client, &p.raw, &p.txid),
+        mint::try_and_send(client, validator, &p.raw, &p.txid, 0),
     )
-    .await?;
+    .await?
+    .ok_or(gate::GateError::YellowbackAbsent)?;
     Ok((txid_hex(&p.txid), validation))
 }
 
@@ -745,14 +761,13 @@ pub async fn broadcast(
         return broadcast_pq_sweep(wallet, client, validator, p, row).await;
     }
     let to_pq = crate::pq::pqpkh_of(&row.recipient_script).is_some();
-    let (tx, validation) = gate::confirm(
+    let tx = gate::check_local(
         validator,
         gate::Path::IntentRelease(p.intent),
         &p.raw,
         |op| wallet.store.utxo_class(op).ok().flatten(),
-    )
-    .await?;
-    let validation = validation.ok_or(gate::GateError::YellowbackAbsent)?;
+        |_| None,
+    )?;
     // layer 3 on the YEC fee inputs (not the named intent at vin[0]): no input spent as plain YEC carries YED by its creating transaction
     gate::confirm_provenance(
         client,
@@ -813,7 +828,7 @@ pub async fn broadcast(
         })?;
         Ok(())
     };
-    mint::send_recorded(
+    let validation = mint::send_recorded(
         wallet,
         &p.txid,
         &p.raw,
@@ -821,9 +836,10 @@ pub async fn broadcast(
         &p.inputs,
         persist,
         || Ok(wallet.store.upsert_intent(&original)?),
-        mint::send(client, &p.raw, &p.txid),
+        mint::try_and_send(client, validator, &p.raw, &p.txid, 0),
     )
-    .await?;
+    .await?
+    .ok_or(gate::GateError::YellowbackAbsent)?;
     Ok((txid_hex(&p.txid), validation))
 }
 

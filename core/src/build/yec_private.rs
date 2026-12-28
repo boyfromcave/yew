@@ -262,16 +262,29 @@ pub async fn confirm_yec_send(
                 }
             }
             let built = sh.build(p, params_dir)?;
-            gate::confirm(validator, GatePath::Shielded, &built.raw, |_| None).await?;
-            let reply = client.send_transaction(built.raw.clone()).await?;
-            let txid = txid_hex(&built.txid);
-            if !reply.is_empty() && reply != txid {
-                return Err(WalletError::Other(format!(
-                    "server replied {reply} for txid {txid}"
-                )));
+            // the build has recorded it: its notes are held, unless nothing leaves the device
+            let local = gate::check_local(
+                validator,
+                GatePath::Shielded,
+                &built.raw,
+                |_| None,
+                |_| None,
+            );
+            if let Err(e) = local {
+                sh.not_sent(&built.txid)?;
+                return Err(e.into());
+            }
+            use super::mint;
+            match mint::try_and_send(client, validator, &built.raw, &built.txid, 0).await {
+                Ok(_) => {}
+                Err(e) if mint::never_sent(&e) => {
+                    sh.not_sent(&built.txid)?;
+                    return Err(e);
+                }
+                Err(e) => return Err(mint::held(network, e, &built.txid, built.expiry_height)),
             }
             Ok(Confirmed {
-                txid,
+                txid: txid_hex(&built.txid),
                 params_millis: built.params_millis,
                 prove_millis: built.prove_millis,
             })
