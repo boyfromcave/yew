@@ -271,12 +271,9 @@ fn sync_and_send_once_and_a_node_release_is_followed() {
     assert_eq!(c.lock().unwrap().submits.len(), 1, "not submitted again");
     let txid = l[0]["txid"].as_str().unwrap().to_string();
     assert_eq!(l[0]["state"], "submitted");
-    // ycashd's ReleasePendingSpend: notes[].pending of the transfer set to null, nothing else;
-    // ycashd does it past the expiry height and its margin of 10 blocks
-    c.lock().unwrap().tip = l[0]["expiry"].as_u64().unwrap() as u32 + yewd_yugen::engine::NODE_RELEASE_MARGIN + 1;
-    let (ok, s) = run_bin(bin, &dir, &n, &[], "sync", json!([]), Some(SEED), &env);
-    assert!(ok, "{s}");
-    assert_eq!(state(&dir)["submitted"][0]["state"], "submitted");
+    // ycashd's ReleasePendingSpend, here below the expiry height (a transfer no bundler took,
+    // ended for capacity)
+    assert!(state(&dir)["scanned"].as_u64().unwrap() < l[0]["expiry"].as_u64().unwrap());
     assert_eq!(release(&dir, &txid), 1);
     let (ok, b) = run_bin(bin, &dir, &n, &[], "getbalances", json!([]), Some(SEED), &env);
     assert!(ok, "{b}");
@@ -289,9 +286,37 @@ fn sync_and_send_once_and_a_node_release_is_followed() {
     assert_eq!(c.lock().unwrap().submits.len(), 1);
 }
 
+/// ycashd gives a transfer up 10 blocks past its expiry height and releases its notes then: the
+/// engine, whose scan is still below that height, follows the release when it opens.
+#[cfg(feature = "node-seed")]
+#[test]
+fn a_node_release_past_the_expiry_is_followed_before_the_scan_reaches_it() {
+    let dir = fresh("release-ahead");
+    let c = chain();
+    let n = node(c.clone());
+    let (ok, s) = run(&dir, &n, "sync", json!([]));
+    assert!(ok, "{s}");
+    let to = hex::encode(yewd_yugen::account::Account::from_seed(&[9u8; 32], 2).unwrap().static_address(0).to_bytes());
+    let (ok, r) = run(&dir, &n, "send", json!([to, 0.5]));
+    assert!(ok, "{r}");
+    let st = state(&dir);
+    let txid = st["submitted"][0]["txid"].as_str().unwrap().to_string();
+    let expiry = st["submitted"][0]["expiry"].as_u64().unwrap();
+    assert!(st["scanned"].as_u64().unwrap() <= expiry + 10);
+    c.lock().unwrap().tip = expiry as u32 + 11;
+    assert_eq!(release(&dir, &txid), 1);
+    let (ok, l) = run(&dir, &n, "listsubmitted", json!([]));
+    assert!(ok && l[0]["state"] == "unmined" && l[0]["node_state"] == "released-by-node", "{l}");
+    let (ok, s) = run(&dir, &n, "sync", json!([]));
+    assert!(ok, "{s}");
+    let st = state(&dir);
+    assert!(st["notes"].as_array().unwrap().iter().all(|n| n["pending"].is_null()), "the release stands after the scan");
+    assert_eq!(st["submitted"][0]["state"], "unmined");
+}
+
 /// A record an earlier engine ended as `failed` with its notes free is open again while it can
-/// be mined, as on viewing keys: its free notes are no release by the node, which gives a
-/// transfer up only past its expiry height and its margin.
+/// be mined, as on viewing keys, and holds its notes again: they are no release by the node. A
+/// release by the node after that is followed.
 #[cfg(feature = "node-seed")]
 #[test]
 fn an_earlier_engines_ended_transfer_is_open_again_and_no_node_release() {
@@ -316,6 +341,14 @@ fn an_earlier_engines_ended_transfer_is_open_again_and_no_node_release() {
         let (ok, l) = run(&dir, &n, "listsubmitted", json!([]));
         assert!(ok && l[0]["state"] == "submitted", "open while it can be mined: {l}");
     }
+    let (ok, s) = run(&dir, &n, "sync", json!([]));
+    assert!(ok, "{s}");
+    let st = state(&dir);
+    assert_eq!(st["submitted"][0]["state"], "submitted");
+    assert!(st["notes"].as_array().unwrap().iter().any(|n| n["pending"] == txid.as_str()), "held again");
+    assert_eq!(release(&dir, &txid), 1);
+    let (ok, l) = run(&dir, &n, "listsubmitted", json!([]));
+    assert!(ok && l[0]["state"] == "unmined", "{l}");
 }
 
 /// A reorganisation that drops the paying block: the balance follows (3, then 0).

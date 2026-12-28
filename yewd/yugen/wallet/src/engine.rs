@@ -135,10 +135,6 @@ const BUNDLER_RESUBMITS: u32 = 3;
 /// (`MAX_REORG_LENGTH`, 99 blocks).
 pub const REORG_WINDOW: u32 = 100;
 
-/// The blocks past a transfer's expiry height after which ycashd gives it up and releases its
-/// notes (ycashd `YUGEN_DEPOSIT_REORG_MARGIN`).
-pub const NODE_RELEASE_MARGIN: u32 = 10;
-
 /// Attempts at a queued payment before it fails for good (third review round, M4).
 pub const QUEUED_TRIES: u32 = 3;
 
@@ -250,18 +246,14 @@ impl Engine {
     /// one of whose notes is unspent, not pending and not held through a rewind was released so:
     /// it ends `unmined`, its other notes and held spends are released with it, its bytes are
     /// removed. The engine itself never leaves such a note (it marks the notes before the
-    /// record and puts a held spend back before the record is read). ycashd does so only past the
-    /// transfer's expiry height and [`NODE_RELEASE_MARGIN`] blocks, so a record whose window by
-    /// that rule is not scanned is left open: one that [`Engine::reopen_ended`] opened again has
-    /// free notes too, and can still be mined. Answers the records ended.
+    /// record and puts a held spend back before the record is read). Answers the records ended.
     pub fn follow_node_release(&mut self) -> usize {
-        let Some(at) = self.st.scanned else { return 0 };
         let held: std::collections::BTreeSet<String> = self.st.held_pending.iter().map(|x| x.0.clone()).collect();
         let released: Vec<String> = self
             .st
             .submitted
             .iter()
-            .filter(|s| s.state == "submitted" && at > s.expiry.saturating_add(NODE_RELEASE_MARGIN))
+            .filter(|s| s.state == "submitted")
             .filter(|s| self.st.notes.iter().any(|n| s.nfs.contains(&n.nf) && n.spent_in.is_none() && n.pending.is_none() && !held.contains(&n.nf)))
             .map(|s| s.txid.clone())
             .collect();
@@ -780,11 +772,17 @@ impl Engine {
 
     /// A record an earlier engine ended as `failed`, of a transfer that did not go to the node
     /// alone, is open again while its window is not scanned: watched by the scan (its bytes are
-    /// not kept), and its payment takes its state ([`Engine::settle_queued`]).
+    /// not kept), and its payment takes its state ([`Engine::settle_queued`]). Its free notes are
+    /// pending on it again here, as the scan marks the notes of an open transfer: a free note of
+    /// an open record then always means a release by the node ([`Engine::follow_node_release`]).
     fn reopen_ended(&mut self) {
         let scanned = self.st.scanned.unwrap_or(0);
         for s in self.st.submitted.iter_mut().filter(|s| s.state == "failed" && s.route.as_deref() != Some("leaf") && scanned < s.expiry.saturating_add(REORG_WINDOW)) {
             s.state = "submitted".into();
+            for n in self.st.notes.iter_mut().filter(|n| n.spent_in.is_none() && n.pending.is_none() && s.nfs.contains(&n.nf)) {
+                n.pending = Some(s.txid.clone());
+                n.pending_expiry = Some(s.expiry);
+            }
         }
     }
 
