@@ -252,6 +252,22 @@ pub fn shared_refused(p: &PqSendPreview, e: &WalletError) -> bool {
         )
 }
 
+/// Whether `p` has a record (pending or mined): its coins are then held. A store that cannot be
+/// read counts as a record.
+fn on_record(wallet: &Wallet, p: &PqSendPreview) -> bool {
+    let pending = (wallet.store.pending_txs()).map(|r| r.iter().any(|(t, _, _)| *t == p.txid));
+    let mined = (wallet.store.mined_txs()).map(|r| r.iter().any(|(t, _, _)| *t == p.txid));
+    !matches!((pending, mined), (Ok(false), Ok(false)))
+}
+
+/// What the user reads about the coins of a refused send that is on record.
+fn held_text(p: &PqSendPreview) -> String {
+    format!(
+        "The coins of this send are held until it expires, after block {}: check that it was not paid before paying again",
+        p.expiry_height
+    )
+}
+
 /// The refused send `p` ([`shared_refused`]) built again with one signature per input, at `tip`
 /// (the present one: the new expiry counts from it) under `branch_id`: a new preview with its own
 /// fee, to be confirmed by itself ([`require_rebuilt_fee`]). Once only: the new preview shares
@@ -271,13 +287,8 @@ pub fn rebuild_alone(
     }
     // A refused send on record keeps its coins until it can no longer be confirmed
     // ([`mint::send_recorded`]): nothing else spends them before.
-    if (wallet.store.pending_txs()?.iter()).any(|(t, _, _)| *t == p.txid)
-        || (wallet.store.mined_txs()?.iter()).any(|(t, _, _)| *t == p.txid)
-    {
-        return Err(other(format!(
-            "its coins are held until the send expires, after block {}",
-            p.expiry_height
-        )));
+    if on_record(wallet, p) {
+        return Err(other(held_text(p)));
     }
     let reward = p.inputs.iter().any(|u| u.class.is_coinbase());
     let only = Some(p.inputs.as_slice());
@@ -418,6 +429,15 @@ pub fn answer_refusal(
         return RefusalAnswer::Stands(e);
     }
     wallet.note_shared_refused();
+    if on_record(wallet, p) {
+        return RefusalAnswer::NotRebuilt {
+            message: format!(
+                "The server refused the send: {e}. It does not accept one signature for several coins of an address yet. {}. The next send is signed coin by coin, at a higher fee.",
+                held_text(p)
+            ),
+            refusal: e,
+        };
+    }
     match rebuild_alone(wallet, sapling, p, tip, branch_id) {
         Ok(q) => RefusalAnswer::Rebuilt(Box::new(Rebuilt {
             preview: q,
@@ -2348,7 +2368,7 @@ mod tests {
         assert!(e.to_string().contains("Its coins are held"), "{e}");
         assert_eq!(w.store.pending_txs().unwrap().len(), 1);
         let held = rebuild_alone(&w, None, &p, 100, VAULT_BRANCH_ID).unwrap_err();
-        assert!(held.to_string().contains("held until"), "{held}");
+        assert!(held.to_string().contains("held until it expires"), "{held}");
         w.store.forget_tx(&p.txid).unwrap();
         for u in &p.inputs {
             w.store.unlock(&u.outpoint).unwrap();

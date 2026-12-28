@@ -51,7 +51,7 @@ async function preview(b: Browser, to: string, amount: string, shown: string) {
 }
 async function review(b: Browser) {
   await sendForm(b); await b.click(asset("YED")); await b.see("Amount, $");
-  await preview(b, "yrfRecipient000000000000000000000000", "25.00", "Node verdict");
+  await preview(b, "yrfRecipient000000000000000000000000", "25.00", "Node check before signing");
 }
 /** Drags the thumb from its rest to `share` of the track. */
 async function slide(b: Browser, share: number) {
@@ -107,7 +107,7 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
           expect(s.max).toBeGreaterThan(share * 100 - 5); expect(s.max).toBeLessThan(100);
           await new Promise((r) => setTimeout(r, 500)); // ten times the mock core's answer
           const text = await b.text();
-          expect(text).not.toContain("Copy txid"); expect(text).toContain("Node verdict");
+          expect(text).not.toContain("Copy txid"); expect(text).toContain("Node check before signing");
           expect(await b.run("const s = document.querySelector('input.slide'); return [s.value, s.disabled]")).toEqual(["0", false]);
         }
       }, 60000);

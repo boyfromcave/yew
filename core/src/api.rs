@@ -5927,8 +5927,9 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Network, "{e}");
         for part in [
             "send rejected (-26): 64: pq-shared-signature-not-yet",
-            "its coins are held until the send expires, after block 140",
-            "Nothing was signed again",
+            "The coins of this send are held until it expires, after block 140",
+            "check that it was not paid before paying again",
+            "The next send is signed coin by coin",
         ] {
             assert!(e.message.contains(part), "{part}: {e}");
         }
@@ -6128,7 +6129,7 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(e.kind, ErrorKind::Network, "{e}");
-        assert!(e.message.contains("held until the send expires"), "{e}");
+        assert!(e.message.contains("held until it expires"), "{e}");
         assert!(o.previews.is_empty());
         let which = PqConfirm::Rebuilt {
             fee_zat: first.fee_zat,
