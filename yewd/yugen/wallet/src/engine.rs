@@ -73,6 +73,9 @@ pub struct Engine {
     /// Blocks a bundler has to get an accepted transfer mined before the one leaf fallback
     /// (`-yugenbundlerwait`, rule 5; default 8).
     pub bundler_wait: u32,
+    /// The pause between two submissions of a transfer the bundlers refuse for capacity
+    /// ([`yewd_bundler_client::CAPACITY_RETRY`]).
+    pub capacity_retry: Duration,
     /// How the last submission of this run left the wallet ("bundler", "leaf", "leaf-fallback")
     /// and the bundler that took it, for the operation's answer.
     pub last_route: Option<(String, Option<String>)>,
@@ -81,6 +84,8 @@ pub struct Engine {
     pub session_budget: Duration,
     /// When every call to the hosts in one run is over ([`HOSTS_DEADLINE`]).
     pub hosts_deadline: Duration,
+    /// Held while this engine lives ([`crate::store::lock`]).
+    _lock: std::fs::File,
 }
 
 /// A host session's share of one run: a long range is read in many short runs, between which
@@ -154,8 +159,11 @@ impl Engine {
         if view.network != network {
             return Err("the key bundle is of another network".into());
         }
+        let lock = crate::store::lock(dir)?;
         let mut st = match Store::load(dir) {
             Some(s) => s,
+            // never a new account in its place: the queue and the open transfers are in it
+            None if Store::path(dir).exists() => return Err(format!("{} cannot be read: nothing was changed", Store::path(dir).display())),
             None => Store { network, ..Default::default() },
         };
         if !st.legacy_seed.is_empty() {
@@ -175,8 +183,11 @@ impl Engine {
         let fresh = !Store::path(dir).exists();
         let acct = Account::from_view(view, table, relay);
         acct.ensure(&[AddrId::stat(0)])?;
-        let e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS, must_spend: Vec::new(),
-            bundlers: Vec::new(), bundler_wait: yewd_bundler_client::DEFAULT_WAIT_BLOCKS, last_route: None, session_budget: SESSION_BUDGET, hosts_deadline: HOSTS_DEADLINE };
+        let mut e = Engine { dir: dir.into(), node, st, acct, queued: None, prover: std::env::current_exe().map_err(err)?, hosts: None, checkpoint_every: SCAN_CHECKPOINT_BLOCKS, must_spend: Vec::new(),
+            bundlers: Vec::new(), bundler_wait: yewd_bundler_client::DEFAULT_WAIT_BLOCKS, capacity_retry: yewd_bundler_client::CAPACITY_RETRY, last_route: None, session_budget: SESSION_BUDGET, hosts_deadline: HOSTS_DEADLINE, _lock: lock };
+        e.reopen_ended();
+        e.date_marks();
+        e.settle_queued();
         if fresh {
             e.save()?;
         }
@@ -485,19 +496,22 @@ impl Engine {
     /// `None`), are open again: a later scan decides them again (fifth review round, C).
     fn unmine(&mut self, f: Option<u32>) {
         let above = |h: Option<u32>| f.is_none_or(|f| h.is_some_and(|h| h > f));
-        for s in self.st.submitted.iter_mut().filter(|s| (s.state == "mined" && above(s.height)) || (s.state == "unmined" && above(s.decided))) {
+        for s in self.st.submitted.iter_mut().filter(|s| (s.state == "mined" && above(s.height)) || ((s.state == "unmined" || s.state == "unknown") && above(s.decided))) {
             s.state = "submitted".into();
             s.height = None;
             s.decided = None;
             for p in self.st.pending_sends.iter_mut().filter(|p| p.txid.as_deref() == Some(s.txid.as_str())) {
                 p.state = "submitted".into();
+                p.error = None;
             }
         }
     }
 
     /// Follows the transfers this wallet submitted (third review round, M4), after a scan:
     /// one whose note a scanned block spends is `mined`; one whose expiry height is scanned
-    /// without that is `unmined`, and the notes it would have spent are spendable again; one
+    /// without that is `unmined`, and the notes it would have spent are spendable again
+    /// (`unknown` when another transaction spent its note and nothing is kept to compare with
+    /// that block: paid or not, the wallet cannot say); one
     /// still open is looked up on the node (`gettransferstatus` of its first nullifier) and,
     /// when the node no longer knows it and it can still be mined, submitted again from the
     /// copy kept at submission (the same bytes: the node takes a copy it holds as accepted).
@@ -525,7 +539,8 @@ impl Engine {
         });
         self.st.held_pending = held;
         // a note an open transfer spends is pending on it (again, after a rewind or a rescan)
-        for s in self.st.submitted.iter().filter(|s| s.state == "submitted") {
+        // (one past its window takes no note: this scan ends it)
+        for s in self.st.submitted.iter().filter(|s| s.state == "submitted" && scanned < s.expiry.saturating_add(REORG_WINDOW)) {
             for n in self.st.notes.iter_mut().filter(|n| n.spent_in.is_none() && n.pending.is_none() && s.nfs.contains(&n.nf)) {
                 n.pending = Some(s.txid.clone());
                 n.pending_expiry = Some(s.expiry);
@@ -539,14 +554,25 @@ impl Engine {
             }
             // mined at the height of the block that spent its notes (not the scan's end)
             let mined = self.st.notes.iter().filter(|n| n.spent_in.as_deref() == Some(s.txid.as_str())).map(|n| n.spent_height.unwrap_or(scanned)).min();
+            if let Some(h) = mined {
+                // kept: a reorganisation can mine it again in a bundle, under another txid
+                if let Some(o) = self.outputs_in(k, h) {
+                    self.st.submitted[k].outputs = Some(o);
+                }
+            }
+            let mined = mined.or_else(|| self.mined_in_bundle(k));
+            let past = scanned >= s.expiry.saturating_add(REORG_WINDOW);
+            // (what a block that spent its note can be compared with)
+            let comparable = past && (s.outputs.is_some() || self.pending_tx(&s.txid).is_some());
             let e = &mut self.st.submitted[k];
             if let Some(h) = mined {
                 e.state = "mined".into();
                 e.height = Some(h);
-            } else if scanned >= s.expiry.saturating_add(REORG_WINDOW) {
+            } else if past {
                 // fifth review round, C: not at the expiry height itself, where a reorganisation
                 // of a block or two could still mine it after its notes were released
-                e.state = "unmined".into();
+                let other = self.st.notes.iter().any(|n| n.spent_in.is_some() && s.nfs.contains(&n.nf));
+                e.state = if other && !comparable { "unknown" } else { "unmined" }.into();
                 e.decided = Some(scanned);
             } else if s.route.as_deref() == Some("bundler") {
                 self.follow_bundled(k, tip);
@@ -568,20 +594,33 @@ impl Engine {
             }
             changed.push(k);
         }
+        let mut over = Vec::new();
         for k in changed {
             let s = self.st.submitted[k].clone();
-            let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{}.hex", s.txid)));
-            if s.state == "unmined" {
+            over.push(s.txid.clone());
+            if s.state == "unmined" || s.state == "unknown" {
                 for n in self.st.notes.iter_mut().filter(|n| n.pending.as_deref() == Some(s.txid.as_str()) && n.spent_in.is_none()) {
-                    n.pending = None;
-                    n.pending_expiry = None;
+                    // a note that another open transfer spends stays pending, on that transfer
+                    let open = self.st.submitted.iter().find(|o| o.state == "submitted" && scanned < o.expiry.saturating_add(REORG_WINDOW) && o.nfs.contains(&n.nf));
+                    n.pending = open.map(|o| o.txid.clone());
+                    n.pending_expiry = open.map(|o| o.expiry);
                 }
             }
             for p in self.st.pending_sends.iter_mut().filter(|p| p.txid.as_deref() == Some(s.txid.as_str())) {
                 p.state = s.state.clone();
-                if s.state == "unmined" {
-                    p.error = Some(format!("its transfer {} was not mined by its expiry height {} ({} blocks later it is still not on chain): it was not paid, and its notes are spendable again; send it again", s.txid, s.expiry, REORG_WINDOW));
-                }
+                let other = self.st.notes.iter().filter(|n| s.nfs.contains(&n.nf)).find_map(|n| n.spent_in.clone());
+                p.error = match (s.state.as_str(), other) {
+                    ("mined", _) => None,
+                    ("unknown", x) => Some(format!("a note of its transfer {} was spent by transaction {}: this wallet cannot tell whether it was paid; ask the recipient before sending it again", s.txid, x.unwrap_or_default())),
+                    (_, Some(x)) => Some(format!("a note of its transfer {} was spent by transaction {x}, whose block does not hold its outputs: it was not paid; send it again", s.txid)),
+                    (_, None) => Some(format!("its transfer {} was not mined by its expiry height {} ({} blocks later it is still not on chain): it was not paid, and its notes are spendable again; send it again", s.txid, s.expiry, REORG_WINDOW)),
+                };
+            }
+        }
+        // the bytes go once the state says that they are not needed
+        if !over.is_empty() && self.save().is_ok() {
+            for t in over {
+                let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{t}.hex")));
             }
         }
         // spends whose transfer is past its expiry, or (an earlier engine's) unknown to the node
@@ -614,6 +653,26 @@ impl Engine {
             }
             true
         });
+    }
+
+    /// The height at which submitted transfer `k` was mined in a bundle: the node lists it there
+    /// under the bundle's txid, so it is known by its two outputs, which stand side by side in the
+    /// block's part of the note tree and in the transfer's bytes.
+    fn mined_in_bundle(&mut self, k: usize) -> Option<u32> {
+        let s = &self.st.submitted[k];
+        let at = self.st.notes.iter().filter(|n| n.spent_in.is_some() && s.nfs.contains(&n.nf)).find_map(|n| n.spent_height)?;
+        // kept: the bytes go once it is mined, and a reorganisation can open it again
+        self.st.submitted[k].outputs = Some(self.outputs_in(k, at)?);
+        Some(at)
+    }
+
+    /// The two outputs of submitted transfer `k` (from its record, else its bytes) if block `at`
+    /// added them to the note tree.
+    fn outputs_in(&self, k: usize, at: u32) -> Option<String> {
+        let s = &self.st.submitted[k];
+        let bytes = s.outputs.clone().or_else(|| self.pending_tx(&s.txid))?;
+        let block = self.st.size_at(at.checked_sub(1)?) as usize..self.st.size_at(at) as usize;
+        self.st.leaves.get(block)?.windows(2).map(|w| w.concat()).find(|o| bytes.contains(o))
     }
 
     /// A transfer a bundler accepted (decision record yugen-bundler-first, rule 5): asks the
@@ -701,11 +760,48 @@ impl Engine {
             "submit_route": s.route.as_deref().unwrap_or("leaf"), "bundler": s.bundler})).collect::<Vec<_>>())
     }
 
+    /// A record an earlier engine ended as `failed`, of a transfer that did not go to the node
+    /// alone, is open again while its window is not scanned: watched by the scan (its bytes are
+    /// not kept), and its payment takes its state ([`Engine::settle_queued`]).
+    fn reopen_ended(&mut self) {
+        let scanned = self.st.scanned.unwrap_or(0);
+        for s in self.st.submitted.iter_mut().filter(|s| s.state == "failed" && s.route.as_deref() != Some("leaf") && scanned < s.expiry.saturating_add(REORG_WINDOW)) {
+            s.state = "submitted".into();
+        }
+    }
+
+    /// A mark an earlier engine left without an expiry, on a note that an open transfer spends,
+    /// takes that transfer's expiry: it is held to that transfer's window like any other.
+    fn date_marks(&mut self) {
+        let open = |sub: &[Submitted], nf: &str| sub.iter().find(|s| s.state == "submitted" && s.nfs.iter().any(|n| n == nf)).map(|s| s.expiry);
+        for n in self.st.notes.iter_mut().filter(|n| n.pending.is_some() && n.pending_expiry.is_none() && n.spent_in.is_none()) {
+            n.pending_expiry = open(&self.st.submitted, &n.nf);
+        }
+        for h in self.st.held_pending.iter_mut().filter(|h| h.2.is_none()) {
+            h.2 = open(&self.st.submitted, &h.0);
+        }
+    }
+
+    /// A queued payment takes the state of its transfer on record: in the write that
+    /// records the transfer, before the hand-over, and when the state is opened. A transfer
+    /// that is `unmined`, or `failed` with route `leaf` (an earlier engine's), pays nothing:
+    /// its payment waits. With several records of one payment the last one counts.
+    fn settle_queued(&mut self) {
+        for p in self.st.pending_sends.iter_mut().filter(|p| p.txid.is_none() && (p.state == "waiting" || p.state == "failed")) {
+            if let Some(s) = self.st.submitted.iter().rev().find(|s| s.queued == Some(p.id) && s.state != "failed" && s.state != "unmined") {
+                p.state = if s.state == "mined" { "mined" } else { "submitted" }.into();
+                p.txid = Some(s.txid.clone());
+                p.expiry = Some(s.expiry);
+                p.error = None;
+            }
+        }
+    }
+
     /// Records a submitted transfer (and keeps its bytes, for a resubmission while it can
     /// still be mined).
-    fn track(&mut self, tx_hex: &str, txid: &str, nfs: Vec<String>, expiry: u32) {
+    fn track(&mut self, tx_hex: &str, txid: &str, nfs: Vec<String>, expiry: u32, outputs: Option<String>) -> Result<(), String> {
         if txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let _ = crate::store::write_private(&self.dir.join(PENDING_TX_DIR), &format!("{txid}.hex"), tx_hex.as_bytes(), false);
+            crate::store::write_private(&self.dir.join(PENDING_TX_DIR), &format!("{txid}.hex"), tx_hex.as_bytes(), false).map_err(|e| format!("{e}: the transfer cannot be kept; not sent"))?;
         }
         self.st.submitted.push(Submitted {
             txid: txid.to_string(),
@@ -717,10 +813,14 @@ impl Engine {
             node_state: None,
             resubmitted: 0,
             decided: None,
-            route: None,
+            // where it goes first: a run that ends before the answer leaves it to be followed there
+            route: Some(if self.bundlers.is_empty() { "leaf" } else { "bundler" }.into()),
             bundler: None,
-            since: None,
+            since: self.st.scanned,
+            outputs,
         });
+        self.settle_queued();
+        Ok(())
     }
 
     /// The bytes of submitted transfer `txid`, as kept by [`Engine::track`].
@@ -1392,29 +1492,44 @@ impl Engine {
     }
 
     /// Records the signed transfer (its notes pending, its bytes kept, the state written)
-    /// **before** it is submitted (fifth review round, C), then submits it: a submission the
-    /// node took but whose answer was lost is then followed (resubmitted while it can be mined,
-    /// unmined after its expiry and the reorganisation window) instead of forgotten with its
-    /// notes free. A refusal the node states (its own error code) releases the record: the
-    /// transfer is not in its mempool. Answers the transfer's txid.
+    /// **before** it is submitted (fifth review round, C), then submits it. Answers the
+    /// transfer's txid.
+    ///
+    /// Once the transfer is handed over, its payment is this transfer until it can no
+    /// longer be mined. A refusal, a bundler's or the node's, ends nothing: after a bundler's
+    /// the leaf goes to the node, and the bytes never change; the record stays open and the
+    /// same bytes are sent again by later runs, until the scan sees it mined or its expiry
+    /// height and the reorganisation window pass. Only then are its notes free and its payment
+    /// reported as not paid.
     fn submit_tracked(&mut self, t: &YugenTx, built: &Built, picked: &[NoteRec]) -> Result<String, String> {
-        self.submit_recorded(&hex::encode(t.serialize()), &t.txid(), built.transfer.nf.iter().map(hex::encode).collect(), t.expiry, picked)
+        let outputs = built.transfer.cm.iter().map(|c| hx(&c[..])).collect::<String>();
+        self.submit_outputs(&hex::encode(t.serialize()), &t.txid(), built.transfer.nf.iter().map(hex::encode).collect(), t.expiry, picked, Some(outputs))
     }
 
     /// [`Engine::submit_tracked`] on the transaction's bytes (hex), its txid, its nullifiers
     /// and its expiry height.
     pub fn submit_recorded(&mut self, tx_hex: &str, txid: &str, nfs: Vec<String>, expiry: u32, picked: &[NoteRec]) -> Result<String, String> {
+        self.submit_outputs(tx_hex, txid, nfs, expiry, picked, None)
+    }
+
+    /// [`Engine::submit_recorded`]; `outputs`: the transfer's two note commitments (hex, side by
+    /// side), by which it is known when it is mined in a bundle.
+    fn submit_outputs(&mut self, tx_hex: &str, txid: &str, nfs: Vec<String>, expiry: u32, picked: &[NoteRec], outputs: Option<String>) -> Result<String, String> {
         let txid = txid.to_string();
-        self.mark_pending(picked, &txid, expiry);
-        self.track(tx_hex, &txid, nfs, expiry);
-        self.save()?;
-        // decision record yugen-bundler-first: a bundler first; the leaf only when none is
-        // configured or none could take it (transport, busy); a verdict is final
+        self.track(tx_hex, &txid, nfs, expiry, outputs)?;
+        let replaced = self.mark_pending(picked, &txid, expiry);
+        self.save().map_err(|m| format!("{m}: transfer {txid} was not handed over; if its record was written all the same, a later run sends it: see yugen_listsubmitted before paying again"))?;
+        // (the bytes go once the state says that they are not needed)
+        for t in replaced {
+            let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{t}.hex")));
+        }
+        // decision record yugen-bundler-first: a bundler first, then the leaf
+        let mut refusal = None;
         let route = if self.bundlers.is_empty() {
             eprintln!("yewd-yugen: no bundler configured (-yugenbundler): transfer {txid} goes to the node as a leaf");
             "leaf"
         } else {
-            match yewd_bundler_client::submit_first_waiting(&self.bundlers, "leaf", tx_hex, yewd_bundler_client::CAPACITY_ATTEMPTS, yewd_bundler_client::CAPACITY_RETRY) {
+            match yewd_bundler_client::submit_first_waiting(&self.bundlers, "leaf", tx_hex, yewd_bundler_client::CAPACITY_ATTEMPTS, self.capacity_retry) {
                 yewd_bundler_client::Outcome::Accepted { url, .. } => {
                     let since = self.st.scanned;
                     if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
@@ -1423,17 +1538,16 @@ impl Engine {
                         s.since = since;
                     }
                     self.last_route = Some(("bundler".into(), Some(url)));
-                    self.save()?;
+                    self.save_after_handover();
                     return Ok(txid);
                 }
                 yewd_bundler_client::Outcome::Verdict { url, reason } => {
-                    self.release_submitted(&txid)?;
-                    return Err(format!("the bundler {url} refused the transfer: {}", clip(&reason)));
+                    refusal = Some(format!("the bundler {url} refused the transfer ({})", clip(&reason)));
+                    "leaf-fallback"
                 }
                 yewd_bundler_client::Outcome::Capacity { url } => {
-                    // ruling 2: temporary; no leaf (the node refuses it for the same reason)
-                    self.release_submitted(&txid)?;
-                    return Err(format!("the bundler {url} refused the transfer for capacity (the Yugen pool's value cap or note tree; temporary): not sent, try again later"));
+                    refusal = Some(format!("the bundler {url} refused the transfer for capacity (the Yugen pool's value cap or note tree; temporary)"));
+                    "leaf-fallback"
                 }
                 yewd_bundler_client::Outcome::Unavailable(m) => {
                     eprintln!("yewd-yugen: no bundler took transfer {txid} ({}); broadcasting its leaf (route leaf-fallback)", clip(&m));
@@ -1442,30 +1556,28 @@ impl Engine {
             }
         };
         if route == "leaf-fallback" {
-            // review Y1/Y2: a bundler may have taken it (a lost reply): followed through the
-            // bundlers (resubmitted, then the leaf again) until the leaf is taken or the scan
-            // decides; recorded as leaf-fallback only once the node took the leaf
-            let since = self.st.scanned;
-            if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
-                s.route = Some("bundler".into());
-                s.since = since;
+            // review Y1/Y2: a bundler may have taken it (a lost reply, or whatever it answered):
+            // followed through the bundlers (resubmitted, then the leaf again) until the leaf is
+            // taken or the scan decides; recorded as leaf-fallback only once the node took the leaf
+            if let Some(why) = &refusal {
+                eprintln!("yewd-yugen: {why}; transfer {txid} stays on record, broadcasting its leaf (route leaf-fallback)");
             }
-            self.save()?;
             return match self.submit(tx_hex) {
                 Err((code, m)) if node_refused(code) => {
                     if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
                         s.node_state = Some(format!("leaf-fallback-refused:{m}"));
                     }
                     self.last_route = Some(("bundler".into(), None));
-                    self.save()?;
-                    Err(format!("{m}: the transfer {txid} is followed: submitted to the bundlers and as a leaf again at the next scans; its notes stay pending until it is mined or past its expiry"))
+                    self.save_after_handover();
+                    let m = refusal.map_or(m.clone(), |why| format!("{why}, and the node its leaf ({m})"));
+                    Err(format!("{m}: the transfer {txid} is followed: submitted to the bundlers and as a leaf again at the next scans; its notes stay pending until it is mined or past its expiry; nothing new is signed for it before that"))
                 }
                 r => {
                     if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
                         s.route = Some("leaf-fallback".into());
                     }
                     self.last_route = Some(("leaf-fallback".into(), None));
-                    self.save()?;
+                    self.save_after_handover();
                     match r {
                         Ok(_) => Ok(txid),
                         Err((_, m)) => Err(format!("{m}: the transfer {txid} may have reached the node; it is followed until it is mined or expires")),
@@ -1473,35 +1585,21 @@ impl Engine {
                 }
             };
         }
-        if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
-            s.route = Some(route.into());
-        }
         self.last_route = Some((route.into(), None));
-        self.save()?;
         match self.submit(tx_hex) {
             Ok(_) => Ok(txid),
-            Err((code, m)) if node_refused(code) => {
-                // stated by the node: not taken (sixth review round, 2: only these codes; any
-                // other answer, a transport failure the relay reports among them, is followed)
-                self.release_submitted(&txid)?;
-                Err(m)
-            }
+            Err((code, m)) if node_refused(code) => Err(format!("{m}: the transfer {txid} is followed: submitted as a leaf again at the next scans; its notes stay pending until it is mined or past its expiry; nothing new is signed for it before that")),
             // the answer was lost (the relay or the connection): followed as submitted
             Err((_, m)) => Err(format!("{m}: the transfer {txid} may have reached the node; it is followed until it is mined or expires")),
         }
     }
 
-    /// Ends a submission that was not taken (`failed`): its notes are released, its bytes removed.
-    fn release_submitted(&mut self, txid: &str) -> Result<(), String> {
-        for n in self.st.notes.iter_mut().filter(|n| n.pending.as_deref() == Some(txid) && n.spent_in.is_none()) {
-            n.pending = None;
-            n.pending_expiry = None;
+    /// A write after a transfer was handed over. A failure is no failure of the payment: the state
+    /// on disk has the transfer as open, and the next run follows it.
+    fn save_after_handover(&self) {
+        if let Err(m) = self.save() {
+            eprintln!("yewd-yugen: the state was not written after a transfer was handed over ({m}); the next run follows it");
         }
-        if let Some(s) = self.st.submitted.iter_mut().find(|s| s.txid == txid && s.state == "submitted") {
-            s.state = "failed".into();
-        }
-        let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{txid}.hex")));
-        self.save()
     }
 
     /// The leaf to the node (the fallback of a bundled transfer).
@@ -1680,7 +1778,8 @@ impl Engine {
         Ok(sp.try_into().unwrap_or_else(|_| unreachable!()))
     }
 
-    fn mark_pending(&mut self, picked: &[NoteRec], txid: &str, expiry: u32) {
+    /// Answers the replaced transfers' txids: their bytes go after the state is written.
+    fn mark_pending(&mut self, picked: &[NoteRec], txid: &str, expiry: u32) -> Vec<String> {
         // a replacement: the transfers it replaces (they spend one of its notes) are no longer
         // followed or submitted again by this wallet; at most one of them and this one is mined
         let nfs: Vec<&String> = picked.iter().map(|p| &p.nf).collect();
@@ -1689,15 +1788,13 @@ impl Engine {
             s.state = "replaced".into();
             gone.push(s.txid.clone());
         }
-        for t in gone {
-            let _ = std::fs::remove_file(self.dir.join(PENDING_TX_DIR).join(format!("{t}.hex")));
-        }
         for p in picked {
             if let Some(n) = self.st.notes.iter_mut().find(|x| x.nf == p.nf) {
                 n.pending = Some(txid.to_string());
                 n.pending_expiry = Some(expiry);
             }
         }
+        gone
     }
 
     /// Static address 0 (spec §12.1, flag ONCHAIN, no hosts): the full address as hex (the M1
@@ -1828,7 +1925,7 @@ impl Engine {
         if let Some(k) = paid_k {
             self.st.paid_requests.push(k);
         }
-        self.save()?;
+        self.save_after_handover();
         Ok(self.route_fields(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "route": route, "expiry": t.expiry})))
     }
 
@@ -1900,7 +1997,6 @@ impl Engine {
         let vout = vec![TxOut { value: amount, script }];
         let (built, t) = self.make(&i, spends, outputs, ha, abh, amount as i64, vout, vec![])?;
         let txid = self.submit_tracked(&t, &built, &picked)?;
-        self.save()?;
         Ok(self.route_fields(json!({"txid": txid, "nf1": hex::encode(built.transfer.nf[0]), "fee": coins(fee), "script": hex::encode(&t.vout[0].script), "expiry": t.expiry})))
     }
 }
@@ -2036,9 +2132,10 @@ pub fn held_expiry(pending_expiry: Option<u32>, last_scanned: u32) -> u32 {
 /// bytes that do not decode). Not among them, on either node: -27 "transaction already in
 /// block chain" (it was mined), -1 (kogany's service errors, after which the transaction may
 /// be queued) and -8 (a malformed request this engine does not make).
-/// Only these release a submitted transfer's notes; every other failure (the node warming up,
-/// the façade's relay or the connection losing the answer) may hide an accepted submission,
-/// so the transfer is followed until it is mined or expires.
+/// No answer ends a transfer: refused or lost (the node warming up, the façade's relay or the
+/// connection losing the answer), it is followed until it is mined or its expiry height and
+/// 100 more blocks are scanned. These codes say in the answer that the node refused the leaf,
+/// and on the record only when a bundler was given the transfer first.
 pub const NODE_NOT_TAKEN: [i64; 3] = [-25, -26, -22];
 
 /// True when a submission's error `code` states that the node did not take the transfer.

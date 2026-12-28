@@ -91,7 +91,7 @@ fn note(nf: &str, pending: Option<&str>, expiry: Option<u32>) -> NoteRec {
 }
 
 fn sub(txid: &str, expiry: u32, queued: Option<u32>) -> Submitted {
-    Submitted { txid: txid.into(), nfs: vec!["11".repeat(32)], expiry, state: "submitted".into(), height: None, queued, node_state: None, resubmitted: 0, decided: None, route: None, bundler: None, since: None }
+    Submitted { txid: txid.into(), nfs: vec!["11".repeat(32)], expiry, state: "submitted".into(), height: None, queued, node_state: None, resubmitted: 0, decided: None, route: None, bundler: None, since: None, outputs: None }
 }
 
 #[test]
@@ -228,6 +228,7 @@ fn a_rewind_reopens_transfers_decided_above_the_fork_with_their_notes() {
     assert_eq!(st.submitted[1].state, "submitted", "mined above the fork: open again");
     assert_eq!(st.submitted[2].state, "mined", "mined below the fork: kept");
     assert_eq!(st.pending_sends[0].state, "submitted");
+    assert_eq!(st.pending_sends[0].error, None, "the reason of the decision that was undone goes with it");
     assert!(st.notes[1].spent_in.is_none(), "the spend above the fork is undone");
     assert!(st.notes[2].spent_in.is_some(), "the spend below it stays");
     // the next pass over the submitted transfers puts the reopened notes back on them
@@ -266,11 +267,10 @@ fn a_rescan_keeps_pending_spends_until_their_notes_are_found_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Sixth review round, 2: only the node's own "not taken" codes release a submitted transfer's
-/// notes. A lost answer (the node warming up, -28; the façade's relay without the node's
-/// answer, -32098; a connection error, -1) may hide an accepted submission: followed.
+/// Sixth review round, 2: the node's own "not taken" codes. A lost answer (the node warming up,
+/// -28; the façade's relay without the node's answer, -32098; a connection error, -1) is none.
 #[test]
-fn only_the_nodes_refusal_codes_release_a_submission() {
+fn the_nodes_refusal_codes() {
     use yewd_yugen::engine::node_refused;
     for c in [-25, -26, -22] {
         assert!(node_refused(c), "{c}");
@@ -284,11 +284,10 @@ fn only_the_nodes_refusal_codes_release_a_submission() {
 /// Seventh review round, D: a submission recorded before it is sent, against a node that
 /// REFUSES it (both nodes' codes: -26, -25, -22) and against an answer that is LOST (the
 /// façade's relay without the node's answer -32098, the node warming up -28, kogany's
-/// service error -1, "already in block chain" -27). A refusal releases the notes and ends the
-/// record (`failed`); a lost answer leaves the notes pending and the transfer followed, its
-/// bytes kept for a resubmission.
+/// service error -1, "already in block chain" -27). Either way the notes stay pending and the
+/// transfer is followed, its bytes kept for a resubmission; the answer says which it was.
 #[test]
-fn a_refused_submission_is_released_and_a_lost_answer_is_followed() {
+fn a_refused_submission_and_a_lost_answer_are_followed() {
     let dir = std::env::temp_dir().join(format!("yewd-yugen-subtrack-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let seed = [7u8; 32];
@@ -310,12 +309,14 @@ fn a_refused_submission_is_released_and_a_lost_answer_is_followed() {
     };
     for code in [-26, -25, -22] {
         let (txid, r) = submit(&mut e, json!({"ok": {"error": {"code": code, "message": "bad-yugen-proof"}}}));
-        assert!(r.unwrap_err().contains("bad-yugen-proof"), "{code}");
+        let m = r.unwrap_err();
+        assert!(m.contains("bad-yugen-proof") && m.contains("is followed") && m.contains(&txid), "{code}: {m}");
         let st = Store::load(&dir).unwrap();
         let s = st.submitted.iter().find(|s| s.txid == txid).unwrap();
-        assert_eq!(s.state, "failed", "{code}");
-        assert!(st.notes.iter().all(|n| n.pending.is_none()), "{code}: released");
-        assert!(!dir.join(PENDING_TX_DIR).join(format!("{txid}.hex")).exists());
+        assert_eq!(s.state, "submitted", "{code}");
+        let n = st.notes.iter().find(|n| n.pending.as_deref() == Some(txid.as_str())).expect("pending");
+        assert_eq!(n.pending_expiry, Some(140), "{code}");
+        assert!(dir.join(PENDING_TX_DIR).join(format!("{txid}.hex")).exists());
     }
     let lost = [
         json!({"ok": {"error": {"code": -32098, "message": "backend not answering"}}}),
@@ -380,9 +381,16 @@ fn a_replacement_spends_the_named_notes_and_ends_the_following_of_the_replaced()
     let (p, sum) = e.select(120, 12).unwrap();
     assert_eq!((p.iter().map(|n| n.nf.clone()).collect::<Vec<_>>(), sum), (vec![n1.clone(), n2.clone()], 14));
     assert!(e.select(120, 15).unwrap_err().contains("insufficient"));
-    // the replacement recorded: the replaced transfer is no longer followed, its bytes gone
     let picked = e.select(120, 3).unwrap().0;
     let new = "bb".repeat(32);
+    // a replacement whose record cannot be written: the replaced transfer's bytes stay
+    e.save().unwrap();
+    std::fs::create_dir_all(dir.join("wallet.json.tmp").join("full")).unwrap();
+    assert!(e.submit_recorded("abcd", &new, vec![n1.clone()], 150, &picked).unwrap_err().contains("was not handed over"));
+    assert!(dir.join(PENDING_TX_DIR).join(format!("{old}.hex")).exists());
+    std::fs::remove_dir_all(dir.join("wallet.json.tmp")).unwrap();
+    e.st = Store::load(&dir).unwrap();
+    // the replacement recorded: the replaced transfer is no longer followed, its bytes gone
     e.submit_recorded("abcd", &new, vec![n1.clone()], 150, &picked).unwrap();
     let st = Store::load(&dir).unwrap();
     assert_eq!(st.submitted.iter().find(|s| s.txid == old).unwrap().state, "replaced");

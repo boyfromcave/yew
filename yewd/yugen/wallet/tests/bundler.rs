@@ -187,17 +187,35 @@ fn a_bundler_out_of_reach_lets_the_leaf_go_to_the_node() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A bundler's refusal changes the route, not the transfer: the leaf goes to the node, and a
+/// leaf the node refuses too stays on record with its notes pending and its bytes kept.
 #[test]
-fn a_verdict_is_final_and_no_leaf_is_sent() {
-    let (url, _) = bundler(json!({"accepted": false, "reason": "bad-proof"}), Arc::new(Mutex::new(json!({}))));
-    let (mut e, subs, dir) = engine("verdict", &[url]);
-    let (txid, r) = submit(&mut e, 4);
-    assert!(r.unwrap_err().contains("bad-proof"));
-    assert!(subs.lock().unwrap().is_empty());
-    let st = Store::load(&dir).unwrap();
-    assert_eq!(st.submitted.iter().find(|s| s.txid == txid).unwrap().state, "failed");
-    assert!(st.notes.iter().all(|n| n.pending.is_none()), "its notes are released");
-    let _ = std::fs::remove_dir_all(&dir);
+fn a_refused_transfer_stays_on_record_and_its_leaf_goes_to_the_node() {
+    for (k, reason) in ["bad-proof", "capacity"].into_iter().enumerate() {
+        for node_refuses in [false, true] {
+            let (url, _) = bundler(json!({"accepted": false, "reason": reason}), Arc::new(Mutex::new(json!({}))));
+            let refuse = Arc::new(std::sync::atomic::AtomicBool::new(node_refuses));
+            let (mut e, subs, dir) = engine_with(&format!("refused-{reason}-{node_refuses}"), &[url], refuse.clone());
+            e.capacity_retry = std::time::Duration::ZERO;
+            let (txid, r) = submit(&mut e, 4 + k as u8);
+            match node_refuses {
+                false => assert_eq!(r.unwrap(), txid),
+                true => assert!(r.as_ref().is_err_and(|m| m.contains(reason) && m.contains("is followed")), "{r:?}"),
+            }
+            assert_eq!(subs.lock().unwrap().len(), 1, "the leaf");
+            let st = Store::load(&dir).unwrap();
+            let s = st.submitted.iter().find(|s| s.txid == txid).unwrap();
+            assert_eq!((s.state.as_str(), s.route.as_deref()), ("submitted", Some(if node_refuses { "bundler" } else { "leaf-fallback" })));
+            assert!(st.notes.iter().any(|n| n.pending.as_deref() == Some(txid.as_str())), "its notes stay pending");
+            assert!(dir.join(yewd_yugen::engine::PENDING_TX_DIR).join(format!("{txid}.hex")).exists());
+            // a later scan sends the same bytes again
+            refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+            e.follow_submitted(131);
+            let subs = subs.lock().unwrap();
+            assert!(subs.iter().all(|t| t == "abcd") && subs.len() == 1 + node_refuses as usize, "{subs:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 #[test]
@@ -323,7 +341,8 @@ fn a_bundlers_words_are_cut() {
     let short = |t: &str| t.len() < 400 && !t.contains(char::is_control);
     let status = Arc::new(Mutex::new(json!({"status": "dropped", "reason": long})));
     let (url, _) = bundler(json!({"accepted": true}), status);
-    let (mut e, _, dir) = engine("words", &[url]);
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut e, _, dir) = engine_with("words", &[url], refuse.clone());
     let (txid, r) = submit(&mut e, 6);
     r.unwrap();
     e.follow_submitted(199); // too late for a leaf: the reason stays on the record
@@ -331,7 +350,9 @@ fn a_bundlers_words_are_cut() {
     assert!(kept.starts_with("bundler:dropped:no") && short(&kept), "{} bytes", kept.len());
     let (url, _) = bundler(json!({"accepted": false, "reason": long}), Arc::new(Mutex::new(json!({}))));
     e.bundlers = vec![yewd_bundler_client::Bundler::parse(&url).unwrap()];
+    // (in the answer only when the node refuses the leaf too)
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
     let m = submit(&mut e, 7).1.unwrap_err();
-    assert!(m.contains("refused the transfer: no") && short(&m), "{} bytes", m.len());
+    assert!(m.contains("refused the transfer (no") && m.len() < 700 && !m.contains(char::is_control), "{} bytes", m.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
