@@ -12,7 +12,9 @@
 //!
 //! From the network's first-use height on, two or more coins share one signature
 //! ([`crate::pq_shared`]); no other builder does this. When the server refuses such a send
-//! ([`shared_refused`]), [`rebuild_alone`] makes a new preview with one signature per input.
+//! ([`shared_refused`]), [`rebuild_alone`] makes a new preview with one signature per input,
+//! unless the refused send is on record: its coins are then held until it can no longer be
+//! confirmed, and the next preview, which shares nothing, spends other coins.
 //!
 //! Burn safety (the gate's [`gate::Path::PqSpend`]): only `PQ_OWNED` rows are candidates, so never
 //! a token (the sync's `GetAddressTokens` answers mark every listed PQ outpoint `HELD`, and so is
@@ -266,6 +268,16 @@ pub fn rebuild_alone(
 ) -> Result<PqSendPreview, WalletError> {
     if !p.shared {
         return Err(other("this send already has one signature per input"));
+    }
+    // A refused send on record keeps its coins until it can no longer be confirmed
+    // ([`mint::send_recorded`]): nothing else spends them before.
+    if (wallet.store.pending_txs()?.iter()).any(|(t, _, _)| *t == p.txid)
+        || (wallet.store.mined_txs()?.iter()).any(|(t, _, _)| *t == p.txid)
+    {
+        return Err(other(format!(
+            "its coins are held until the send expires, after block {}",
+            p.expiry_height
+        )));
     }
     let reward = p.inputs.iter().any(|u| u.class.is_coinbase());
     let only = Some(p.inputs.as_slice());
@@ -1087,7 +1099,19 @@ pub async fn broadcast(
         })?;
         Ok(())
     };
-    let validation = mint::send_recorded(
+    // The node's refusal of a shared signature is handed on as it is ([`shared_refused`], for
+    // [`answer_refusal`]); the record and the locks stay as after any refusal.
+    let mut not_yet = None;
+    let send = async {
+        let sent = mint::plain_send(client, validator, &p.raw, &p.txid).await;
+        if let Err(WalletError::Net(crate::net::NetError::SendRejected { code, message })) = &sent {
+            if p.shared && is_shared_not_yet(message) {
+                not_yet = Some((*code, message.clone()));
+            }
+        }
+        sent
+    };
+    let sent = mint::send_recorded(
         wallet,
         &p.txid,
         &p.raw,
@@ -1095,10 +1119,19 @@ pub async fn broadcast(
         &p.inputs,
         persist,
         || Ok(()),
-        mint::plain_send(client, validator, &p.raw, &p.txid),
+        send,
     )
-    .await?;
-    Ok((txid, validation))
+    .await;
+    match (sent, not_yet) {
+        (Ok(validation), _) => Ok((txid, validation)),
+        (Err(_), Some((code, message))) => {
+            Err(WalletError::Net(crate::net::NetError::SendRejected {
+                code,
+                message,
+            }))
+        }
+        (Err(e), None) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -2293,8 +2326,9 @@ mod tests {
         }
     }
 
-    /// A shared send the node refuses is undone, then rebuilt once with one signature per input:
-    /// another preview, with its own txid and higher fee, over the same coins.
+    /// A shared send the node refuses stays on record with its coins, and is not built again
+    /// while it is. One that left no record is rebuilt once with one signature per input: another
+    /// preview, with its own txid and higher fee, over the same coins.
     #[tokio::test]
     async fn a_refused_shared_send_is_rebuilt_alone() {
         let (w, from, _) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
@@ -2307,10 +2341,19 @@ mod tests {
             &p.inputs,
             || Ok(()),
             || Ok(()),
-            async { Err(not_yet()) },
+            async { Err::<(), _>(not_yet()) },
         )
         .await
         .unwrap_err();
+        assert!(e.to_string().contains("Its coins are held"), "{e}");
+        assert_eq!(w.store.pending_txs().unwrap().len(), 1);
+        let held = rebuild_alone(&w, None, &p, 100, VAULT_BRANCH_ID).unwrap_err();
+        assert!(held.to_string().contains("held until"), "{held}");
+        w.store.forget_tx(&p.txid).unwrap();
+        for u in &p.inputs {
+            w.store.unlock(&u.outpoint).unwrap();
+        }
+        let e = not_yet();
         assert!(shared_refused(&p, &e));
         let q = rebuild_alone(&w, None, &p, 100, VAULT_BRANCH_ID).unwrap();
         assert_eq!((q.amount, q.inputs.len(), q.shared), (p.amount, 3, false));
@@ -2790,6 +2833,7 @@ mod tests {
             ("mint_sapling.rs", include_str!("mint_sapling.rs")),
             ("multisig_send.rs", include_str!("multisig_send.rs")),
             ("redeem.rs", include_str!("redeem.rs")),
+            ("refusal_tests.rs", include_str!("refusal_tests.rs")),
             ("release.rs", include_str!("release.rs")),
             ("sapling_pq.rs", include_str!("sapling_pq.rs")),
             ("terms.rs", include_str!("terms.rs")),
