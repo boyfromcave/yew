@@ -12,7 +12,9 @@
 //!
 //! From the network's first-use height on, two or more coins share one signature
 //! ([`crate::pq_shared`]); no other builder does this. When the server refuses such a send
-//! ([`shared_refused`]), [`rebuild_alone`] makes a new preview with one signature per input.
+//! ([`shared_refused`]), [`rebuild_alone`] makes a new preview with one signature per input,
+//! unless the refused send is on record: its coins are then held until it can no longer be
+//! confirmed, and the next preview, which shares nothing, spends other coins.
 //!
 //! Burn safety (the gate's [`gate::Path::PqSpend`]): only `PQ_OWNED` rows are candidates, so never
 //! a token (the sync's `GetAddressTokens` answers mark every listed PQ outpoint `HELD`, and so is
@@ -250,6 +252,22 @@ pub fn shared_refused(p: &PqSendPreview, e: &WalletError) -> bool {
         )
 }
 
+/// Whether `p` has a record (pending or mined): its coins are then held. A store that cannot be
+/// read counts as a record.
+fn on_record(wallet: &Wallet, p: &PqSendPreview) -> bool {
+    let pending = (wallet.store.pending_txs()).map(|r| r.iter().any(|(t, _, _)| *t == p.txid));
+    let mined = (wallet.store.mined_txs()).map(|r| r.iter().any(|(t, _, _)| *t == p.txid));
+    !matches!((pending, mined), (Ok(false), Ok(false)))
+}
+
+/// What the user reads about the coins of a refused send that is on record.
+fn held_text(p: &PqSendPreview) -> String {
+    format!(
+        "The coins of this send are held until it expires, after block {}: check that it was not paid before paying again",
+        p.expiry_height
+    )
+}
+
 /// The refused send `p` ([`shared_refused`]) built again with one signature per input, at `tip`
 /// (the present one: the new expiry counts from it) under `branch_id`: a new preview with its own
 /// fee, to be confirmed by itself ([`require_rebuilt_fee`]). Once only: the new preview shares
@@ -266,6 +284,11 @@ pub fn rebuild_alone(
 ) -> Result<PqSendPreview, WalletError> {
     if !p.shared {
         return Err(other("this send already has one signature per input"));
+    }
+    // A refused send on record keeps its coins until it can no longer be confirmed
+    // ([`mint::send_recorded`]): nothing else spends them before.
+    if on_record(wallet, p) {
+        return Err(other(held_text(p)));
     }
     let reward = p.inputs.iter().any(|u| u.class.is_coinbase());
     let only = Some(p.inputs.as_slice());
@@ -406,6 +429,15 @@ pub fn answer_refusal(
         return RefusalAnswer::Stands(e);
     }
     wallet.note_shared_refused();
+    if on_record(wallet, p) {
+        return RefusalAnswer::NotRebuilt {
+            message: format!(
+                "The server refused the send: {e}. It does not accept one signature for several coins of an address yet. {}. The next send is signed coin by coin, at a higher fee.",
+                held_text(p)
+            ),
+            refusal: e,
+        };
+    }
     match rebuild_alone(wallet, sapling, p, tip, branch_id) {
         Ok(q) => RefusalAnswer::Rebuilt(Box::new(Rebuilt {
             preview: q,
@@ -1026,13 +1058,10 @@ fn check_signed_locally(
     Ok(())
 }
 
-/// Both gate layers on the preview ([`gate::Path::PqSpend`]: the node must say `ok, burned 0`
-/// when the server offers Yellowback; without it the local layer, the held-YED guard and layer 3,
-/// W-P1; the validation is then `None`), then record (inputs locked until it confirms or expires, the
-/// pending transaction, the history row) and `SendTransaction`. A send the server certainly
-/// refused is undone and its error returned; any other failure leaves the record for the sync
-/// to settle and says so: `…; status unknown, txid <txid>: check before sending again` (yewd's
-/// wording, review M1).
+/// The local gate layer on the preview ([`gate::Path::PqSpend`]) and layer 3, then the record
+/// (inputs locked until it confirms or expires, the pending transaction, the history row), then the
+/// node's dry run when the server offers Yellowback (it must say `ok, burned 0`; without it, W-P1,
+/// the validation is `None`) and `SendTransaction` ([`mint::send_recorded`]: what a failure leaves).
 pub async fn broadcast(
     wallet: &Wallet,
     client: &mut CompactClient,
@@ -1046,14 +1075,13 @@ pub async fn broadcast(
     // YED at another value than TOKEN_VALUE could not be told apart from plain YEC
     gate::refuse_held_absent(validator, p.path, wallet.has_held_yed()?)?;
     gate::check_network(wallet.network, &p.raw)?;
-    let (_, validation) = gate::confirm_with_scripts(
+    gate::check_local(
         validator,
         p.path,
         &p.raw,
         |op| wallet.store.utxo_class(op).ok().flatten(),
         |op| script_of(wallet, op),
-    )
-    .await?;
+    )?;
     // layer 3: no input carries YED by its creating transaction (review YEW-REVIEW-3)
     gate::confirm_provenance(
         client,
@@ -1063,14 +1091,6 @@ pub async fn broadcast(
         |op| wallet.store.utxo_txout(op).ok().flatten(),
     )
     .await?;
-    // review YEW-REVIEW-3 L6: the dry run's `feeZat` is the Yellowback enforcement fee, which a
-    // plain YEC send never pays (its network fee is not in the answer: the local check covers it)
-    if let Some(v) = validation.as_ref().filter(|v| v.fee_zat != 0) {
-        return Err(other(format!(
-            "the node's dry run reports a Yellowback fee of {} zat on a plain YEC send; nothing was sent",
-            v.fee_zat
-        )));
-    }
     let txid = txid_hex(&p.txid);
     let spent: i64 = p.inputs.iter().map(|u| u.value).sum();
     let persist = || -> Result<(), WalletError> {
@@ -1099,7 +1119,19 @@ pub async fn broadcast(
         })?;
         Ok(())
     };
-    match mint::send_recorded(
+    // The node's refusal of a shared signature is handed on as it is ([`shared_refused`], for
+    // [`answer_refusal`]); the record and the locks stay as after any refusal.
+    let mut not_yet = None;
+    let send = async {
+        let sent = mint::plain_send(client, validator, &p.raw, &p.txid).await;
+        if let Err(WalletError::Net(crate::net::NetError::SendRejected { code, message })) = &sent {
+            if p.shared && is_shared_not_yet(message) {
+                not_yet = Some((*code, message.clone()));
+            }
+        }
+        sent
+    };
+    let sent = mint::send_recorded(
         wallet,
         &p.txid,
         &p.raw,
@@ -1107,15 +1139,18 @@ pub async fn broadcast(
         &p.inputs,
         persist,
         || Ok(()),
-        mint::send(client, &p.raw, &p.txid),
+        send,
     )
-    .await
-    {
-        Ok(()) => Ok((txid, validation)),
-        Err(e) if mint::send_refused(&e) => Err(e),
-        Err(e) => Err(other(format!(
-            "{e}; status unknown, txid {txid}: check before sending again"
-        ))),
+    .await;
+    match (sent, not_yet) {
+        (Ok(validation), _) => Ok((txid, validation)),
+        (Err(_), Some((code, message))) => {
+            Err(WalletError::Net(crate::net::NetError::SendRejected {
+                code,
+                message,
+            }))
+        }
+        (Err(e), None) => Err(e),
     }
 }
 
@@ -2311,8 +2346,9 @@ mod tests {
         }
     }
 
-    /// A shared send the node refuses is undone, then rebuilt once with one signature per input:
-    /// another preview, with its own txid and higher fee, over the same coins.
+    /// A shared send the node refuses stays on record with its coins, and is not built again
+    /// while it is. One that left no record is rebuilt once with one signature per input: another
+    /// preview, with its own txid and higher fee, over the same coins.
     #[tokio::test]
     async fn a_refused_shared_send_is_rebuilt_alone() {
         let (w, from, _) = coins_of(SCHEMES[1], &[1_000_000; 3], UtxoClass::PqOwned);
@@ -2325,10 +2361,19 @@ mod tests {
             &p.inputs,
             || Ok(()),
             || Ok(()),
-            async { Err(not_yet()) },
+            async { Err::<(), _>(not_yet()) },
         )
         .await
         .unwrap_err();
+        assert!(e.to_string().contains("Its coins are held"), "{e}");
+        assert_eq!(w.store.pending_txs().unwrap().len(), 1);
+        let held = rebuild_alone(&w, None, &p, 100, VAULT_BRANCH_ID).unwrap_err();
+        assert!(held.to_string().contains("held until it expires"), "{held}");
+        w.store.forget_tx(&p.txid).unwrap();
+        for u in &p.inputs {
+            w.store.unlock(&u.outpoint).unwrap();
+        }
+        let e = not_yet();
         assert!(shared_refused(&p, &e));
         let q = rebuild_alone(&w, None, &p, 100, VAULT_BRANCH_ID).unwrap();
         assert_eq!((q.amount, q.inputs.len(), q.shared), (p.amount, 3, false));
@@ -2808,6 +2853,7 @@ mod tests {
             ("mint_sapling.rs", include_str!("mint_sapling.rs")),
             ("multisig_send.rs", include_str!("multisig_send.rs")),
             ("redeem.rs", include_str!("redeem.rs")),
+            ("refusal_tests.rs", include_str!("refusal_tests.rs")),
             ("release.rs", include_str!("release.rs")),
             ("sapling_pq.rs", include_str!("sapling_pq.rs")),
             ("terms.rs", include_str!("terms.rs")),

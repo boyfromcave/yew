@@ -245,7 +245,7 @@ ycashd's wallet arguments (`-keypool`, `-exportdir`, …) and a ycashd-format `y
 | `-yugenwrap=<command>` | — | run the Yugen engine under this command, split at spaces (a sandbox launcher; "The signer's trust model", `docs/isolation/`) |
 | `-yugensandbox=0\|1` | 1 on macOS, 0 elsewhere | run the Yugen engine under yewd's built-in sandbox (macOS `sandbox-exec` with `docs/isolation/yewd-yugen.sb`, an allow-list: the system's libraries, the engine's binary and directory, the mailbox hosts' TCP ports, nothing else); a `-yugenwrap` launcher replaces it; where it cannot be applied the engine is not run. Without a sandbox or a launcher, payments that wait for the mailbox hosts are refused |
 | `-yugentimeout=<s>` | 1800 | the longest one Yugen engine run may take; a run past it, or one that writes more than 64 MiB of answer, is stopped with every process under it (its provers) and answers an error; a chain scan keeps its progress every 500 blocks, so the next call goes on |
-| `-yugenbundler=<url>[,<url>]` | none | the Yugen bundlers (decision record yugen-bundler-first, ycash6 `doc/yugen-bundler-first.md`): every Yugen transfer (the engine) and deposit (yewd, its inputs signed over `dep_sighash`, spec §15.5) goes to the first bundler that takes it (`submittransfer`, route `leaf` or `deposit`); `https://`, or `http://` to a loopback address; credentials in the URL's user part, and then only in `yewd.conf` or the environment variable `YEWD_YUGEN_BUNDLERS` (same form; used when neither the command line nor `yewd.conf` names one): a URL with credentials on yewd's command line is refused, since `ps` shows it to every local user. yewd hands the list to the engine in `YEWD_YUGEN_BUNDLERS`, never on its command line (the engine refuses `-yugenbundler`). A deposit a bundler accepted answers `txid: null` with `submit_route: "deposit"`, `bundler`, `nf1` and `fallback_leaf_txid` (the leaf broadcast only if the bundler fails); `yugen_depositstatus <nf1>` then gives the bundle's txid once mined (or the leaf's, after the fallback). A verdict (`bad-proof`, `spent`, …) is final; when every bundler is out of reach or busy, the leaf goes to the node (`leaf-fallback`, logged). Unset: leaves, as before. The bundlers' ports join the engine sandbox's allow-list |
+| `-yugenbundler=<url>[,<url>]` | none | the Yugen bundlers (decision record yugen-bundler-first, ycash6 `doc/yugen-bundler-first.md`): every Yugen transfer (the engine) and deposit (yewd, its inputs signed over `dep_sighash`, spec §15.5) goes to the first bundler that takes it (`submittransfer`, route `leaf` or `deposit`); `https://`, or `http://` to a loopback address; credentials in the URL's user part, and then only in `yewd.conf` or the environment variable `YEWD_YUGEN_BUNDLERS` (same form; used when neither the command line nor `yewd.conf` names one): a URL with credentials on yewd's command line is refused, since `ps` shows it to every local user. yewd hands the list to the engine in `YEWD_YUGEN_BUNDLERS`, never on its command line (the engine refuses `-yugenbundler`). A deposit a bundler accepted answers `txid: null` with `submit_route: "deposit"`, `bundler`, `nf1` and `fallback_leaf_txid` (the leaf broadcast only if the bundler fails); `yugen_depositstatus <nf1>` then gives the bundle's txid once mined (or the leaf's, after the fallback). A verdict (`bad-proof`, `spent`, …) is final, unless an earlier bundler of the list gave no answer and may hold the transfer: it is then followed until it is mined or past its expiry; when every bundler is out of reach or busy, the leaf goes to the node (`leaf-fallback`, logged). Unset: leaves, as before. The bundlers' ports join the engine sandbox's allow-list |
 | `-yugenbundlerwait=<blocks>` | 8 | blocks a bundler has to get an accepted transfer or deposit mined; past them (or when the bundler drops it) the leaf goes to the node once, while its anchor window allows |
 | `-walletpoll=<ms>` | 1000 | how often the wallet follows the node between calls (the poll fallback); 0 = only at calls (every wallet RPC syncs first anyway: the barrier, H1) |
 | `-initwallet` | | create the wallet (the seed in `<datadir>/<net>/signer/`, birthday 0), print `{"mineaddress": "<s…>"}` (a transparent address, mined to only below step 2 of the post-quantum coinbase rule) and exit; needs no backend (H8, below) |
@@ -720,8 +720,10 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
   -4 "nothing was signed: not paid". **What a read passes on from the engine**
   (`yugen_status`, `yugen_sync`, `yugen_getbalance`, `yugen_getbalances`,
   `yugen_listreceived`, `yugen_rescan`, and `yugen_listsubmitted`, the engine's own list:
-  submitted, mined, unmined, replaced; a transfer the node lost while it can still be
-  mined is submitted again, the same bytes) is marked: `source: "engine output (not
+  submitted, mined, unmined, unknown, failed, replaced; a transfer the node lost while it can
+  still be mined is submitted again, the same bytes; `unknown`: its note was spent by another
+  transaction and the engine has nothing left to compare, so it does not say paid or not paid:
+  ask the recipient) is marked: `source: "engine output (not
   verified by yewd)"` on an object and on each row, the same words before a text. Text of
   the engine's that reaches a user (an error of a call that signed nothing, a queued
   payment's failure) carries that prefix
@@ -739,7 +741,21 @@ data and mailbox-host answers, talks to the hosts and runs the provers).
   hour. Other hosts (`-yugenhosts`) are asked at once and for the whole range; the same ones
   within about a minute after the machine slept, and after a `yugen_sync` of yours when the pause
   is a minute old (that call itself never asks a host).
-- **A payment waits for a sync that is running** (yewd runs one engine at a time): between two runs
+- **A transfer handed over is its payment until it can no longer be mined**: the engine sends
+  the same bytes again, to the bundlers and as a leaf to the node, whatever a bundler or the
+  node answered, and signs nothing new for that payment before the transfer's expiry height
+  and 100 more blocks are scanned. Until then the payment shows as `submitted`; then as
+  `unmined` (not paid). An error of `yugen_send` that names a transfer says so: look at
+  `yugen_listsubmitted` before paying again. yewd's signer signs a queued payment once; a
+  replacement (`pay_while_undecided`) must spend the first transfer's notes, so at most one of
+  the two can be mined.
+- **A `wallet.json` the engine cannot read is refused and left as it is.** To go on, move the
+  file away: the engine starts a new state from the keys and a scan finds the notes again, but
+  the queue and the open transfers are not in it (`pending-tx/` still holds their bytes). Do not
+  repeat a payment that was queued or open before `yugen_listsigned` and the recipient agree
+  that it was not paid.
+- **A payment waits for a sync that is running** (yewd runs one engine at a time; the engine
+  locks `engine.lock` in its directory, and a second one answers an error): between two runs
   of a long read it goes first or waits for one run, about a minute, at most about five when a
   host is slow (every call to the hosts ends 300 s after its run began; 600 s, then 1,200 s, after
   runs in which not one list was read in that time).

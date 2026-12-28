@@ -309,7 +309,9 @@ pub struct Submitted {
     /// Both nullifiers, hex (the first is the one `gettransferstatus` is asked about).
     pub nfs: Vec<String>,
     pub expiry: u32,
-    /// "submitted" | "mined" | "unmined"
+    /// "submitted" | "mined" | "unmined" | "unknown" (its note was spent by another transaction
+    /// and nothing is kept to compare with: paid or not, the wallet cannot say) | "failed" (written
+    /// by an earlier engine only) | "replaced"
     pub state: String,
     /// The scanned height at which it was seen mined.
     #[serde(default)]
@@ -338,6 +340,10 @@ pub struct Submitted {
     /// is not mined `bundler_wait` blocks later.
     #[serde(default)]
     pub since: Option<u32>,
+    /// Its two note commitments (hex, one after the other): how it is known when it is mined in
+    /// a bundle. From the transfer when it is built here, else from the block that mined it.
+    #[serde(default)]
+    pub outputs: Option<String>,
 }
 
 /// A payment to a short Yugen address queued until a scheduled sync resolves it.
@@ -349,7 +355,8 @@ pub struct PendingSend {
     pub memo: Option<String>,
     /// Tip height when queued.
     pub queued: u32,
-    /// "waiting" | "submitted" | "mined" | "unmined" | "failed" | "invalid-record" ("sent": an
+    /// "waiting" | "submitted" | "mined" | "unmined" (not paid) | "unknown" (cannot be told;
+    /// never read as not paid) | "failed" | "invalid-record" ("sent": an
     /// earlier engine's, for "submitted")
     pub state: String,
     pub txid: Option<String>,
@@ -390,7 +397,12 @@ impl Store {
         // 2.6 million leaves); written after the state, from the same values
         let summary = serde_json::json!({"format": SUMMARY_FORMAT, "stamp": *self.stamp.borrow(), "network": self.network, "scanned": self.scanned,
             "host_synced": self.host_synced, "notes": self.notes, "pending_sends": self.pending_sends, "submitted": self.submitted});
-        write_private(dir, SUMMARY_FILE, &serde_json::to_vec(&summary)?, false)
+        // The state is written: a summary that is not is no failed save. The one left on disk
+        // carries another stamp and is not read as this state's.
+        if let Err(e) = write_private(dir, SUMMARY_FILE, &serde_json::to_vec(&summary)?, false) {
+            eprintln!("yewd-yugen: {SUMMARY_FILE} was not written ({e}); the state itself is");
+        }
+        Ok(())
     }
     /// Keeps the nullifiers of block `height` ([`Store::spends`]).
     pub fn keep_spends(&mut self, b: &crate::scan::BlockData) {
@@ -467,6 +479,20 @@ pub type Hash32 = B32;
 /// `BLAKE2b-256("Ycash_YugenSd_FP", seed)`: identifies a seed without revealing it.
 pub fn seed_fingerprint(seed: &[u8]) -> String {
     hex::encode(blake2b_simd::Params::new().hash_length(32).personal(b"Ycash_YugenSd_FP").hash(seed).as_bytes())
+}
+
+/// Takes the wallet directory for this process, until the file is dropped or the process ends: one
+/// run works on a state at a time. A second one is answered an error.
+pub fn lock(dir: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let p = dir.join("engine.lock");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).custom_flags(libc_nofollow()).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err("another run of the Yugen engine still works on this wallet: try again when it has ended".into()),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", p.display())),
+    }
 }
 
 /// Writes `dir/name` atomically with mode 0600: a temporary file created 0600, written and

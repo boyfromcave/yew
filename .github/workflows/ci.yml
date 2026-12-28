@@ -19,7 +19,7 @@
 #                in the root manifest.
 #   yewd-*       yew/yewd (the wallet-RPC façade, docs/plans/yewd-plan.md; workspace kogany plan §5,
 #                docs/plans/kogany/ci-design.md): yewd-check (check-yewd.sh: naming and attribution
-#                greps, fmt, clippy, cargo test; blocking), yewd-bin (the yewd-bin artifact),
+#                greps, fmt, clippy, cargo test; then the Yugen engine's tests, yewd/yugen; blocking), yewd-bin (the yewd-bin artifact),
 #                yewd-node (ycashd from a trusted ycash6 run at the commit yewd/PIN records) and
 #                yewd-gates (the S0 round trip and the S1-S3 stage gates, one job each, report-only
 #                until each stage's gate is seen green).
@@ -72,7 +72,7 @@ jobs:
   core-linux:
     name: core (ubuntu)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -292,7 +292,7 @@ jobs:
   yewd-check:
     name: yewd check (ubuntu)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -306,7 +306,9 @@ jobs:
         run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          workspaces: yewd
+          workspaces: |
+            yewd
+            yewd/yugen
           save-if: ${{ github.event_name != 'pull_request' }}
       # The Sapling parameters the wallet tests' shielded sends prove with (held_yed's
       # z_sendmany to a Sapling address; yewd's default -paramsdir ~/.zcash-params), checked
@@ -321,6 +323,18 @@ jobs:
         run: scripts/fetch-zcash-params.sh
       # Its own Cargo workspace, so the root workspace's jobs are unchanged.
       - run: yewd/scripts/check-yewd.sh
+      # The Yugen engine (yewd/yugen): a workspace of its own on its own toolchain, built against
+      # the repositories yewd/yugen/PINS names. Its long sweeps are #[ignore]d and do not run here.
+      - name: Yugen engine tests (yewd/yugen)
+        working-directory: yewd/yugen
+        run: |
+          sh scripts/deps.sh
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked
+      # ycashd builds the engine with the feature `node-seed` (`-seedfd=N`), which the tests above do not compile.
+      - name: Yugen engine as ycashd builds it (feature node-seed)
+        working-directory: yewd/yugen/wallet
+        run: cargo check --locked --all-targets --features node-seed
 
   yewd-bin:
     name: yewd bin (ubuntu-24.04)

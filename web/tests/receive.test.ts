@@ -14,7 +14,7 @@ import { addressMatchesKind, receiveKindOf } from "../src/prefixes";
 import { SendVm } from "../src/vm/send";
 import { YellowbackVm } from "../src/vm/yellowback";
 import { renderVault } from "../src/screens/yellowback";
-import { renderMove, renderSend } from "../src/screens/send";
+import { renderMove, renderSend, yedCheck } from "../src/screens/send";
 import { SettingsVm } from "../src/vm/settings";
 import { HomeVm } from "../src/vm/home";
 import { renderHome } from "../src/screens/home";
@@ -135,6 +135,22 @@ const inputs = (root: HTMLElement) => [...root.querySelectorAll("input[type=text
 const button = (root: HTMLElement, text: string) => [...root.querySelectorAll("button")].find((b) => b.textContent === text) as HTMLButtonElement | undefined;
 
 describe("review of the race fix: forms, confirm, stale errors, the exported key", () => {
+  it("YED: a preview says it was checked before signing; a refused one cannot be sent", async () => {
+    const core = await openWallet(); const vm = new SendVm(core, "yed"); const root = document.createElement("div");
+    await vm.setTo("ye1Recipient000000000000000000000000"); vm.state.amount = "25.00";
+    await vm.preview(); const stop = renderSend(root, vm);
+    expect(vm.state.yed?.dryRun.valid).toBe(false);
+    expect(root.textContent).toContain("Node check before signing"); expect(root.textContent).toContain("checks the signed payment when you send it");
+    const slider = () => root.querySelector("input.slide") as HTMLInputElement;
+    expect(root.textContent).not.toContain("Node verdict"); expect(slider().disabled).toBe(false); stop();
+    vm.reset(); core.yedAccepted = false; vm.state.amount = "25.00"; await vm.preview(); renderSend(root, vm)();
+    expect(slider().disabled).toBe(true);
+    expect(root.textContent).toContain("refused"); expect(root.textContent).not.toContain("when you send it");
+    await vm.confirm(); expect(vm.state.errorKind).toBe("gate"); expect(core.broadcasts).toHaveLength(0);
+    const p = vm.state.yed!; const d = { ...p.dryRun, verdict: "ok", accepted: false };
+    expect(yedCheck({ ...p, dryRun: d })).toContain("coins in a block");
+    expect(yedCheck({ ...p, dryRun: { ...d, burnedCents: "100" } })).toContain("burned $1.00");
+  });
   it("Send: the inputs are disabled while a preview is open and enabled again on Change, on an error and after a send", async () => {
     const core = await openWallet(); const vm = new SendVm(core, "yed");
     const root = document.createElement("div"); const unsub = renderSend(root, vm);

@@ -26,6 +26,9 @@ void main() {
     expect(h.api.calls, contains('yedPreview yr1recipient:1234'));
     expect(find.text('0.00001000 YEC (about \$0.01) (1 YEC input)'), findsOneWidget); // rpcversion 8: dollars per KB
     expect(find.text('verdict ok'), findsOneWidget);
+    expect(find.text('Node check before signing'), findsOneWidget);
+    expect(find.textContaining('checks the signed payment when you send it'), findsOneWidget);
+    expect(find.textContaining('valid'), findsNothing);
     expect(find.text('\$37.66'), findsOneWidget); // YED change
     // Nothing was sent by previewing.
     expect(h.api.calls.where((c) => c.startsWith('yedConfirm')), isEmpty);
@@ -54,7 +57,7 @@ void main() {
 
   testWidgets('a dry run the gate would refuse disables the slider', (tester) async {
     final h = Harness(withWallet: true);
-    h.api.dryRun = const DryRun(valid: true, verdict: 'transfer-burn', burnedCents: 100, wouldBeRejected: false, yedInCents: 5000, yedOutCents: 4900, accepted: false);
+    h.api.dryRun = const DryRun(valid: false, verdict: 'transfer-burn', burnedCents: 100, wouldBeRejected: false, yedInCents: 5000, yedOutCents: 4900, accepted: false);
     await openSend(tester, h);
     await tester.enterText(find.byKey(const Key('address')), 'yr1recipient');
     await tester.enterText(find.byKey(const Key('amount')), '49');
@@ -62,6 +65,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('verdict transfer-burn'), findsOneWidget);
     expect(find.textContaining('burned \$1.00'), findsOneWidget);
+    await tester.longPress(find.byKey(const Key('slide-to-confirm')));
+    await tester.pumpAndSettle();
+    expect(h.api.calls.where((c) => c.startsWith('yedConfirm')), isEmpty);
+  });
+
+  testWidgets('a coin the node does not have in a block: the preview is refused', (tester) async {
+    final h = Harness(withWallet: true);
+    h.api.dryRun = const DryRun(valid: false, verdict: 'ok', burnedCents: 0, wouldBeRejected: false, yedInCents: 5000, yedOutCents: 5000, accepted: false);
+    await openSend(tester, h);
+    await tester.enterText(find.byKey(const Key('address')), 'yr1recipient');
+    await tester.enterText(find.byKey(const Key('amount')), '49');
+    await tester.tap(find.byKey(const Key('preview')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('coins in a block'), findsOneWidget);
+    expect(find.textContaining('when you send it'), findsNothing);
     await tester.longPress(find.byKey(const Key('slide-to-confirm')));
     await tester.pumpAndSettle();
     expect(h.api.calls.where((c) => c.startsWith('yedConfirm')), isEmpty);

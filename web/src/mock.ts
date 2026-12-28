@@ -239,6 +239,8 @@ export class MockCore implements Core {
   unusualYedFee: string | null = null;
   /** Review YEW-REVIEW-5 M2: when set, a finish's confirm without this ack is refused as the core refuses it. */
   finishFeeAck: string | null = null;
+  /** The core's judgement of the node's answer on a YED preview. */
+  yedAccepted = true;
   send_yed_preview(to: string, cents: string) {
     return this.step(() => {
       this.need();
@@ -248,7 +250,7 @@ export class MockCore implements Core {
       const verdict = "ok: valid, burns nothing, would be accepted";
       const ack = this.unusualYedFee ? `accept-unusual-fee:${FEE}:mock` : null;
       return { feeNote: this.unusualYedFee, unusualFeeAck: ack, feePriceMicroUsd: null, previewId: this.preview("yed", { cents, ack }), to, cents, stage: "ready", inputs: 1, changeCents: (BigInt(this.bal.yedCents) - BigInt(cents)).toString(), yecInputs: 1, feeZat: FEE, yecChangeZat: "0", expiryHeight: this.tip + 40, txid: "", verdict,
-        dryRun: { valid: true, verdict, burnedCents: "0", wouldBeRejected: false, yedInCents: this.bal.yedCents, yedOutCents: this.bal.yedCents, accepted: true } } as YedPreview;
+        dryRun: { valid: false, verdict, burnedCents: "0", wouldBeRejected: false, yedInCents: this.bal.yedCents, yedOutCents: this.bal.yedCents, accepted: this.yedAccepted } } as YedPreview;
     });
   }
   move_preview(direction: MoveDirection, zat: string) {

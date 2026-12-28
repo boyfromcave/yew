@@ -205,6 +205,8 @@ fn the_engine_opens_on_viewing_keys_and_keeps_only_the_table() {
     // the next run needs no signer for what the table holds
     let e = Engine::open_view(&dir, node(), 2, &keys, None).unwrap();
     assert_eq!(e.my_static(), full.static_address(0));
+    // (an engine keeps its directory to itself while it lives)
+    drop(e);
     // another account's bundle, another network's
     let other = Account::from_seed(&[8u8; 32], 2).unwrap();
     let mut b = bundle(&other);

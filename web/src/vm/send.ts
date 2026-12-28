@@ -195,6 +195,7 @@ export class SendVm extends Vm<SendState> {
   confirm() {
     return this.run(async () => {
       const id = this.previewId; if (!id) throw new Error("invalid: nothing to confirm");
+      if (this.state.yed?.dryRun?.accepted === false) throw new Error("gate: the node refused this preview; nothing was sent");
       const ack = this.feeAck;
       if (ack && !this.state.feeAccepted) throw new Error("invalid: this fee is unusual; press \"Pay this fee\" first");
       if (this.paramsMissing) throw new Error("invalid: download the private sending files first");

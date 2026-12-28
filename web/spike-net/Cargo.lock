@@ -3607,7 +3607,7 @@ dependencies = [
 [[package]]
 name = "x402-ycash-light"
 version = "0.1.0"
-source = "git+https://github.com/boyfromcave/x402-ycash.git?rev=3555728debfa1469711ebca2fe4bf142e4d032d5#3555728debfa1469711ebca2fe4bf142e4d032d5"
+source = "git+https://github.com/boyfromcave/x402-ycash.git?rev=5184bdfef4c5286ada507737463b94c089b93ff8#5184bdfef4c5286ada507737463b94c089b93ff8"
 dependencies = [
  "bip0039",
  "bytes",

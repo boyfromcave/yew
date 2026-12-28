@@ -1774,7 +1774,7 @@ pub async fn send_checked(
     let raw = draft.finalize(next)?;
     terms::require_ack(&guard(wallet, draft)?, accept_unusual_fee)?;
     let path = gate::Path::PqMultisigSpend(draft.policy.hash());
-    let (tx, validation) = gate::confirm_with_scripts(
+    let tx = gate::check_local(
         validator,
         path,
         &raw,
@@ -1783,14 +1783,7 @@ pub async fn send_checked(
             let coin = wallet.store.utxo_txout(op).ok().flatten();
             coin.map(|o| o.script_pubkey)
         },
-    )
-    .await?;
-    if let Some(v) = validation.as_ref().filter(|v| v.fee_zat != 0) {
-        return Err(other(format!(
-            "the node's dry run reports a Yellowback fee of {} zat on a plain YEC send; nothing was sent",
-            v.fee_zat
-        )));
-    }
+    )?;
     let txid = tx.txid()?;
     let spent: HashSet<OutPoint> = tx.vin.iter().map(|i| i.prevout).collect();
     let mut inputs = wallet.store.utxos()?;
@@ -1824,19 +1817,13 @@ pub async fn send_checked(
         &inputs,
         persist,
         || Ok(()),
-        mint::send(client, &raw, &txid),
+        mint::plain_send(client, validator, &raw, &txid),
     )
     .await;
-    match sent {
-        Ok(()) => {
-            wallet.store.delete_multisig_draft(&draft.id())?;
-            Ok((name, validation))
-        }
-        Err(e) if mint::send_refused(&e) => Err(e),
-        Err(e) => Err(other(format!(
-            "{e}; status unknown, txid {name}: check before sending again"
-        ))),
-    }
+    // a failure leaves what [`mint::send_recorded`] says, and the draft
+    let validation = sent?;
+    wallet.store.delete_multisig_draft(&draft.id())?;
+    Ok((name, validation))
 }
 
 #[cfg(test)]

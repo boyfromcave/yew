@@ -20,7 +20,7 @@ use yew_core::net::tls::Server;
 use yew_core::net::{rpc, CompactClient};
 use yew_core::params::Network;
 use yew_core::script;
-use yew_core::store::{HistoryRow, IntentState, MintKind, MintRow, MintState};
+use yew_core::store::{HistoryRow, IntentState, MintKind, MintRow, MintState, VaultRow};
 use yew_core::sync::{self, SyncReport};
 use yew_core::tx::{OutPoint, Transaction, TxIn, TxOut};
 use yew_core::wallet::{Wallet, WalletError};
@@ -74,6 +74,10 @@ struct Chain {
     tip: u64,
     /// The index's height.
     index: u64,
+    /// Blocks from this height on are not the real chain's.
+    unreal: Option<u64>,
+    /// Blocks from this height on are not served, with this gRPC status.
+    refuse_block: Option<(u64, u32)>,
     /// The answers say the index's height (beta7) or not.
     states: bool,
     /// Every address question is refused.
@@ -104,13 +108,35 @@ struct Chain {
     tokens: Vec<rpc::YedToken>,
     /// The vault the Yellowback service knows.
     vault: Option<rpc::YedVault>,
+    /// The height that service says it is at (0 = it does not), and the vaults it has then.
+    node: u64,
+    vaults: Vec<rpc::YedVault>,
     price: i64,
+    /// The height `GetYellowbackInfo` states (0: none).
+    info_height: u64,
+    /// What a sent transaction is answered: an error code (0 = taken) or a gRPC status.
+    send: Option<Result<i32, u32>>,
+    /// What a dry run is answered (its verdict, "" = "ok", or a gRPC status), and what it was given.
+    dry: Option<Result<&'static str, u32>>,
+    dry_raw: Vec<u8>,
+    /// The node finds the scripts invalid, signed or not; it has no input in a block.
+    dry_invalid: bool,
+    dry_unknown: bool,
+    /// The cents it finds burned, and the Yellowback fee it reports.
+    dry_burned: i64,
+    dry_fee: i64,
     /// Ready messages of the history of an address, before `txs`.
     bulk: HashMap<String, Vec<Vec<u8>>>,
     /// What each answer waits (a phone's round trip).
     latency: Duration,
     /// Height, transaction.
     txs: Vec<(u64, Transaction)>,
+    /// In no block, but `GetTransaction` answers them (height 0): the node's mempool.
+    mem: Vec<Transaction>,
+    /// The blocks from a height on have another hash: the chain was reorganised there.
+    salts: BTreeMap<u64, u8>,
+    /// What every `GetTransaction` is answered: a gRPC status and its message.
+    get_tx: Option<(u32, &'static str)>,
     /// `GetTaddressTxids` ranges asked, and all bytes sent.
     ranges: Vec<(u64, u64)>,
     requests: usize,
@@ -143,9 +169,11 @@ impl Chain {
 
     /// The messages of the answer, or a gRPC status.
     fn answer(&mut self, method: &str, body: &[u8]) -> Result<Vec<Vec<u8>>, u32> {
-        // Not a stop: the origin of a coin is asked again later, and the coin is held until then.
-        self.requests += usize::from(self.stop == 0 || method != "GetTransaction");
-        if self.stop != 0 && self.requests > self.stop && method != "GetTransaction" {
+        // Not a stop: the origin of a coin is asked again later, and the coin is held until then;
+        // without a block nothing counts as read.
+        let aside = ["GetTransaction", "GetBlock"].contains(&method);
+        self.requests += usize::from(self.stop == 0 || !aside);
+        if self.stop != 0 && self.requests > self.stop && !aside {
             return Err(14);
         }
         self.methods.push(method.into());
@@ -175,15 +203,41 @@ impl Chain {
                 hash: vec![],
             }
             .encode_to_vec()]),
+            "GetBlock" if !self.refuses => {
+                let height = rpc::BlockId::decode(body).unwrap().height;
+                if height > self.tip {
+                    return Err(11);
+                }
+                if let Some((_, code)) = self.refuse_block.filter(|(h, _)| height >= *h) {
+                    return Err(code);
+                }
+                let mut hash = [7u8; 32];
+                hash[..8].copy_from_slice(&height.to_le_bytes());
+                hash[8] = u8::from(self.unreal.is_some_and(|h| height >= h));
+                hash[9] = self.salts.range(..=height).next_back().map_or(0, |s| *s.1);
+                Ok(vec![rpc::CompactBlock {
+                    height,
+                    hash: hash.to_vec(),
+                    ..Default::default()
+                }
+                .encode_to_vec()])
+            }
             "GetTransaction" => {
                 let f = rpc::TxFilter::decode(body).unwrap();
+                if let Some((code, _)) = self.get_tx {
+                    return Err(code);
+                }
+                let of = |t: &&Transaction| t.txid().unwrap()[..] == f.hash[..];
+                if let Some(t) = self.mem.iter().find(of) {
+                    return Ok(vec![Chain::raw(0, t)]);
+                }
                 self.txs
                     .iter()
                     .find(|(_, t)| t.txid().unwrap()[..] == f.hash[..])
                     .map(|(h, t)| vec![Chain::raw(*h, t)])
                     .ok_or(5)
             }
-            "GetTaddressTxids" | "GetAddressUtxos" if self.refuses => Err(14),
+            "GetTaddressTxids" | "GetAddressUtxos" | "GetBlock" if self.refuses => Err(14),
             "GetTaddressTxids" => {
                 let f = rpc::TransparentAddressBlockFilter::decode(body).unwrap();
                 let r = f.range.unwrap();
@@ -269,7 +323,70 @@ impl Chain {
                     .filter(|t| a.addresses.contains(&t.address));
                 Ok(own.map(|t| t.encode_to_vec()).collect())
             }
-            "GetVault" => Ok(vec![self.vault.clone().ok_or(12u32)?.encode_to_vec()]),
+            "GetVault" if self.vault.is_some() => {
+                Ok(vec![self.vault.as_ref().unwrap().encode_to_vec()])
+            }
+            "GetVault" => {
+                let id = rpc::YedTxid::decode(body).unwrap().txid;
+                let v = self.vaults.iter().find(|v| v.txid == id).ok_or(9u32)?;
+                Ok(vec![v.encode_to_vec()])
+            }
+            "ListVaultOutputs" => Ok((self.vaults.iter())
+                .map(|v| {
+                    rpc::VaultOutput {
+                        txid: v.txid.clone(),
+                        height: v.mint_height,
+                        owner: format!("{:02x}{}", v.owner_scheme, v.owner_hash),
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
+                })
+                .collect()),
+            "GetYellowbackInfo" if self.node != 0 => Ok(vec![rpc::YellowbackInfo {
+                height: self.info_height as i64,
+                ..node_info()
+            }
+            .encode_to_vec()]),
+            "GetFeePayee" => Ok(vec![rpc::YedPayee::default().encode_to_vec()]),
+            "GetChainInfo" if self.node != 0 => Ok(vec![rpc::YedChainInfo {
+                block_height: self.node,
+                consensus_branch_id: "19bd2d2f".into(),
+                next_block_branch_id: "19bd2d2f".into(),
+                ..Default::default()
+            }
+            .encode_to_vec()]),
+            "SendTransaction" if self.send.is_some() => {
+                let error_code = self.send.unwrap()?;
+                Ok(vec![rpc::SendResponse {
+                    error_code,
+                    error_message: String::from(if error_code == 0 { "" } else { "no" }),
+                }
+                .encode_to_vec()])
+            }
+            "ValidateRawTransaction" => {
+                self.dry_raw = rpc::RawTransaction::decode(body).unwrap().data;
+                let t = Transaction::parse(&self.dry_raw).unwrap().0;
+                Ok(vec![rpc::YedValidation {
+                    // as both node lines: an input that is unknown or not signed is not valid
+                    valid: !self.dry_invalid
+                        && !self.dry_unknown
+                        && t.vin.iter().all(|i| !i.script_sig.is_empty()),
+                    unconfirmed_inputs: (t.vin.iter())
+                        .filter(|_| self.dry_unknown)
+                        .map(|i| rpc::YedOutpoint {
+                            txid: yew_core::tx::txid_hex(&i.prevout.txid),
+                            vout: i.prevout.n,
+                        })
+                        .collect(),
+                    verdict: self.dry.unwrap_or(Ok("ok"))?.into(),
+                    burned: self.dry_burned,
+                    fee_zat: self.dry_fee,
+                    block_valid: true,
+                    mempool_expiry_ok: true,
+                    ..Default::default()
+                }
+                .encode_to_vec()])
+            }
             "GetTxInfo" => Ok(vec![rpc::YedTxInfo::default().encode_to_vec()]),
             "GetPrice" => Ok(vec![rpc::YedPrice {
                 p_mint: self.price,
@@ -282,6 +399,93 @@ impl Chain {
 }
 
 type Shared = Arc<Mutex<Chain>>;
+
+/// `yed_getinfo` on regtest, with the attestor set `75…`.
+fn node_info() -> rpc::YellowbackInfo {
+    use yew_core::params as p;
+    let n = Network::Regtest;
+    let early: Vec<i64> = (n.term_classes().iter())
+        .map(|c| c.early_redeem_fee_bps)
+        .collect();
+    rpc::YellowbackInfo {
+        params: Some(rpc::YellowbackParams {
+            attestor_set_id: "75".repeat(32),
+            claim_delay: n.claim_delay(),
+            grace: n.grace() as i64,
+            ref_window: p::REF_WINDOW as i64,
+            token_value_zat: p::TOKEN_VALUE,
+            max_mint_cents: n.max_mint_cents() as i64,
+            claim_threshold_bps: p::CLAIM_THRESHOLD_BPS,
+            early_redeem_fee_bps: early.clone(),
+            sigma_mult_max_bps: p::SIGMA_MULT_MAX_BPS,
+            in_term_claims: true,
+            attest: Some(rpc::YellowbackAttestParams {
+                attest_fee_bps: n.attest_fee_bps(),
+                residual_min_zat: p::RESIDUAL_MIN_ZAT,
+                mint_payload_version: 4,
+                ..Default::default()
+            }),
+            pq: Some(rpc::YellowbackPqParams {
+                schemes: vec![1],
+                falcon_active: false,
+                falcon_height: -1,
+                fee_rate_zat_per_kb: 100,
+            }),
+            supply_cap: Some(rpc::YellowbackSupplyCap {
+                max_vault_share_bps: p::MAX_VAULT_SHARE_BPS,
+                vault_share_floor_cents: p::VAULT_SHARE_FLOOR_CENTS,
+                ..Default::default()
+            }),
+            classes: (n.term_classes().iter())
+                .map(|c| rpc::YellowbackClassParams {
+                    base_ratio_bps: c.base_ratio_bps,
+                    class: c.letter.into(),
+                    max_blocks: c.max_blocks as i64,
+                    min_blocks: c.min_blocks as i64,
+                    early_redeem_fee_bps: c.early_redeem_fee_bps,
+                })
+                .collect(),
+            fees: Some(rpc::YellowbackFeeParams {
+                early_redeem_fee_bps: early,
+                protocol: Some(rpc::YellowbackProtocolFee {
+                    attest_fee_bps: n.attest_fee_bps(),
+                    bands: (p::PROTOCOL_FEE_BANDS.iter())
+                        .map(|(u, b)| rpc::YellowbackFeeBand {
+                            upto_cents: *u as i64,
+                            bps: *b,
+                        })
+                        .collect(),
+                    floor_cents: p::PROTOCOL_FEE_FLOOR_CENTS,
+                    price_source: "pMint".into(),
+                }),
+                network: Some(rpc::YellowbackNetworkFee {
+                    price_source: "fallback".into(),
+                    plain: Some(rpc::YellowbackNetworkRate {
+                        usd_per_kb_micro: 20_000,
+                        zat_per_kb: 100,
+                        ..Default::default()
+                    }),
+                    yellowback: Some(rpc::YellowbackNetworkRate {
+                        usd_per_kb_micro: 50_000,
+                        zat_per_kb: 100,
+                        max_tx_fee_usd_micro: 2_000_000,
+                        max_tx_fee_ceiling_zat: 1_000_000_000,
+                        max_tx_fee_zat: 10_000_000,
+                    }),
+                    floor_zat_per_kb: 5_000,
+                    fallback_zat_per_kb: 100,
+                    flat_zat: 1_000,
+                    max_tx_fee_zat: 10_000_000,
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        }),
+        rpcversion: yew_core::net::yellowback::KNOWN_RPCVERSION,
+        enabled: true,
+        ..Default::default()
+    }
+}
 
 /// Serve `chain` on a thread of its own, so a test's thread holds only what the wallet holds.
 fn listen(chain: Shared) -> Server {
@@ -304,16 +508,17 @@ fn listen(chain: Shared) -> Server {
                             let _ = b.flow_control().release_capacity(d.len());
                             body.extend_from_slice(&d);
                         }
-                        let (answer, index, states, latency, cut, number) = {
+                        let (answer, index, states, latency, cut, number, said) = {
                             let mut c = chain.lock().unwrap();
                             let a = c.answer(&method, &body[5..]);
                             if let Ok(m) = &a {
                                 c.bytes += m.iter().map(|x| x.len() + 5).sum::<usize>();
                             }
                             let states = c.says && method.contains("ddress");
-                            let cut =
-                                c.stop != 0 && c.requests == c.stop && method != "GetTransaction";
-                            (a, c.read, states, c.latency, cut, c.requests)
+                            let aside = ["GetTransaction", "GetBlock"].contains(&&method[..]);
+                            let cut = c.stop != 0 && c.requests == c.stop && !aside;
+                            let said = c.get_tx.filter(|_| method == "GetTransaction");
+                            (a, c.read, states, c.latency, cut, c.requests, said)
                         };
                         tokio::time::sleep(latency).await;
                         while chain.lock().unwrap().hold == number {
@@ -345,6 +550,13 @@ fn listen(chain: Shared) -> Server {
                             }
                             Err(code) => {
                                 trailers.insert("grpc-status", code.to_string().parse().unwrap());
+                                if code == 9 {
+                                    let what = "vault-not-found".parse().unwrap();
+                                    trailers.insert("grpc-message", what);
+                                }
+                                if let Some((_, text)) = said {
+                                    trailers.insert("grpc-message", text.parse().unwrap());
+                                }
                             }
                         }
                         let _ = s.send_trailers(trailers);
@@ -1302,7 +1514,9 @@ async fn a_list_of_coins_that_is_behind() {
         c.behind = [("coins".into(), 105), ("pq coins".into(), 105)].into();
     }
     run(&mut w, &mut c).await;
-    assert_eq!(yec(&w), 3 * YEC);
+    // the own payment is pending again and keeps its coin
+    assert_eq!(w.store.pending_txs().unwrap().len(), 1);
+    assert_eq!(yec(&w), 2 * YEC);
     assert_eq!(coins(&w).len(), 2);
 }
 
@@ -1333,7 +1547,21 @@ async fn a_lock_stays_while_its_payment_is_pending() {
     chain.lock().unwrap().index = 104;
     run(&mut w, &mut c).await;
     assert_eq!(yec(&w), YEC / 2);
-    assert!(w.store.locks().unwrap().is_empty());
+    // mined: the lock stays with the record until block 104 is 100 deep
+    let kept = |w: &Wallet| {
+        (
+            w.store.mined_txs().unwrap().len(),
+            w.store.locks().unwrap().len(),
+        )
+    };
+    assert_eq!(kept(&w), (1, 1));
+    at(&chain, 203, 203);
+    run(&mut w, &mut c).await;
+    assert_eq!(kept(&w), (1, 1));
+    at(&chain, 204, 204);
+    run(&mut w, &mut c).await;
+    assert_eq!(kept(&w), (0, 0));
+    assert_eq!(yec(&w), YEC / 2);
 }
 
 /// Two syncs of one file: the one that started first stops, and neither loses a row.
@@ -1549,7 +1777,7 @@ async fn made_up_coins_not_said() {
 /// chain is not there yet.
 #[tokio::test]
 async fn a_false_tip() {
-    for tip in [141, 5_000] {
+    for tip in [115, 125, 131, 140, 141, 5_000] {
         false_tip(tip).await;
     }
 }
@@ -1557,8 +1785,10 @@ async fn a_false_tip() {
 async fn false_tip(tip: u64) {
     let (mut w, mut c, chain) = wallet(100, true).await;
     let t = pay(&w, 0, YEC, &[]);
+    chain.lock().unwrap().unreal = Some(101);
     at(&chain, tip, tip);
     run(&mut w, &mut c).await;
+    chain.lock().unwrap().unreal = None;
     chain.lock().unwrap().txs = vec![(102, t.clone())];
     at(&chain, 130, 130);
     // also after a sync that stops
@@ -1922,6 +2152,9 @@ async fn a_refused_question_is_not_an_answer() {
         }
         let end = [MintState::Lapsed, MintState::Done][usize::from(mined)];
         assert_eq!(mint(&w), end);
+        // the mined ones keep their locks until block 104 is 100 deep
+        at(&chain, 204, 204);
+        run(&mut w, &mut c).await;
         assert!(w.store.pending_txs().unwrap().is_empty());
         assert!(w.store.locks().unwrap().is_empty());
     }
@@ -1972,6 +2205,7 @@ async fn nothing_expires_before_the_re_read() {
     // it had read to 130, but not found it; the first re-read fails
     w.store.set_meta("scanned_height", "130").unwrap();
     w.store.set_meta("history_recheck", "").unwrap();
+    w.store.set_meta("history_read_block", "").unwrap();
     at(&chain, 150, 150);
     let behind = ("from the birthday".to_string(), 100);
     chain.lock().unwrap().behind.extend([behind]);
@@ -2811,4 +3045,1669 @@ async fn an_older_file_reads_the_bonsai_history_once() {
     run(&mut w, &mut c).await;
     let asked = chain.lock().unwrap().ranges.clone();
     assert!(asked.iter().all(|(from, _)| *from > 21), "{asked:?}");
+}
+
+fn sql(chain: &Shared, what: &str) {
+    let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+    let file = rusqlite::Connection::open(path).unwrap();
+    file.execute_batch(what).unwrap();
+}
+
+/// The next sync goes on from the last block that this server has too: a chain that did not change
+/// is not read from the birthday again, nor counted as read without its block, and what an older
+/// build counted as read in between is read again.
+#[tokio::test]
+async fn where_the_next_sync_goes_on() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let from = |chain: &Shared| chain.lock().unwrap().ranges.last().unwrap().0;
+    at(&chain, 120, 120);
+    run(&mut w, &mut c).await;
+    assert_eq!(from(&chain), 91);
+    chain.lock().unwrap().refuses = true;
+    sync::sync(&mut w, &mut c, None).await.unwrap_err();
+    assert_eq!(scanned(&w), 120, "a server that does not answer");
+    chain.lock().unwrap().refuses = false;
+    chain.lock().unwrap().refuse_block = Some((1, 14));
+    sync::sync(&mut w, &mut c, None).await.unwrap_err();
+    assert_eq!(from(&chain), 91, "a failed connection costs no full read");
+    chain.lock().unwrap().refuse_block = Some((1, 11));
+    at(&chain, 122, 122);
+    {
+        let mut c = chain.lock().unwrap();
+        (c.requests, c.stop) = (0, 4);
+    }
+    sync::sync(&mut w, &mut c, None).await.unwrap_err();
+    chain.lock().unwrap().stop = 0;
+    assert_eq!(from(&chain), 5);
+    assert_eq!(scanned(&w), 120, "a server in trouble for a moment");
+    run(&mut w, &mut c).await;
+    assert_eq!(
+        (from(&chain), scanned(&w)),
+        (5, 0),
+        "not known to be the same"
+    );
+    chain.lock().unwrap().refuse_block = None;
+    run(&mut w, &mut c).await;
+    assert_eq!((from(&chain), scanned(&w)), (5, 122));
+    w.store.set_meta("scanned_height", "140").unwrap();
+    at(&chain, 141, 141);
+    run(&mut w, &mut c).await;
+    assert_eq!((from(&chain), scanned(&w)), (113, 141));
+    // the block was there at the start of a sync, and not at its end
+    chain.lock().unwrap().unreal = Some(142);
+    at(&chain, 170, 170);
+    chain.lock().unwrap().refuse_block = Some((160, 11));
+    let r = run(&mut w, &mut c).await;
+    assert_eq!((from(&chain), scanned(&w), r.scanned), (132, 141, 141));
+}
+
+/// A payment does not expire on the server's word alone: not before the time its blocks take has
+/// passed three times on this device's clock, whatever the tip. Its coin is not offered until then.
+#[tokio::test]
+async fn an_expiry_takes_its_time() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    w.store.set_meta(sync::REGTEST_EXPIRY_WAIT, "9000").unwrap();
+    let coin = pay(&w, 0, 5 * YEC, &[]);
+    chain.lock().unwrap().txs = vec![(101, coin.clone())];
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    let mut t = pay(&w, 1, 4 * YEC, &[out(&coin)]);
+    t.expiry_height = 142;
+    broadcast(&w, &t, &coin, -YEC);
+    let ago = |secs: i64| {
+        sql(
+            &chain,
+            &format!("UPDATE pending_since SET secs = strftime('%s','now') - {secs}"),
+        )
+    };
+    let waits = |w: &Wallet| {
+        assert!(state(w, &t).1, "pending");
+        assert_eq!((yec(w), w.store.locks().unwrap().len()), (0, 1));
+    };
+    // The false tip, near and far, at once and later.
+    chain.lock().unwrap().unreal = Some(103);
+    for (tip, secs) in [(143, 0), (5_000, 0), (5_001, 8_900)] {
+        at(&chain, tip, tip);
+        ago(secs);
+        run(&mut w, &mut c).await;
+        waits(&w);
+    }
+    // The time alone does not do it either.
+    chain.lock().unwrap().unreal = None;
+    at(&chain, 141, 141);
+    ago(9_000);
+    run(&mut w, &mut c).await;
+    waits(&w);
+    // Sent by an older build, or before the clock was set back: counted from now on.
+    at(&chain, 150, 150);
+    for change in [
+        "DELETE FROM pending_since",
+        "UPDATE pending_since SET secs = secs + 100000000",
+    ] {
+        sql(&chain, change);
+        run(&mut w, &mut c).await;
+        waits(&w);
+        let age = w
+            .store
+            .pending_age(&t.txid().unwrap(), i64::MAX / 2)
+            .unwrap();
+        let now = std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .unwrap()
+            .as_secs() as i64;
+        assert!((0..60).contains(&(now - (i64::MAX / 2 - age))), "{change}");
+        ago(8_900);
+        run(&mut w, &mut c).await;
+        waits(&w);
+    }
+    ago(9_000);
+    run(&mut w, &mut c).await;
+    assert_eq!(state(&w, &t).2, "expired");
+    assert_eq!((yec(&w), w.store.locks().unwrap().len()), (5 * YEC, 0));
+}
+
+/// A payment that is only in a block that was replaced: the node answers it from its index, at
+/// height -1. It expires.
+#[tokio::test]
+async fn a_payment_in_a_replaced_block() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let coin = pay(&w, 0, 5 * YEC, &[]);
+    chain.lock().unwrap().txs = vec![(101, coin.clone())];
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    let mut t = pay(&w, 1, 4 * YEC, &[out(&coin)]);
+    t.expiry_height = 142;
+    broadcast(&w, &t, &coin, -YEC);
+    // in the mempool of a node that is late to drop it: it stays
+    for (height, label) in [(0, ""), (u64::MAX, "expired")] {
+        chain.lock().unwrap().txs = vec![(101, coin.clone()), (height, t.clone())];
+        at(&chain, 150, 150);
+        run(&mut w, &mut c).await;
+        assert_eq!(state(&w, &t).1, height == 0, "{height}");
+        assert!(state(&w, &t).2.ends_with(label), "{height}");
+    }
+    assert_eq!((yec(&w), w.store.locks().unwrap().len()), (5 * YEC, 0));
+}
+
+/// A server that refuses a payment or its dry run, or fails on it, has the payment and may pass it
+/// on. The payment and its locks stay, and end as those of any other payment do.
+#[tokio::test]
+async fn a_refused_payment_is_held() {
+    let (ok, bad) = (Some(Ok("ok")), Some(Ok("change-floor")));
+    for way in ["yec", "yed", "private"] {
+        // the dry run's answer (None: a server without one), the send's
+        for (dry, send, mined) in [
+            (ok, Ok(-26), true),
+            (ok, Ok(-26), false),
+            (ok, Err(4), false),
+            (None, Err(3), false),
+            (None, Err(8), true),
+            (bad, Ok(0), true),
+            (bad, Ok(0), false),
+            (Some(Err(4)), Ok(0), false),
+        ] {
+            if way != "yed" || dry.is_some() {
+                refused(way, dry, send, mined).await;
+            }
+        }
+    }
+}
+
+async fn refused(
+    way: &str,
+    dry: Option<Result<&'static str, u32>>,
+    send: Result<i32, u32>,
+    mined: bool,
+) {
+    use yew_core::build::{yec_move, yec_send, yed_transfer};
+    use yew_core::gate::Validator;
+    const BRANCH: u32 = 0x19bd_2d2f;
+    let case = format!("{way}, dry run {dry:?}, send {send:?}, mined {mined}");
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    w.store.set_meta(sync::REGTEST_EXPIRY_WAIT, "9000").unwrap();
+    let coins = [0, 1, 2, 3].map(|i| (101, pay(&w, i, 5 * YEC, &[])));
+    chain.lock().unwrap().txs = coins.to_vec();
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    let all = yec(&w);
+    {
+        let mut c = chain.lock().unwrap();
+        (c.send, c.dry, c.node) = (Some(send), dry, 102);
+        c.methods.clear();
+    }
+    let yb = yew_core::net::YellowbackClient::connect(&listen(chain.clone())).await;
+    let mut v = match dry {
+        Some(_) => Validator::Remote(yb.unwrap()),
+        None => Validator::Absent,
+    };
+    let (e, inputs) = match way {
+        "yec" => {
+            let to = yew_core::keys::encode_p2pkh(Network::Regtest, &[7; 20]);
+            let p = yec_send::build_yec_send(&w, &to, YEC, false, true, 102, BRANCH).unwrap();
+            let r = yec_send::broadcast(&w, &mut c, &mut v, &p).await;
+            (r.unwrap_err(), p.inputs)
+        }
+        "yed" => {
+            w.store.upsert_utxo(&a_token(&w)).unwrap();
+            let to = yew_core::keys::encode_yellowback(Network::Regtest, &[7; 20]);
+            let p = yed_transfer::build_yed_transfer(&w, &[(to, 200)], 102, BRANCH).unwrap();
+            let r = yed_transfer::broadcast(&w, &mut c, &mut v, &p, None).await;
+            (r.unwrap_err(), [p.yed_inputs, p.yec_inputs].concat())
+        }
+        _ => {
+            let params = std::env::var("YEW_SAPLING_PARAMS").unwrap_or_else(|_| {
+                let home = std::env::var("HOME").unwrap();
+                match cfg!(target_os = "macos") {
+                    true => format!("{home}/Library/Application Support/ZcashParams"),
+                    false => format!("{home}/.zcash-params"),
+                }
+            });
+            let words = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong";
+            let to =
+                yew_core::shielded_keys::SaplingAccount::from_mnemonic(words, "", Network::Regtest);
+            let to = to.unwrap().default_address().1;
+            let p = yec_move::plan_shield_to(&w, &to, None, YEC, true, 102).unwrap();
+            let params = params.as_ref();
+            let r = yec_move::confirm_shield(&mut w, &mut c, &mut v, &p, params).await;
+            (r.err().unwrap(), p.inputs)
+        }
+    };
+    let (e, pending) = (e.to_string(), w.store.pending_txs().unwrap());
+    assert_eq!(pending.len(), 1, "{case}: {e}");
+    assert!(e.contains("A server may have this payment"), "{case}: {e}");
+    let (txid, raw, expiry) = &pending[0];
+    assert!(e.contains(&yew_core::tx::txid_hex(txid)), "{case}: {e}");
+    assert!(e.contains(&format!("after block {expiry}")), "{case}: {e}");
+    let sent = (chain.lock().unwrap().methods.iter()).any(|m| m == "SendTransaction");
+    let passed = dry.is_none_or(|d| d == Ok("ok"));
+    assert_eq!(sent, passed, "{case}: sent after a dry run that failed");
+    let held = |w: &Wallet| {
+        let locks = w.store.locks().unwrap();
+        let row = w.store.history_row(txid).unwrap();
+        !inputs.is_empty()
+            && (inputs.iter()).all(|i| locks.iter().any(|l| l.outpoint == i.outpoint))
+            && row.is_some_and(|r| r.pending)
+    };
+    assert!(held(&w), "{case}: at once");
+    // the stand-in cannot serve a transaction with a private part
+    if mined && way == "private" {
+        return;
+    }
+    // it was passed on all the same
+    if mined {
+        let t = Transaction::parse(raw).unwrap().0;
+        chain.lock().unwrap().txs.push((104, t));
+    }
+    at(&chain, 150, 150);
+    run(&mut w, &mut c).await;
+    if mined {
+        let r = w.store.history_row(txid).unwrap().unwrap();
+        assert_eq!((r.height, r.pending), (104, false), "{case}");
+        return;
+    }
+    assert!(held(&w), "{case}: before its time");
+    sql(&chain, "UPDATE pending_since SET secs = secs - 9100");
+    run(&mut w, &mut c).await;
+    assert!(!held(&w), "{case}: after its time");
+    assert_eq!(
+        (yec(&w), w.store.locks().unwrap().len()),
+        (all, 0),
+        "{case}"
+    );
+}
+
+/// An own payment that was seen in a block keeps its record and its locks while that block can be
+/// replaced. When the block is gone, or the server only stops showing the payment, it is pending
+/// again with the expiry and the locks it had, and ends as any pending payment does.
+#[tokio::test]
+async fn a_mined_payment_whose_block_is_replaced() {
+    for way in ["yec", "yed"] {
+        for replaced in [true, false] {
+            for again in [true, false] {
+                mined_and_not(way, replaced, again).await;
+            }
+        }
+    }
+}
+
+async fn mined_and_not(way: &str, replaced: bool, again: bool) {
+    use yew_core::build::{yec_send, yed_transfer};
+    use yew_core::gate::Validator;
+    const BRANCH: u32 = 0x19bd_2d2f;
+    let case = format!("{way}, replaced {replaced}, mined again {again}");
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    w.store.set_meta(sync::REGTEST_EXPIRY_WAIT, "9000").unwrap();
+    let coins = [0, 1, 2, 3].map(|i| (101, pay(&w, i, 5 * YEC, &[])));
+    chain.lock().unwrap().txs = coins.to_vec();
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    let all = yec(&w);
+    chain.lock().unwrap().send = Some(Ok(0));
+    let mut v = Validator::Absent;
+    let (raw, inputs) = if way == "yec" {
+        let to = yew_core::keys::encode_p2pkh(Network::Regtest, &[7; 20]);
+        let p = yec_send::build_yec_send(&w, &to, YEC, false, true, 102, BRANCH).unwrap();
+        yec_send::broadcast(&w, &mut c, &mut v, &p).await.unwrap();
+        (p.raw, p.inputs)
+    } else {
+        w.store.upsert_utxo(&a_token(&w)).unwrap();
+        let to = yew_core::keys::encode_yellowback(Network::Regtest, &[7; 20]);
+        let p = yed_transfer::build_yed_transfer(&w, &[(to, 200)], 102, BRANCH).unwrap();
+        chain.lock().unwrap().node = 102;
+        let yb = yew_core::net::YellowbackClient::connect(&listen(chain.clone())).await;
+        let mut v = Validator::Remote(yb.unwrap());
+        (yed_transfer::broadcast(&w, &mut c, &mut v, &p, None).await).unwrap();
+        (p.raw, [p.yed_inputs, p.yec_inputs].concat())
+    };
+    let t = Transaction::parse(&raw).unwrap().0;
+    let txid = t.txid().unwrap();
+    let spent: i64 = (inputs.iter().filter(|u| u.cents == 0))
+        .map(|u| u.value)
+        .sum();
+    let (record, locks) = (w.store.pending_txs().unwrap(), w.store.locks().unwrap());
+    assert_eq!((record.len(), locks.len()), (1, inputs.len()), "{case}");
+    let since = |chain: &Shared| -> i64 {
+        let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+        let file = rusqlite::Connection::open(path).unwrap();
+        let q = "SELECT secs FROM pending_since";
+        file.query_row(q, [], |r| r.get(0)).unwrap()
+    };
+    let sent_at = since(&chain);
+    // its coins are held, whatever the record says of it
+    let held = |w: &Wallet, what: &str, most: i64| {
+        let free = w.spendable_utxos().unwrap();
+        let offered = (inputs.iter()).any(|i| free.iter().any(|u| u.outpoint == i.outpoint));
+        assert!(!offered, "{case}, {what}: a coin of it is offered");
+        assert_eq!(w.store.locks().unwrap(), locks, "{case}, {what}");
+        assert!(yec(w) <= most, "{case}, {what}: {}", yec(w));
+    };
+    let pending = |w: &Wallet, what: &str| {
+        // without the coins it spends
+        held(w, what, all - spent);
+        assert_eq!(w.store.pending_txs().unwrap(), record, "{case}, {what}");
+        assert!(w.store.mined_txs().unwrap().is_empty(), "{case}, {what}");
+        assert!(state(w, &t).1, "{case}, {what}");
+    };
+    let mined = |w: &Wallet, height: u64, what: &str| {
+        held(w, what, all);
+        assert!(w.store.pending_txs().unwrap().is_empty(), "{case}, {what}");
+        let kept = vec![(txid, record[0].2, height)];
+        assert_eq!(w.store.mined_txs().unwrap(), kept, "{case}, {what}");
+        assert_eq!(state(w, &t).0, height, "{case}, {what}");
+    };
+    pending(&w, "sent");
+    chain.lock().unwrap().txs.push((104, t.clone()));
+    at(&chain, 104, 104);
+    run(&mut w, &mut c).await;
+    mined(&w, 104, "in block 104");
+    // block 104 is replaced and the payment is in the mempool again; or the server leaves it out
+    {
+        let mut c = chain.lock().unwrap();
+        c.txs.pop();
+        c.mem.push(t.clone());
+        if replaced {
+            c.salts.insert(104, 1);
+        }
+    }
+    at(&chain, 105, 105);
+    run(&mut w, &mut c).await;
+    pending(&w, "block 104 gone");
+    assert_eq!(since(&chain), sent_at, "{case}: the send time");
+    if again {
+        {
+            let mut c = chain.lock().unwrap();
+            c.mem.clear();
+            c.txs.push((106, t.clone()));
+        }
+        at(&chain, 110, 110);
+        run(&mut w, &mut c).await;
+        mined(&w, 106, "in block 106");
+        // its time is over, but its block is not deep enough
+        sql(&chain, "UPDATE pending_since SET secs = secs - 9100");
+        at(&chain, 205, 205);
+        run(&mut w, &mut c).await;
+        mined(&w, 106, "99 blocks on it");
+        // deep enough, but its time is not over: a height is the server's word
+        sql(&chain, "UPDATE pending_since SET secs = secs + 9100");
+        at(&chain, 206, 206);
+        run(&mut w, &mut c).await;
+        mined(&w, 106, "before its time");
+        sql(&chain, "UPDATE pending_since SET secs = secs - 9100");
+        run(&mut w, &mut c).await;
+        assert!(w.store.mined_txs().unwrap().is_empty(), "{case}: buried");
+        assert!(w.store.locks().unwrap().is_empty(), "{case}: buried");
+        let row = state(&w, &t);
+        assert_eq!((row.0, row.1), (106, false), "{case}");
+        return;
+    }
+    // never mined: it ends by the rule of a pending payment
+    chain.lock().unwrap().mem.clear();
+    at(&chain, 160, 160);
+    run(&mut w, &mut c).await;
+    pending(&w, "before its time");
+    sql(&chain, "UPDATE pending_since SET secs = secs - 9100");
+    run(&mut w, &mut c).await;
+    assert_eq!(state(&w, &t).2, "expired", "{case}");
+    let left = (
+        w.store.pending_txs().unwrap().len(),
+        w.store.locks().unwrap(),
+    );
+    assert_eq!(left, (0, vec![]), "{case}");
+    if way == "yec" {
+        assert_eq!(yec(&w), all, "{case}");
+    }
+}
+
+/// The record of a mined payment goes back with its row, in the same write: a sync that stops right
+/// after it leaves both. The payment's block is gone, or the server lists it in no block.
+#[tokio::test]
+async fn a_row_and_its_record_go_back_together() {
+    for listed in [false, true] {
+        let (mut w, mut c, chain, t) = mined(104).await;
+        {
+            let mut c = chain.lock().unwrap();
+            c.txs.pop();
+            c.salts.insert(104, 1);
+            if listed {
+                let address = w.addresses().unwrap()[1].address_s.clone();
+                c.bulk.insert(address, vec![Chain::raw(u64::MAX, &t)]);
+            }
+        }
+        at(&chain, 105, 105);
+        for stop in 1.. {
+            {
+                let mut c = chain.lock().unwrap();
+                (c.requests, c.stop) = (0, stop);
+            }
+            let done = sync::sync(&mut w, &mut c, None).await.is_ok();
+            let pending = state(&w, &t).1;
+            let records = (
+                w.store.pending_txs().unwrap().len(),
+                w.store.mined_txs().unwrap().len(),
+            );
+            let case = format!("listed {listed}, stop {stop}, pending {pending}");
+            assert_eq!(records, if pending { (1, 0) } else { (0, 1) }, "{case}");
+            assert_eq!(w.store.locks().unwrap().len(), 1, "{case}");
+            assert!(!done, "{case}: no stop came after the row was set back");
+            if pending {
+                break;
+            }
+        }
+    }
+}
+
+/// An older build sets a row back to pending and does not know the record: this build puts the
+/// record back, and the payment ends as any pending one does.
+#[tokio::test]
+async fn a_row_set_back_by_an_older_build() {
+    let (mut w, mut c, chain, t) = mined(104).await;
+    let row = w.store.history_row(&t.txid().unwrap()).unwrap().unwrap();
+    w.store
+        .upsert_history(&HistoryRow {
+            height: 0,
+            pending: true,
+            ..row
+        })
+        .unwrap();
+    chain.lock().unwrap().txs.pop();
+    at(&chain, 105, 105);
+    run(&mut w, &mut c).await;
+    assert!(w.store.mined_txs().unwrap().is_empty());
+    let record = w.store.pending_txs().unwrap();
+    assert_eq!((record.len(), record[0].2), (1, 142));
+    assert_eq!(w.store.locks().unwrap().len(), 1);
+    at(&chain, 150, 150);
+    run(&mut w, &mut c).await;
+    assert_eq!(state(&w, &t).2, "expired");
+    assert_eq!((yec(&w), w.store.locks().unwrap().len()), (5 * YEC, 0));
+}
+
+/// A wallet whose payment (expiry 142) was seen in a block at `height`: one record, one lock.
+async fn mined(height: u64) -> (Wallet, CompactClient, Shared, Transaction) {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let coin = pay(&w, 0, 5 * YEC, &[]);
+    chain.lock().unwrap().txs = vec![(101, coin.clone())];
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    let mut t = pay(&w, 1, 4 * YEC, &[out(&coin)]);
+    t.expiry_height = 142;
+    broadcast(&w, &t, &coin, -YEC);
+    chain.lock().unwrap().txs.push((height, t.clone()));
+    at(&chain, height, height);
+    run(&mut w, &mut c).await;
+    let kept = w.store.mined_txs().unwrap();
+    assert_eq!(kept, [(t.txid().unwrap(), 142, height)]);
+    assert_eq!(w.store.locks().unwrap().len(), 1);
+    (w, c, chain, t)
+}
+
+/// Only a status code says that a server does not have a payment; a text that reads like it, or
+/// holds the node's code somewhere, does not.
+#[tokio::test]
+async fn an_answer_that_reads_like_not_found() {
+    let node = "-5: No such mempool or blockchain transaction. Use gettransaction for wallet transactions.";
+    for (answer, gone) in [
+        (
+            Some((14, "dial tcp: lookup ycashd-5.ycash.svc: no such host")),
+            false,
+        ),
+        (Some((2, "lookup ycashd-5: no such host")), false),
+        (
+            Some((2, "No such mempool or blockchain transaction")),
+            false,
+        ),
+        (Some((13, node)), false),
+        (Some((14, node)), false),
+        (Some((2, node)), true),
+        (Some((5, "")), true),
+    ] {
+        let (mut w, mut c, chain) = wallet(100, true).await;
+        let coin = pay(&w, 0, 5 * YEC, &[]);
+        chain.lock().unwrap().txs = vec![(101, coin.clone())];
+        at(&chain, 102, 102);
+        run(&mut w, &mut c).await;
+        let mut t = pay(&w, 1, 4 * YEC, &[out(&coin)]);
+        t.expiry_height = 142;
+        broadcast(&w, &t, &coin, -YEC);
+        chain.lock().unwrap().get_tx = answer;
+        at(&chain, 150, 150);
+        run(&mut w, &mut c).await;
+        let held = (state(&w, &t).1, w.store.locks().unwrap().len());
+        assert_eq!(held, (!gone, usize::from(!gone)), "{answer:?}");
+    }
+}
+
+/// Two previews of one coin: the confirm of the second is refused while the first payment has the
+/// coin, and that payment keeps its lock and its expiry.
+#[tokio::test]
+async fn a_coin_in_two_previews() {
+    use yew_core::build::yec_send;
+    use yew_core::gate::Validator;
+    const BRANCH: u32 = 0x19bd_2d2f;
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    w.store.set_meta(sync::REGTEST_EXPIRY_WAIT, "9000").unwrap();
+    let coin = pay(&w, 0, 5 * YEC, &[]);
+    chain.lock().unwrap().txs = vec![(101, coin.clone())];
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    let to = yew_core::keys::encode_p2pkh(Network::Regtest, &[7; 20]);
+    let early = yec_send::build_yec_send(&w, &to, YEC, false, true, 102, BRANCH).unwrap();
+    at(&chain, 130, 130);
+    run(&mut w, &mut c).await;
+    let late = yec_send::build_yec_send(&w, &to, 2 * YEC, false, true, 130, BRANCH).unwrap();
+    assert!(late.expiry_height > early.expiry_height);
+    chain.lock().unwrap().send = Some(Err(14));
+    let mut v = Validator::Absent;
+    (yec_send::broadcast(&w, &mut c, &mut v, &late).await).unwrap_err();
+    let (record, locks) = (w.store.pending_txs().unwrap(), w.store.locks().unwrap());
+    assert_eq!((record.len(), locks.len()), (1, 1));
+    assert_eq!(locks[0].expiry_height, u64::from(late.expiry_height));
+    let sends = |chain: &Shared| {
+        let c = chain.lock().unwrap();
+        c.methods.iter().filter(|m| *m == "SendTransaction").count()
+    };
+    let before = sends(&chain);
+    let e = yec_send::broadcast(&w, &mut c, &mut v, &early).await;
+    let e = e.unwrap_err().to_string();
+    assert!(e.contains("another payment that is pending"), "{e}");
+    assert!(e.contains(&yew_core::tx::txid_hex(&late.txid)), "{e}");
+    assert_eq!(sends(&chain), before, "the second payment was sent");
+    assert_eq!(w.store.pending_txs().unwrap(), record);
+    assert_eq!(w.store.locks().unwrap(), locks);
+    assert!(w.store.history_row(&early.txid).unwrap().is_none());
+    // past the expiry of the one that was refused: the coin is still the first one's
+    sql(&chain, "UPDATE pending_since SET secs = secs - 9100");
+    at(&chain, 150, 150);
+    run(&mut w, &mut c).await;
+    assert_eq!(w.store.locks().unwrap(), locks);
+    assert!(w.spendable_utxos().unwrap().is_empty());
+    // the same payment again is not another one
+    let e = yec_send::broadcast(&w, &mut c, &mut v, &late).await;
+    assert!(e.unwrap_err().to_string().contains("status unknown"));
+    assert_eq!(w.store.locks().unwrap(), locks);
+}
+
+const VAULT_BRANCH: u32 = 0x6d5b_7a31;
+
+/// The validator of a server with a dry run (`dry`), or of one without.
+async fn validator(chain: &Shared, dry: bool) -> yew_core::gate::Validator {
+    use yew_core::gate::Validator;
+    if !dry {
+        return Validator::Absent;
+    }
+    let yb = yew_core::net::YellowbackClient::connect(&listen(chain.clone())).await;
+    Validator::Remote(yb.unwrap())
+}
+
+/// `inputs` are locked for the one payment that has a record, until `expiry`.
+fn recorded(w: &Wallet, inputs: &[OutPoint], expiry: u32, case: &str) {
+    let (record, locks) = (w.store.pending_txs().unwrap(), w.store.locks().unwrap());
+    assert_eq!(record.len(), 1, "{case}");
+    assert_eq!(record[0].2, u64::from(expiry), "{case}");
+    let reason = format!("spent-by:{}", yew_core::tx::txid_hex(&record[0].0));
+    assert!(!inputs.is_empty(), "{case}");
+    for i in inputs {
+        let lock = locks.iter().find(|l| l.outpoint == *i);
+        let lock = lock.unwrap_or_else(|| panic!("{case}: an input is not locked"));
+        assert_eq!(
+            (&lock.reason, lock.expiry_height),
+            (&reason, u64::from(expiry)),
+            "{case}"
+        );
+    }
+    let row = w.store.history_row(&record[0].0).unwrap();
+    assert!(row.is_some_and(|r| r.pending), "{case}");
+}
+
+fn sent(chain: &Shared) -> bool {
+    let c = chain.lock().unwrap();
+    c.methods.iter().any(|m| m == "SendTransaction")
+}
+
+/// A send from a post-quantum address: recorded with its coins locked before the server has it,
+/// whatever the server answers; a dry run that reports a Yellowback fee stops it.
+#[tokio::test]
+async fn a_post_quantum_send_at_the_server() {
+    use yew_core::build::pq_send;
+    // the dry run's verdict (None: a server without one) and fee, the send's answer
+    for (dry, fee, send) in [
+        (Some(Ok("ok")), 0, Ok(0)),
+        (Some(Ok("ok")), 0, Err(4)),
+        (Some(Ok("ok")), 7, Ok(0)),
+        (Some(Ok("change-floor")), 0, Ok(0)),
+        (None, 0, Ok(-26)),
+    ] {
+        let case = format!("dry run {dry:?}, fee {fee}, send {send:?}");
+        let (mut w, mut c, chain) = wallet(100, true).await;
+        chain.lock().unwrap().txs = vec![(101, pay_pq(&w, 0, 5 * YEC))];
+        at(&chain, 102, 102);
+        run(&mut w, &mut c).await;
+        {
+            let mut c = chain.lock().unwrap();
+            (c.send, c.dry, c.dry_fee, c.node) = (Some(send), dry, fee, 102);
+            c.methods.clear();
+        }
+        let mut v = validator(&chain, dry.is_some()).await;
+        let to = yew_core::keys::encode_p2pkh(Network::Regtest, &[7; 20]);
+        let from = pq_address(&w, 0);
+        let p = pq_send::build_pq_send(&w, &from, &to, YEC, 102, VAULT_BRANCH).unwrap();
+        let r = pq_send::broadcast(&w, &mut c, &mut v, &p, None).await;
+        let e = r.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        let passes = dry.is_none_or(|d| d == Ok("ok")) && fee == 0;
+        assert_eq!(r.is_ok(), passes && send == Ok(0), "{case}: {e}");
+        assert_eq!(sent(&chain), passes, "{case}: {e}");
+        assert_eq!(e.contains("Yellowback fee"), fee != 0, "{case}: {e}");
+        let inputs: Vec<OutPoint> = p.inputs.iter().map(|u| u.outpoint).collect();
+        recorded(&w, &inputs, p.expiry_height, &case);
+    }
+}
+
+/// A mint's main transaction: its funding and its carrier are locked for it before the server has
+/// it, whatever the server answers.
+#[tokio::test]
+async fn a_mint_at_the_server() {
+    use yew_core::build::mint;
+    use yew_core::coins::{Utxo, UtxoClass};
+    for send in [Ok(0), Err(4), Ok(-26)] {
+        let case = format!("send {send:?}");
+        let (mut w, mut c, chain) = wallet(100, true).await;
+        let a = w.addresses().unwrap();
+        let row = MintRow {
+            state: MintState::CarrierConfirmed,
+            carrier_hash160: a[6].hash160,
+            owner_hash160: a[0].hash160,
+            owner: Some(w.pq_owner_id(a[0].index)),
+            ..carrier([0; 32], 140)
+        };
+        let (_, redeem, _) = mint::carrier_of(&w, &row).unwrap();
+        // the transaction that made the carrier
+        let mut made = pay(&w, 7, 1, &[]);
+        made.vout[0] = TxOut {
+            value: yew_core::params::CARRIER_VALUE,
+            script_pubkey: script::p2sh_of(&redeem),
+        };
+        let mut txs = [0, 1].map(|i| (101, pay(&w, i, 5 * YEC, &[]))).to_vec();
+        txs.push((101, made.clone()));
+        chain.lock().unwrap().txs = txs;
+        at(&chain, 102, 102);
+        run(&mut w, &mut c).await;
+        let row = MintRow {
+            carrier_txid: made.txid().unwrap(),
+            ..row
+        };
+        let id = w.store.insert_mint(&row).unwrap();
+        let carrier_out = out(&made);
+        w.store
+            .upsert_utxo(&Utxo {
+                outpoint: carrier_out,
+                address: String::new(),
+                script: script::p2sh_of(&redeem),
+                value: yew_core::params::CARRIER_VALUE,
+                height: 101,
+                class: UtxoClass::Carrier,
+                cents: 0,
+            })
+            .unwrap();
+        {
+            let mut c = chain.lock().unwrap();
+            (c.send, c.node, c.info_height) = (Some(send), 102, 102);
+            c.methods.clear();
+        }
+        let mut v = validator(&chain, true).await;
+        let r = mint::finish(&w, &mut c, &mut v, id, 102, VAULT_BRANCH, None).await;
+        let e = r.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        assert_eq!(r.is_ok(), send == Ok(0), "{case}: {e}");
+        assert!(sent(&chain), "{case}: {e}");
+        let record = w.store.pending_txs().unwrap();
+        assert_eq!(record.len(), 1, "{case}: {e}");
+        let t = Transaction::parse(&record[0].1).unwrap().0;
+        let inputs: Vec<OutPoint> = t.vin.iter().map(|i| i.prevout).collect();
+        assert!(inputs.len() > 1 && inputs.contains(&carrier_out), "{case}");
+        recorded(&w, &inputs, 140, &case);
+    }
+}
+
+/// A claim's main transaction: the dry run is given the cents the plan burns, and the tokens, the
+/// funding and the carrier are locked for it before the server has it.
+#[tokio::test]
+async fn a_claim_at_the_server() {
+    use yew_core::build::mint;
+    use yew_core::coins::Utxo;
+    // the cents the node finds burned, the send's answer
+    for (burned, send) in [(10_000, Ok(0)), (10_000, Err(4)), (0, Ok(0))] {
+        let case = format!("burned {burned}, send {send:?}");
+        let (mut w, mut c, chain) = wallet(100, true).await;
+        let a = w.addresses().unwrap();
+        let vault = vault_at(&w, 9);
+        let row = MintRow {
+            kind: MintKind::Claim,
+            state: MintState::CarrierConfirmed,
+            carrier_hash160: a[6].hash160,
+            owner_hash160: a[0].hash160,
+            owner: Some(w.pq_owner_id(a[0].index)),
+            vault_txid: [9; 32],
+            lock_height: vault.lock_height as u32,
+            claim_height: vault.claim_height as u32,
+            collateral_zat: vault.collateral_zat,
+            ..carrier([0; 32], 140)
+        };
+        let (_, redeem, _) = mint::carrier_of(&w, &row).unwrap();
+        let mut made = pay(&w, 7, 1, &[]);
+        made.vout[0] = TxOut {
+            value: yew_core::params::CARRIER_VALUE,
+            script_pubkey: script::p2sh_of(&redeem),
+        };
+        let mut txs = [0, 1].map(|i| (101, pay(&w, i, 5 * YEC, &[]))).to_vec();
+        txs.push((101, made.clone()));
+        chain.lock().unwrap().txs = txs;
+        at(&chain, 102, 102);
+        run(&mut w, &mut c).await;
+        let row = MintRow {
+            carrier_txid: made.txid().unwrap(),
+            ..row
+        };
+        let id = w.store.insert_mint(&row).unwrap();
+        w.store
+            .upsert_utxo(&Utxo {
+                outpoint: out(&made),
+                address: String::new(),
+                script: script::p2sh_of(&redeem),
+                value: yew_core::params::CARRIER_VALUE,
+                height: 101,
+                class: yew_core::coins::UtxoClass::Carrier,
+                cents: 0,
+            })
+            .unwrap();
+        let token = Utxo {
+            cents: 10_000,
+            ..a_token(&w)
+        };
+        w.store.upsert_utxo(&token).unwrap();
+        {
+            let mut c = chain.lock().unwrap();
+            (c.vault, c.node, c.info_height) = (Some(vault), 102, 102);
+            (c.send, c.dry_burned) = (Some(send), burned);
+            c.methods.clear();
+        }
+        let mut v = validator(&chain, true).await;
+        let r = mint::finish(&w, &mut c, &mut v, id, 102, VAULT_BRANCH, None).await;
+        let e = r.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        assert_eq!(r.is_ok(), burned != 0 && send == Ok(0), "{case}: {e}");
+        assert_eq!(sent(&chain), burned != 0, "{case}: {e}");
+        let record = w.store.pending_txs().unwrap();
+        assert_eq!(record.len(), 1, "{case}: {e}");
+        let t = Transaction::parse(&record[0].1).unwrap().0;
+        // all but the vault, which is not this wallet's to lock
+        let inputs: Vec<OutPoint> = (t.vin.iter().map(|i| i.prevout))
+            .filter(|o| o.txid != [9; 32])
+            .collect();
+        assert!(inputs.contains(&out(&made)) && inputs.contains(&token.outpoint));
+        assert_eq!(inputs.len() + 1, t.vin.len(), "{case}");
+        recorded(&w, &inputs, 140, &case);
+    }
+}
+
+/// A redeem: the dry run is given the cents the plan burns, and the vault and the tokens are
+/// locked for it before the server has it.
+#[tokio::test]
+async fn a_redeem_at_the_server() {
+    use yew_core::build::redeem;
+    use yew_core::coins::{Utxo, UtxoClass};
+    // the cents the node finds burned (None: the plan's), the send's answer
+    for (burned, send) in [(None, Ok(0)), (None, Err(4)), (Some(0), Ok(0))] {
+        let case = format!("burned {burned:?}, send {send:?}");
+        let (mut w, mut c, chain) = wallet(100, true).await;
+        at(&chain, 102, 102);
+        run(&mut w, &mut c).await;
+        let vault = vault_at(&w, 9);
+        let row = vault_row(&w, &vault, "ACTIVE", 102);
+        w.store.upsert_vault(&row).unwrap();
+        w.store
+            .upsert_utxo(&Utxo {
+                outpoint: OutPoint {
+                    txid: row.txid,
+                    n: 0,
+                },
+                address: String::new(),
+                script: yew_core::keys::unhex(&vault.script_pub_key).unwrap(),
+                value: vault.collateral_zat,
+                height: 90,
+                class: UtxoClass::Vault,
+                cents: 0,
+            })
+            .unwrap();
+        let token = Utxo {
+            cents: 10_000,
+            ..a_token(&w)
+        };
+        w.store.upsert_utxo(&token).unwrap();
+        {
+            let mut c = chain.lock().unwrap();
+            (c.vault, c.node, c.info_height) = (Some(vault), 102, 102);
+        }
+        let mut v = validator(&chain, true).await;
+        let yb = v.client_mut().unwrap();
+        let p = (redeem::build_redeem(&w, yb, &row.txid, 102, VAULT_BRANCH).await).unwrap();
+        assert_eq!(p.burn_cents, 10_000, "{case}");
+        {
+            let mut c = chain.lock().unwrap();
+            c.dry_burned = burned.unwrap_or(p.burn_cents as i64);
+            c.send = Some(send);
+            c.methods.clear();
+        }
+        let r = redeem::broadcast(&w, &mut c, &mut v, &p).await;
+        let e = r.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        assert_eq!(r.is_ok(), burned.is_none() && send == Ok(0), "{case}: {e}");
+        assert_eq!(sent(&chain), burned.is_none(), "{case}: {e}");
+        let vault_out = OutPoint {
+            txid: row.txid,
+            n: 0,
+        };
+        recorded(&w, &[token.outpoint, vault_out], p.expiry_height, &case);
+    }
+}
+
+/// The release of a VOID vault: nothing is burned, and the vault is locked for it before the
+/// server has it.
+#[tokio::test]
+async fn a_void_release_at_the_server() {
+    use yew_core::build::redeem;
+    // the cents the node finds burned, the send's answer
+    for (burned, send) in [(0, Ok(0)), (0, Err(4)), (0, Ok(-26)), (7, Ok(0))] {
+        let case = format!("burned {burned}, send {send:?}");
+        let (mut w, mut c, chain) = wallet(100, true).await;
+        at(&chain, 102, 102);
+        run(&mut w, &mut c).await;
+        let vault = rpc::YedVault {
+            status: "VOID".into(),
+            ..vault_at(&w, 9)
+        };
+        let row = vault_row(&w, &vault, "VOID", 102);
+        w.store.upsert_vault(&row).unwrap();
+        let vault_out = OutPoint {
+            txid: row.txid,
+            n: 0,
+        };
+        w.store
+            .upsert_utxo(&yew_core::coins::Utxo {
+                outpoint: vault_out,
+                address: String::new(),
+                script: yew_core::keys::unhex(&vault.script_pub_key).unwrap(),
+                value: vault.collateral_zat,
+                height: 90,
+                class: yew_core::coins::UtxoClass::Vault,
+                cents: 0,
+            })
+            .unwrap();
+        {
+            let mut c = chain.lock().unwrap();
+            (c.vault, c.node, c.info_height) = (Some(vault), 102, 102);
+            (c.dry_burned, c.send) = (burned, Some(send));
+        }
+        let mut v = validator(&chain, true).await;
+        let yb = v.client_mut().unwrap();
+        let p = (redeem::build_redeem(&w, yb, &row.txid, 102, VAULT_BRANCH).await).unwrap();
+        assert_eq!((p.kind, p.burn_cents), ("release", 0), "{case}");
+        chain.lock().unwrap().methods.clear();
+        let r = redeem::broadcast(&w, &mut c, &mut v, &p).await;
+        let e = r.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        assert_eq!(r.is_ok(), burned == 0 && send == Ok(0), "{case}: {e}");
+        assert_eq!(sent(&chain), burned == 0, "{case}: {e}");
+        recorded(&w, &[vault_out], p.expiry_height, &case);
+    }
+}
+
+/// The release of a claim's intent or of an owner's residual, the move of a released residual's
+/// coin, and the move of any own post-quantum coin: nothing is burned, and the wallet's coins are
+/// locked for it before the server has it.
+#[tokio::test]
+async fn a_release_at_the_server() {
+    use yew_core::build::release::{self, ReleaseKind};
+    use yew_core::store::IntentRow;
+    for way in ["claimant", "residual", "residual's coin", "coin"] {
+        // the cents the node finds burned, the send's answer
+        for (burned, send) in [(0, Ok(0)), (0, Err(4)), (7, Ok(0))] {
+            let case = format!("{way}, burned {burned}, send {send:?}");
+            let (mut w, mut c, chain) = wallet(100, true).await;
+            // the coin at the vault owner's key: the output of a release
+            let coin = pay_pq(&w, 0, 5 * YEC);
+            let mut txs = vec![(101, pay(&w, 1, 5 * YEC, &[]))];
+            if way.ends_with("coin") {
+                txs = vec![(101, coin.clone())];
+            }
+            chain.lock().unwrap().txs = txs;
+            at(&chain, 102, 102);
+            run(&mut w, &mut c).await;
+            let recipient = match way {
+                "claimant" => script::p2pkh_script(&w.addresses().unwrap()[2].hash160),
+                _ => coin.vout[0].script_pubkey.clone(),
+            };
+            let vault = yew_core::keys::unhex(&vault_at(&w, 9).script_pub_key).unwrap();
+            let terms = yew_core::vault::parse_vault(&vault).unwrap();
+            let intent = yew_core::vault::intent_for(&terms, &vault, &recipient);
+            let moved = way == "residual's coin";
+            let row = IntentRow {
+                outpoint: OutPoint {
+                    txid: [8; 32],
+                    n: 0,
+                },
+                vault_txid: [9; 32],
+                role: String::from(if way == "claimant" { way } else { "residual" }),
+                value: 5 * YEC,
+                recipient_script: recipient,
+                intent_script: yew_core::vault::build_intent(&intent).unwrap(),
+                delay: intent.delay,
+                height: 90,
+                state: match moved {
+                    true => IntentState::Released,
+                    false => IntentState::Pending,
+                },
+                spend_txid: if moved { out(&coin).txid } else { [0; 32] },
+                pq_spend_txid: [0; 32],
+                note: String::new(),
+                refund: Default::default(),
+            };
+            let named = if way == "coin" {
+                out(&coin)
+            } else {
+                w.store.upsert_intent(&row).unwrap();
+                row.outpoint
+            };
+            {
+                let mut c = chain.lock().unwrap();
+                (c.send, c.dry_burned, c.node) = (Some(send), burned, 102);
+                c.methods.clear();
+            }
+            let mut v = validator(&chain, true).await;
+            let p = w.release_preview(&named, 102, VAULT_BRANCH).unwrap();
+            let kind = match way.ends_with("coin") {
+                true => ReleaseKind::PqSweep,
+                false => ReleaseKind::Release,
+            };
+            assert_eq!(p.kind, kind, "{case}");
+            let r = release::broadcast(&w, &mut c, &mut v, &p, None).await;
+            let e = r.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+            assert_eq!(r.is_ok(), burned == 0 && send == Ok(0), "{case}: {e}");
+            assert_eq!(sent(&chain), burned == 0, "{case}: {e}");
+            // all but the intent, which is not a coin of this wallet
+            let t = Transaction::parse(&p.raw).unwrap().0;
+            let inputs: Vec<OutPoint> = (t.vin.iter().map(|i| i.prevout))
+                .filter(|o| *o != row.outpoint)
+                .collect();
+            recorded(&w, &inputs, p.expiry_height, &case);
+            assert!(w.spendable_utxos().unwrap().is_empty(), "{case}");
+            if way != "coin" {
+                let now = w.store.intent(&row.outpoint).unwrap().unwrap();
+                let (state, spend, pq_spend) = match moved {
+                    true => (IntentState::Released, row.spend_txid, p.txid),
+                    false => (IntentState::Releasing, p.txid, [0; 32]),
+                };
+                assert_eq!(now.state, state, "{case}");
+                assert_eq!((now.spend_txid, now.pq_spend_txid), (spend, pq_spend));
+            }
+        }
+    }
+}
+
+/// A token of 500 cents of this wallet.
+fn a_token(w: &Wallet) -> yew_core::coins::Utxo {
+    yew_core::coins::Utxo {
+        outpoint: OutPoint {
+            txid: [6; 32],
+            n: 1,
+        },
+        address: String::new(),
+        script: script::p2pkh_script(&w.addresses().unwrap()[4].hash160),
+        value: yew_core::params::TOKEN_VALUE,
+        height: 101,
+        class: yew_core::coins::UtxoClass::Token,
+        cents: 500,
+    }
+}
+
+/// The browser's preview fields, as they are built there.
+#[allow(dead_code)]
+#[path = "../../web/core-wasm/src/dto.rs"]
+mod web_dto;
+
+/// What the server was given holds no signature and no proof.
+fn unsigned(raw: &[u8]) {
+    let t = Transaction::parse(raw).unwrap().0;
+    assert!(!t.vin.is_empty());
+    assert!(t.vin.iter().all(|i| i.script_sig.is_empty()), "a signature");
+    assert!(!t.shielded.any(), "a proof");
+}
+
+/// A YED preview through the app's calls: the server gets nothing it can pass on, no coin is held,
+/// an unknown input refuses it, and what is sent needs the node's full yes.
+#[test]
+fn a_yed_preview() {
+    use yew_core::api;
+    let (w, dir) = unsynced();
+    let (file, me) = (
+        dir.0.to_str().unwrap().to_string(),
+        &w.addresses().unwrap()[1],
+    );
+    let token = pay(&w, 1, yew_core::params::TOKEN_VALUE, &[]);
+    let listed = rpc::YedToken {
+        txid: yew_core::tx::txid_hex(&token.txid().unwrap()),
+        cents: 500,
+        value_zat: yew_core::params::TOKEN_VALUE,
+        height: 101,
+        address: me.address_s.clone(),
+        ..Default::default()
+    };
+    let chain: Shared = Arc::new(Mutex::new(Chain {
+        tip: 102,
+        index: 102,
+        node: 102,
+        states: true,
+        send: Some(Ok(0)),
+        tokens: vec![listed],
+        txs: vec![(101, token), (101, pay(&w, 0, 5 * YEC, &[]))],
+        _dir: dir,
+        ..Default::default()
+    }));
+    let server = listen(chain.clone());
+    let at = format!("{}:{}", server.host, server.port);
+    let regtest = api::NetworkId::Regtest;
+    let words = Some(WORDS.to_string());
+    api::create_wallet(
+        words,
+        String::new(),
+        Some(5),
+        regtest,
+        at,
+        true,
+        None,
+        file.clone(),
+    )
+    .unwrap();
+    let store = format!("{file}/yew-regtest.sqlite");
+    let store = Wallet::open(&store, Network::Regtest, WORDS, "", Some(5)).unwrap();
+    let nothing_held = |what: &str| {
+        assert!(
+            store.store.pending_txs().unwrap().is_empty(),
+            "{what}: a record"
+        );
+        assert!(store.store.locks().unwrap().is_empty(), "{what}: a lock");
+        let sent = chain
+            .lock()
+            .unwrap()
+            .methods
+            .iter()
+            .any(|m| m == "SendTransaction");
+        assert!(!sent, "{what}: sent");
+    };
+    let preview = || {
+        let to = yew_core::keys::encode_yellowback(Network::Regtest, &[7; 20]);
+        let to = api::Recipient {
+            address: to,
+            cents: 200,
+        };
+        api::send_yed_preview(vec![to]).unwrap()
+    };
+    let p = preview();
+    assert!(p.dry_run.accepted, "{:?}", p.dry_run);
+    assert!(!p.dry_run.valid, "the node's own word");
+    unsigned(&chain.lock().unwrap().dry_raw);
+    nothing_held("a preview");
+    // the node does not have an input
+    chain.lock().unwrap().dry_unknown = true;
+    let refused = preview();
+    assert!(!refused.dry_run.accepted, "an unknown input");
+    let e = api::send_yed_confirm(refused.preview_id, None).unwrap_err();
+    assert_eq!(e.kind, api::ErrorKind::PreviewExpired, "{}", e.message);
+    nothing_held("a refused preview");
+    // a preview's yes is not enough for what is sent
+    {
+        let mut c = chain.lock().unwrap();
+        (c.dry_unknown, c.dry_invalid) = (false, true);
+    }
+    let p = preview();
+    assert!(p.dry_run.accepted);
+    let e = api::send_yed_confirm(p.preview_id, None).map(|r| r.txid);
+    let e = e
+        .expect_err("sent though the node finds it invalid")
+        .message;
+    assert!(e.contains("valid false"), "{e}");
+    let sent = chain
+        .lock()
+        .unwrap()
+        .methods
+        .iter()
+        .any(|m| m == "SendTransaction");
+    assert!(!sent, "sent though the node finds it invalid");
+    assert_eq!(store.store.pending_txs().unwrap().len(), 1, "it is held");
+    api::lock();
+}
+
+/// The browser's preview: the same call, and the same judgement of the answer.
+#[tokio::test]
+async fn a_yed_preview_in_the_browser() {
+    use yew_core::build::yed_transfer;
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    chain.lock().unwrap().txs = vec![(101, pay(&w, 0, 5 * YEC, &[]))];
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    w.store.upsert_utxo(&a_token(&w)).unwrap();
+    let to = yew_core::keys::encode_yellowback(Network::Regtest, &[7; 20]);
+    let p = yed_transfer::build_yed_transfer(&w, &[(to, 200)], 102, 0x19bd_2d2f).unwrap();
+    let mut yb = yew_core::net::YellowbackClient::connect(&listen(chain.clone()))
+        .await
+        .unwrap();
+    for unknown in [false, true] {
+        chain.lock().unwrap().dry_unknown = unknown;
+        let a = yed_transfer::preview_dry_run(&mut yb, &p).await.unwrap();
+        unsigned(&chain.lock().unwrap().dry_raw);
+        let shown = web_dto::yed_preview("id".into(), &p, &a).dry_run;
+        assert_eq!((shown.valid, shown.accepted), (false, !unknown));
+    }
+    assert!(w.store.pending_txs().unwrap().is_empty(), "a record");
+    assert!(w.store.locks().unwrap().is_empty(), "a lock");
+    // `send_yed_preview` runs in a browser only: that both ask through this one call is read here
+    for (name, source) in [
+        ("app", include_str!("../src/api.rs")),
+        ("web", include_str!("../../web/core-wasm/src/lib.rs")),
+    ] {
+        let f = source.split("fn send_yed_preview(").nth(1).unwrap();
+        let f = &f[..f.find("\n}\n").unwrap()];
+        assert!(f.contains("yed_transfer::preview_dry_run("), "{name}");
+        assert!(
+            f.contains("dry_run.accepted {"),
+            "{name}: a refused preview is kept"
+        );
+        assert!(
+            f.contains("previews.remove("),
+            "{name}: an earlier one is kept"
+        );
+        for call in [
+            "validate_raw",
+            "send_transaction",
+            "broadcast",
+            "gate::dry_run",
+        ] {
+            assert!(!f.contains(call), "{name}: {call}");
+        }
+    }
+}
+
+/// `Cancelled`, and `Released` by another party, are one node's word: the next one that lists the
+/// intent makes it `Pending` again, until the history has its spend.
+#[tokio::test]
+async fn a_concluded_intent_is_asked_for_again() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    let mut yb = yew_core::net::YellowbackClient::connect(&listen(chain.clone()))
+        .await
+        .unwrap();
+    let terms = VaultTerms {
+        attestor_set_id: [0; 32],
+        claim_delay: 10,
+        grace: 0,
+    };
+    let outpoint = OutPoint {
+        txid: [8; 32],
+        n: 1,
+    };
+    let listed = rpc::YedVaultIntent {
+        txid: yew_core::tx::txid_hex(&outpoint.txid),
+        vout: 1,
+        ..Default::default()
+    };
+    for (role, status, told) in [
+        ("claimant", "ACTIVE", IntentState::Cancelled),
+        ("claimant", "CLAIMED", IntentState::Released),
+        ("residual", "CLAIMED", IntentState::Released),
+    ] {
+        let intent = yew_core::store::IntentRow {
+            outpoint,
+            vault_txid: [7; 32],
+            role: role.into(),
+            value: YEC,
+            recipient_script: vec![],
+            intent_script: vec![],
+            delay: 10,
+            height: 90,
+            state: IntentState::Pending,
+            spend_txid: [0; 32],
+            pq_spend_txid: [0; 32],
+            note: String::new(),
+            refund: Default::default(),
+        };
+        w.store.upsert_intent(&intent).unwrap();
+        let answer = |status: &str, intents: &[rpc::YedVaultIntent]| {
+            chain.lock().unwrap().vault = Some(rpc::YedVault {
+                status: status.into(),
+                intents: intents.to_vec(),
+                ..Default::default()
+            })
+        };
+        let run = w.store.begin_found().unwrap();
+        let mut ask = async |node: u64| {
+            (sync::refresh_intents(&w, &run, &mut yb, &terms, node).await).unwrap();
+            w.store.intents().unwrap().remove(0).state
+        };
+        answer(status, &[]);
+        assert_eq!(ask(100).await, told, "{role} {status}");
+        assert_eq!(ask(100).await, told, "{role} {status}: again");
+        if role == "claimant" && told == IntentState::Released {
+            answer("ACTIVE", &[]);
+            assert_eq!(ask(100).await, told, "a cancel told after the release");
+        }
+        answer("CLAIMING", std::slice::from_ref(&listed));
+        assert_eq!(ask(89).await, told, "{role} {status}: a node behind");
+        assert_eq!(ask(100).await, IntentState::Pending, "{role} {status}");
+    }
+    // a cancel that was none: released
+    let mut last = w.store.intents().unwrap().remove(0);
+    last.role = "claimant".into();
+    last.state = IntentState::Cancelled;
+    w.store.upsert_intent(&last).unwrap();
+    // released on the chain: final
+    let spend = pay(&w, 0, YEC, &[outpoint]);
+    chain.lock().unwrap().txs = vec![(101, spend)];
+    at(&chain, 102, 102);
+    for state in [IntentState::Released, IntentState::Cancelled] {
+        if state == IntentState::Cancelled {
+            run(&mut w, &mut c).await;
+            last.state = state;
+            w.store.upsert_intent(&last).unwrap();
+        }
+        let run = w.store.begin_found().unwrap();
+        chain.lock().unwrap().vault.as_mut().unwrap().status = "CLAIMED".into();
+        chain
+            .lock()
+            .unwrap()
+            .vault
+            .as_mut()
+            .unwrap()
+            .intents
+            .clear();
+        (sync::refresh_intents(&w, &run, &mut yb, &terms, 100).await).unwrap();
+        assert_eq!(w.store.intents().unwrap()[0].state, state);
+    }
+}
+
+/// An own vault at the outpoint `txid`, as the Yellowback node gives it.
+fn vault_at(w: &Wallet, txid: u8) -> rpc::YedVault {
+    let row = &w.addresses().unwrap()[0];
+    let owner = w.pq_owner_id(row.index);
+    let terms = VaultTerms {
+        attestor_set_id: [0x75; 32],
+        claim_delay: Network::Regtest.claim_delay(),
+        grace: Network::Regtest.grace(),
+    };
+    let hex = yew_core::keys::hex;
+    rpc::YedVault {
+        txid: hex(&[txid; 32]),
+        status: "ACTIVE".into(),
+        term_class: "A".into(),
+        mint_height: 90,
+        ref_height: 85,
+        lock_height: 133,
+        claim_height: 157,
+        minted_cents: 10_000,
+        collateral_zat: 6_000 * YEC,
+        p_mint: 50_000,
+        owner_scheme: owner.scheme.into(),
+        owner_hash: hex(&owner.hash),
+        script_pub_key: hex(&terms.mint_vault_script(&owner, 85).unwrap()),
+        ..Default::default()
+    }
+}
+
+fn vault_row(w: &Wallet, v: &rpc::YedVault, status: &str, updated_height: u64) -> VaultRow {
+    VaultRow {
+        txid: yew_core::tx::txid_from_hex(&v.txid).unwrap(),
+        vout: 0,
+        status: status.into(),
+        owner_hash160: w.addresses().unwrap()[0].hash160,
+        owner: w.pq_owner_id(w.addresses().unwrap()[0].index),
+        term_class: v.term_class.clone(),
+        lock_height: v.lock_height as u32,
+        claim_height: v.claim_height as u32,
+        collateral_zat: v.collateral_zat,
+        minted_cents: v.minted_cents as u64,
+        mint_height: v.mint_height as u64,
+        claimable: false,
+        underwater_at: 0,
+        sweep_before: 0,
+        close_height: 0,
+        closing_txid: String::new(),
+        void_reason: String::new(),
+        updated_height,
+        owner_height: 86,
+        app_height: 86,
+        p_mint: v.p_mint,
+        cancel: Default::default(),
+    }
+}
+
+/// A Yellowback node that is behind does not know the newest outpoint of a vault: the vault stays.
+/// Only a node that is not behind says that it is gone, and it is asked for again after that.
+#[tokio::test]
+async fn a_vault_the_node_has_not_read() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    at(&chain, 140, 140);
+    let mut yb = yew_core::net::YellowbackClient::connect(&listen(chain.clone()))
+        .await
+        .unwrap();
+    let (one, two) = (vault_at(&w, 1), vault_at(&w, 2));
+    let (v1, v2) = (vec![one.clone()], vec![two.clone()]);
+    let (none, both) = (vec![], vec![one.clone(), two.clone()]);
+    let newest = vec![rpc::YedVault {
+        mint_height: 131,
+        ..two.clone()
+    }];
+    // The rows of a file (outpoint, status, last found at), then for each sync the node's height and
+    // what it has, and the rows after it.
+    type Rows = Vec<(u8, &'static str)>;
+    let mint_row = HistoryRow {
+        txid: [1; 32],
+        height: 90,
+        yec_delta: 0,
+        has_payload: true,
+        pending: false,
+        shielded: false,
+        yed_delta: 0,
+        kind: "mint".into(),
+        verdict: String::new(),
+        label: String::new(),
+        labelled: true,
+    };
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(&str, Vec<(u8, &str, u64)>, Vec<(u64, &Vec<_>, Rows)>)> = vec![
+        (
+            "a node that is behind",
+            vec![(1, "ACTIVE", 120)],
+            vec![
+                (119, &none, vec![(1, "ACTIVE")]),
+                (120, &none, vec![(1, "GONE")]),
+                (119, &v1, vec![(1, "ACTIVE")]),
+                // last found at 119
+                (118, &none, vec![(1, "ACTIVE")]),
+                (119, &none, vec![(1, "GONE")]),
+                (150, &none, vec![(1, "GONE")]),
+            ],
+        ),
+        (
+            "a cancel, and nodes that have not read it",
+            vec![(1, "ACTIVE", 120)],
+            vec![
+                (130, &v2, vec![(1, "REOPENED"), (2, "ACTIVE")]),
+                (129, &v1, vec![(1, "REOPENED"), (2, "ACTIVE")]),
+                (129, &none, vec![(1, "REOPENED"), (2, "ACTIVE")]),
+                (131, &v2, vec![(1, "REOPENED"), (2, "ACTIVE")]),
+                // the cancel left the chain
+                (131, &v1, vec![(1, "ACTIVE"), (2, "REOPENED")]),
+                (132, &v2, vec![(1, "REOPENED"), (2, "ACTIVE")]),
+            ],
+        ),
+        (
+            "a file with a vault given up too early",
+            vec![(1, "REOPENED", 120), (2, "GONE", 125)],
+            vec![(131, &v2, vec![(1, "REOPENED"), (2, "ACTIVE")])],
+        ),
+        (
+            "given up before its new outpoint was found",
+            vec![(1, "GONE", 125)],
+            vec![(131, &v2, vec![(1, "REOPENED"), (2, "ACTIVE")])],
+        ),
+        (
+            "a block after the node said its height",
+            vec![(1, "ACTIVE", 120)],
+            vec![
+                (130, &newest, vec![(1, "REOPENED"), (2, "ACTIVE")]),
+                (130, &none, vec![(1, "REOPENED"), (2, "ACTIVE")]),
+                (130, &newest, vec![(1, "REOPENED"), (2, "ACTIVE")]),
+                (130, &none, vec![(1, "REOPENED"), (2, "ACTIVE")]),
+                (131, &none, vec![(1, "REOPENED"), (2, "GONE")]),
+            ],
+        ),
+        (
+            "two vaults with the same terms, one not read yet",
+            vec![(1, "ACTIVE", 130), (2, "ACTIVE", 130)],
+            vec![
+                (129, &v2, vec![(1, "ACTIVE"), (2, "ACTIVE")]),
+                (130, &both, vec![(1, "ACTIVE"), (2, "ACTIVE")]),
+            ],
+        ),
+        (
+            "a last height that was false",
+            vec![(1, "ACTIVE", 1_000_000)],
+            vec![(131, &v2, vec![(1, "REOPENED"), (2, "ACTIVE")])],
+        ),
+    ];
+    // With the row of the mint, which asks for the first outpoint in every sync, and without it.
+    for (mint, (name, before, syncs)) in
+        (cases.iter().map(|c| (false, c))).chain(cases.iter().map(|c| (true, c)))
+    {
+        sql(&chain, "DELETE FROM vaults; DELETE FROM history");
+        if mint {
+            w.store.upsert_history(&mint_row).unwrap();
+        }
+        for &(txid, status, at) in before {
+            let v = if txid == 1 { &one } else { &two };
+            w.store.upsert_vault(&vault_row(&w, v, status, at)).unwrap();
+        }
+        for (i, (node, vaults, after)) in syncs.iter().enumerate() {
+            {
+                let mut c = chain.lock().unwrap();
+                (c.node, c.vaults) = (*node, vaults.to_vec());
+            }
+            sync::sync(&mut w, &mut c, Some(&mut yb)).await.unwrap();
+            let mut rows: Vec<_> = (w.store.vaults().unwrap().into_iter())
+                .map(|v| (v.txid[0], v.status))
+                .collect();
+            rows.sort();
+            let rows: Rows = (rows.iter())
+                .map(|(t, s)| {
+                    (
+                        *t,
+                        ["ACTIVE", "GONE", "REOPENED"]
+                            .into_iter()
+                            .find(|x| x == s)
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(&rows, after, "{name}, sync {i}, mint {mint}");
+        }
+    }
+    // A node that does not say its height.
+    let run = w.store.begin_found().unwrap();
+    chain.lock().unwrap().vaults.clear();
+    (sync::refresh_vaults(&w, &run, &mut yb, 140, 0).await).unwrap();
+    let rows = w.store.vaults().unwrap();
+    assert!(rows.iter().any(|v| v.is_open()), "{rows:?}");
+}
+
+/// A payment that one server left out of a block, on servers that have it: found, not expired.
+#[tokio::test]
+async fn a_payment_an_earlier_server_left_out() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    w.store.set_meta(sync::REGTEST_EXPIRY_WAIT, "9000").unwrap();
+    let coin = pay(&w, 0, 5 * YEC, &[]);
+    chain.lock().unwrap().txs = vec![(101, coin.clone())];
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    let mut t = pay(&w, 1, 4 * YEC, &[out(&coin)]);
+    t.expiry_height = 142;
+    broadcast(&w, &t, &coin, -YEC);
+    at(&chain, 120, 120); // left out: it is in block 105
+    run(&mut w, &mut c).await;
+    assert!(state(&w, &t).1);
+    chain.lock().unwrap().txs.push((105, t.clone()));
+    at(&chain, 130, 130);
+    run(&mut w, &mut c).await;
+    sql(&chain, "UPDATE pending_since SET secs = secs - 9001");
+    at(&chain, 160, 160);
+    run(&mut w, &mut c).await;
+    at(&chain, 170, 170);
+    run(&mut w, &mut c).await;
+    assert_eq!(state(&w, &t).0, 105, "{:?}", state(&w, &t));
+}
+
+/// The vault rows (outpoint, status) after a sync at each node height with these vaults, from a file
+/// with the rows `before` (and the last height each was found at) and the row of the `mint`.
+async fn vaults_after(
+    before: &[(u8, &str, u64)],
+    syncs: Vec<(u64, Vec<(u8, &str)>)>,
+    mint: bool,
+) -> Vec<(u8, String)> {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    at(&chain, 140, 140);
+    let mut yb = yew_core::net::YellowbackClient::connect(&listen(chain.clone()))
+        .await
+        .unwrap();
+    if mint {
+        w.store
+            .upsert_history(&HistoryRow {
+                txid: [1; 32],
+                height: 90,
+                yec_delta: 0,
+                has_payload: true,
+                pending: false,
+                shielded: false,
+                yed_delta: 0,
+                kind: "mint".into(),
+                verdict: String::new(),
+                label: String::new(),
+                labelled: true,
+            })
+            .unwrap();
+    }
+    for &(id, s, h) in before {
+        let v = vault_at(&w, id);
+        w.store.upsert_vault(&vault_row(&w, &v, s, h)).unwrap();
+    }
+    let mut rows = vec![];
+    for (node, vaults) in syncs {
+        {
+            let vs = vaults
+                .iter()
+                .map(|(id, s)| rpc::YedVault {
+                    status: (*s).into(),
+                    ..vault_at(&w, *id)
+                })
+                .collect();
+            let mut c = chain.lock().unwrap();
+            (c.node, c.vaults) = (node, vs);
+        }
+        sync::sync(&mut w, &mut c, Some(&mut yb)).await.unwrap();
+        rows = (w.store.vaults().unwrap().into_iter())
+            .map(|v| (v.txid[0], v.status))
+            .collect();
+        rows.sort();
+    }
+    rows
+}
+
+/// One server states a height that is far too high, and a new outpoint that does not exist.
+#[tokio::test]
+async fn a_vault_after_a_false_height() {
+    for mint in [true, false] {
+        let r = vaults_after(
+            &[(1, "ACTIVE", 120)],
+            vec![
+                (1_000_000, vec![(2, "ACTIVE")]),
+                (131, vec![(1, "ACTIVE")]),
+                (5_000, vec![(1, "ACTIVE")]),
+            ],
+            mint,
+        )
+        .await;
+        assert_eq!(r[0], (1, "ACTIVE".into()), "{r:?}");
+    }
+}
+
+/// A vault that was closed once is asked for again (the redeem left the chain).
+#[tokio::test]
+async fn a_vault_that_was_closed_once() {
+    for (id, mint) in [(1, true), (2, true), (2, false)] {
+        let r = vaults_after(
+            &[(id, "ACTIVE", 125)],
+            vec![(130, vec![(id, "CLOSED")]), (131, vec![(id, "ACTIVE")])],
+            mint,
+        )
+        .await;
+        assert!(r.contains(&(id, "ACTIVE".into())), "{r:?}");
+    }
+}
+
+/// The file of a build that kept no send times and no block.
+#[tokio::test]
+async fn a_file_without_send_times() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    w.store.set_meta(sync::REGTEST_EXPIRY_WAIT, "9000").unwrap();
+    let coin = pay(&w, 0, 5 * YEC, &[]);
+    chain.lock().unwrap().txs = vec![(101, coin.clone())];
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    let mut t = pay(&w, 1, 4 * YEC, &[out(&coin)]);
+    t.expiry_height = 142;
+    broadcast(&w, &t, &coin, -YEC);
+    sql(&chain, "DROP TABLE pending_since; DELETE FROM meta WHERE key IN ('history_read_block','history_recheck')");
+    let mut w = reopen(w, &chain);
+    at(&chain, 150, 150);
+    run(&mut w, &mut c).await;
+    assert!(state(&w, &t).1);
+    assert_eq!(yec(&w), 0);
+    sql(&chain, "UPDATE pending_since SET secs = secs - 9001");
+    run(&mut w, &mut c).await;
+    assert_eq!((state(&w, &t).2, yec(&w)), ("expired".into(), 5 * YEC));
+}
+
+/// A closed vault stays closed on a node that has not read that yet, and without an answer.
+#[tokio::test]
+async fn a_closed_vault_stays_closed() {
+    let r = vaults_after(
+        &[(2, "CLOSED", 130)],
+        vec![(129, vec![(2, "ACTIVE")]), (131, vec![])],
+        false,
+    )
+    .await;
+    assert_eq!(r, [(2, "CLOSED".into())]);
+}
+
+/// A file restored from the seed after a cancel: the node no longer has the outpoint of the mint,
+/// and the vault is found by its owner. The search is repeated only [`sync::AHEAD`] blocks later.
+#[tokio::test]
+async fn a_restored_vault_after_a_cancel() {
+    let v2 = || vec![(2, "ACTIVE")];
+    let r = vaults_after(&[], vec![(130, v2())], true).await;
+    assert_eq!(r, [(2, "ACTIVE".into())]);
+    let r = vaults_after(&[], vec![(130, vec![]), (229, v2())], true).await;
+    assert_eq!(r, []);
+    let r = vaults_after(&[], vec![(130, vec![]), (230, v2())], true).await;
+    assert_eq!(r, [(2, "ACTIVE".into())]);
+}
+
+/// The time counts from the send, however often the wallet syncs in between.
+#[tokio::test]
+async fn the_time_counts_from_the_send() {
+    let (mut w, mut c, chain) = wallet(100, true).await;
+    w.store.set_meta(sync::REGTEST_EXPIRY_WAIT, "9000").unwrap();
+    let coin = pay(&w, 0, 5 * YEC, &[]);
+    chain.lock().unwrap().txs = vec![(101, coin.clone())];
+    at(&chain, 102, 102);
+    run(&mut w, &mut c).await;
+    let mut t = pay(&w, 1, 4 * YEC, &[out(&coin)]);
+    t.expiry_height = 142;
+    broadcast(&w, &t, &coin, -YEC);
+    let since = || -> Vec<i64> {
+        let path = chain.lock().unwrap()._dir.0.join("wallet.sqlite");
+        let f = rusqlite::Connection::open(path).unwrap();
+        let mut q = f.prepare("SELECT secs FROM pending_since").unwrap();
+        let rows = q.query_map([], |r| r.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    let sent = since();
+    assert_eq!(sent.len(), 1, "stored with the payment");
+    sql(&chain, "UPDATE pending_since SET secs = secs - 1000");
+    for tip in [103, 104] {
+        at(&chain, tip, tip);
+        run(&mut w, &mut c).await;
+        assert_eq!(since(), [sent[0] - 1000], "after a sync");
+    }
 }

@@ -755,15 +755,13 @@ pub async fn broadcast(
     } else {
         gate::Path::Release
     };
-    let (tx, validation) = gate::confirm_burning(
+    let tx = gate::check_local(
         validator,
         path,
         &p.raw,
         |op| wallet.store.utxo_class(op).ok().flatten(),
-        p.burn_cents as i64,
-    )
-    .await?;
-    let validation = validation.ok_or(gate::GateError::YellowbackAbsent)?;
+        |_| None,
+    )?;
     // layer 3: a redeem spends the own VAULT and TOKENs and a release the VAULT alone, so no input
     // is spent as plain YEC today and nothing is fetched; run so that a fee input added later is
     // checked as on every other path
@@ -846,7 +844,7 @@ pub async fn broadcast(
         })?;
         Ok(())
     };
-    mint::send_recorded(
+    let validation = mint::send_recorded(
         wallet,
         &p.txid,
         &p.raw,
@@ -854,9 +852,10 @@ pub async fn broadcast(
         &locked,
         persist,
         || Ok(()),
-        mint::send(client, &p.raw, &p.txid),
+        mint::try_and_send(client, validator, &p.raw, &p.txid, p.burn_cents as i64),
     )
-    .await?;
+    .await?
+    .ok_or(gate::GateError::YellowbackAbsent)?;
     Ok((txid_hex(&p.txid), validation))
 }
 

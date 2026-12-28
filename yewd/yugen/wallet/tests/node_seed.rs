@@ -148,6 +148,22 @@ fn run(dir: &Path, node: &str, method: &str, params: Value) -> (bool, Value) {
     run_bin(env!("CARGO_BIN_EXE_yewd-yugen"), dir, node, &[], method, params, Some(SEED), &[])
 }
 
+/// ycashd's `ReleasePendingSpend`: `notes[].pending` of transfer `txid` set to null, nothing
+/// else. Answers the notes released.
+#[cfg(feature = "node-seed")]
+fn release(dir: &Path, txid: &str) -> usize {
+    let mut st = state(dir);
+    let mut released = 0;
+    for note in st["notes"].as_array_mut().unwrap() {
+        if note["pending"].as_str() == Some(txid) {
+            note["pending"] = Value::Null;
+            released += 1;
+        }
+    }
+    std::fs::write(dir.join("yugen/wallet.json"), serde_json::to_vec_pretty(&st).unwrap()).unwrap();
+    released
+}
+
 fn state(dir: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(dir.join("yugen/wallet.json")).unwrap()).unwrap()
 }
@@ -185,6 +201,24 @@ fn addresses_equal_those_of_ab5007fa() {
     let (ok, b) = run(&dir, &n, "getaddress", json!([{"onetime": true}]));
     assert!(ok, "{b}");
     assert_eq!(b, rec["getaddress_onetime"]);
+}
+
+/// A state file that cannot be read is refused and left as it is, and the engine holds the
+/// directory's lock while it runs, as the engine opened on viewing keys does.
+#[cfg(feature = "node-seed")]
+#[test]
+fn an_unreadable_state_is_refused_and_the_directory_is_locked() {
+    let dir = fresh("unreadable");
+    let n = node(chain());
+    let (ok, a) = run(&dir, &n, "getaddress", json!([]));
+    assert!(ok, "{a}");
+    assert!(dir.join("yugen/engine.lock").exists());
+    let file = dir.join("yugen/wallet.json");
+    std::fs::write(&file, b"{ not a state").unwrap();
+    let (ok, v) = run(&dir, &n, "getaddress", json!([]));
+    assert!(!ok, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("cannot be read: nothing was changed"), "{v}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"{ not a state");
 }
 
 /// The state file the `ab5007fa` engine wrote (its seed moved out, as ycashd's migration leaves
@@ -237,17 +271,10 @@ fn sync_and_send_once_and_a_node_release_is_followed() {
     assert_eq!(c.lock().unwrap().submits.len(), 1, "not submitted again");
     let txid = l[0]["txid"].as_str().unwrap().to_string();
     assert_eq!(l[0]["state"], "submitted");
-    // ycashd's ReleasePendingSpend: notes[].pending of the transfer set to null, nothing else
-    let mut st = state(&dir);
-    let mut released = 0;
-    for note in st["notes"].as_array_mut().unwrap() {
-        if note["pending"].as_str() == Some(txid.as_str()) {
-            note["pending"] = Value::Null;
-            released += 1;
-        }
-    }
-    assert!(released > 0);
-    std::fs::write(dir.join("yugen/wallet.json"), serde_json::to_vec_pretty(&st).unwrap()).unwrap();
+    // ycashd's ReleasePendingSpend, here below the expiry height (a transfer no bundler took,
+    // ended for capacity)
+    assert!(state(&dir)["scanned"].as_u64().unwrap() < l[0]["expiry"].as_u64().unwrap());
+    assert_eq!(release(&dir, &txid), 1);
     let (ok, b) = run_bin(bin, &dir, &n, &[], "getbalances", json!([]), Some(SEED), &env);
     assert!(ok, "{b}");
     let st = state(&dir);
@@ -257,6 +284,71 @@ fn sync_and_send_once_and_a_node_release_is_followed() {
     let (ok, bal) = run_bin(bin, &dir, &n, &[], "getbalance", json!([]), Some(SEED), &env);
     assert!(ok && bal == json!(3.0), "the released note is spendable again: {bal}");
     assert_eq!(c.lock().unwrap().submits.len(), 1);
+}
+
+/// ycashd gives a transfer up 10 blocks past its expiry height and releases its notes then: the
+/// engine, whose scan is still below that height, follows the release when it opens.
+#[cfg(feature = "node-seed")]
+#[test]
+fn a_node_release_past_the_expiry_is_followed_before_the_scan_reaches_it() {
+    let dir = fresh("release-ahead");
+    let c = chain();
+    let n = node(c.clone());
+    let (ok, s) = run(&dir, &n, "sync", json!([]));
+    assert!(ok, "{s}");
+    let to = hex::encode(yewd_yugen::account::Account::from_seed(&[9u8; 32], 2).unwrap().static_address(0).to_bytes());
+    let (ok, r) = run(&dir, &n, "send", json!([to, 0.5]));
+    assert!(ok, "{r}");
+    let st = state(&dir);
+    let txid = st["submitted"][0]["txid"].as_str().unwrap().to_string();
+    let expiry = st["submitted"][0]["expiry"].as_u64().unwrap();
+    assert!(st["scanned"].as_u64().unwrap() <= expiry + 10);
+    c.lock().unwrap().tip = expiry as u32 + 11;
+    assert_eq!(release(&dir, &txid), 1);
+    let (ok, l) = run(&dir, &n, "listsubmitted", json!([]));
+    assert!(ok && l[0]["state"] == "unmined" && l[0]["node_state"] == "released-by-node", "{l}");
+    let (ok, s) = run(&dir, &n, "sync", json!([]));
+    assert!(ok, "{s}");
+    let st = state(&dir);
+    assert!(st["notes"].as_array().unwrap().iter().all(|n| n["pending"].is_null()), "the release stands after the scan");
+    assert_eq!(st["submitted"][0]["state"], "unmined");
+}
+
+/// A record an earlier engine ended as `failed` with its notes free is open again while it can
+/// be mined, as on viewing keys, and holds its notes again: they are no release by the node. A
+/// release by the node after that is followed.
+#[cfg(feature = "node-seed")]
+#[test]
+fn an_earlier_engines_ended_transfer_is_open_again_and_no_node_release() {
+    let dir = fresh("reopened");
+    let c = chain();
+    let n = node(c.clone());
+    let (ok, s) = run(&dir, &n, "sync", json!([]));
+    assert!(ok, "{s}");
+    let to = hex::encode(yewd_yugen::account::Account::from_seed(&[9u8; 32], 2).unwrap().static_address(0).to_bytes());
+    let (ok, r) = run(&dir, &n, "send", json!([to, 0.5]));
+    assert!(ok, "{r}");
+    let mut st = state(&dir);
+    let txid = st["submitted"][0]["txid"].as_str().unwrap().to_string();
+    assert!(st["scanned"].as_u64().unwrap() <= st["submitted"][0]["expiry"].as_u64().unwrap());
+    st["submitted"][0]["state"] = json!("failed");
+    st["submitted"][0]["route"] = json!("bundler");
+    std::fs::write(dir.join("yugen/wallet.json"), serde_json::to_vec_pretty(&st).unwrap()).unwrap();
+    assert_eq!(release(&dir, &txid), 1);
+    for _ in 0..2 {
+        let (ok, b) = run(&dir, &n, "getbalances", json!([]));
+        assert!(ok, "{b}");
+        let (ok, l) = run(&dir, &n, "listsubmitted", json!([]));
+        assert!(ok && l[0]["state"] == "submitted", "open while it can be mined: {l}");
+    }
+    let (ok, s) = run(&dir, &n, "sync", json!([]));
+    assert!(ok, "{s}");
+    let st = state(&dir);
+    assert_eq!(st["submitted"][0]["state"], "submitted");
+    assert!(st["notes"].as_array().unwrap().iter().any(|n| n["pending"] == txid.as_str()), "held again");
+    assert_eq!(release(&dir, &txid), 1);
+    let (ok, l) = run(&dir, &n, "listsubmitted", json!([]));
+    assert!(ok && l[0]["state"] == "unmined", "{l}");
 }
 
 /// A reorganisation that drops the paying block: the balance follows (3, then 0).

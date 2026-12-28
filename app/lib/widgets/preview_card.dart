@@ -129,11 +129,16 @@ class YedPreviewCard extends StatelessWidget {
             PreviewRow('Expires', 'height ${p.expiryHeight}'),
             const Divider(height: 20),
             PreviewRow(
-              'Node dry run',
-              ok ? 'verdict ${d.verdict}' : 'verdict ${d.verdict} · valid ${d.valid} · burned ${formatYed(d.burnedCents)} · wouldBeRejected ${d.wouldBeRejected}',
+              'Node check before signing',
+              ok
+                  ? 'verdict ${d.verdict}'
+                  : d.verdict == 'ok' && d.burnedCents == 0 && !d.wouldBeRejected
+                      ? 'refused: the node does not have one of the coins in a block'
+                      : 'refused: verdict ${d.verdict} · burned ${formatYed(d.burnedCents)} · wouldBeRejected ${d.wouldBeRejected}',
               emphasis: true,
               color: ok ? c.yec : c.danger,
             ),
+            if (ok) const PreviewRow('', 'The node checks the signed payment when you send it'),
             if (p.yedInputs > 20) const PreviewRow('', 'Many inputs: the fee covers a larger transaction'),
           ],
         ),

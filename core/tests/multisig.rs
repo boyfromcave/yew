@@ -101,6 +101,20 @@ impl Chain {
                 hash: vec![],
             }
             .encode_to_vec()]),
+            "GetBlock" => {
+                let height = rpc::BlockId::decode(body).unwrap().height;
+                if height > self.tip {
+                    return Err(11);
+                }
+                let mut hash = [7u8; 32];
+                hash[..8].copy_from_slice(&height.to_le_bytes());
+                Ok(vec![rpc::CompactBlock {
+                    height,
+                    hash: hash.to_vec(),
+                    ..Default::default()
+                }
+                .encode_to_vec()])
+            }
             "GetTransaction" => {
                 let f = rpc::TxFilter::decode(body).unwrap();
                 let id: [u8; 32] = f.hash[..].try_into().unwrap();
@@ -465,10 +479,11 @@ async fn two_of_three_between_three_wallets() {
         all = ms::keep_draft(&t.w[0], &one).unwrap();
     }
     assert!(all.view().complete());
-    // the server refuses: nothing is recorded, the coin stays with the draft
+    // the server refuses: the payment is on record and its coin held, the draft stays
     t.chain.lock().unwrap().send_error = -26;
-    assert!(t.send(0, &all).await.is_err());
-    assert!(t.w[0].store.pending_txs().unwrap().is_empty());
+    let e = t.send(0, &all).await.unwrap_err();
+    assert!(e.contains("Its coins are held until"), "{e}");
+    assert_eq!(t.w[0].store.pending_txs().unwrap().len(), 1);
     assert_eq!(ms::drafts(&t.w[0]).unwrap(), [all.clone()]);
     let locked = |w: &Wallet| ms::accounts(w).unwrap()[0].locked;
     assert_eq!(locked(&t.w[0]), 2 * YEC);

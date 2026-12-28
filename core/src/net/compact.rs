@@ -345,6 +345,25 @@ impl CompactClient {
         &mut self,
         txid: &[u8; 32],
     ) -> Result<Option<(Vec<u8>, u64)>, NetError> {
+        // lightwalletd reports 0 for a mempool transaction, and -1 (u64::MAX on the wire) for one
+        // whose block is not on the best chain.
+        let r = self.fetch_transaction(txid).await?;
+        Ok(r.map(|(raw, h)| (raw, if h == u64::MAX { 0 } else { h })))
+    }
+
+    /// Where the server has `txid`, a transaction whose last block it has passed: its block, 0 for
+    /// its mempool, `None` if nowhere. One that is only in a replaced block is nowhere: the node
+    /// keeps answering it from its index, and it can not be mined any more.
+    pub async fn place_of(&mut self, txid: &[u8; 32]) -> Result<Option<u64>, NetError> {
+        let r = self.fetch_transaction(txid).await?;
+        Ok(r.map(|(_, h)| h).filter(|h| *h != u64::MAX))
+    }
+
+    /// `GetTransaction`, with the height as it is on the wire.
+    async fn fetch_transaction(
+        &mut self,
+        txid: &[u8; 32],
+    ) -> Result<Option<(Vec<u8>, u64)>, NetError> {
         let r = self
             .inner
             .get_transaction(rpc::TxFilter {
@@ -365,19 +384,9 @@ impl CompactClient {
                         limit: crate::net::limits::MAX_TX_BYTES_PER_ADDRESS,
                     });
                 }
-                // lightwalletd reports -1 (u64::MAX on the wire) or 0 for a mempool transaction.
-                let height = if t.height == u64::MAX { 0 } else { t.height };
-                Ok(Some((t.data, height)))
+                Ok(Some((t.data, t.height)))
             }
-            // The 0.4.6 lineage relays the node's error text as an Unknown/Internal status
-            // ("No such mempool or blockchain transaction", code -5).
-            Err(s)
-                if s.message()
-                    .contains("No such mempool or blockchain transaction")
-                    || s.message().contains("-5") =>
-            {
-                Ok(None)
-            }
+            Err(s) if not_found(&s) => Ok(None),
             Err(s) => Err(s.into()),
         }
     }
@@ -400,6 +409,18 @@ impl CompactClient {
         }
         // lightwalletd relays zcashd's JSON reply, so the txid arrives quoted.
         Ok(r.error_message.trim().trim_matches('"').to_string())
+    }
+}
+
+/// Whether a `GetTransaction` status says the node does not have the transaction: gRPC
+/// `NotFound`, or the node's RPC error code -5 as the 0.4.6 lineage relays it, an `Unknown`
+/// status whose message is `<code>: <text>`. The text itself decides nothing.
+fn not_found(s: &tonic::Status) -> bool {
+    let node_code = || s.message().split_once(": ")?.0.parse::<i32>().ok();
+    match s.code() {
+        tonic::Code::NotFound => true,
+        tonic::Code::Unknown => node_code() == Some(-5),
+        _ => false,
     }
 }
 
@@ -464,6 +485,37 @@ mod tests {
             value_zat: 10_000,
             height: 5,
             coinbase: false,
+        }
+    }
+
+    /// Only a status code says that the node does not have a transaction.
+    #[test]
+    fn not_found_is_a_code() {
+        use tonic::{Code, Status};
+        let text = "-5: No such mempool or blockchain transaction. Use gettransaction for wallet transactions.";
+        assert!(not_found(&Status::new(Code::NotFound, "")));
+        assert!(not_found(&Status::new(Code::Unknown, text)));
+        for (code, message) in [
+            (Code::Unavailable, text),
+            (Code::Internal, text),
+            (Code::DeadlineExceeded, text),
+            (
+                Code::Unknown,
+                "dial tcp: lookup ycashd-5.ycash.svc: no such host",
+            ),
+            (Code::Unknown, "No such mempool or blockchain transaction"),
+            (Code::Unknown, "error -5: no"),
+            (Code::Unknown, "-50: no"),
+            (Code::Unknown, "-500: no"),
+            (Code::Unknown, " -5: no"),
+            (Code::Unknown, "-5 no"),
+            (Code::Unknown, "5: no"),
+            (Code::Unknown, ""),
+        ] {
+            assert!(
+                !not_found(&Status::new(code, message)),
+                "{code:?} {message}"
+            );
         }
     }
 

@@ -456,14 +456,13 @@ pub fn build_sapling_to_pq(
     })
 }
 
-/// Both gate layers on the preview ([`gate::Path::SaplingToPq`]: the node must say `ok, burned
-/// 0` when the server offers Yellowback; without it the local layer alone, W-P1, and the
-/// validation is `None`), then `SendTransaction`. The send has no
-/// transparent input, so there is nothing for layer 3 (provenance) to fetch and nothing to lock
-/// in the transparent store; once the server has it (or its fate is unknown) the private store
-/// records it ([`crate::shielded::Shielded::record_sent`]), so its notes count as spent until it
-/// is mined or expires. A send the server certainly refused records nothing and returns its error;
-/// any other failure says `…; status unknown, txid <txid>: check before sending again`.
+/// The local gate layer on the preview ([`gate::Path::SaplingToPq`]), then the record in the private
+/// store ([`crate::shielded::Shielded::record_sent`]: its notes count as spent until it is mined or
+/// expires), then the node's dry run when the server offers Yellowback (it must say `ok, burned 0`;
+/// without it, W-P1, the validation is `None`) and `SendTransaction`. The send has no transparent
+/// input: nothing for layer 3 to fetch, nothing to lock in the transparent store. A send that
+/// reached no server frees the notes; after any other failure, a refusal too, they stay held and
+/// the error says so ([`mint::held`]).
 pub async fn broadcast(
     wallet: &mut Wallet,
     client: &mut CompactClient,
@@ -473,33 +472,22 @@ pub async fn broadcast(
 ) -> Result<(String, Option<Validation>), WalletError> {
     terms::require_ack(&p.fee_guard, accept_unusual_fee)?;
     gate::check_network(wallet.network, &p.raw)?;
-    let (_, validation) = gate::confirm(validator, p.path, &p.raw, |op| {
-        wallet.store.utxo_class(op).ok().flatten()
-    })
-    .await?;
-    if let Some(v) = validation.as_ref().filter(|v| v.fee_zat != 0) {
-        return Err(other(format!(
-            "the node's dry run reports a Yellowback fee of {} zat on a plain YEC send; nothing was sent",
-            v.fee_zat
-        )));
-    }
-    let txid = txid_hex(&p.txid);
-    match mint::send(client, &p.raw, &p.txid).await {
-        Ok(()) => {
-            wallet.shielded_mut()?.record_sent(&p.raw, p.branch_id)?;
-            Ok((txid, validation))
+    gate::check_local(
+        validator,
+        p.path,
+        &p.raw,
+        |op| wallet.store.utxo_class(op).ok().flatten(),
+        |_| None,
+    )?;
+    let sh = wallet.shielded_mut()?;
+    sh.record_sent(&p.raw, p.branch_id)?;
+    match mint::plain_send(client, validator, &p.raw, &p.txid).await {
+        Ok(validation) => Ok((txid_hex(&p.txid), validation)),
+        Err(e) if mint::never_sent(&e) => {
+            sh.not_sent(&p.txid)?;
+            Err(e)
         }
-        Err(e) if mint::send_refused(&e) => Err(e),
-        Err(e) => {
-            let recorded = wallet.shielded_mut()?.record_sent(&p.raw, p.branch_id);
-            let also = match recorded {
-                Ok(()) => String::new(),
-                Err(r) => format!(" (recording it in the private wallet failed: {r})"),
-            };
-            Err(other(format!(
-                "{e}; status unknown, txid {txid}: check before sending again{also}"
-            )))
-        }
+        Err(e) => Err(mint::held(wallet.network, e, &p.txid, p.expiry_height)),
     }
 }
 
@@ -799,17 +787,181 @@ mod tests {
         assert!(gate::check(gate::Path::Shielded, &p.raw, none).is_err());
         assert!(gate::check(gate::Path::Yec, &p.raw, none).is_err());
         assert!(gate::check(gate::Path::PqSpend, &p.raw, none).is_err());
-        // recorded (as broadcast does): its notes are spent in the store, the change is pending
-        w.shielded_mut()
-            .unwrap()
-            .record_sent(&p.raw, VAULT_BRANCH_ID)
-            .unwrap();
+        // recorded, and never sent: free again; a send holds it again
+        let sh = w.shielded_mut().unwrap();
+        sh.record_sent(&p.raw, VAULT_BRANCH_ID).unwrap();
+        assert_eq!(sh.balance().unwrap().spendable_zat, 0);
+        sh.not_sent(&p.txid).unwrap();
+        assert_eq!(sh.balance().unwrap().spendable_zat, 2_500_000);
+        sh.hold_sent().unwrap();
+        let free = sh.balance().unwrap().spendable_zat;
+        assert_eq!(free, 2_500_000, "free after the next sync too");
+        // refused by the server, and recorded: its notes are spent in the store, the change is
+        // pending
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let e = rt.block_on(async {
+            let (mut c, answer) = one_answer().await;
+            *answer.lock().unwrap() = Err(3);
+            broadcast(&mut w, &mut c, &mut Validator::Absent, &p, None).await
+        });
+        let e = e.unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("after block {}", p.expiry_height)),
+            "{e}"
+        );
         let after = w.shielded().unwrap().balance().unwrap();
         assert_eq!(after.spendable_zat, 0, "{after:?}");
         let e = err(build(&mut w, &side, &to, 100_000, VAULT_BRANCH_ID, &f));
         assert!(e.starts_with("Not enough private YEC"), "{e}");
-        drop(w);
+        let first = f.values().next().unwrap().clone();
+        a_private_payment_takes_its_time(w, &dir, &p, &first);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The payment `p` (expiry 160), sent at 120, does not expire on the height a server states:
+    /// not before its time by the clock, nor while the server has it.
+    fn a_private_payment_takes_its_time(
+        w: Wallet,
+        dir: &std::path::Path,
+        p: &SaplingPqPreview,
+        first: &[u8],
+    ) {
+        use crate::shielded::Shielded;
+        let store = w.shielded().unwrap().dir().join("wallet.sqlite");
+        let sql = |what: &str| {
+            let c = rusqlite::Connection::open(&store).unwrap();
+            c.execute_batch(what).unwrap();
+        };
+        let held = || -> bool {
+            let c = rusqlite::Connection::open(&store).unwrap();
+            let q = "SELECT expiry_height = 0 FROM transactions WHERE txid = ?1";
+            c.query_row(q, [p.txid], |r| r.get(0)).unwrap()
+        };
+        let reopen = |w: Wallet| {
+            drop(w);
+            let path = dir.join("w.sqlite");
+            let net = crate::params::Network::Regtest;
+            let mut w = Wallet::open(path.to_str().unwrap(), net, PHRASE, "", None).unwrap();
+            w.shielded_mut().unwrap();
+            w
+        };
+        // expired, spendable, and the block
+        let state = |sh: &mut Shielded| {
+            let h = sh.history().unwrap();
+            let row = h.iter().find(|t| t.txid == p.txid).unwrap();
+            let free = sh.balance().unwrap().spendable_zat;
+            (row.expired, free, row.height)
+        };
+        let unmined =
+            "UPDATE transactions SET mined_height = NULL, block = NULL, expiry_height = 160
+            WHERE expiry_height = 0";
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut c, answer) = rt.block_on(one_answer());
+        assert!(held(), "from the moment it is recorded");
+        // as an older build wrote it
+        sql(&format!("DROP TABLE ext_yew_sent; {unmined}"));
+        let mut w = reopen(w);
+        assert!(held(), "in a file of an older build");
+        let sh = w.shielded_mut().unwrap();
+        // mined, and its block replaced: held as before
+        sh.mine_for_test(&[first], 121, 123, &p.raw);
+        let (expired, _, height) = state(sh);
+        assert_eq!((expired, height), (false, 121), "mined");
+        sh.rewind_for_test(120);
+        sh.hold_sent().unwrap();
+        assert!(held(), "after its block was replaced");
+        assert_eq!(state(sh), (false, 0, 0), "after its block was replaced");
+        let (mut c0, answer0) = rt.block_on(one_answer());
+        let now0 = crate::wallet::unix_secs() + 9_100;
+        let mut gone = |sh: &mut Shielded, what: &str| {
+            *answer0.lock().unwrap() = Err(5);
+            rt.block_on(sh.settle_due(&mut c0, now0, 9_000)).unwrap();
+            assert_eq!(state(sh), (false, 0, 0), "{what}");
+        };
+        // its last block is 160
+        sh.mine_for_test(&[first], 121, 160, &[]);
+        gone(sh, "at its last block");
+        // the block after it is scanned, later ones are not
+        sh.mine_for_test(&[first], 161, 161, &[]);
+        sh.tip_for_test(165);
+        gone(sh, "before every block is scanned");
+        sh.mine_for_test(&[first], 162, 165, &[]);
+        assert_eq!(state(sh), (false, 0, 0), "by the height alone");
+        // a reorganisation unmined it during a sync
+        sql(unmined);
+        let none = crate::build::yec_private::no_progress();
+        let r = rt.block_on(sh.sync("grpc://127.0.0.1:9", None, &mut c, none));
+        assert!(r.is_err() && held(), "after a sync");
+        let now = crate::wallet::unix_secs();
+        let mut settle = |sh: &mut Shielded, at: i64, a: Result<u64, u32>| {
+            *answer.lock().unwrap() = a.map(|h| (p.raw.clone(), h));
+            rt.block_on(sh.settle_due(&mut c, at, 9_000)).unwrap();
+            state(sh)
+        };
+        assert_eq!(settle(sh, now + 8_900, Err(5)), (false, 0, 0), "too early");
+        assert_eq!(settle(sh, now + 9_100, Err(14)), (false, 0, 0), "no answer");
+        assert_eq!(settle(sh, now + 9_100, Ok(0)), (false, 0, 0), "mempool");
+        // (its change, scanned in block 121 above, counts again)
+        let (expired, _, height) = settle(sh, now + 9_100, Ok(130));
+        assert_eq!((expired, height), (false, 130), "mined");
+        sql("UPDATE transactions SET mined_height = NULL, block = NULL WHERE mined_height = 130");
+        // the clock was set back since it was sent
+        sql("UPDATE ext_yew_sent SET since = since + 100000000");
+        let mut w = reopen(w);
+        let sh = w.shielded_mut().unwrap();
+        assert_eq!(settle(sh, now + 8_900, Err(5)), (false, 0, 0), "clock");
+        let (expired, free, _) = settle(sh, now + 9_100, Err(5));
+        assert!(expired && free > 0, "its time is over: {expired} {free}");
+        let mut w = reopen(w);
+        assert!(state(w.shielded_mut().unwrap()).0, "it stays expired");
+    }
+
+    type Answer = std::sync::Arc<std::sync::Mutex<Result<(Vec<u8>, u64), u32>>>;
+
+    /// A server that gives every request the same answer: a transaction and its height, or a gRPC
+    /// status.
+    async fn one_answer() -> (CompactClient, Answer) {
+        use prost::Message;
+        use tonic::codegen::http;
+        let answer: Answer = std::sync::Arc::new(std::sync::Mutex::new(Err(14)));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let given = answer.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                let given = given.clone();
+                tokio::spawn(async move {
+                    let mut c = h2::server::handshake(s).await.unwrap();
+                    while let Some(Ok((_, mut out))) = c.accept().await {
+                        let head = http::Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let mut s = out.send_response(head, false).unwrap();
+                        let mut code = 0;
+                        match given.lock().unwrap().clone() {
+                            Ok((data, height)) => {
+                                let m = crate::net::rpc::RawTransaction { data, height };
+                                let m = m.encode_to_vec();
+                                let mut f = vec![0u8];
+                                f.extend_from_slice(&(m.len() as u32).to_be_bytes());
+                                f.extend_from_slice(&m);
+                                s.send_data(f.into(), false).unwrap();
+                            }
+                            Err(e) => code = e,
+                        }
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", code.to_string().parse().unwrap());
+                        s.send_trailers(trailers).unwrap();
+                    }
+                });
+            }
+        });
+        let ch = tonic::transport::Endpoint::from_shared(url).unwrap();
+        (CompactClient::from_channel(ch.connect_lazy()), answer)
     }
 
     /// Real-stack run YEW-REAL finding 0: the second private -> post-quantum send. The first send

@@ -932,6 +932,13 @@ pub fn accept(v: &Validation, planned_burn: i64) -> Result<(), GateError> {
     }
 }
 
+/// The rule on the node's answer about a preview's copy without signatures: [`accept`]'s with no
+/// burn planned, less `valid`, which no unsigned copy can have; and every input is one the node has
+/// in a block. For a preview only: what is sent is checked with [`accept`].
+pub fn accept_preview(v: &Validation) -> bool {
+    v.verdict == "ok" && v.burned == 0 && !v.would_be_rejected && v.unconfirmed_inputs.is_empty()
+}
+
 /// The remote validator: the server's `YellowbackStreamer`, or the fact that there is none.
 /// Built only by [`Validator::detect`].
 #[derive(Debug)]
@@ -1030,23 +1037,42 @@ async fn confirm_full(
     script_of: impl Fn(&OutPoint) -> Option<Vec<u8>>,
     planned_burn: i64,
 ) -> Result<(Transaction, Option<Validation>), GateError> {
+    let tx = check_local(validator, path, raw, class_of, script_of)?;
+    Ok((tx, dry_run(validator, raw, planned_burn).await?))
+}
+
+/// What is checked before `raw` leaves the device: the local layer, and that the server offers the
+/// Yellowback service where `path` needs it.
+pub fn check_local(
+    validator: &Validator,
+    path: Path,
+    raw: &[u8],
+    class_of: impl Fn(&OutPoint) -> Option<UtxoClass>,
+    script_of: impl Fn(&OutPoint) -> Option<Vec<u8>>,
+) -> Result<Transaction, GateError> {
     let tx = check_with_scripts(path, raw, class_of, script_of)?;
-    let client = match validator {
-        Validator::Remote(c) => c,
-        Validator::Absent => {
-            return if path.needs_yellowback() {
-                Err(GateError::YellowbackAbsent)
-            } else {
-                Ok((tx, None))
-            }
-        }
+    if matches!(validator, Validator::Absent) && path.needs_yellowback() {
+        return Err(GateError::YellowbackAbsent);
+    }
+    Ok(tx)
+}
+
+/// The remote layer (`None`: the server has none). The server gets the signed transaction and can
+/// pass it on whatever it answers, so it is recorded before (`build::mint::send_recorded`).
+pub async fn dry_run(
+    validator: &mut Validator,
+    raw: &[u8],
+    planned_burn: i64,
+) -> Result<Option<Validation>, GateError> {
+    let Validator::Remote(client) = validator else {
+        return Ok(None);
     };
     let v = client
         .validate_raw(raw.to_vec())
         .await
         .map_err(|e| GateError::Validate(e.to_string()))?;
     accept(&v, planned_burn)?;
-    Ok((tx, Some(v)))
+    Ok(Some(v))
 }
 
 /// Layer 3 on fetched data (pure; [`confirm_provenance`] fetches): every input of `tx` that
@@ -1839,6 +1865,38 @@ mod tests {
             let e = accept(&bad, 0).unwrap_err();
             assert!(matches!(e, GateError::Refused { .. }), "{e}");
             assert!(e.to_string().contains("verdict"));
+        }
+    }
+
+    #[test]
+    fn a_preview_is_judged_without_its_signatures() {
+        let unsigned = Validation {
+            valid: false,
+            verdict: "ok".into(),
+            burned: 0,
+            would_be_rejected: false,
+            block_valid: true,
+            mempool_expiry_ok: true,
+            unconfirmed_inputs: vec![],
+            tx_type: "transfer".into(),
+            path: String::new(),
+            yed_in: 100,
+            yed_out: 100,
+            fee_zat: 0,
+            payee: String::new(),
+        };
+        assert!(accept_preview(&unsigned));
+        assert!(accept(&unsigned, 0).is_err(), "not for what is sent");
+        let mut bad = [(); 4].map(|()| unsigned.clone());
+        bad[0].verdict = "xfer-conservation".into();
+        bad[1].burned = 1;
+        bad[2].would_be_rejected = true;
+        bad[3].unconfirmed_inputs = vec![OutPoint {
+            txid: [1; 32],
+            n: 0,
+        }];
+        for (i, v) in bad.iter().enumerate() {
+            assert!(!accept_preview(v), "{i}");
         }
     }
 

@@ -379,8 +379,20 @@ fn pq_refused(
     match yew_core::build::pq_send::answer_refusal(w, side, p, e, at.0, at.1) {
         RefusalAnswer::Rebuilt(r) => Ok(*r),
         RefusalAnswer::Stands(e) => Err(e),
+        // on record: its coins are held, and nothing else is built over them
+        RefusalAnswer::NotRebuilt { message, .. } if on_record(w, p) => {
+            Err(WalletError::Other(message))
+        }
         RefusalAnswer::NotRebuilt { refusal, .. } => built_anew(p, &refusal, again, out),
     }
+}
+
+/// Whether the refused send `p` has a record (pending or mined); a store that cannot be read
+/// counts as one.
+fn on_record(w: &Wallet, p: &PqSendPreview) -> bool {
+    let pending = (w.store.pending_txs()).map(|r| r.iter().any(|(t, _, _)| *t == p.txid));
+    let mined = (w.store.mined_txs()).map(|r| r.iter().any(|(t, _, _)| *t == p.txid));
+    !matches!((pending, mined), (Ok(false), Ok(false)))
 }
 
 /// The send after a refusal of its shared signature (`refusal`) that the coins of the refused
@@ -398,7 +410,7 @@ fn built_anew(
 ) -> Result<Rebuilt, WalletError> {
     let stop = |why: String| {
         WalletError::Other(format!(
-            "The server refused the send: {refusal}. It does not accept one signature for several coins of an address yet. Nothing was sent: the refused send was undone, its coins are not spent and not locked. With one signature per coin the send cannot be made: {why}"
+            "The server refused the send: {refusal}. It does not accept one signature for several coins of an address yet. The refused send left no record in this wallet: check that it was not paid before paying again. With one signature per coin the send cannot be made: {why}"
         ))
     };
     let q = again().map_err(|e| stop(e.to_string()))?;
@@ -411,7 +423,7 @@ fn built_anew(
     say(
         out,
         &format!(
-            "The refused send could not be signed again from its own {} coins, each coin by itself. It was undone: its coins are not spent and not locked. The send below was built from all coins of the address: {} coins, {} of them not in the refused send.",
+            "The refused send could not be signed again from its own {} coins, each coin by itself. It left no record in this wallet: check that it was not paid before paying again. The send below was built from all coins of the address: {} coins, {} of them not in the refused send.",
             p.inputs.len(),
             q.inputs.len(),
             q.inputs.iter().filter(|u| !known(u)).count()
@@ -1933,7 +1945,7 @@ mod tests {
         assert!(first.shared && first.inputs.len() == 3);
         let (said, preview, notice, question) = (
             out.find(
-                "The refused send could not be signed again from its own 3 coins, each coin by itself. It was undone: its coins are not spent and not locked. The send below was built from all coins of the address: 4 coins, 1 of them not in the refused send.\n",
+                "The refused send could not be signed again from its own 3 coins, each coin by itself. It left no record in this wallet: check that it was not paid before paying again. The send below was built from all coins of the address: 4 coins, 1 of them not in the refused send.\n",
             )
             .expect(&out),
             out.find("pq preview: ").expect(&out),
@@ -1991,7 +2003,7 @@ mod tests {
             let e = end.unwrap_err().to_string();
             assert!(
                 e.starts_with(&format!(
-                    "The server refused the send: {}. It does not accept one signature for several coins of an address yet. Nothing was sent: the refused send was undone, its coins are not spent and not locked. With one signature per coin the send cannot be made: Insufficient",
+                    "The server refused the send: {}. It does not accept one signature for several coins of an address yet. The refused send left no record in this wallet: check that it was not paid before paying again. With one signature per coin the send cannot be made: Insufficient",
                     refused(NOT_YET)
                 )),
                 "{e}"
@@ -2001,6 +2013,46 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    /// A refused shared send that is on record, as after a real broadcast: the run ends with the
+    /// held text, builds nothing over its coins and asks nothing.
+    #[test]
+    fn a_refused_send_on_record_ends_with_the_held_text() {
+        let (path, from, to) = wallet_file("held", 10);
+        let w = Wallet::open(&path, Network::Regtest, PHRASE, "", None).unwrap();
+        w.set_share_from_for_test(Some(0));
+        falcon_on(&w);
+        let build = || pq_send::build_pq_send(&w, &from, &to, 2_990_000, AT.0, AT.1);
+        let p = build().unwrap();
+        let mut reached = Vec::new();
+        let server = async |p: &PqSendPreview, _ack: Option<&str>| {
+            reached.push(p.clone());
+            let expiry = u64::from(p.expiry_height);
+            w.store.insert_pending_tx(&p.txid, &p.raw, expiry).unwrap();
+            Err(refused(NOT_YET))
+        };
+        let mut out = Vec::new();
+        let input = &mut "yes\n".as_bytes();
+        let expiry = p.expiry_height;
+        let end = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(send_loop(
+                &w, None, p, AT, None, &build, input, &mut out, server,
+            ));
+        assert!(reached.len() == 1 && reached[0].shared);
+        assert_eq!(String::from_utf8(out).unwrap(), "", "nothing is offered");
+        let e = end.unwrap_err().to_string();
+        assert!(
+            e.starts_with(&format!(
+                "The server refused the send: {}. It does not accept one signature for several coins of an address yet. The coins of this send are held until it expires, after block {expiry}: check that it was not paid before paying again.",
+                refused(NOT_YET)
+            )),
+            "{e}"
+        );
+        assert!(!e.contains("undone") && !e.contains("not locked"), "{e}");
+        assert!(w.shared_refused());
     }
 
     /// What is built anew is offered only when it spends a coin of the refused send (a server
@@ -2041,7 +2093,7 @@ mod tests {
         ] {
             let e = anew(&bad).unwrap_err().to_string();
             assert!(
-                e.contains("Nothing was sent") && e.contains("not offered"),
+                e.contains("left no record in this wallet") && e.contains("not offered"),
                 "{e}"
             );
         }

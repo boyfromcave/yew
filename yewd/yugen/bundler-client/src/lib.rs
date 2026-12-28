@@ -14,9 +14,10 @@
 //! the caller adds ([`Bundler::with_root_pem`]).
 //!
 //! [`submit_first`] tries the configured bundlers in order, one at a time, and classifies the
-//! outcome as rule 5 needs it: an acceptance (`duplicate` among them), a verdict (final: the
-//! wallet does not fall back), or "every bundler failed at the transport level or was busy"
-//! (the wallet may broadcast the leaf).
+//! outcome as rule 5 needs it: an acceptance (`duplicate` among them), a verdict (this bundler
+//! refuses the transfer; no further bundler is tried), or "every bundler failed at the transport
+//! level or was busy". What a verdict means for the transfer is the caller's rule: the Yugen
+//! engine keeps a refused transfer on record and sends its leaf.
 
 use std::time::Duration;
 
@@ -53,7 +54,8 @@ pub enum Outcome {
     /// Taken (or already held: `duplicate`).
     Accepted { url: String, nf1: Option<String> },
     /// A verdict on the transfer itself (`malformed`, `bad-proof`, `spent`, `conflict`,
-    /// `anchor-window`, `fee-too-low`, a length out of range): final, no fallback.
+    /// `anchor-window`, `fee-too-low`, a length out of range): the bundler's answer; what it
+    /// means for the transfer is the caller's rule.
     Verdict { url: String, reason: String },
     /// Not reached, no answer, `busy`, not bundling or not serving this route: the next
     /// bundler is tried; when every one failed so, the leaf fallback is allowed.
@@ -191,8 +193,13 @@ impl Bundler {
     }
 
     /// One JSON-RPC call: `Ok(result)`, `Err(Ok((code, message)))` for a JSON-RPC error,
-    /// `Err(Err(text))` for a transport failure.
-    fn call(&self, method: &str, params: Value) -> Result<Value, Result<(i64, String), String>> {
+    /// `Err(Err((text, sent)))` for a transport failure; `sent`: the request may have arrived.
+    #[allow(clippy::type_complexity)]
+    fn call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Result<(i64, String), (String, bool)>> {
         let mut agent = ureq::AgentBuilder::new()
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout_read(REPLY_TIMEOUT)
@@ -220,16 +227,20 @@ impl Bundler {
                         v["error"]["code"].as_i64().unwrap_or(-1),
                         v["error"]["message"].as_str().unwrap_or("").to_string(),
                     ))),
-                    _ => Err(Err(format!("{}: HTTP {code}", self.url))),
+                    _ => Err(Err((format!("{}: HTTP {code}", self.url), true))),
                 };
             }
-            Err(e) => return Err(Err(e.to_string())),
+            Err(e) => {
+                use ureq::ErrorKind::{ConnectionFailed, Dns};
+                let sent = !matches!(e.kind(), ConnectionFailed | Dns);
+                return Err(Err((e.to_string(), sent)));
+            }
         };
         let text = resp
             .into_string()
-            .map_err(|e| Err(format!("{}: {e}", self.url)))?;
+            .map_err(|e| Err((format!("{}: {e}", self.url), true)))?;
         let v: Value =
-            serde_json::from_str(&text).map_err(|e| Err(format!("{}: {e}", self.url)))?;
+            serde_json::from_str(&text).map_err(|e| Err((format!("{}: {e}", self.url), true)))?;
         if v["error"].is_object() {
             return Err(Ok((
                 v["error"]["code"].as_i64().unwrap_or(-1),
@@ -241,16 +252,28 @@ impl Bundler {
 
     /// `submittransfer {"route", "tx"}` to this bundler.
     pub fn submit(&self, route: &str, tx_hex: &str) -> Outcome {
+        self.submit_held(route, tx_hex).0
+    }
+
+    /// [`Bundler::submit`], and whether this bundler may hold the transfer although it did not
+    /// say so: anything but a connection that never stood, `busy`, `wrong-route` or a refusal.
+    fn submit_held(&self, route: &str, tx_hex: &str) -> (Outcome, bool) {
         let url = self.url.clone();
         match self.call("submittransfer", json!([{"route": route, "tx": tx_hex}])) {
-            Ok(v) => classify(url, &v),
+            Ok(v) => {
+                let held = v["accepted"].as_bool() != Some(false);
+                (classify(url, &v), held)
+            }
             // -32602: a length out of range (contract §1.3), a verdict on the bytes
-            Err(Ok((-32602, m))) => Outcome::Verdict {
-                url,
-                reason: format!("malformed: {m}"),
-            },
-            Err(Ok((code, m))) => Outcome::Unavailable(format!("{url}: error {code}: {m}")),
-            Err(Err(t)) => Outcome::Unavailable(t),
+            Err(Ok((-32602, m))) => {
+                let reason = format!("malformed: {m}");
+                (Outcome::Verdict { url, reason }, false)
+            }
+            Err(Ok((code, m))) => {
+                let m = format!("{url}: error {code}: {m}");
+                (Outcome::Unavailable(m), true)
+            }
+            Err(Err((t, sent))) => (Outcome::Unavailable(t), sent),
         }
     }
 
@@ -260,7 +283,7 @@ impl Bundler {
             .call("gettransferstatus", json!([nf1]))
             .map_err(|e| match e {
                 Ok((c, m)) => format!("{}: error {c}: {m}", self.url),
-                Err(t) => t,
+                Err((t, _)) => t,
             })?;
         Ok(parse_status(&v))
     }
@@ -272,6 +295,10 @@ pub fn classify(url: String, v: &Value) -> Outcome {
     let nf1 = v["nf1"].as_str().map(String::from);
     if v["accepted"].as_bool() == Some(true) || reason == "duplicate" {
         return Outcome::Accepted { url, nf1 };
+    }
+    // only `accepted: false` is a refusal
+    if v["accepted"].as_bool().is_none() {
+        return Outcome::Unavailable(format!("{url}: no answer"));
     }
     match reason.as_str() {
         // ruling 2: temporary, the pool's state; the wallet waits and submits again
@@ -325,14 +352,24 @@ pub fn parse_list(s: &str) -> Result<Vec<Bundler>, String> {
 }
 
 /// Rule 4 and 5: the bundlers in order, the first acceptance or verdict wins; never fanned out.
-/// With none configured: [`Outcome::Unavailable`] ("no bundler configured").
+/// With none configured: [`Outcome::Unavailable`] ("no bundler configured"). A refusal is no
+/// verdict once an earlier bundler may hold the transfer (it can refuse the copy as spent):
+/// [`Outcome::Unavailable`], and the caller goes on following the transfer.
 pub fn submit_first(list: &[Bundler], route: &str, tx_hex: &str) -> Outcome {
+    submit_round(list, route, tx_hex, &mut false)
+}
+
+/// [`submit_first`]; `held`: a bundler may hold the transfer from this round or an earlier one.
+fn submit_round(list: &[Bundler], route: &str, tx_hex: &str, held: &mut bool) -> Outcome {
     let mut why = Vec::new();
     for b in list {
-        match b.submit(route, tx_hex) {
+        let (out, may) = b.submit_held(route, tx_hex);
+        match out {
             Outcome::Unavailable(m) => why.push(m),
+            Outcome::Verdict { url, reason } if *held => why.push(format!("{url}: {reason}")),
             done => return done,
         }
+        *held |= may;
     }
     if why.is_empty() {
         why.push("no bundler configured".into());
@@ -349,13 +386,16 @@ pub fn submit_first_waiting(
     attempts: u32,
     every: Duration,
 ) -> Outcome {
-    let mut n = 0;
+    let (mut n, mut held) = (0, false);
     loop {
         n += 1;
-        match submit_first(list, route, tx_hex) {
+        match submit_round(list, route, tx_hex, &mut held) {
             Outcome::Capacity { url } if n < attempts => {
                 eprintln!("yewd-yugen: the bundler {url} refused for capacity (temporary); submitting again in {} s", every.as_secs());
                 std::thread::sleep(every);
+            }
+            Outcome::Capacity { url } if held => {
+                return Outcome::Unavailable(format!("{url}: capacity"));
             }
             done => return done,
         }
@@ -417,6 +457,93 @@ mod tests {
                 height: Some(5),
                 txid: None
             }
+        );
+    }
+
+    /// A bundler that answers every request with the result `answer`, or closes the connection
+    /// after reading it.
+    fn stub(answer: Option<Value>) -> Bundler {
+        stub_raw(answer.map(|a| json!({ "result": a })))
+    }
+
+    /// [`stub`] with the whole JSON-RPC answer.
+    fn stub_raw(answer: Option<Value>) -> Bundler {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let (mut len, mut h) = (0, String::new());
+                while r.read_line(&mut h).unwrap_or(0) > 2 {
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    h.clear();
+                }
+                r.read_exact(&mut vec![0; len]).unwrap();
+                if let Some(a) = &answer {
+                    let a = a.to_string();
+                    let _ = write!(
+                        c,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{a}",
+                        a.len()
+                    );
+                }
+            }
+        });
+        Bundler::parse(&url).unwrap()
+    }
+
+    #[test]
+    fn a_refusal_is_final_only_if_no_other_bundler_may_hold_the_transfer() {
+        let refuses = |why: &str| stub(Some(json!({"accepted": false, "reason": why})));
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            Bundler::parse(&format!("http://{}/", l.local_addr().unwrap())).unwrap()
+        };
+        let send = |list: &[Bundler]| submit_first_waiting(list, "leaf", "00", 2, Duration::ZERO);
+        for first in [closed, refuses("busy")] {
+            let list = [first.clone(), refuses("conflict")];
+            assert!(matches!(send(&list), Outcome::Verdict { .. }));
+            let list = [first, refuses("capacity")];
+            assert!(matches!(send(&list), Outcome::Capacity { .. }));
+        }
+        for why in ["conflict", "capacity"] {
+            let list = [stub(None), refuses(why)];
+            assert!(matches!(send(&list), Outcome::Unavailable(m) if m.contains(why)));
+        }
+        let list = [stub(None), stub(Some(json!({"accepted": true})))];
+        assert!(matches!(send(&list), Outcome::Accepted { .. }));
+    }
+
+    /// Anything but a stated refusal may be an acceptance: a later bundler's refusal is then no
+    /// verdict.
+    #[test]
+    fn an_answer_that_is_no_refusal_may_be_an_acceptance() {
+        let refuses = || stub(Some(json!({"accepted": false, "reason": "conflict"})));
+        let send = |first: Bundler| submit_first(&[first, refuses()], "leaf", "00");
+        for result in [
+            json!(null),
+            json!([]),
+            json!({"reason": "conflict"}),
+            json!({"accepted": "no", "reason": "spent"}),
+        ] {
+            assert!(
+                matches!(classify("x".into(), &result), Outcome::Unavailable(_)),
+                "{result}"
+            );
+            assert!(
+                matches!(send(stub(Some(result.clone()))), Outcome::Unavailable(_)),
+                "{result}"
+            );
+        }
+        let error = |code: i64| stub_raw(Some(json!({"error": {"code": code, "message": "no"}})));
+        assert!(matches!(send(error(-26)), Outcome::Unavailable(m) if m.contains("conflict")));
+        // a refusal of the bytes themselves: final
+        assert!(
+            matches!(send(error(-32602)), Outcome::Verdict { reason, .. } if reason.contains("malformed"))
         );
     }
 }
