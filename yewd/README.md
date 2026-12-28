@@ -100,8 +100,11 @@ node and one wallet.
    Yellowback is live, quote
    the price with `yed_setquote` through yewd (koganyd's README, "Mining: quote the price").
 
-Everything else, from the options to the wallet's limits, is below. yewd is built from source; it
-has no release binaries of its own.
+Everything else, from the options to the wallet's limits, is below. From `v1.9.0-ycash.beta7`
+each koganyd release carries yewd's binaries: `yewd_<tag>_<platform>.tar.gz` for linux-x86_64,
+linux-aarch64 and macos-aarch64 (`yewd`, `yewd-signer`, `README.txt`, `LICENSE`), listed in that
+release's `SHA256SUMS`. The macOS binaries are not signed by Apple; the tarball's `README.txt` gives
+the quarantine step. Step 1 builds the same from source.
 
 ## Moving from ycashd 4.5.0
 
