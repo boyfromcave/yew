@@ -8,12 +8,17 @@ import { MultisigVm } from "../vm/multisig";
 import { SHARED_SAVE_FIRST, sharedRule, sharedTitle } from "../plain";
 import { errorCard, qr, row } from "../widgets";
 
-/** Offer `text` as a file download (no network: an object URL of the page's own memory). */
+/** The longest data: URL saved as a download: Chrome refuses a URL over 2 MiB (2,097,152 characters). */
+export const SAVE_URL_LIMIT = 2_000_000;
+export const SAVE_TOO_LARGE = "This file is too large to save from the browser. Use Copy and paste it into a text file.";
+
+/** Offer `text` as a file download (no network: a data: URL of the text, which the hosted CSP allows where it
+ * refuses object URLs). Throws SAVE_TOO_LARGE, offering nothing, when the URL would pass SAVE_URL_LIMIT. */
 export function saveAsFile(name: string, text: string) {
-  const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-  const a = h("a", { href: url, download: name });
+  const href = "data:text/plain;charset=utf-8," + encodeURIComponent(text);
+  if (href.length > SAVE_URL_LIMIT) throw new Error(SAVE_TOO_LARGE);
+  const a = h("a", { href, download: name });
   document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /** A text box with "Open file…": the file's text goes into the box, nothing else reads it. */
@@ -97,7 +102,7 @@ export function renderMultisig(root: HTMLElement, vm: MultisigVm) {
         d.complete ? h("button", { "data-ms": "send", disabled: !vm.canSend, on: { click: () => vm.send() } }, "Send")
           : h("button", { "data-ms": "sign", disabled: !vm.canSign, on: { click: () => vm.sign() } }, "Sign"),
         h("div", { class: "actions" },
-          h("button", { class: "secondary", "data-ms": "save-payment", on: { click: () => saveAsFile("shared-payment.txt", d.text) } }, "Save the payment file"),
+          h("button", { class: "secondary", "data-ms": "save-payment", on: { click: () => { try { saveAsFile("shared-payment.txt", d.text); } catch (e) { vm.set({ error: (e as Error).message }); } } } }, "Save the payment file"),
           h("button", { class: "secondary", on: { click: (e: Event) => copy(d.text, e.target as HTMLButtonElement) } }, "Copy"))] : null,
       s.sentTxid ? h("p", { "data-ms": "sent" }, `Sent: ${s.sentTxid}`) : null,
       errorCard(s.error),
