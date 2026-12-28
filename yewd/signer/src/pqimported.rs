@@ -132,6 +132,16 @@ pub(crate) fn open_old(path: &Path) -> Option<std::fs::File> {
     m.is_file().then_some(f)
 }
 
+/// Remove a temporary file an interrupted save left behind, its content overwritten first.
+pub(crate) fn remove_stale(tmp: &Path) {
+    if let Some(mut f) = open_old(tmp) {
+        use std::io::Write;
+        let n = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+        let _ = f.write_all(&vec![0u8; n]).and_then(|_| f.sync_all());
+    }
+    let _ = std::fs::remove_file(tmp);
+}
+
 impl PqImported {
     pub fn load(dir: &Path) -> Result<PqImported, String> {
         let path = dir.join(FILE);
@@ -291,7 +301,7 @@ impl PqImported {
         };
         let text = zeroize::Zeroizing::new(serde_json::to_vec(&d).map_err(|e| e.to_string())?);
         let tmp = self.path.with_extension("json.tmp");
-        let _ = std::fs::remove_file(&tmp);
+        remove_stale(&tmp);
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]

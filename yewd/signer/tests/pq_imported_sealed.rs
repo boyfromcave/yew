@@ -96,8 +96,7 @@ fn first_import_without_a_store_is_sealed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The same through the signer: `walletpassphrase`, then `z_importpqkey`, in an encrypted wallet
-/// whose signer directory has neither imported-key file.
+/// The signer seals both imported-key stores at `walletpassphrase`.
 #[test]
 fn signer_seals_the_imported_key_stores_on_unlock() {
     use yew_core::params::Network;
@@ -140,6 +139,107 @@ fn signer_seals_the_imported_key_stores_on_unlock() {
     })));
     assert!(matches!(r, Response::ImportedPq(_)), "{r:?}");
     no_plain(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The directory made read-only, so that a store cannot be written. False where that does not
+/// hold (a privileged user), and the caller's test has nothing to check.
+#[cfg(unix)]
+fn read_only(dir: &std::path::Path, on: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if on { 0o500 } else { 0o700 };
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    !on || std::fs::write(dir.join("probe"), b"x").is_err()
+}
+
+/// A store that cannot be written when it is sealed is left as it was: the next attempt seals
+/// it with every key.
+#[cfg(unix)]
+#[test]
+fn a_failed_seal_keeps_the_keys_for_the_next_attempt() {
+    let dir = tmp("rollback");
+    let mut s = PqImported::load(&dir).unwrap();
+    s.add(yew_core::pq::SCHEME_FN_DSA_512, &SEED).unwrap();
+    drop(s);
+    let mut s = PqImported::load(&dir).unwrap();
+    if !read_only(&dir, true) {
+        read_only(&dir, false);
+        return;
+    }
+    assert!(s.unlock("pw", true).is_err());
+    assert!(s.encrypt("pw").is_err());
+    read_only(&dir, false);
+    assert!(!s.locked());
+    assert!(s.unlock("pw", true).unwrap());
+    assert_eq!(s.keys.len(), 1);
+    no_plain(&dir);
+    let mut s = PqImported::load(&dir).unwrap();
+    assert!(s.unlock("pw", true).unwrap());
+    assert_eq!(s.keys[0].seed, hex::encode(SEED));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `walletpassphrase` that fails at a store leaves the wallet locked.
+#[cfg(unix)]
+#[test]
+fn a_failed_unlock_leaves_the_wallet_locked() {
+    use yew_core::params::Network;
+    use yewd_proto::{
+        refuse, EncryptRequest, Envelope, PqImportRequest, PublicRequest, Request, Response,
+        UnlockRequest,
+    };
+    use yewd_signer::{sign::SignerCore, Keystore};
+    const PHRASE: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let dir = tmp("unlockfail");
+    yewd_signer::init(&dir, Network::Regtest, Some(PHRASE), 0).unwrap();
+    let open = || SignerCore::open(Keystore::load(&dir, Network::Regtest).unwrap(), &dir).unwrap();
+    let c = open();
+    let r = c.handle(&Envelope::new(Request::Encrypt(EncryptRequest {
+        passphrase: "pw".to_string().into(),
+        pq: vec![],
+    })));
+    assert!(matches!(r, Response::WalletState(_)), "{r:?}");
+    drop(c);
+    std::fs::remove_file(dir.join("pqimported.json")).unwrap();
+    let c = open();
+    let unlock = || {
+        c.handle(&Envelope::new(Request::Unlock(UnlockRequest {
+            passphrase: "pw".to_string().into(),
+            timeout: 600,
+        })))
+    };
+    // a post-quantum key the public cache does not hold: answered only while unlocked
+    let public = || {
+        c.handle(&Envelope::new(Request::Public(PublicRequest {
+            pq: vec![(yew_core::pq::SCHEME_FN_DSA_512, 7, 1)],
+        })))
+    };
+    let code = |r: Response| match r {
+        Response::Refused(r) => r.code,
+        other => panic!("not refused: {other:?}"),
+    };
+    if !read_only(&dir, true) {
+        read_only(&dir, false);
+        return;
+    }
+    assert_eq!(code(unlock()), refuse::FAILED);
+    assert_eq!(code(public()), refuse::LOCKED);
+    let r = c.handle(&Envelope::new(Request::ImportPq(PqImportRequest {
+        scheme: yew_core::pq::SCHEME_FN_DSA_512,
+        index: None,
+        seed: hex::encode(SEED),
+        mode: 0,
+        sigcount: None,
+    })));
+    assert_eq!(code(r), refuse::LOCKED);
+    match c.handle(&Envelope::new(Request::Hello)) {
+        Response::Hello(h) => assert_eq!((h.encrypted, h.unlocked_until), (true, 0)),
+        other => panic!("{other:?}"),
+    }
+    read_only(&dir, false);
+    assert!(matches!(unlock(), Response::WalletState(_)));
+    assert!(matches!(public(), Response::Public(_)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

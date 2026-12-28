@@ -372,7 +372,8 @@ impl SignerCore {
             }
             ks.phrase().unwrap_or_default().to_string()
         };
-        match self.imports().unlock(&r.passphrase, true) {
+        let opened = self.imports().unlock(&r.passphrase, true);
+        match opened {
             Ok(true) => {}
             Ok(false) => {
                 self.do_lock();
@@ -381,9 +382,13 @@ impl SignerCore {
                     "Error: The wallet passphrase entered was incorrect.",
                 );
             }
-            Err(e) => return no(refuse::FAILED, e),
+            Err(e) => {
+                self.do_lock();
+                return no(refuse::FAILED, e);
+            }
         }
-        match self.pq_imports().unlock(&r.passphrase, true) {
+        let opened = self.pq_imports().unlock(&r.passphrase, true);
+        match opened {
             Ok(true) => {}
             Ok(false) => {
                 self.do_lock();
@@ -392,9 +397,13 @@ impl SignerCore {
                     "Error: The wallet passphrase entered was incorrect.",
                 );
             }
-            Err(e) => return no(refuse::FAILED, e),
+            Err(e) => {
+                self.do_lock();
+                return no(refuse::FAILED, e);
+            }
         }
-        match self.yugen_account().unlock(&r.passphrase, true) {
+        let opened = self.yugen_account().unlock(&r.passphrase, true);
+        match opened {
             Ok(true) => {}
             Ok(false) => {
                 self.do_lock();
@@ -403,9 +412,18 @@ impl SignerCore {
                     "Error: The wallet passphrase entered was incorrect.",
                 );
             }
-            Err(e) => return no(refuse::FAILED, e),
+            Err(e) => {
+                self.do_lock();
+                return no(refuse::FAILED, e);
+            }
         }
-        let (k, _) = derive_keys(&phrase).map_err(|e| (refuse::FAILED, e))?;
+        let k = match derive_keys(&phrase) {
+            Ok((k, _)) => k,
+            Err(e) => {
+                self.do_lock();
+                return no(refuse::FAILED, e);
+            }
+        };
         *self.keys.write().unwrap_or_else(|e| e.into_inner()) = Some(k);
         let until = now().saturating_add(r.timeout.clamp(0, MAX_UNLOCK_SECS));
         *self

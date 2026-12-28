@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 pub const FILE: &str = "imported.json";
 pub const FORMAT: &str = "yewd-signer-imported-1";
@@ -42,6 +43,12 @@ pub struct Imported {
     pass: Option<yew_core::keys::SecretString>,
 }
 
+impl Drop for Imported {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 impl std::fmt::Debug for Imported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Imported({} keys)", self.keys.len())
@@ -53,11 +60,13 @@ impl Imported {
         hexes
             .iter()
             .map(|h| {
-                let b: [u8; 32] = hex::decode(h)
+                let b: Zeroizing<[u8; 32]> = hex::decode(h)
+                    .map(Zeroizing::new)
                     .ok()
-                    .and_then(|b| b.try_into().ok())
+                    .and_then(|b| <[u8; 32]>::try_from(&b[..]).ok())
+                    .map(Zeroizing::new)
                     .ok_or_else(|| format!("{}: a key is not 32 bytes", path.display()))?;
-                SecretKey::from_secret_bytes(b)
+                SecretKey::from_secret_bytes(*b)
                     .map_err(|_| format!("{}: a key is out of range", path.display()))
             })
             .collect()
@@ -65,15 +74,19 @@ impl Imported {
 
     pub fn load(dir: &Path) -> Result<Imported, String> {
         let path = dir.join(FILE);
-        let (keys, pubs, sealed) = match std::fs::read_to_string(&path) {
+        let (keys, pubs, sealed) = match std::fs::read(&path) {
             Ok(t) => {
+                let t = Zeroizing::new(t);
                 // fixed messages: a parse error would quote the file, which may hold a key
-                let d: OnDisk = serde_json::from_str(&t)
+                let mut d: OnDisk = serde_json::from_slice(&t)
                     .map_err(|_| format!("{}: damaged (not the expected JSON)", path.display()))?;
                 if d.format != FORMAT {
+                    d.keys.zeroize();
                     return Err(format!("{}: unknown format", path.display()));
                 }
-                let keys = Self::parse_keys(&path, &d.keys)?;
+                let keys = Self::parse_keys(&path, &d.keys);
+                d.keys.zeroize();
+                let keys = keys?;
                 let pubs = if d.sealed.is_some() {
                     d.pubkeys
                         .iter()
@@ -159,9 +172,11 @@ impl Imported {
         let Some(plain) = crate::seal::open(pass, s) else {
             return Ok(false);
         };
-        let plain = zeroize::Zeroizing::new(plain);
-        let hexes: Vec<String> = serde_json::from_slice(&plain)
-            .map_err(|_| format!("{}: the sealed content is damaged", self.path.display()))?;
+        let plain = Zeroizing::new(plain);
+        let hexes: Zeroizing<Vec<String>> = Zeroizing::new(
+            serde_json::from_slice(&plain)
+                .map_err(|_| format!("{}: the sealed content is damaged", self.path.display()))?,
+        );
         self.keys = Self::parse_keys(&self.path, &hexes)?;
         self.pass = Some(yew_core::keys::SecretString::new(pass.to_string()));
         Ok(true)
@@ -170,9 +185,16 @@ impl Imported {
     /// Forget the keys of a sealed store (`walletlock`).
     pub fn lock(&mut self) {
         if self.sealed.is_some() {
-            self.keys.clear();
+            self.wipe();
             self.pass = None;
         }
+    }
+
+    fn wipe(&mut self) {
+        for k in &mut self.keys {
+            k.non_secure_erase();
+        }
+        self.keys.clear();
     }
 
     /// Add `key` unless it is held; its index and whether it was new. Written before returning.
@@ -187,7 +209,9 @@ impl Imported {
         self.pubs
             .push(secp256k1::PublicKey::from_secret_key(&key).serialize());
         if let Err(e) = self.save() {
-            self.keys.pop();
+            if let Some(mut k) = self.keys.pop() {
+                k.non_secure_erase();
+            }
             self.pubs.pop();
             return Err(e);
         }
@@ -196,31 +220,34 @@ impl Imported {
 
     fn save(&self) -> Result<(), String> {
         use std::io::Write;
-        let hexes: Vec<String> = self
-            .keys
-            .iter()
-            .map(|k| hex::encode(k.to_secret_bytes()))
-            .collect();
-        let d = match &self.pass {
-            Some(pass) if self.sealed.is_some() => OnDisk {
-                format: FORMAT.into(),
-                keys: Vec::new(),
-                pubkeys: self.pubs.iter().map(hex::encode).collect(),
-                sealed: Some(crate::seal::seal(
-                    pass,
-                    &serde_json::to_vec(&hexes).map_err(|e| e.to_string())?,
-                )?),
-            },
+        let hexes: Zeroizing<Vec<String>> = Zeroizing::new(
+            self.keys
+                .iter()
+                .map(|k| hex::encode(Zeroizing::new(k.to_secret_bytes())))
+                .collect(),
+        );
+        let mut d = match &self.pass {
+            Some(pass) if self.sealed.is_some() => {
+                let plain = Zeroizing::new(serde_json::to_vec(&*hexes).map_err(|e| e.to_string())?);
+                OnDisk {
+                    format: FORMAT.into(),
+                    keys: Vec::new(),
+                    pubkeys: self.pubs.iter().map(hex::encode).collect(),
+                    sealed: Some(crate::seal::seal(pass, &plain)?),
+                }
+            }
             _ => OnDisk {
                 format: FORMAT.into(),
-                keys: hexes,
+                keys: hexes.to_vec(),
                 pubkeys: self.pubs.iter().map(hex::encode).collect(),
                 sealed: None,
             },
         };
-        let text = serde_json::to_vec(&d).map_err(|e| e.to_string())?;
+        let text = serde_json::to_vec(&d).map(Zeroizing::new);
+        d.keys.zeroize();
+        let text = text.map_err(|e| e.to_string())?;
         let tmp = self.path.with_extension("json.tmp");
-        let _ = std::fs::remove_file(&tmp);
+        crate::pqimported::remove_stale(&tmp);
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]

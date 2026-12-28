@@ -87,3 +87,34 @@ fn plain_file_in_encrypted_wallet_is_sealed_at_unlock() {
     assert_eq!((s.get(0), s.get(1)), (Some(&key), Some(&other)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A store that cannot be written when it is sealed is left as it was: the next attempt seals
+/// it with every key.
+#[cfg(unix)]
+#[test]
+fn a_failed_seal_keeps_the_keys_for_the_next_attempt() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("rollback");
+    let key = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap();
+    let mut s = Imported::load(&dir).unwrap();
+    s.add(key).unwrap();
+    drop(s);
+    let mut s = Imported::load(&dir).unwrap();
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    if std::fs::write(dir.join("probe"), b"x").is_ok() {
+        // a privileged user: the directory cannot be made unwritable, nothing to check
+        mode(0o700);
+        return;
+    }
+    assert!(s.unlock("pw", true).is_err());
+    assert!(s.encrypt("pw").is_err());
+    mode(0o700);
+    assert!(s.unlock("pw", true).unwrap());
+    assert_eq!(s.get(0), Some(&key));
+    no_plain(&dir, &key);
+    let mut s = Imported::load(&dir).unwrap();
+    assert!(s.unlock("pw", true).unwrap());
+    assert_eq!(s.get(0), Some(&key));
+    let _ = std::fs::remove_dir_all(&dir);
+}
