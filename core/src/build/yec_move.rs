@@ -163,6 +163,7 @@ pub fn plan_reward_shield(
     from: &str,
     tip: u64,
 ) -> Result<YecSendPlan, WalletError> {
+    wallet.sapling_deposit_allowed_after(tip)?;
     let sh = wallet.shielded()?;
     let to = sh.default_address().1;
     let target = (tip as u32).saturating_add(1);
@@ -214,6 +215,7 @@ fn plan_shield(
     allow_linking: bool,
     tip: u64,
 ) -> Result<ShieldPlan, WalletError> {
+    wallet.sapling_deposit_allowed_after(tip)?;
     let sh = wallet.shielded()?;
     let to = sh.default_address().1;
     let target = (tip as u32).saturating_add(1);
@@ -334,6 +336,7 @@ pub fn plan_shield_to(
     if amount <= 0 {
         return Err(WalletError::Other("amount must be positive".into()));
     }
+    wallet.sapling_deposit_allowed_after(tip)?;
     let sh = wallet.shielded()?;
     let to = to.trim();
     sh.sapling_recipient(to)?;
@@ -700,6 +703,50 @@ mod tests {
         assert_eq!(total, want);
         assert_eq!((s.amount + s.fee, s.change), (total, 0));
         assert!(s.change_address.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D5: from the no-deposit height no build moves value into Sapling from public coins (the
+    /// move to private, the reward shield, a public-balance payment to a `ys1…`); a block
+    /// earlier each is built. A `ys1…` payment still reaches the private balance's own path.
+    #[test]
+    fn no_deposit_refuses_every_public_to_sapling_build() {
+        use crate::build::yec_private::plan_yec_send;
+        let (mut w, dir) = wallet_with(
+            "nodeposit",
+            &[
+                (1_250_000_000, UtxoClass::Coinbase),
+                (3_000_000, UtxoClass::Yec),
+            ],
+        );
+        let from = w.addresses().unwrap()[0].address_s.clone();
+        let z = w.shielded().unwrap().default_address().1;
+        w.set_regtest_sapling_no_deposit_height(Some(201)).unwrap();
+        // tip 199: the next block is 200, before the height
+        assert!(plan_move(&mut w, Direction::ToPrivate, Some(1_000_000), true, 199).is_ok());
+        assert!(plan_reward_shield(&w, &from, 199).is_ok());
+        assert!(plan_shield_to(&w, &z, None, 1_000_000, true, 199).is_ok());
+        // tip 200: the next block is 201, the height
+        let refused = |e: WalletError| {
+            let m = e.to_string();
+            assert!(
+                m.contains("bad-txns-sapling-no-deposit") && m.contains("201"),
+                "{m}"
+            );
+        };
+        refused(plan_move(&mut w, Direction::ToPrivate, Some(1_000_000), true, 200).unwrap_err());
+        refused(plan_reward_shield(&w, &from, 200).unwrap_err());
+        refused(plan_shield_to(&w, &z, None, 1_000_000, true, 200).unwrap_err());
+        // a ys1 payment is planned from the private balance first: an unscanned store says so,
+        // never the no-deposit refusal
+        let e = plan_yec_send(&mut w, &z, 1_000_000, false, true, None, 200, 1).unwrap_err();
+        assert!(
+            matches!(e, WalletError::Shielded(ShieldedError::NotSynced { .. })),
+            "{e}"
+        );
+        // private to public is never a deposit
+        let e = plan_move(&mut w, Direction::ToPublic, Some(1_000_000), true, 200).unwrap_err();
+        assert!(!e.to_string().contains("no-deposit"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

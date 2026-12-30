@@ -6,6 +6,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yew_app/api/wallet_api.dart';
+import 'package:yew_app/widgets/move_sheet.dart' show MoveTo;
 
 import 'fake_wallet_api.dart';
 import 'shielded_test.dart' show synced;
@@ -131,8 +132,8 @@ void main() {
     await tester.tap(find.byKey(const Key('move-public-open')));
     await tester.pumpAndSettle();
     expect(find.text('Move YEC'), findsOneWidget);
-    final seg = tester.widget<SegmentedButton<MoveDirection>>(find.byKey(const Key('move-direction')));
-    expect(seg.selected, {MoveDirection.toPublic});
+    final seg = tester.widget<SegmentedButton<MoveTo>>(find.byKey(const Key('move-direction')));
+    expect(seg.selected, {MoveTo.public});
     expect(tester.widget<TextField>(find.byKey(const Key('move-amount'))).controller!.text, '0.94923000');
     await tester.tap(find.byKey(const Key('move-preview')));
     await tester.pumpAndSettle();

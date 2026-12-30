@@ -194,6 +194,10 @@ impl CosignerKeyRef {
     }
 }
 
+/// The refusal of a send that would move value into Sapling from the transparent pools under
+/// Sapling no-deposit ([`Wallet::sapling_deposit_allowed_after`]); the app shows it as is.
+pub const SAPLING_NO_DEPOSIT_TEXT: &str = "Only private (Sapling) coins can pay a private address on this network: the network refuses value moving into Sapling from public or post-quantum coins";
+
 /// Restore margin of a Bonsai key's counter: ycash6's `PQ_BONSAI_RESTORE_MARGIN` (src/wallet/pqbonsai.h).
 pub const BONSAI_RESTORE_MARGIN: u64 = 1024;
 
@@ -783,6 +787,19 @@ impl Wallet {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
             Network::Mainnet | Network::Testnet => self.network.sapling_no_deposit_height(),
+        }
+    }
+
+    /// Refuses unless the block after `tip` accepts value moving into Sapling from the transparent
+    /// pools (legacy and post-quantum). Every builder of such a send asks this first: from the
+    /// no-deposit height the node refuses it (`bad-txns-sapling-no-deposit`); Sapling to Sapling
+    /// stays valid.
+    pub fn sapling_deposit_allowed_after(&self, tip: u64) -> Result<(), WalletError> {
+        match self.sapling_no_deposit_height() {
+            Some(h) if tip.saturating_add(1) >= h => Err(WalletError::Other(format!(
+                "{SAPLING_NO_DEPOSIT_TEXT} (from block {h}; bad-txns-sapling-no-deposit)"
+            ))),
+            _ => Ok(()),
         }
     }
 

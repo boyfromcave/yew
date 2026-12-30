@@ -106,6 +106,16 @@ class AppState extends ChangeNotifier {
   /// The node reported YED armed at the last sync.
   bool get yedArmed => features?.yedArmed ?? false;
 
+  /// Falcon (FN-DSA-512) addresses may be paid and spent in the next block.
+  bool get falconActive => features?.falcon.state == FeatureState.active;
+
+  /// The vault upgrade is active in the next block.
+  bool get vaultActive => features?.vault.state == FeatureState.active;
+
+  /// Sapling no-deposit holds in the next block: nothing moves into Sapling from the transparent
+  /// pools (legacy and post-quantum); Sapling to Sapling stays valid (D5).
+  bool get noDepositActive => features?.saplingNoDeposit.state == FeatureState.active;
+
   /// The receive key's post-quantum pairs (`sqf…` FN-DSA-512, `sqs…` SLH-DSA; beta2 D-8, D-9);
   /// null where the scheme is not active on this network or when the core has none.
   AddressPair? receivePqFalcon;

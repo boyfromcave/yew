@@ -2,16 +2,17 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
-// Home (plan §1.1, §5.1): YED balance (large; "+ pending" when any), one YEC total split into
-// Private (shielded) and Public (transparent, with the "reserved for fees" sub-line;
-// yew-shielded plan §3) with "Move…" between the two (S4), the price line, a sync indicator,
-// Receive / Send. beta7: the Falcon multisig balance counts as post-quantum (in the total and on
-// its own line), Bonsai on its own line; entries to Shared addresses and Bonsai keys only where
+// Home (plan §1.1, §5.1; UX plan §4): one YEC total split by address type (post-quantum first,
+// then Private and Public, the "reserved for fees" sub-line only where YED is armed) with
+// "Move…", the YED card below it only where YED is armed (D2), the price line, a sync
+// indicator, Receive / Send. beta7: the Falcon multisig balance counts as post-quantum (in the
+// total and on its own line), Bonsai on its own line once, with its signatures left; entries to Shared addresses and Bonsai keys only where
 // the feature is in use or an account or key exists (never Bonsai on mainnet).
 import 'package:flutter/material.dart';
 
 import '../api/wallet_api.dart';
 
+import '../address_types.dart';
 import '../format.dart';
 import '../state/app_scope.dart';
 import '../state/app_state.dart';
@@ -81,7 +82,7 @@ class _HomeScreenState extends State<HomeScreen> {
         title: Text(
           'YEW',
           style: t.titleLarge?.copyWith(
-            color: c.yed,
+            color: app.yedArmed ? c.yed : c.yec,
             fontWeight: FontWeight.w700,
           ),
         ),
@@ -115,19 +116,6 @@ class _HomeScreenState extends State<HomeScreen> {
           children: [
             ClaimWarningBanner(vaults: app.vaults),
             BalanceCard(
-              title: 'Yellowback',
-              amount: formatYed(b.yedCents),
-              unit: 'YED',
-              accent: c.yed,
-              subLines: [
-                if (b.yedPendingCents > 0)
-                  '+ ${formatYed(b.yedPendingCents)} pending',
-                if (!app.yellowbackUsable && app.balances.syncHeight > 0) // YED widget
-                  'YED hidden: this server offers no Yellowback service',
-              ],
-            ),
-            const SizedBox(height: 12),
-            BalanceCard(
               key: const Key('yec-card'),
               title: 'Ycash',
               amount: formatYec(app.totalYecZat + b.yecMultisigZat),
@@ -136,7 +124,7 @@ class _HomeScreenState extends State<HomeScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _YecSplit(app: app, shared: _accounts.isNotEmpty),
+                  _YecSplit(app: app, shared: _accounts.isNotEmpty, bonsaiKeys: _bonsaiKeys, mainnet: mainnet),
                   Align(
                     alignment: Alignment.centerRight,
                     child: TextButton.icon(
@@ -149,6 +137,22 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ),
+            if (app.yedArmed) ...[
+              const SizedBox(height: 12),
+              BalanceCard(
+                key: const Key('yed-card'),
+                title: 'Yellowback',
+                amount: formatYed(b.yedCents),
+                unit: 'YED',
+                accent: c.yed,
+                subLines: [
+                  if (b.yedPendingCents > 0)
+                    '+ ${formatYed(b.yedPendingCents)} pending',
+                  if (!app.yellowbackUsable && app.balances.syncHeight > 0) // YED widget
+                    'YED hidden: this server offers no Yellowback service',
+                ],
+              ),
+            ],
             if (showShared || showBonsai) ...[
               const SizedBox(height: 12),
               Card(
@@ -265,10 +269,13 @@ class _HomeScreenState extends State<HomeScreen> {
 /// The two lines under the YEC total: Private (shielded) and Public (transparent). Plain words
 /// for a non-expert; YED and fees always use the public part (yew-shielded plan §4).
 class _YecSplit extends StatelessWidget {
-  const _YecSplit({required this.app, required this.shared});
+  const _YecSplit({required this.app, required this.shared, required this.bonsaiKeys, required this.mainnet});
   final AppState app;
   /// The wallet follows a shared address: its line shows also at 0.
   final bool shared;
+  /// The wallet's Bonsai keys (their signatures left).
+  final List<BonsaiKeyInfo> bonsaiKeys;
+  final bool mainnet;
 
   @override
   Widget build(BuildContext context) {
@@ -299,15 +306,36 @@ class _YecSplit extends StatelessWidget {
         : (app.shieldedNote.isNotEmpty
               ? app.shieldedNote
               : 'Private balance not up to date: sync to send from it');
+    final f = app.features;
+    final bonsaiLeft = bonsaiKeys.isEmpty ? null : bonsaiKeys.map((k) => k.signaturesLeft).reduce((x, y) => x < y ? x : y);
+    final showBonsai = b.yecPqBonsaiZat > 0 || (!mainnet && f?.bonsai.state == FeatureState.active);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        // UX plan §4: post-quantum first (Falcon, SLH-DSA, Bonsai, Shared), then Private, then
+        // Public, each where it holds YEC or is active on this network
+        if (app.falconActive || b.yecPqFalconZat > 0)
+          line(const Key('yec-pq-falcon'), Icons.shield_outlined, 'Falcon', b.yecPqFalconZat),
+        if (f?.slhDsa.state == FeatureState.active || b.yecPqSlhZat > 0)
+          line(const Key('yec-pq-slh'), Icons.shield_outlined, 'SLH-DSA', b.yecPqSlhZat),
+        if (showBonsai) ...[
+          line(const Key('yec-pq-bonsai'), Icons.park_outlined, 'Bonsai (test networks only)', b.yecPqBonsaiZat),
+          if (bonsaiLeft != null) note('${groupThousands(bonsaiLeft)} of ${groupThousands(bonsaiKeys.first.signatureLimit)} signatures left', const Key('bonsai-left')),
+        ],
+        if (shared || b.yecMultisigZat > 0)
+          line(
+            const Key('yec-pq-multisig'),
+            Icons.groups_outlined,
+            'Shared address',
+            b.yecMultisigZat,
+          ),
         line(
           const Key('yec-private'),
           Icons.lock_rounded,
           'Private',
           b.yecShieldedZat,
         ),
+        if (app.noDepositActive) note('Receives from private (Sapling) addresses only', const Key('private-no-deposit')),
         if (privateNote != null) note(privateNote, const Key('private-note')),
         if (b.yecShieldedPendingZat > 0)
           note('${formatYec(b.yecShieldedPendingZat)} YEC pending'),
@@ -317,45 +345,9 @@ class _YecSplit extends StatelessWidget {
           'Public (ECC)',
           app.publicYecZat,
         ),
-        note('${formatYec(b.yecReservedZat)} YEC reserved for fees'),
+        if (app.yedArmed) note('${formatYec(b.yecReservedZat)} YEC reserved for fees'),
         if (b.yecPendingZat > 0)
           note('${formatYec(b.yecPendingZat)} YEC pending'),
-        // beta2 D-8: the post-quantum balance by scheme, where the server lists post-quantum coins
-        if (app.pqActive || b.yecPqZat > 0) ...[
-          line(
-            const Key('yec-pq-slh'),
-            Icons.shield_outlined,
-            'PQ · SLH-DSA',
-            b.yecPqSlhZat,
-          ),
-          line(
-            const Key('yec-pq-falcon'),
-            Icons.shield_outlined,
-            'PQ · FN-DSA-512',
-            b.yecPqFalconZat,
-          ),
-          if (b.yecPqBonsaiZat > 0)
-            line(
-              const Key('yec-pq-bonsai'),
-              Icons.shield_outlined,
-              'PQ · Bonsai',
-              b.yecPqBonsaiZat,
-            ),
-        ],
-        if (shared || b.yecMultisigZat > 0)
-          line(
-            const Key('yec-pq-multisig'),
-            Icons.groups_outlined,
-            'PQ · Shared address',
-            b.yecMultisigZat,
-          ),
-        if (b.yecPqBonsaiZat > 0)
-          line(
-            const Key('yec-pq-bonsai'),
-            Icons.park_outlined,
-            'Bonsai (test networks only)',
-            b.yecPqBonsaiZat,
-          ),
         if (app.pqUnindexed) note(app.api.pqUnindexedNote(), const Key('pq-unindexed')),
         if (app.behindNote.isNotEmpty) note(app.behindNote, const Key('server-behind')),
         if (app.historyNote.isNotEmpty) note(app.historyNote, const Key('history-unchecked')),

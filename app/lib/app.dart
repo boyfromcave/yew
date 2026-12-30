@@ -3,7 +3,8 @@
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
 // The root: theme (light and dark), the one AppState, and the choice between Onboarding, the
-// lock screen and the shell (Home, Yellowback and History behind three tabs; plan §1.1, §5.3).
+// lock screen and the shell: Wallet and History, and a third tab only where YED is armed
+// (Yellowback) or the wallet holds vaults under an active vault upgrade (Vaults; UX plan D2).
 import 'package:flutter/material.dart';
 
 import 'screens/history.dart';
@@ -127,15 +128,22 @@ class _ShellState extends State<Shell> {
 
   @override
   Widget build(BuildContext context) {
+    final app = AppScope.of(context);
+    // D2: nothing of Yellowback shows until the node reports YED armed; vaults the wallet holds
+    // stay reachable while the vault upgrade is active
+    final third = app.yedArmed || (app.vaultActive && app.vaults.isNotEmpty);
+    final pages = [const HomeScreen(), if (third) const YellowbackScreen(), const HistoryScreen()];
+    final tab = _tab < pages.length ? _tab : pages.length - 1;
     return Scaffold(
-      body: IndexedStack(index: _tab, children: const [HomeScreen(), YellowbackScreen(), HistoryScreen()]),
+      body: IndexedStack(index: tab, children: pages),
       bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
+        selectedIndex: tab,
         onDestinationSelected: (i) => setState(() => _tab = i),
-        destinations: const [
-          NavigationDestination(key: Key('tab-home'), icon: Icon(Icons.account_balance_wallet_outlined), selectedIcon: Icon(Icons.account_balance_wallet), label: 'Wallet'),
-          NavigationDestination(key: Key('tab-yellowback'), icon: Icon(Icons.lock_outline_rounded), selectedIcon: Icon(Icons.lock_rounded), label: 'Yellowback'),
-          NavigationDestination(key: Key('tab-history'), icon: Icon(Icons.receipt_long_outlined), selectedIcon: Icon(Icons.receipt_long), label: 'History'),
+        destinations: [
+          const NavigationDestination(key: Key('tab-home'), icon: Icon(Icons.account_balance_wallet_outlined), selectedIcon: Icon(Icons.account_balance_wallet), label: 'Wallet'),
+          if (third)
+            NavigationDestination(key: const Key('tab-yellowback'), icon: const Icon(Icons.lock_outline_rounded), selectedIcon: const Icon(Icons.lock_rounded), label: app.yedArmed ? 'Yellowback' : 'Vaults'),
+          const NavigationDestination(key: Key('tab-history'), icon: Icon(Icons.receipt_long_outlined), selectedIcon: Icon(Icons.receipt_long), label: 'History'),
         ],
       ),
     );

@@ -528,16 +528,17 @@ void main() {
     await h.state.refresh();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('Automatic: private first, then public'), findsOneWidget);
+    expect(find.text('Automatic: private, then public, then Falcon'), findsOneWidget);
     expect(find.text('ys1…, s…, sqf… or sqs… address'), findsOneWidget);
   });
 
-  testWidgets('without post-quantum coins there is no source chooser', (tester) async {
+  testWidgets('UX P4.2: without post-quantum coins the source chooser still shows, with Automatic', (tester) async {
     final h = Harness(withWallet: true);
     await openSend(tester, h);
     await tester.tap(find.text('YEC'));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('from')), findsNothing);
+    expect(find.byKey(const Key('from')), findsOneWidget);
+    expect(find.text('Automatic: private, then public, then Falcon'), findsOneWidget);
   });
 
   testWidgets('from the private balance to a post-quantum address: the private -> public notice, then the confirm', (tester) async {

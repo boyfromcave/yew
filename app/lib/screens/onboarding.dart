@@ -29,6 +29,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   bool _biometrics = false;
   bool _busy = false;
   String? _error;
+
+  /// What the checked server offers beyond YEC (not an error: a YEC-only server is a valid choice).
+  String? _offer;
   int? _tip;
   final _words = TextEditingController();
   final _passphrase = TextEditingController();
@@ -66,13 +69,14 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     setState(() {
       _busy = true;
       _error = null;
+      _offer = null;
     });
     try {
       final p = await app.api.probeServer(server: _server.text.trim(), plain: _plain, caPem: _caPemOrNull, network: _network);
       setState(() {
         _tip = p.tip;
         if (_birthday.text.isEmpty) _birthday.text = '${p.tip}';
-        _error = p.yellowback.usable ? null : 'This server offers no usable Yellowback service: YED will be hidden.';
+        _offer = p.yellowback.usable ? null : 'This server serves YEC. It offers no Yellowback service, so YED is not shown.';
       });
     } catch (e) {
       setState(() => _error = messageOf(e));
@@ -144,10 +148,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           children: [
             if (_step == _Step.welcome) ...[
               const SizedBox(height: 48),
-              Text('YEW', style: t.displayLarge?.copyWith(color: c.yed)),
+              Text('YEW', style: t.displayLarge?.copyWith(color: c.yec)),
               Text('Your Electronic Wallet', style: t.titleLarge),
               const SizedBox(height: 24),
-              Text('A wallet for Ycash Yellowback (YED) and YEC.', style: t.bodyLarge),
+              Text('A wallet for Ycash (YEC).', key: const Key('tagline'), style: t.bodyLarge),
               const SizedBox(height: 16),
               Card(
                 child: Padding(
@@ -285,6 +289,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 onPressed: _busy ? null : _probe,
                 child: Text(_tip == null ? 'Check server' : 'Server ok · tip $_tip'),
               ),
+              if (_offer != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_offer!, key: const Key('server-offer'), style: t.bodyMedium?.copyWith(color: c.pending))),
               if (_error != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_error!, style: TextStyle(color: c.danger))),
               const SizedBox(height: 24),
               FilledButton(
