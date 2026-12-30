@@ -255,7 +255,49 @@ void main() {
       await tester.tap(find.byKey(const Key('preview')));
       await tester.pumpAndSettle();
       expect(h.api.calls.where((c) => c.startsWith('pqPreview $fakePqSlh')), isEmpty);
-      expect(find.textContaining('insufficient-yec'), findsOneWidget);
+      expect(find.textContaining('Your SLH-DSA address rqsPqS…'), findsOneWidget);
+    });
+
+    testWidgets('YED not armed: 20 YEC on Bonsai only, 5 YEC to Falcon: the shortfall in YEC, no YED card, then the Bonsai source pays', (tester) async {
+      final h = Harness(withWallet: true);
+      h.api.networkFeaturesAnswer = regtestFeatures();
+      h.api.balancesAnswer = balances(public: 0, bonsai: 2000000000);
+      h.api.pqSourcesAnswer = const [PqSource(address: bonsaiAddr, scheme: 3, schemeName: 'Bonsai', balanceZat: 2000000000)];
+      h.api.yecPreviewError = const YewError(kind: ErrorKind.needYecForFees, message: 'insufficient-yec: need 500001000 zat, have 0 zat available');
+      await openSend(tester, h);
+      await tester.enterText(find.byKey(const Key('address')), fakePqFalcon);
+      await tester.enterText(find.byKey(const Key('amount')), '5');
+      await tester.tap(find.byKey(const Key('preview')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Your private and public YEC (0.00000000 YEC) cannot pay 5.00000000 YEC. '
+            'Your Bonsai address rqbBon…v6yb holds 20.00000000 YEC: choose it under From, and the preview shows its fee.'),
+        findsOneWidget,
+      );
+      // D2: no YED text while YED is not armed: no fee card, no reserve switch wording
+      expect(find.textContaining('YED'), findsNothing);
+      expect(find.textContaining('zat'), findsNothing);
+      expect(find.text('Send everything'), findsOneWidget);
+      expect(find.textContaining('fee reserve'), findsNothing);
+      expect(find.byKey(const Key('show-receive')), findsNothing);
+      await tester.tap(find.byKey(const Key('from')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('Bonsai (test networks only)').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('preview')));
+      await tester.pumpAndSettle();
+      expect(h.api.calls, contains('pqPreview $bonsaiAddr $fakePqFalcon 500000000'));
+      expect(find.byKey(const Key('pq-preview')), findsOneWidget);
+    });
+
+    testWidgets('YED armed: the send-everything switch names the fee reserve', (tester) async {
+      final h = Harness(withWallet: true);
+      h.api.networkFeaturesAnswer = regtestFeatures(yedArmed: true);
+      await openSend(tester, h);
+      await tester.tap(find.text('YEC'));
+      await tester.pumpAndSettle();
+      expect(find.text('Send everything, including the fee reserve'), findsOneWidget);
+      expect(find.text('Leaves no YEC to send YED with'), findsOneWidget);
     });
 
     testWidgets('the 100 post-quantum input limit: the refusal says what to do in the app, nothing is previewed', (tester) async {

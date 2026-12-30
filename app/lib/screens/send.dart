@@ -247,8 +247,10 @@ class _SendScreenState extends State<SendScreen> {
       }
     } catch (e) {
       setState(() {
-        _error = sendErrorText(messageOf(e));
-        _needYec = kindOf(e) == ErrorKind.needYecForFees;
+        final short = _asset == Asset.yec && kindOf(e) == ErrorKind.needYecForFees;
+        _error = short ? yecShortText(messageOf(e), app.pqSources, parseYecZat(_amount.text) ?? 0) : sendErrorText(messageOf(e));
+        // the YED fee card for a YED send only
+        _needYec = _asset == Asset.yed && kindOf(e) == ErrorKind.needYecForFees;
       });
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -490,8 +492,9 @@ class _SendScreenState extends State<SendScreen> {
                 key: const Key('everything'),
                 value: _everything,
                 onChanged: hasPreview ? null : (v) => setState(() => _everything = v),
-                title: const Text('Send everything, including the fee reserve'),
-                subtitle: const Text('Leaves no YEC to send YED with'),
+                // the YED fee reserve exists only where YED is armed
+                title: Text(app.yedArmed ? 'Send everything, including the fee reserve' : 'Send everything'),
+                subtitle: app.yedArmed ? const Text('Leaves no YEC to send YED with') : null,
                 contentPadding: EdgeInsets.zero,
               ),
             const SizedBox(height: 16),
@@ -540,6 +543,25 @@ String sendErrorText(String core) {
   final m = RegExp(r'^This send needs (\d+) post-quantum inputs, more than the (\d+) one transaction may carry').firstMatch(core);
   if (m == null) return core;
   return 'This send needs ${m[1]} post-quantum coins, more than the ${m[2]} one transaction may carry. Send a smaller amount, or first move part of this address\'s YEC to your own Falcon address in smaller sends.';
+}
+
+/// A YEC send that private and public YEC cannot cover (the core's `insufficient-yec: need N zat,
+/// have H zat available`), in YEC. Where a post-quantum address holds more than [zat] (Automatic
+/// pays only from Falcon, D3), it is named, to be chosen under From; its own fee is the preview's
+/// (the core's N carries the public path's fee). Any other text is [sendErrorText]'s.
+String yecShortText(String core, List<PqSource> sources, int zat) {
+  final m = RegExp(r'^insufficient-yec: need (\d+) zat, have (\d+) zat available').firstMatch(core);
+  if (m == null) return sendErrorText(core);
+  final need = int.parse(m[1]!);
+  final have = int.parse(m[2]!);
+  final covering = sources.where((s) => s.balanceZat > zat).toList()..sort((a, b) => b.balanceZat.compareTo(a.balanceZat));
+  if (covering.isEmpty) {
+    return 'Not enough YEC: this send needs ${formatYec(need)} YEC with its fee, and ${formatYec(have)} YEC is private and public.';
+  }
+  final s = covering.first;
+  final name = switch (s.scheme) { 2 => 'Falcon', 3 => 'Bonsai', _ => 'SLH-DSA' };
+  return 'Your private and public YEC (${formatYec(have)} YEC) cannot pay ${formatYec(zat)} YEC. '
+      'Your $name address ${shorten(s.address, head: 6, tail: 4)} holds ${formatYec(s.balanceZat)} YEC: choose it under From, and the preview shows its fee.';
 }
 
 /// The D5 refusal of a `ys1…` payment the private balance cannot cover.

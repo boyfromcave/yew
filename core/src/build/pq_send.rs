@@ -1356,6 +1356,40 @@ mod tests {
         assert_eq!(p.fee, w.pq_terms().fee(size).max(conventional));
     }
 
+    /// Two 10 YEC Bonsai coins pay a Falcon address with YED not armed: no reserve, no YED
+    /// requirement, the post-quantum fee (`max(min(max(flat, PQSizeFee), PQMaxTxFee),
+    /// conventional)`, ycash6 `wallet.cpp`) on the signed size. 5 YEC takes one coin; 15 YEC takes
+    /// both, under one shared signature.
+    #[test]
+    fn two_bonsai_coins_pay_falcon_without_yed() {
+        let branch = params::PQREADY_BRANCH_ID;
+        let values = [1_000_000_000i64; 2];
+        let (w, id, from) = bonsai_wallet(&values);
+        let mut t = w.pq_terms();
+        t.falcon_active = true;
+        w.set_pq_terms_for_test(t);
+        w.start_bonsai_counter(&id, &[]).unwrap();
+        w.set_share_from_for_test(Some(0));
+        assert!(!w.has_held_yed().unwrap());
+        assert_eq!(w.store.meta(crate::sync::YED_ARMED).unwrap(), None);
+        let (_, to, _) = wallet_with(&[]);
+        let check = |amount: i64, inputs: usize| {
+            let p = build_pq_send(&w, &from, &to, amount, 100, branch).unwrap();
+            assert_eq!((p.inputs.len(), p.shared), (inputs, inputs > 1));
+            assert_eq!(p.amount + p.fee + p.change, inputs as i64 * 1_000_000_000);
+            let (tx, _) = Transaction::parse(&p.raw).unwrap();
+            assert_eq!(tx.vin[0].script_sig.len(), 7_902);
+            let sizes: Vec<usize> = tx.vin.iter().map(|i| i.script_sig.len()).collect();
+            let conventional = tx.zip317_conventional_fee(&sizes).unwrap();
+            assert_eq!(p.fee, w.pq_terms().fee(p.raw.len()).max(conventional));
+            (p.raw.len(), p.fee)
+        };
+        // one input of 7,945 bytes: ZIP-317 counts 53 inputs of 150 bytes, 26,500 zat
+        assert_eq!(check(500_000_000, 1), (8_062, 26_500));
+        // two inputs, one signature: the member's 41 bytes more, 54 inputs
+        assert_eq!(check(1_500_000_000, 2), (8_103, 27_000));
+    }
+
     /// `verify_leader` checks a Bonsai (scheme 3) leader: the group's own signature holds, one
     /// changed byte of it does not.
     #[test]
