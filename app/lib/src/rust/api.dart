@@ -193,7 +193,8 @@ Future<SendResult> moveConfirm({required String previewId}) =>
     RustLib.instance.api.crateApiMoveConfirm(previewId: previewId);
 
 /// The wallet's post-quantum addresses that hold spendable plain YEC, largest first (the send
-/// screen's source chooser). Empty on a server that indexes no post-quantum address.
+/// screen's source chooser), Bonsai included. Empty on a server that indexes no post-quantum
+/// address.
 Future<List<PqSource>> pqSources() => RustLib.instance.api.crateApiPqSources();
 
 /// Plan and sign a send of `zat` from the own post-quantum address `from` to `to` (ECC `s…`,
@@ -205,6 +206,15 @@ Future<PqSendPreviewInfo> pqSendPreview({
   required String to,
   required PlatformInt64 zat,
 }) => RustLib.instance.api.crateApiPqSendPreview(from: from, to: to, zat: zat);
+
+/// Automatic funding from post-quantum YEC (UX plan D3a), for when [`send_yec_preview`] finds
+/// too little private and legacy YEC: the first own post-quantum address, Falcon, then SLH-DSA,
+/// then Bonsai, that holds more than `zat` and pays it with its own fee. `None` when no address
+/// holds more than `zat`. Confirm with [`pq_send_confirm`].
+Future<PqSendPreviewInfo?> pqSendPreviewAuto({
+  required String to,
+  required PlatformInt64 zat,
+}) => RustLib.instance.api.crateApiPqSendPreviewAuto(to: to, zat: zat);
 
 /// The rebuilt send kept under `preview_id` after [`pq_send_confirm`] answered
 /// [`ErrorKind::SendRebuilt`]: what to show before the second confirmation

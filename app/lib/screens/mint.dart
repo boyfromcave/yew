@@ -17,6 +17,7 @@ import 'package:flutter/material.dart';
 import '../api/wallet_api.dart';
 import '../format.dart';
 import '../state/app_scope.dart';
+import '../state/app_state.dart';
 import '../term_classes.dart';
 import '../theme.dart';
 import '../trust_text.dart';
@@ -316,13 +317,13 @@ class _MintScreenState extends State<MintScreen> {
               decoration: const InputDecoration(labelText: 'Lock, in blocks', helperText: 'Redeem at any time after the lock; a liquidator may claim once the grace period after it has passed'),
             ),
             // beta2 D-3: fund the mint from the public balance, the private balance or a post-quantum address
-            if (app.pqSources.isNotEmpty || app.balances.yecShieldedSpendableZat > 0) ...[
+            if (mintPqSources(app).isNotEmpty || app.balances.yecShieldedSpendableZat > 0) ...[
               const SizedBox(height: 12),
               KeyedSubtree(
-                key: ValueKey('mint-from-${app.pqSources.map((s) => s.address).join(',')}-${app.balances.yecShieldedSpendableZat > 0}'),
+                key: ValueKey('mint-from-${mintPqSources(app).map((s) => s.address).join(',')}-${app.balances.yecShieldedSpendableZat > 0}'),
                 child: DropdownButtonFormField<String>(
                   key: const Key('mint-from'),
-                  initialValue: app.pqSources.any((s) => s.address == _from) || (_from == mintFromPrivate && app.balances.yecShieldedSpendableZat > 0) ? _from : '',
+                  initialValue: mintPqSources(app).any((s) => s.address == _from) || (_from == mintFromPrivate && app.balances.yecShieldedSpendableZat > 0) ? _from : '',
                   isExpanded: true,
                   decoration: const InputDecoration(labelText: 'Fund from'),
                   items: [
@@ -335,7 +336,7 @@ class _MintScreenState extends State<MintScreen> {
                         value: mintFromPrivate,
                         child: Text('Private · ${formatYec(app.balances.yecShieldedSpendableZat)} YEC', overflow: TextOverflow.ellipsis),
                       ),
-                    for (final s in app.pqSources)
+                    for (final s in mintPqSources(app))
                       DropdownMenuItem<String>(
                         value: s.address,
                         child: Text(
@@ -530,3 +531,7 @@ class MintEstimateCard extends StatelessWidget {
     );
   }
 }
+
+/// The post-quantum addresses a mint may be funded from: SLH-DSA and Falcon (the core funds a
+/// mint from those schemes only); Bonsai is a send source, not a mint one.
+List<PqSource> mintPqSources(AppState app) => app.pqSources.where((s) => s.scheme != 3).toList();

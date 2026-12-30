@@ -528,7 +528,7 @@ void main() {
     await h.state.refresh();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('Automatic: private, then public, then Falcon'), findsOneWidget);
+    expect(find.text('Automatic: private, public, then post-quantum'), findsOneWidget);
     expect(find.text('ys1…, s…, sqf… or sqs… address'), findsOneWidget);
   });
 
@@ -538,7 +538,7 @@ void main() {
     await tester.tap(find.text('YEC'));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('from')), findsOneWidget);
-    expect(find.text('Automatic: private, then public, then Falcon'), findsOneWidget);
+    expect(find.text('Automatic: private, public, then post-quantum'), findsOneWidget);
   });
 
   testWidgets('from the private balance to a post-quantum address: the private -> public notice, then the confirm', (tester) async {

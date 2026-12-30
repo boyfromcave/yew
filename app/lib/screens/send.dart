@@ -16,9 +16,9 @@
 // (FN-DSA-512) or `sqs…` (SLH-DSA); YED to `yb…`/`ybf…`/`ybs…`.
 // UX plan P4: the asset toggle only where YED is armed (D2), else the screen is YEC; the source
 // chooser always shows, each row with its balance and fee class; Automatic where post-quantum is
-// active pays from private, then public, then the largest Falcon address that covers the send
-// (D3; never SLH-DSA or Bonsai automatically); under Sapling no-deposit a `ys1…` is paid from
-// the private balance only (D5).
+// active pays from private, then public, then the first own post-quantum address (Falcon,
+// SLH-DSA, then Bonsai) that covers the send and its own fee (D3a, the core's choice); under
+// Sapling no-deposit a `ys1…` is paid from the private balance only (D5).
 import 'dart:convert' show utf8;
 
 import 'package:flutter/material.dart';
@@ -228,19 +228,24 @@ class _SendScreenState extends State<SendScreen> {
             p = await app.api.sendYecPreview(to: to, zat: zat, sendEverything: everything, allowLinking: true, memo: memo);
           }
         } catch (e) {
-          // D3: private and public fall short; where post-quantum is active the largest Falcon
-          // address that covers the send pays it, its change back to that address
-          final falcon = everything || (private && app.noDepositActive) ? null : automaticFalconSource(app, zat);
-          if (falcon == null || kindOf(e) != ErrorKind.needYecForFees) rethrow;
-          PqSendPreviewInfo q;
+          // D3a: private and public fall short; where post-quantum is active the core pays from
+          // the first own post-quantum address (Falcon, SLH-DSA, then Bonsai) that covers the send
+          // and its own fee, the change back to that address (D6)
+          if (everything || (private && app.noDepositActive) || !app.pqActive || app.pqSources.isEmpty || kindOf(e) != ErrorKind.needYecForFees) rethrow;
+          PqSendPreviewInfo? q;
           try {
-            q = await app.api.pqSendPreview(from: falcon.address, to: to, zat: zat);
+            q = await app.api.pqSendPreviewAuto(to: to, zat: zat);
           } catch (pqError) {
             if (kindOf(pqError) != ErrorKind.paramsMissing) rethrow;
             if (!mounted || !await preparePrivateSending(context)) return;
-            q = await app.api.pqSendPreview(from: falcon.address, to: to, zat: zat);
+            q = await app.api.pqSendPreviewAuto(to: to, zat: zat);
           }
-          setState(() => _pq = q);
+          if (q == null) rethrow;
+          final left = await _bonsaiLeft(app, q);
+          setState(() {
+            _pq = q;
+            _bonsaiLeftAfter = left;
+          });
           return;
         }
         setState(() => _yec = p);
@@ -398,7 +403,7 @@ class _SendScreenState extends State<SendScreen> {
                   items: [
                     DropdownMenuItem<String?>(
                       value: null,
-                      child: Text(app.pqActive ? 'Automatic: private, then public, then Falcon' : 'Automatic: private first, then public', overflow: TextOverflow.ellipsis),
+                      child: Text(app.pqActive ? 'Automatic: private, public, then post-quantum' : 'Automatic: private first, then public', overflow: TextOverflow.ellipsis),
                     ),
                     if (b.yecShieldedSpendableZat > 0)
                       DropdownMenuItem<String?>(
@@ -545,23 +550,19 @@ String sendErrorText(String core) {
   return 'This send needs ${m[1]} post-quantum coins, more than the ${m[2]} one transaction may carry. Send a smaller amount, or first move part of this address\'s YEC to your own Falcon address in smaller sends.';
 }
 
-/// A YEC send that private and public YEC cannot cover (the core's `insufficient-yec: need N zat,
-/// have H zat available`), in YEC. Where a post-quantum address holds more than [zat] (Automatic
-/// pays only from Falcon, D3), it is named, to be chosen under From; its own fee is the preview's
-/// (the core's N carries the public path's fee). Any other text is [sendErrorText]'s.
+/// A YEC send that no source can cover (the core's `insufficient-yec: need N zat, have H zat
+/// available` from the private and public path), in YEC. Without post-quantum YEC that text, N
+/// with the public path's fee. With post-quantum YEC (Automatic tried every address, D3a) no fee
+/// is quoted: each source has its own; the largest one balance is named.
 String yecShortText(String core, List<PqSource> sources, int zat) {
   final m = RegExp(r'^insufficient-yec: need (\d+) zat, have (\d+) zat available').firstMatch(core);
   if (m == null) return sendErrorText(core);
-  final need = int.parse(m[1]!);
   final have = int.parse(m[2]!);
-  final covering = sources.where((s) => s.balanceZat > zat).toList()..sort((a, b) => b.balanceZat.compareTo(a.balanceZat));
-  if (covering.isEmpty) {
-    return 'Not enough YEC: this send needs ${formatYec(need)} YEC with its fee, and ${formatYec(have)} YEC is private and public.';
+  if (sources.isEmpty) {
+    return 'Not enough YEC: this send needs ${formatYec(int.parse(m[1]!))} YEC with its fee, and ${formatYec(have)} YEC is private and public.';
   }
-  final s = covering.first;
-  final name = switch (s.scheme) { 2 => 'Falcon', 3 => 'Bonsai', _ => 'SLH-DSA' };
-  return 'Your private and public YEC (${formatYec(have)} YEC) cannot pay ${formatYec(zat)} YEC. '
-      'Your $name address ${shorten(s.address, head: 6, tail: 4)} holds ${formatYec(s.balanceZat)} YEC: choose it under From, and the preview shows its fee.';
+  final most = sources.fold(have, (int a, s) => s.balanceZat > a ? s.balanceZat : a);
+  return 'Not enough YEC: one send pays from one place, and none holds ${formatYec(zat)} YEC plus its fee. The most one place holds is ${formatYec(most)} YEC.';
 }
 
 /// The D5 refusal of a `ys1…` payment the private balance cannot cover.
@@ -584,15 +585,6 @@ String availableYecLine(Balances b) => [
   if (b.yecPqSlhZat > 0) '${formatYec(b.yecPqSlhZat)} YEC SLH-DSA',
   if (b.yecPqBonsaiZat > 0) '${formatYec(b.yecPqBonsaiZat)} YEC Bonsai',
 ].join(' · ');
-
-/// D3: the Falcon address Automatic pays from when the private and public balances fall short:
-/// the largest one holding more than [zat] (the fee comes out of it too), where Falcon is
-/// active; null otherwise.
-PqSource? automaticFalconSource(AppState app, int zat) {
-  if (!app.pqActive || !app.falconActive) return null;
-  final falcon = app.pqSources.where((s) => s.scheme == 2 && s.balanceZat > zat).toList()..sort((a, b) => b.balanceZat.compareTo(a.balanceZat));
-  return falcon.isEmpty ? null : falcon.first;
-}
 
 /// The signatures the Bonsai source of [p] has left after it, one per input (a lower bound), or
 /// null for another scheme.

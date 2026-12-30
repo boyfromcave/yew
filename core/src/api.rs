@@ -2450,35 +2450,21 @@ pub struct PqSource {
 }
 
 /// The wallet's post-quantum addresses that hold spendable plain YEC, largest first (the send
-/// screen's source chooser). Empty on a server that indexes no post-quantum address.
+/// screen's source chooser), Bonsai included. Empty on a server that indexes no post-quantum
+/// address.
 pub fn pq_sources() -> Result<Vec<PqSource>, YewError> {
     with_open(|o| {
-        let mut by: HashMap<Vec<u8>, i64> = HashMap::new();
-        for u in o.wallet.spendable_utxos()? {
-            if u.class == UtxoClass::PqOwned && u.height > 0 {
-                *by.entry(u.script.clone()).or_default() += u.value;
-            }
-        }
-        let mut out: Vec<PqSource> = by
+        Ok(crate::build::pq_send::pq_balances(&o.wallet)?
             .into_iter()
-            .filter_map(|(script, balance_zat)| {
-                let id = crate::pq::pqpkh_of(&script)?;
-                Some(PqSource {
-                    address: keys::encode_pq_yec(o.wallet.network, &id)?,
-                    scheme: id.scheme,
-                    scheme_name: keys::pq_scheme_name(id.scheme)
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    balance_zat,
-                })
+            .map(|b| PqSource {
+                address: b.address,
+                scheme: b.scheme,
+                scheme_name: keys::pq_scheme_name(b.scheme)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                balance_zat: b.balance,
             })
-            .collect();
-        out.sort_by(|a, b| {
-            b.balance_zat
-                .cmp(&a.balance_zat)
-                .then(a.address.cmp(&b.address))
-        });
-        Ok(out)
+            .collect())
     })
 }
 
@@ -2569,6 +2555,41 @@ pub fn pq_send_preview(from: String, to: String, zat: i64) -> Result<PqSendPrevi
                 )?
             };
             Ok(pq_preview_info(o, p))
+        })
+    })
+}
+
+/// Automatic funding from post-quantum YEC (UX plan D3a), for when [`send_yec_preview`] finds
+/// too little private and legacy YEC: the first own post-quantum address, Falcon, then SLH-DSA,
+/// then Bonsai, that holds more than `zat` and pays it with its own fee. `None` when no address
+/// holds more than `zat`. Confirm with [`pq_send_confirm`].
+pub fn pq_send_preview_auto(to: String, zat: i64) -> Result<Option<PqSendPreviewInfo>, YewError> {
+    with_open_async(|o| {
+        Box::pin(async move {
+            let r = o.sync().await?;
+            let side = if crate::shielded_keys::is_sapling_address(o.wallet.network, to.trim()) {
+                if !sapling_params::status(&o.params_dir).present() {
+                    return Err(YewError::new(
+                        ErrorKind::ParamsMissing,
+                        "Private sending needs a one-time download of 52 MB (the Sapling proving parameters).",
+                    ));
+                }
+                Some(crate::build::pq_send::SaplingSide::of(
+                    &o.wallet,
+                    &o.params_dir,
+                )?)
+            } else {
+                None
+            };
+            let p = crate::build::pq_send::build_pq_send_automatic(
+                &o.wallet,
+                side.as_ref(),
+                &to,
+                zat,
+                r.tip,
+                r.branch_id,
+            )?;
+            Ok(p.map(|p| pq_preview_info(o, p)))
         })
     })
 }

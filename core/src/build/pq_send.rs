@@ -174,6 +174,85 @@ pub fn build_pq_to_sapling(
     )
 }
 
+/// One of the wallet's own post-quantum addresses holding plain YEC, any plain scheme (1
+/// SLH-DSA, 2 Falcon, 3 Bonsai).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqBalance {
+    pub address: String,
+    pub scheme: u8,
+    /// Its confirmed, spendable `PQ_OWNED` YEC, zat.
+    pub balance: i64,
+}
+
+/// The wallet's own post-quantum addresses that hold spendable plain YEC, largest first. Bonsai
+/// counts (`pq_coin_of`, not `pqpkh_of`); a mainnet Bonsai address has no form and is left out.
+pub fn pq_balances(wallet: &Wallet) -> Result<Vec<PqBalance>, WalletError> {
+    let mut by: std::collections::HashMap<Vec<u8>, i64> = std::collections::HashMap::new();
+    for u in wallet.spendable_utxos()? {
+        if u.class == UtxoClass::PqOwned && u.height > 0 {
+            *by.entry(u.script.clone()).or_default() += u.value;
+        }
+    }
+    let mut out: Vec<PqBalance> = by
+        .into_iter()
+        .filter_map(|(script, balance)| {
+            let id = crate::pq::pq_coin_of(&script)?;
+            Some(PqBalance {
+                address: keys::encode_pq_yec(wallet.network, &id)?,
+                scheme: id.scheme,
+                balance,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.balance.cmp(&a.balance).then(a.address.cmp(&b.address)));
+    Ok(out)
+}
+
+/// The Automatic order over post-quantum sources (UX plan D3a): Falcon, then SLH-DSA, then
+/// Bonsai; within a scheme the largest address first.
+fn automatic_rank(scheme: u8) -> u8 {
+    match scheme {
+        crate::pq::SCHEME_FN_DSA_512 => 0,
+        crate::pq::SCHEME_SLH_DSA_SHA2_128S => 1,
+        _ => 2,
+    }
+}
+
+/// Automatic funding from post-quantum YEC (UX plan D3a), for when the private and legacy
+/// balances cannot pay `amount` with its fee: the first own address, in [`automatic_rank`]
+/// order, that holds more than `amount` and builds. One address per transaction; the fee comes
+/// from its inputs at the post-quantum rule (ycash6 `wallet.cpp:8539`), change back to it (D6).
+/// `Ok(None)` when no address holds more than `amount`; when some do and none builds, the first
+/// one's refusal. `side` is the Sapling part for a `ys1…` recipient ([`build_pq_to_sapling`]).
+pub fn build_pq_send_automatic(
+    wallet: &Wallet,
+    side: Option<&SaplingSide>,
+    to: &str,
+    amount: i64,
+    tip: u64,
+    branch_id: u32,
+) -> Result<Option<PqSendPreview>, WalletError> {
+    let mut candidates: Vec<PqBalance> = pq_balances(wallet)?
+        .into_iter()
+        .filter(|b| b.balance > amount)
+        .collect();
+    candidates.sort_by_key(|b| (automatic_rank(b.scheme), std::cmp::Reverse(b.balance)));
+    let mut first_error = None;
+    for c in candidates {
+        let built = match side {
+            Some(side) => build_pq_to_sapling(wallet, side, &c.address, to, amount, tip, branch_id),
+            None => build_pq_send(wallet, &c.address, to, amount, tip, branch_id),
+        };
+        match built {
+            Ok(p) => return Ok(Some(p)),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    first_error.map_or(Ok(None), Err)
+}
+
 /// beta4, "move mining reward to Sapling": every mature mining reward (class
 /// [`UtxoClass::PqCoinbase`], at least [`coins::COINBASE_MATURE_DEPTH`] confirmations at `tip`;
 /// the largest [`plan::MAX_PQ_INPUTS_PER_TX`] when there are more) of the own post-quantum
@@ -1388,6 +1467,105 @@ mod tests {
         assert_eq!(check(500_000_000, 1), (8_062, 26_500));
         // two inputs, one signature: the member's 41 bytes more, 54 inputs
         assert_eq!(check(1_500_000_000, 2), (8_103, 27_000));
+    }
+
+    /// A regtest wallet with Falcon and Bonsai usable and `rows` of (scheme, zat) coins on its
+    /// first Falcon, SLH-DSA and Bonsai addresses; YED never held.
+    fn automatic_wallet(rows: &[(u8, i64)]) -> Wallet {
+        let (mut w, bonsai, _) = bonsai_wallet(&[]);
+        let mut t = w.pq_terms();
+        t.falcon_active = true;
+        w.set_pq_terms_for_test(t);
+        w.start_bonsai_counter(&bonsai, &[]).unwrap();
+        w.set_share_from_for_test(Some(0));
+        let falcon = *w.own_falcon_holders().unwrap().keys().next().unwrap();
+        let slh = *w.own_pq_owners().unwrap().keys().next().unwrap();
+        let coins: Vec<Utxo> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (scheme, v))| {
+                let id = match *scheme {
+                    crate::pq::SCHEME_FN_DSA_512 => falcon,
+                    crate::pq::SCHEME_SLH_DSA_SHA2_128S => slh,
+                    _ => bonsai,
+                };
+                Utxo {
+                    outpoint: OutPoint {
+                        txid: [i as u8 + 1; 32],
+                        n: 0,
+                    },
+                    address: keys::encode_pq_yec(Network::Regtest, &id).unwrap(),
+                    script: crate::pq::pqpkh_script(&id).unwrap(),
+                    value: *v,
+                    height: 10,
+                    class: UtxoClass::PqOwned,
+                    cents: 0,
+                }
+            })
+            .collect();
+        w.store.replace_utxos(&coins).unwrap();
+        w
+    }
+
+    /// D3a, the fast-testnet case: YED not armed, the only YEC two 10 YEC coins on a Bonsai
+    /// address. The Bonsai address is a source (it was missing from the sources: `pqpkh_of`
+    /// drops scheme 3), and Automatic pays 5 YEC to a Falcon address from it at 26,500 zat.
+    #[test]
+    fn automatic_bonsai_only_pays_falcon() {
+        let w = automatic_wallet(&[(3, 1_000_000_000), (3, 1_000_000_000)]);
+        let bonsai = w.bonsai_address(0).unwrap();
+        assert_eq!(
+            pq_balances(&w).unwrap(),
+            vec![PqBalance {
+                address: bonsai.clone(),
+                scheme: 3,
+                balance: 2_000_000_000
+            }]
+        );
+        let (_, to, _) = wallet_with(&[]);
+        let p = build_pq_send_automatic(&w, None, &to, 500_000_000, 100, params::PQREADY_BRANCH_ID)
+            .unwrap()
+            .expect("the Bonsai address pays");
+        assert_eq!(
+            (p.from.as_str(), p.scheme, p.inputs.len()),
+            (bonsai.as_str(), 3, 1)
+        );
+        assert_eq!((p.amount, p.fee), (500_000_000, 26_500));
+        assert_eq!(p.amount + p.fee + p.change, 1_000_000_000);
+    }
+
+    /// D3a: SLH-DSA only pays; Falcon is preferred over Bonsai; Bonsai pays when Falcon holds
+    /// too little; no post-quantum YEC (a legacy-only wallet) is `None`.
+    #[test]
+    fn automatic_order_falcon_slh_bonsai() {
+        let to = ecc_to();
+        let branch = params::PQREADY_BRANCH_ID;
+        let auto = |w: &Wallet, zat| build_pq_send_automatic(w, None, &to, zat, 100, branch);
+        let w = automatic_wallet(&[(1, 900_000_000)]);
+        let p = auto(&w, 500_000_000).unwrap().unwrap();
+        assert_eq!(p.scheme, 1);
+        // the post-quantum rule on the signed size (ycash6 `wallet.cpp:8539`)
+        let (tx, _) = Transaction::parse(&p.raw).unwrap();
+        let sizes: Vec<usize> = tx.vin.iter().map(|i| i.script_sig.len()).collect();
+        let conventional = tx.zip317_conventional_fee(&sizes).unwrap();
+        assert_eq!(p.fee, w.pq_terms().fee(p.raw.len()).max(conventional));
+        assert_eq!(p.amount + p.fee + p.change, 900_000_000);
+        let w = automatic_wallet(&[(3, 2_000_000_000), (2, 600_000_000), (1, 3_000_000_000)]);
+        let p = auto(&w, 500_000_000).unwrap().unwrap();
+        assert_eq!(p.scheme, 2);
+        // above the Falcon balance: SLH-DSA before Bonsai
+        assert_eq!(auto(&w, 700_000_000).unwrap().unwrap().scheme, 1);
+        let w = automatic_wallet(&[(3, 2_000_000_000), (2, 600_000_000)]);
+        assert_eq!(auto(&w, 500_000_000).unwrap().unwrap().scheme, 2);
+        assert_eq!(auto(&w, 700_000_000).unwrap().unwrap().scheme, 3);
+        // no one address holds more than the amount
+        assert_eq!(auto(&w, 2_000_000_000).unwrap(), None);
+        let (legacy, _, _) = wallet_with(&[(500_000_000, UtxoClass::Yec)]);
+        assert!(pq_balances(&legacy).unwrap().is_empty());
+        assert_eq!(
+            build_pq_send_automatic(&legacy, None, &to, 1_000_000, 100, branch).unwrap(),
+            None
+        );
     }
 
     /// `verify_leader` checks a Bonsai (scheme 3) leader: the group's own signature holds, one
