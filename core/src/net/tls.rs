@@ -132,7 +132,7 @@ impl Server {
     }
 
     /// Open the channel: `h2` over `rustls` with the platform's native roots and the
-    /// `webpki-roots` bundle (on iOS only the bundle is populated) — or, when a certificate
+    /// `webpki-roots` bundle (on iOS and Android the bundle alone) — or, when a certificate
     /// is pinned, that certificate alone — unless `plain`.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn connect(&self) -> Result<Channel, NetError> {
@@ -163,14 +163,24 @@ impl Server {
         if !self.plain {
             let tls = match &self.ca_pem {
                 Some(pem) => ClientTlsConfig::new().ca_certificate(Certificate::from_pem(pem)),
-                None => ClientTlsConfig::new()
-                    .with_native_roots()
-                    .with_webpki_roots(),
+                None => default_roots(ClientTlsConfig::new()),
             };
             endpoint = endpoint.tls_config(tls)?;
         }
         Ok(endpoint)
     }
+}
+
+/// The roots when nothing is pinned: the platform's and the `webpki-roots` bundle. iOS and
+/// Android get the bundle alone: `rustls-native-certs` finds no certificates there, and tonic
+/// refuses an empty native store ("no native certs found") even with the bundle added.
+#[cfg(not(target_arch = "wasm32"))]
+fn default_roots(tls: ClientTlsConfig) -> ClientTlsConfig {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let tls = tls.with_webpki_roots();
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let tls = tls.with_native_roots().with_webpki_roots();
+    tls
 }
 
 #[cfg(test)]
