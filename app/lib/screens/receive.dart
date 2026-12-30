@@ -204,7 +204,7 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                               ? 'Send YED here: your post-quantum (Falcon) YED address. YED only: send YEC to your public address.'
                               : 'Send YED or YEC here: the same key as your public address. A vault-owner address (53 characters) is never a receive address.',
                           ReceiveKind.pqFalcon =>
-                            'Send YEC here: your post-quantum FN-DSA-512 (Falcon) address. YEC only, public on the chain. Spending from it signs with a ~1.6 KB signature.',
+                            'Send YEC here: your post-quantum FN-DSA-512 (Falcon) address. YEC only, public on the chain. Each spend from it carries about 1.6 KB (key and signature).',
                           ReceiveKind.pqSlh =>
                             'Send YEC here: your post-quantum SLH-DSA address. YEC only, public on the chain. Spending from it signs with a ~7.9 KB signature, so its fees are the largest and signing is slower.',
                           ReceiveKind.pqBonsai => '$bonsaiLabel. Send YEC here: YEC only, public on the chain. Each Bonsai key can make a limited number of signatures.',

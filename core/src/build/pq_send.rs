@@ -513,6 +513,9 @@ fn build(
     if amount <= 0 && !reward {
         return Err(other("amount must be positive"));
     }
+    if sapling.is_some() {
+        wallet.sapling_deposit_allowed_after(tip)?;
+    }
     // the height is the server's word: one that leaves no room for the next block and the
     // expiry is refused, never wrapped
     if tip >= u64::from(TX_EXPIRY_HEIGHT_THRESHOLD - TX_EXPIRY_DELTA) {
@@ -1570,6 +1573,18 @@ mod tests {
             "exact amount: the rewards less the fee"
         );
         assert!(p.fee > 0);
+        // D5: from the no-deposit height neither post-quantum -> Sapling build is made; a
+        // payment to a public address still is
+        w.set_regtest_sapling_no_deposit_height(Some(201)).unwrap();
+        for e in [
+            build_pq_to_sapling(&w, &side, &from, &to, 1_000_000, 200, VAULT_BRANCH_ID)
+                .unwrap_err(),
+            build_pq_reward_move(&w, &side, &from, &to, 200, VAULT_BRANCH_ID).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("bad-txns-sapling-no-deposit"), "{e}");
+        }
+        assert!(build_pq_send(&w, &from, &ecc_to(), 1_000_000, 200, VAULT_BRANCH_ID).is_ok());
+        w.set_regtest_sapling_no_deposit_height(None).unwrap();
         let (tx, _) = Transaction::parse(&p.raw).unwrap();
         assert!(tx.vout.is_empty(), "no transparent output");
         assert_eq!(tx.shielded.value_balance, -p.amount);

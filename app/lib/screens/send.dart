@@ -14,6 +14,11 @@
 // the core plans and signs the post-quantum send (the planner yewd uses) and the preview shows
 // the fee, the size and the signing time before the slider. Plain YEC goes to `s…`, `sqf…`
 // (FN-DSA-512) or `sqs…` (SLH-DSA); YED to `yb…`/`ybf…`/`ybs…`.
+// UX plan P4: the asset toggle only where YED is armed (D2), else the screen is YEC; the source
+// chooser always shows, each row with its balance and fee class; Automatic where post-quantum is
+// active pays from private, then public, then the largest Falcon address that covers the send
+// (D3; never SLH-DSA or Bonsai automatically); under Sapling no-deposit a `ys1…` is paid from
+// the private balance only (D5).
 import 'dart:convert' show utf8;
 
 import 'package:flutter/material.dart';
@@ -99,9 +104,13 @@ class _SendScreenState extends State<SendScreen> {
     _yed = null;
     _pq = null;
     _rebuilt = null;
+    _bonsaiLeftAfter = null;
     _error = null;
     _needYec = false;
   });
+
+  /// The signatures a Bonsai source's key has left after [_pq] (a lower bound), else null.
+  int? _bonsaiLeftAfter;
 
   /// The recipient is a private (`ys1…`) address of the wallet's network (the core decides).
   bool _toPrivate(AppState app) =>
@@ -132,6 +141,15 @@ class _SendScreenState extends State<SendScreen> {
     if (private && _memoBytes > maxMemoBytes) {
       setState(() => _error = 'The message is too long: at most $maxMemoBytes bytes.');
       return;
+    }
+    // D5: under no-deposit only the private balance pays a ys1…; say so before any build
+    if (private && _asset == Asset.yec && app.noDepositActive) {
+      final zat = parseYecZat(_amount.text);
+      final have = app.balances.yecShieldedSpendableZat;
+      if (zat != null && zat > have) {
+        setState(() => _error = noDepositShortText(have));
+        return;
+      }
     }
     setState(() {
       _busy = true;
@@ -187,7 +205,11 @@ class _SendScreenState extends State<SendScreen> {
             if (!mounted || !await preparePrivateSending(context)) return;
             p = await app.api.pqSendPreview(from: _from!, to: to, zat: zat);
           }
-          setState(() => _pq = p);
+          final left = await _bonsaiLeft(app, p);
+          setState(() {
+            _pq = p;
+            _bonsaiLeftAfter = left;
+          });
           return;
         }
         final everything = _everything && !private;
@@ -198,17 +220,34 @@ class _SendScreenState extends State<SendScreen> {
         // the core asks first (its text, verbatim) and builds it only with the go-ahead
         YecPreview p;
         try {
-          p = await app.api.sendYecPreview(to: to, zat: zat, sendEverything: everything, memo: memo);
+          try {
+            p = await app.api.sendYecPreview(to: to, zat: zat, sendEverything: everything, memo: memo);
+          } catch (e) {
+            if (kindOf(e) != ErrorKind.addressLinkingNeeded) rethrow;
+            if (!mounted || !await askAddressLinking(context, messageOf(e))) return;
+            p = await app.api.sendYecPreview(to: to, zat: zat, sendEverything: everything, allowLinking: true, memo: memo);
+          }
         } catch (e) {
-          if (kindOf(e) != ErrorKind.addressLinkingNeeded) rethrow;
-          if (!mounted || !await askAddressLinking(context, messageOf(e))) return;
-          p = await app.api.sendYecPreview(to: to, zat: zat, sendEverything: everything, allowLinking: true, memo: memo);
+          // D3: private and public fall short; where post-quantum is active the largest Falcon
+          // address that covers the send pays it, its change back to that address
+          final falcon = everything || (private && app.noDepositActive) ? null : automaticFalconSource(app, zat);
+          if (falcon == null || kindOf(e) != ErrorKind.needYecForFees) rethrow;
+          PqSendPreviewInfo q;
+          try {
+            q = await app.api.pqSendPreview(from: falcon.address, to: to, zat: zat);
+          } catch (pqError) {
+            if (kindOf(pqError) != ErrorKind.paramsMissing) rethrow;
+            if (!mounted || !await preparePrivateSending(context)) return;
+            q = await app.api.pqSendPreview(from: falcon.address, to: to, zat: zat);
+          }
+          setState(() => _pq = q);
+          return;
         }
         setState(() => _yec = p);
       }
     } catch (e) {
       setState(() {
-        _error = messageOf(e);
+        _error = sendErrorText(messageOf(e));
         _needYec = kindOf(e) == ErrorKind.needYecForFees;
       });
     } finally {
@@ -285,9 +324,18 @@ class _SendScreenState extends State<SendScreen> {
   @override
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
+    // D2: no YED where it is not armed
+    if (!app.yedArmed) _asset = Asset.yec;
     final c = yewColors(context);
     final t = Theme.of(context).textTheme;
     final accent = _asset == Asset.yed ? c.yed : c.yec;
+    // D5: under no-deposit a ys1… is paid by Automatic (the private balance) only
+    final privateOnly = _asset == Asset.yec && app.noDepositActive && _toPrivate(app);
+    if (privateOnly && _from != null && _pq == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() => _from = null);
+      });
+    }
     final hasPreview = _yed != null || _yec != null || _pq != null;
     final private = _asset == Asset.yec && _from == null && _toPrivate(app);
     final sources = app.pqSources;
@@ -309,31 +357,33 @@ class _SendScreenState extends State<SendScreen> {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
           children: [
-            SegmentedButton<Asset>(
-              key: const Key('asset-toggle'),
-              segments: const [
-                ButtonSegment(value: Asset.yed, label: Text('YED')),
-                ButtonSegment(value: Asset.yec, label: Text('YEC')),
-              ],
-              selected: {_asset},
-              onSelectionChanged: hasPreview
-                  ? null
-                  : (s) => setState(() {
-                      _asset = s.first;
-                      _error = null;
-                      _needYec = false;
-                    }),
-            ),
-            const SizedBox(height: 16),
+            if (app.yedArmed) ...[
+              SegmentedButton<Asset>(
+                key: const Key('asset-toggle'),
+                segments: const [
+                  ButtonSegment(value: Asset.yed, label: Text('YED')),
+                  ButtonSegment(value: Asset.yec, label: Text('YEC')),
+                ],
+                selected: {_asset},
+                onSelectionChanged: hasPreview
+                    ? null
+                    : (s) => setState(() {
+                        _asset = s.first;
+                        _error = null;
+                        _needYec = false;
+                      }),
+              ),
+              const SizedBox(height: 16),
+            ],
             if (app.behindNote.isNotEmpty) Text(app.behindNote, key: const Key('server-behind'), style: t.bodySmall),
             Text(
               _asset == Asset.yed
                   ? '${formatYed(app.balances.yedCents)} YED available'
-                  : '${formatYec(b.yecShieldedSpendableZat)} YEC private · ${formatYec(b.yecZat)} YEC public',
+                  : availableYecLine(b),
               key: const Key('available'),
               style: t.bodyMedium?.copyWith(color: c.pending),
             ),
-            if (_asset == Asset.yec && (sources.isNotEmpty || b.yecShieldedSpendableZat > 0)) ...[
+            if (_asset == Asset.yec) ...[
               const SizedBox(height: 12),
               // keyed by the listed addresses: a changed list rebuilds the field with a listed value
               KeyedSubtree(
@@ -344,20 +394,25 @@ class _SendScreenState extends State<SendScreen> {
                   isExpanded: true,
                   decoration: const InputDecoration(labelText: 'From'),
                   items: [
-                    const DropdownMenuItem<String?>(value: null, child: Text('Automatic: private first, then public')),
+                    DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text(app.pqActive ? 'Automatic: private, then public, then Falcon' : 'Automatic: private first, then public', overflow: TextOverflow.ellipsis),
+                    ),
                     if (b.yecShieldedSpendableZat > 0)
                       DropdownMenuItem<String?>(
                         value: privateSource,
+                        enabled: !privateOnly,
                         child: Text(
-                          'Private · ${formatYec(b.yecShieldedSpendableZat)} YEC (to a post-quantum address)',
+                          'Private · ${formatYec(b.yecShieldedSpendableZat)} YEC (to a post-quantum address) · ${feeClassOf(null)}',
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
                     for (final s in sources)
                       DropdownMenuItem<String?>(
                         value: s.address,
+                        enabled: !privateOnly,
                         child: Text(
-                          '${s.scheme == 3 ? 'Bonsai (test networks only)' : 'Post-quantum ${s.schemeName}'} · ${shorten(s.address, head: 6, tail: 4)} · ${formatYec(s.balanceZat)} YEC',
+                          '${s.scheme == 3 ? 'Bonsai (test networks only)' : 'Post-quantum ${s.schemeName}'} · ${shorten(s.address, head: 6, tail: 4)} · ${formatYec(s.balanceZat)} YEC · ${feeClassOf(s.scheme)}',
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
@@ -454,7 +509,7 @@ class _SendScreenState extends State<SendScreen> {
             if (_yec != null) YecPreviewCard(_yec!),
             if (_yed != null) YedPreviewCard(_yed!),
             if (_rebuilt != null) PqRebuiltNotice(_rebuilt!),
-            if (_pq != null) PqSendPreviewCard(_pq!),
+            if (_pq != null) PqSendPreviewCard(_pq!, signaturesLeftAfter: _bonsaiLeftAfter),
             if (hasPreview) ...[
               const SizedBox(height: 16),
               SlideToConfirm(
@@ -476,6 +531,57 @@ class _SendScreenState extends State<SendScreen> {
         ),
       ),
     );
+  }
+}
+
+/// The core's refusal of a send over the post-quantum input limit names a node RPC; the app says
+/// what to do in the app instead. Every other text is shown as the core gave it.
+String sendErrorText(String core) {
+  final m = RegExp(r'^This send needs (\d+) post-quantum inputs, more than the (\d+) one transaction may carry').firstMatch(core);
+  if (m == null) return core;
+  return 'This send needs ${m[1]} post-quantum coins, more than the ${m[2]} one transaction may carry. Send a smaller amount, or first move part of this address\'s YEC to your own Falcon address in smaller sends.';
+}
+
+/// The D5 refusal of a `ys1…` payment the private balance cannot cover.
+String noDepositShortText(int privateZat) =>
+    'Only your private balance can pay a private address on this network. You have ${formatYec(privateZat)} YEC private.';
+
+/// The fee class of a source row: [scheme] null = the private balance (one proof), 1 SLH-DSA,
+/// 2 Falcon, 3 Bonsai (UX plan §4).
+String feeClassOf(int? scheme) => switch (scheme) {
+  null || 2 => 'low fee',
+  3 => 'highest fee, 1 signature of its budget per input',
+  _ => 'highest fee, slower signing',
+};
+
+/// The "available" line of a YEC send: each group that holds YEC.
+String availableYecLine(Balances b) => [
+  '${formatYec(b.yecShieldedSpendableZat)} YEC private',
+  '${formatYec(b.yecZat)} YEC public',
+  if (b.yecPqFalconZat > 0) '${formatYec(b.yecPqFalconZat)} YEC Falcon',
+  if (b.yecPqSlhZat > 0) '${formatYec(b.yecPqSlhZat)} YEC SLH-DSA',
+  if (b.yecPqBonsaiZat > 0) '${formatYec(b.yecPqBonsaiZat)} YEC Bonsai',
+].join(' · ');
+
+/// D3: the Falcon address Automatic pays from when the private and public balances fall short:
+/// the largest one holding more than [zat] (the fee comes out of it too), where Falcon is
+/// active; null otherwise.
+PqSource? automaticFalconSource(AppState app, int zat) {
+  if (!app.pqActive || !app.falconActive) return null;
+  final falcon = app.pqSources.where((s) => s.scheme == 2 && s.balanceZat > zat).toList()..sort((a, b) => b.balanceZat.compareTo(a.balanceZat));
+  return falcon.isEmpty ? null : falcon.first;
+}
+
+/// The signatures the Bonsai source of [p] has left after it, one per input (a lower bound), or
+/// null for another scheme.
+Future<int?> _bonsaiLeft(AppState app, PqSendPreviewInfo p) async {
+  final s = app.pqSources.where((s) => s.address == p.from).firstOrNull;
+  if (s == null || s.scheme != 3) return null;
+  try {
+    final k = (await app.api.bonsaiKeys()).where((k) => k.address == p.from).firstOrNull;
+    return k == null ? null : (k.signaturesLeft - p.inputs).clamp(0, k.signatureLimit).toInt();
+  } catch (_) {
+    return null;
   }
 }
 

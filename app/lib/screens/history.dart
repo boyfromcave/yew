@@ -27,7 +27,7 @@ class HistoryScreen extends StatelessWidget {
               child: Padding(
                 padding: const EdgeInsets.all(32),
                 child: Text(
-                  app.balances.syncHeight == 0 ? 'Not synced yet.' : 'Nothing yet. Receive YED or YEC to see it here.',
+                  app.balances.syncHeight == 0 ? 'Not synced yet.' : app.yedArmed ? 'Nothing yet. Receive YEC or YED to see it here.' : 'Nothing yet. Receive YEC to see it here.',
                   textAlign: TextAlign.center,
                   style: t.bodyLarge,
                 ),

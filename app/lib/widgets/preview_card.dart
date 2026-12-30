@@ -184,12 +184,17 @@ class PqRebuiltNotice extends StatelessWidget {
 }
 
 /// The preview of a send from an own post-quantum address (beta2 D-8): the fee is priced on the
-/// transaction's size, and a post-quantum signature is large (SLH-DSA ~7.9 KB, FN-DSA-512 ~1.6 KB
+/// transaction's size, and a post-quantum spend is large (SLH-DSA ~7.9 KB, FN-DSA-512 ~1.6 KB
 /// per input), so the card shows the size and the signing time next to the fee, before the
-/// slider. The change goes back to the source address.
+/// slider. The change goes back to the source address. A Bonsai source shows the signatures its
+/// key has left after the send.
 class PqSendPreviewCard extends StatelessWidget {
-  const PqSendPreviewCard(this.p, {super.key});
+  const PqSendPreviewCard(this.p, {super.key, this.signaturesLeftAfter});
   final PqSendPreviewInfo p;
+
+  /// A Bonsai source: the key's signatures left less one per input (a lower bound: a shared
+  /// signature uses fewer).
+  final int? signaturesLeftAfter;
 
   @override
   Widget build(BuildContext context) {
@@ -220,6 +225,7 @@ class PqSendPreviewCard extends StatelessWidget {
               ),
             PreviewRow('Size', '${p.sizeBytes} bytes · ${p.inputs} ${p.fromPrivate ? 'note' : 'input'}${p.inputs == 1 ? '' : 's'}'),
             PreviewRow(p.fromPrivate ? 'Proving' : 'Signing', signing, key: const Key('pq-signing')),
+            if (signaturesLeftAfter != null) PreviewRow('Signatures left', 'at least ${signaturesLeftAfter!} after this send', key: const Key('pq-signatures-left')),
             if (p.changeZat > 0) PreviewRow('Change', p.fromPrivate ? '${formatYec(p.changeZat)} YEC back to your private balance' : '${formatYec(p.changeZat)} YEC back to the same address'),
             PreviewRow('Expires', 'height ${p.expiryHeight}'),
             // beta2 D-5: the private -> public notice, in the words of the private -> public send
@@ -246,7 +252,7 @@ class PqSendPreviewCard extends StatelessWidget {
               child: Text(
                 slh
                     ? 'An SLH-DSA signature is about 7.9 KB per input, so this send is large: its fee is higher than a public send\'s and signing takes longer.'
-                    : 'An FN-DSA-512 signature is about 1.6 KB per input: the fee is priced on that size.',
+                    : 'An FN-DSA-512 spend is about 1.6 KB per input (key and signature): the fee is priced on that size.',
                 key: const Key('pq-size-note'),
                 style: t.bodySmall?.copyWith(color: c.pending),
               ),

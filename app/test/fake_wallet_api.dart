@@ -508,12 +508,12 @@ class FakeWalletApi implements WalletApi {
   @override
   Future<ServerProbe> probeServer({required String server, required bool plain, String? caPem, required NetworkId network}) async {
     calls.add('probe $server $plain ${network.name}${caPem == null ? '' : ' pinned'}');
-    return const ServerProbe(
+    return ServerProbe(
       serverVersion: 'v0-dev',
       chainName: 'regtest',
       tip: 484,
       taddrSupport: true,
-      yellowback: YellowbackStatus(present: true, usable: true, rpcversion: 6, enabled: true, active: true, serverVersion: 'lwd', feeZat: 1000),
+      yellowback: YellowbackStatus(present: yellowbackPresent, usable: yellowbackPresent, rpcversion: 6, enabled: true, active: true, serverVersion: 'lwd', feeZat: 1000),
     );
   }
 

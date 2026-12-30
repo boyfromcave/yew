@@ -39,8 +39,8 @@ void main() {
     expect(find.text('1.23561789'), findsOneWidget);
     expect((tester.widget(find.byKey(const Key('yec-private'))) as Text).data, '0.00000000 YEC'); // private
     // beta2 D-8: the post-quantum rows by scheme (zero here), the scheme named
-    expect(find.text('PQ · SLH-DSA'), findsOneWidget);
-    expect(find.text('PQ · FN-DSA-512'), findsOneWidget);
+    expect(find.text('SLH-DSA'), findsOneWidget);
+    expect(find.text('Falcon'), findsOneWidget);
     expect(find.text('1.23561789 YEC'), findsOneWidget); // public
     expect(find.text('0.00105000 YEC reserved for fees'), findsOneWidget);
     expect(find.text('0.00050000 YEC pending'), findsOneWidget);

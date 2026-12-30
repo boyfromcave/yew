@@ -4,7 +4,9 @@
 
 // Yellowback (plan §5.3): the YED you hold, the vaults you own (status, lock height, the
 // underwater warning), the mints and claims in flight, "Mint" and "Claimable". Everything
-// shown is a row the core's store holds; nothing is computed here beyond formatting.
+// shown is a row the core's store holds; nothing is computed here beyond formatting. Where YED
+// is not armed (UX plan D2) the tab is "Vaults": the wallet's vaults only, no YED, no Mint or
+// Claimable.
 import 'package:flutter/material.dart';
 
 import '../api/wallet_api.dart';
@@ -31,47 +33,50 @@ class YellowbackScreen extends StatelessWidget {
     final vaults = app.vaults;
     final moving = app.mintsInProgress;
     final locked = vaults.where((v) => v.open).fold<int>(0, (a, v) => a + v.collateralZat);
+    final armed = app.yedArmed;
     return Scaffold(
-      appBar: AppBar(title: const Text('Yellowback')),
+      appBar: AppBar(title: Text(armed ? 'Yellowback' : 'Vaults')),
       body: RefreshIndicator(
         onRefresh: app.sync,
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
           children: [
             ClaimWarningBanner(vaults: vaults),
-            BalanceCard(
-              title: 'YED you hold',
-              amount: formatYed(b.yedCents),
-              unit: 'YED',
-              accent: c.yed,
-              subLines: [
-                if (b.yedPendingCents > 0) '+ ${formatYed(b.yedPendingCents)} pending',
-                if (locked > 0) '${formatYec(locked)} YEC locked as collateral in ${vaults.where((v) => v.open).length} vault${vaults.where((v) => v.open).length == 1 ? '' : 's'}',
-                if (!app.yellowbackUsable && b.syncHeight > 0) 'This server offers no Yellowback service', // YED widget
-              ],
-            ),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    key: const Key('mint'),
-                    onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const MintScreen())),
-                    icon: const Icon(Icons.add_circle_outline_rounded),
-                    label: const Text('Mint'),
+            if (armed) ...[
+              BalanceCard(
+                title: 'YED you hold',
+                amount: formatYed(b.yedCents),
+                unit: 'YED',
+                accent: c.yed,
+                subLines: [
+                  if (b.yedPendingCents > 0) '+ ${formatYed(b.yedPendingCents)} pending',
+                  if (locked > 0) '${formatYec(locked)} YEC locked as collateral in ${vaults.where((v) => v.open).length} vault${vaults.where((v) => v.open).length == 1 ? '' : 's'}',
+                  if (!app.yellowbackUsable && b.syncHeight > 0) 'This server offers no Yellowback service', // YED widget
+                ],
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      key: const Key('mint'),
+                      onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const MintScreen())),
+                      icon: const Icon(Icons.add_circle_outline_rounded),
+                      label: const Text('Mint'),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    key: const Key('claimable'),
-                    onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const ClaimableScreen())),
-                    icon: const Icon(Icons.gavel_rounded),
-                    label: const Text('Claimable'),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: const Key('claimable'),
+                      onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const ClaimableScreen())),
+                      icon: const Icon(Icons.gavel_rounded),
+                      label: const Text('Claimable'),
+                    ),
                   ),
-                ),
-              ],
-            ),
+                ],
+              ),
+            ],
             if (moving.isNotEmpty) ...[
               const SizedBox(height: 24),
               Text('In progress', style: t.titleMedium),
@@ -96,7 +101,7 @@ class YellowbackScreen extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 16),
                 child: Text(
-                  b.syncHeight == 0 ? 'Not synced yet.' : 'No vaults. Mint YED against locked YEC to open one.',
+                  b.syncHeight == 0 ? 'Not synced yet.' : (armed ? 'No vaults. Mint YED against locked YEC to open one.' : 'No vaults.'),
                   key: const Key('no-vaults'),
                   style: t.bodyMedium?.copyWith(color: c.pending),
                 ),
