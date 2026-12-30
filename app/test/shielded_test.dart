@@ -88,7 +88,13 @@ void main() {
         findsOneWidget,
       ); // 0.5 private + 1.5 + 0.00105 public
       expect(find.text('Private'), findsOneWidget);
-      expect(find.text('Public (ECC)'), findsOneWidget);
+      expect(find.text('Older address'), findsOneWidget);
+      expect(find.text('+ 0.10000000 YEC on the way'), findsOneWidget);
+      expect(find.text('\$50.00'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('balance-details')));
+      await tester.pumpAndSettle();
+      expect(find.text('Private (Sapling)'), findsOneWidget);
+      expect(find.text('Older address (ECC)'), findsOneWidget);
       expect(
         tester.widget<Text>(find.byKey(const Key('yec-private'))).data,
         '0.50000000 YEC',
@@ -106,7 +112,6 @@ void main() {
         find.byKey(const Key('private-note')),
         findsNothing,
       ); // sendable: no note
-      expect(find.text('\$50.00'), findsOneWidget);
     },
   );
 
@@ -127,6 +132,10 @@ void main() {
       }
       ctl.add(ev(SyncStage.shieldedScanning, 42));
       await tester.pump();
+      await tester.tap(find.byKey(const Key('balance-details')));
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
       expect(
         find.text('Syncing private balance… sending available at 100%'),
         findsOneWidget,
