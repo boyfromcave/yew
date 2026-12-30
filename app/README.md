@@ -14,3 +14,8 @@ version in `android/app/build.gradle.kts` and the `environment:` block in `pubsp
 W3 platform edits: `INTERNET` / `USE_BIOMETRIC` in `android/app/src/main/AndroidManifest.xml`,
 `MainActivity : FlutterFragmentActivity()` (local_auth), `NSCameraUsageDescription` /
 `NSFaceIDUsageDescription` in `ios/Runner/Info.plist`.
+
+App icon (iOS `AppIcon.appiconset`, Android `mipmap-*/ic_launcher.png`): the Ycash wallet logo from
+YecWallet v4.5.0, `res/logo.icns` (MIT; Copyright 2018 adityapk, Copyright 2019 Ycash Developers),
+centred with an 8 % margin; flattened onto white for iOS (no alpha), transparent background on
+Android. Resized by The Ycash developers 2026.
