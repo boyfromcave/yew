@@ -258,7 +258,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('receive')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Bonsai'));
+    await tester.ensureVisible(find.byKey(const Key('receive-row-pqBonsai')));
+    await tester.tap(find.byKey(const Key('receive-row-pqBonsai')));
     await tester.pumpAndSettle();
     expect(find.text(fakeBonsai), findsOneWidget);
     expect(find.textContaining('Bonsai (test networks only)'), findsOneWidget);
@@ -269,7 +270,7 @@ void main() {
     await h.pump(tester);
     await tester.tap(find.byKey(const Key('receive')));
     await tester.pumpAndSettle();
-    expect(find.text('Bonsai'), findsNothing);
+    expect(find.byKey(const Key('receive-row-pqBonsai')), findsNothing);
   });
 
   testWidgets('mainnet offers no Bonsai, whatever the feature state says', (tester) async {
@@ -281,7 +282,7 @@ void main() {
     expect(find.byKey(const Key('bonsai-keys')), findsNothing);
     await tester.tap(find.byKey(const Key('receive')));
     await tester.pumpAndSettle();
-    expect(find.text('Bonsai'), findsNothing);
+    expect(find.byKey(const Key('receive-row-pqBonsai')), findsNothing);
     expect(find.text(fakeBonsai), findsNothing);
   });
 }

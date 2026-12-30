@@ -248,6 +248,9 @@ class RustWalletApi implements WalletApi {
   String pqUnindexedNote() => rust.pqUnindexedNote();
 
   @override
+  Future<NetworkFeatures> networkFeatures() => rust.networkFeatures();
+
+  @override
   Future<PqFeatures> pqFeatures() => rust.pqFeatures();
 
   @override

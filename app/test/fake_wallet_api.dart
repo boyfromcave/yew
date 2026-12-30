@@ -49,6 +49,51 @@ final PqFeatures featuresOn = PqFeatures(
   bonsai: feature('bonsai', FeatureState.active, 400),
 );
 
+/// The network features of a fixture network at [next] (the block after the last sync).
+NetworkFeatures networkFeaturesOf({
+  int next = 485,
+  FeatureInfo? pq,
+  FeatureInfo? falcon,
+  FeatureInfo? slhDsa,
+  FeatureInfo? bonsai,
+  FeatureInfo? multisig,
+  FeatureInfo? sharedSignatures,
+  FeatureInfo? saplingNoDeposit,
+  FeatureInfo? vault,
+  bool yedArmed = false,
+}) => NetworkFeatures(
+  nextHeight: next,
+  pqAddresses: pq ?? feature('pqaddresses', FeatureState.off),
+  falcon: falcon ?? pq ?? feature('falcon', FeatureState.off),
+  slhDsa: slhDsa ?? pq ?? feature('slhdsa', FeatureState.off),
+  bonsai: bonsai ?? feature('bonsai', FeatureState.off),
+  multisig: multisig ?? feature('multisig', FeatureState.off),
+  sharedSignatures: sharedSignatures ?? feature('sharedsignatures', FeatureState.off),
+  saplingNoDeposit: saplingNoDeposit ?? feature('saplingnodeposit', FeatureState.off),
+  coinbaseStep1: feature('coinbasestep1', FeatureState.off),
+  coinbaseStep2: feature('coinbasestep2', FeatureState.off),
+  vault: vault ?? feature('vault', FeatureState.off),
+  yedArmed: yedArmed,
+);
+
+/// Mainnet at beta7: Sapling and legacy only; Bonsai never.
+final NetworkFeatures mainnetFeatures = networkFeaturesOf(next: 3100950, bonsai: feature('bonsai', FeatureState.unavailable));
+
+/// The fast testnet at [next]: PQREADY and Vault 510,400, no-deposit 536,224, Bonsai, multisig
+/// and shared signatures 543,210; YED not armed.
+NetworkFeatures fastTestnetFeatures(int next) {
+  FeatureInfo at(String name, int height) => feature(name, next >= height ? FeatureState.active : FeatureState.scheduled, height);
+  return networkFeaturesOf(
+    next: next,
+    pq: at('pqaddresses', 510400),
+    bonsai: at('bonsai', 543210),
+    multisig: at('multisig', 543210),
+    sharedSignatures: at('sharedsignatures', 543210),
+    saplingNoDeposit: at('saplingnodeposit', 536224),
+    vault: at('vault', 510400),
+  );
+}
+
 const fakeWords = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 
 class FakeWalletApi implements WalletApi {
@@ -928,6 +973,22 @@ class FakeWalletApi implements WalletApi {
     feeNote: null,
   );
 
+  /// Scripted network features; null = a regtest node with PQREADY and Vault active from block 1,
+  /// Bonsai, multisig and shared signatures as [features], YED armed where the service is present.
+  NetworkFeatures? networkFeaturesAnswer;
+
+  @override
+  Future<NetworkFeatures> networkFeatures() async =>
+      networkFeaturesAnswer ??
+      networkFeaturesOf(
+        pq: feature('pqaddresses', FeatureState.active, 1),
+        bonsai: features.bonsai,
+        multisig: features.multisig,
+        sharedSignatures: features.sharedSignatures,
+        vault: feature('vault', FeatureState.active, 1),
+        yedArmed: yellowbackPresent,
+      );
+
   @override
   Future<PqFeatures> pqFeatures() async => features;
 
@@ -1013,10 +1074,10 @@ class FakeWalletApi implements WalletApi {
 
 /// The app over the fake, with an in-memory keystore and no biometric prompt.
 class Harness {
-  Harness({bool withWallet = false}) {
+  Harness({bool withWallet = false, NetworkId network = NetworkId.regtest}) {
     if (withWallet) {
       secrets.write('seed', fakeWords);
-      secrets.write('settings', const WalletSettings(server: '127.0.0.1:9267', plain: true, network: NetworkId.regtest, trustAccepted: true).encode());
+      secrets.write('settings', WalletSettings(server: '127.0.0.1:9267', plain: true, network: network, trustAccepted: true).encode());
     }
     state = AppState(api: api, secrets: secrets, auth: const NoAuthenticator(), dirs: const FixedDataDirs('/tmp/yew-test'))
       ..mintPollInterval = null;

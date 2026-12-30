@@ -95,8 +95,19 @@ class AppState extends ChangeNotifier {
   /// The private (`ys1…`) receive address; null until the core has one.
   AddressPair? receivePrivate;
 
+  /// What the network supports for the block after the last sync (the core's `network_features`);
+  /// null until the first refresh. Screens decide what to offer from this alone;
+  /// [yellowbackUsable] is for the YED widgets only.
+  NetworkFeatures? features;
+
+  /// Post-quantum addresses may be paid and spent in the next block.
+  bool get pqActive => features?.pqAddresses.state == FeatureState.active;
+
+  /// The node reported YED armed at the last sync.
+  bool get yedArmed => features?.yedArmed ?? false;
+
   /// The receive key's post-quantum pairs (`sqf…` FN-DSA-512, `sqs…` SLH-DSA; beta2 D-8, D-9);
-  /// null on a server without Yellowback (it lists no post-quantum coin) or when the core has none.
+  /// null where the scheme is not active on this network or when the core has none.
   AddressPair? receivePqFalcon;
   AddressPair? receivePqSlh;
 
@@ -236,6 +247,11 @@ class AppState extends ChangeNotifier {
         receivePrivate =
             null; // the private side is unavailable; public receive still works
       }
+      try {
+        features = await api.networkFeatures();
+      } catch (_) {
+        features = null; // nothing post-quantum is offered; private and legacy receive still work
+      }
       await _refreshPq();
       try {
         miningRewards = await api.miningRewards();
@@ -329,24 +345,33 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// The post-quantum receive pairs and sources: only where the server offers Yellowback (the
-  /// capability that lists post-quantum coins); a failure hides them, public receive still works.
+  /// The post-quantum receive pairs and sources: only where post-quantum addresses are active
+  /// ([features]), whatever the server's Yellowback service; a failure hides them, public receive
+  /// still works.
   Future<void> _refreshPq() async {
-    if (!yellowbackUsable) {
+    final f = features;
+    if (f == null || !pqActive) {
       receivePqFalcon = null;
       receivePqSlh = null;
       pqSources = const [];
       return;
     }
     try {
-      receivePqFalcon = await api.receiveAddress(kind: ReceiveKind.pqFalcon, fresh: false);
-      receivePqSlh = await api.receiveAddress(kind: ReceiveKind.pqSlh, fresh: false);
+      receivePqFalcon = f.falcon.state == FeatureState.active ? await api.receiveAddress(kind: ReceiveKind.pqFalcon, fresh: false) : null;
+      receivePqSlh = f.slhDsa.state == FeatureState.active ? await api.receiveAddress(kind: ReceiveKind.pqSlh, fresh: false) : null;
       pqSources = await api.pqSources();
     } catch (_) {
       receivePqFalcon = null;
       receivePqSlh = null;
       pqSources = const [];
     }
+  }
+
+  /// Remember the address type chosen on Receive, for this network.
+  Future<void> rememberReceiveKind(ReceiveKind kind) async {
+    final name = settings.network.name;
+    if (settings.receiveKinds[name] == kind.name) return;
+    await saveSettings(settings.copyWith(receiveKinds: {...settings.receiveKinds, name: kind.name}));
   }
 
   /// A new private address of the same private balance ("New private address" on Receive).

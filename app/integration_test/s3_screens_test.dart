@@ -103,10 +103,12 @@ void main() {
 
     await tapKey(tester, 'receive');
     await tester.pumpAndSettle();
+    await tapKey(tester, 'receive-row-shielded');
+    await tester.pumpAndSettle();
     await shot(tester, '02-receive-private');
-    await tester.tap(find.text('Public'));
+    await tapKey(tester, 'receive-row-transparent');
     await shot(tester, '03-receive-public');
-    await tester.tap(find.text('Private'));
+    await tapKey(tester, 'receive-row-shielded');
     await tester.pumpAndSettle();
     await tapKey(tester, 'new-address');
     await tester.pumpAndSettle();

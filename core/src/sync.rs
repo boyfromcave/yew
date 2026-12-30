@@ -272,6 +272,18 @@ async fn read_on_this_chain(
     }
 }
 
+/// Store key: `1` when the last sync's node reported YED armed ([`yed_armed_of`]), else empty.
+pub const YED_ARMED: &str = "yed_armed";
+
+/// YED is armed on the node of `info`: the module is enabled, the vault upgrade is active and the
+/// node names an attestor set ([`crate::build::terms::vault_terms`] reads one). No public network
+/// has a set; regtest and the devnet have the node's `-yellowbackattestorset`.
+pub fn yed_armed_of(network: params::Network, info: &crate::net::rpc::YellowbackInfo) -> bool {
+    info.enabled
+        && info.upgrade.as_ref().is_some_and(|u| u.status == "active")
+        && crate::build::terms::vault_terms(network, info).is_ok()
+}
+
 /// Progress of step 2c (review YEW-REVIEW-5 L1): `(fetched, to_fetch)` creating transactions.
 pub type CheckProgress = std::sync::Arc<dyn Fn(usize, usize) + Send + Sync>;
 
@@ -370,6 +382,7 @@ pub async fn sync_with_progress(
     // except a Falcon activation that is not this build's (mainnet, testnet): then the server's
     // YED is not believed at all — the YED steps are skipped, as for a server without the
     // service, and the report says why (the wallet keeps its compiled terms).
+    let mut yed_armed = false;
     if let Some(yb) = yellowback.as_mut() {
         if let Ok(info) = yb.info().await {
             let refused = info
@@ -385,13 +398,22 @@ pub async fn sync_with_progress(
                     report.yellowback_refused = Some(e.to_string());
                     yellowback = None;
                 }
-                None => wallet.store.in_run(&run, || {
-                    let _ = wallet.note_server_params(info.params.as_ref());
-                    Ok::<(), StoreError>(())
-                })?,
+                None => {
+                    yed_armed = yed_armed_of(wallet.network, &info);
+                    wallet.store.in_run(&run, || {
+                        let _ = wallet.note_server_params(info.params.as_ref());
+                        Ok::<(), StoreError>(())
+                    })?
+                }
             }
         }
     }
+    // What the screens show YED by until the next sync ([`YED_ARMED`]).
+    wallet.store.in_run(&run, || {
+        wallet
+            .store
+            .set_meta(YED_ARMED, if yed_armed { "1" } else { "" })
+    })?;
     // TOK-PQ: once Falcon is announced ([`falcon_announced`]), every HD key also has a Falcon
     // key; with the Yellowback service its YED holder tokens are found through
     // `GetAddressTokens` on the 53-character addresses (the only source of YED), and whatever the

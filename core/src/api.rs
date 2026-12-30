@@ -4459,6 +4459,92 @@ fn pq_features_of(w: &Wallet, tip: u64) -> PqFeatures {
     }
 }
 
+/// [`network_features`]: what the wallet's network supports, judged for the block after the last
+/// sync. Every screen reads this; nothing else decides what is offered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkFeatures {
+    /// The block after the last sync.
+    pub next_height: i64,
+    /// Post-quantum addresses (PQREADY): `sqf…` / `sqs…` may be paid and spent.
+    pub pq_addresses: FeatureInfo,
+    /// Falcon (FN-DSA-512) addresses: PQREADY and the Falcon height.
+    pub falcon: FeatureInfo,
+    /// SLH-DSA addresses: PQREADY.
+    pub slh_dsa: FeatureInfo,
+    /// Bonsai addresses ([`PqFeatures::bonsai`]).
+    pub bonsai: FeatureInfo,
+    /// Falcon multisig ([`PqFeatures::multisig`]).
+    pub multisig: FeatureInfo,
+    /// Shared signatures ([`PqFeatures::shared_signatures`]).
+    pub shared_signatures: FeatureInfo,
+    /// Sapling no-deposit. `Off`: the network has no height and Sapling is open. `Active`: the
+    /// next block refuses value moving into Sapling from the transparent pools; Sapling to
+    /// Sapling stays valid.
+    pub sapling_no_deposit: FeatureInfo,
+    /// Step 1 of the post-quantum coinbase rule.
+    pub coinbase_step1: FeatureInfo,
+    /// Step 2 of the post-quantum coinbase rule.
+    pub coinbase_step2: FeatureInfo,
+    /// The vault upgrade.
+    pub vault: FeatureInfo,
+    /// The last sync's node reported YED armed ([`sync::yed_armed_of`]); false before a sync.
+    pub yed_armed: bool,
+}
+
+/// The network's features for the block after the last sync (no network call). Mainnet and
+/// testnet: this build's height table, which a sync has compared with the server (a server whose
+/// upgrades differ is refused, [`crate::params::signing_branch_id_for`]). Regtest: the heights of
+/// the last sync's server, and those the wallet was told. YED armed is the last sync's node report.
+pub fn network_features() -> Result<NetworkFeatures, YewError> {
+    with_open(|o| network_features_of(&o.wallet, synced_tip(o)?))
+}
+
+fn network_features_of(w: &Wallet, tip: u64) -> Result<NetworkFeatures, YewError> {
+    let next = tip.saturating_add(1);
+    let info = |name: &str, height: Option<u64>| FeatureInfo {
+        name: name.to_string(),
+        state: match height {
+            None => FeatureState::Off,
+            Some(h) if next >= h => FeatureState::Active,
+            Some(_) => FeatureState::Scheduled,
+        },
+        height: height.map(|h| h as i64),
+    };
+    let pq = w.pqready_height();
+    // `pqFalconHeight`: this build's, or on regtest the server's (`params.pq`).
+    let terms = w.pq_terms();
+    let falcon_own = w.network.pq_falcon_height().or(if terms.falcon_active {
+        Some(0)
+    } else {
+        terms.falcon_height
+    });
+    let falcon = pq.zip(falcon_own).map(|(p, f)| p.max(f));
+    let vault = match w.network {
+        Network::Regtest => w.vault_activation()?,
+        Network::Mainnet | Network::Testnet => w.network.vault_activation_height(),
+    };
+    let (step1, step2) = w.pq_coinbase_heights();
+    let f = pq_features_of(w, tip);
+    Ok(NetworkFeatures {
+        next_height: next as i64,
+        pq_addresses: info("pqaddresses", pq),
+        falcon: info("falcon", falcon),
+        slh_dsa: info("slhdsa", pq),
+        bonsai: f.bonsai,
+        multisig: f.multisig,
+        shared_signatures: f.shared_signatures,
+        sapling_no_deposit: info("saplingnodeposit", w.sapling_no_deposit_height()),
+        coinbase_step1: info("coinbasestep1", step1),
+        coinbase_step2: info("coinbasestep2", step2),
+        vault: info("vault", vault),
+        yed_armed: w
+            .store
+            .meta(sync::YED_ARMED)
+            .map_err(store_err)?
+            .is_some_and(|v| v == "1"),
+    })
+}
+
 /// The fixed text shown for each refusal of a multisig or Bonsai call, by the node's error name:
 /// the message table of `docs/address-types.md` §7 (a test compares the two). The web wallet
 /// keeps the same table (`web/src/plain.ts`).
@@ -6216,6 +6302,193 @@ mod tests {
         );
         assert_eq!(pq_features_of(&reg, 149).bonsai.state, FeatureState::Active);
         assert_eq!(pq_features_of(&reg, 149).bonsai.height, Some(150));
+    }
+
+    fn state_of(f: &FeatureInfo) -> (FeatureState, Option<i64>) {
+        (f.state, f.height)
+    }
+
+    /// P1.1: mainnet has no post-quantum address, no Bonsai, no multisig, no vault and no YED;
+    /// Sapling is open.
+    #[test]
+    fn network_features_mainnet_is_sapling_and_legacy_only() {
+        let f = network_features_of(&plain_wallet(Network::Mainnet, 1), 3_100_000).unwrap();
+        for x in [
+            &f.pq_addresses,
+            &f.falcon,
+            &f.slh_dsa,
+            &f.multisig,
+            &f.shared_signatures,
+            &f.vault,
+            &f.coinbase_step1,
+            &f.coinbase_step2,
+        ] {
+            assert_eq!(state_of(x), (FeatureState::Off, None), "{}", x.name);
+        }
+        assert_eq!(state_of(&f.bonsai), (FeatureState::Unavailable, None));
+        assert_eq!(state_of(&f.sapling_no_deposit), (FeatureState::Off, None));
+        assert!(!f.yed_armed);
+    }
+
+    /// P1.2: the fast testnet's table. No-deposit flips at 536,224; Bonsai, multisig and shared
+    /// signatures at 543,210. YED is not armed there.
+    #[test]
+    fn network_features_testnet_flips_at_the_table_heights() {
+        let w = plain_wallet(Network::Testnet, 1);
+        // the next block is 536,223, then 536,224
+        let f = network_features_of(&w, 536_222).unwrap();
+        assert_eq!(
+            state_of(&f.sapling_no_deposit),
+            (FeatureState::Scheduled, Some(536_224))
+        );
+        let f = network_features_of(&w, 536_223).unwrap();
+        assert_eq!(
+            state_of(&f.sapling_no_deposit),
+            (FeatureState::Active, Some(536_224))
+        );
+        for x in [&f.pq_addresses, &f.falcon, &f.slh_dsa, &f.vault] {
+            assert_eq!(
+                state_of(x),
+                (FeatureState::Active, Some(510_400)),
+                "{}",
+                x.name
+            );
+        }
+        assert_eq!(
+            state_of(&f.coinbase_step1),
+            (FeatureState::Active, Some(527_008))
+        );
+        assert_eq!(
+            state_of(&f.coinbase_step2),
+            (FeatureState::Active, Some(535_072))
+        );
+        // the next block is 543,209, then 543,210
+        let f = network_features_of(&w, 543_208).unwrap();
+        for x in [&f.bonsai, &f.multisig, &f.shared_signatures] {
+            assert_eq!(
+                state_of(x),
+                (FeatureState::Scheduled, Some(543_210)),
+                "{}",
+                x.name
+            );
+        }
+        // multisig also needs a synced branch id; Bonsai and shared signatures follow the height
+        w.store.set_meta("last_synced_height", "543209").unwrap();
+        w.store.set_meta("branch_id", "59474e30").unwrap();
+        let f = network_features_of(&w, 543_209).unwrap();
+        for x in [&f.bonsai, &f.multisig, &f.shared_signatures] {
+            assert_eq!(
+                state_of(x),
+                (FeatureState::Active, Some(543_210)),
+                "{}",
+                x.name
+            );
+        }
+        assert!(!f.yed_armed);
+        // before PQREADY everything post-quantum is scheduled
+        let f = network_features_of(&w, 510_398).unwrap();
+        assert_eq!(
+            state_of(&f.falcon),
+            (FeatureState::Scheduled, Some(510_400))
+        );
+    }
+
+    /// P1.3: regtest follows the server's heights (the upgrades and the Falcon height of the last
+    /// sync, YED armed as the node reported) and the heights the wallet was told.
+    #[test]
+    fn network_features_regtest_follows_the_server() {
+        let mut w = plain_wallet(Network::Regtest, 1);
+        let f = network_features_of(&w, 100).unwrap();
+        for x in [&f.pq_addresses, &f.falcon, &f.slh_dsa, &f.vault] {
+            assert_eq!(state_of(x), (FeatureState::Off, None), "{}", x.name);
+        }
+        assert_eq!(state_of(&f.sapling_no_deposit), (FeatureState::Off, None));
+        assert!(!f.yed_armed);
+
+        w.set_chain_upgrades(Some(
+            "overwinter=1,sapling=1,ycash=1,blossom=1,heartwood=1,canopy=150,pqready=280,yugen=300"
+                .into(),
+        ))
+        .unwrap();
+        w.set_vault_activation(Some(290)).unwrap();
+        let p = crate::net::rpc::YellowbackParams {
+            pq: Some(crate::net::rpc::YellowbackPqParams {
+                schemes: vec![1],
+                falcon_active: false,
+                falcon_height: 285,
+                fee_rate_zat_per_kb: 300,
+            }),
+            fees: Some(crate::build::terms::fallback_fee_params(300)),
+            ..Default::default()
+        };
+        w.note_server_params(Some(&p)).unwrap();
+        w.store.set_meta(sync::YED_ARMED, "1").unwrap();
+        w.set_regtest_sapling_no_deposit_height(Some(310)).unwrap();
+        w.set_regtest_pq_coinbase_heights(None, Some(305)).unwrap();
+
+        let f = network_features_of(&w, 278).unwrap();
+        assert_eq!(
+            state_of(&f.pq_addresses),
+            (FeatureState::Scheduled, Some(280))
+        );
+        let f = network_features_of(&w, 279).unwrap();
+        assert_eq!(state_of(&f.pq_addresses), (FeatureState::Active, Some(280)));
+        assert_eq!(state_of(&f.slh_dsa), (FeatureState::Active, Some(280)));
+        assert_eq!(state_of(&f.falcon), (FeatureState::Scheduled, Some(285)));
+        assert_eq!(
+            state_of(&f.coinbase_step1),
+            (FeatureState::Active, Some(280))
+        );
+        assert_eq!(state_of(&f.vault), (FeatureState::Scheduled, Some(290)));
+        let f = network_features_of(&w, 309).unwrap();
+        assert_eq!(state_of(&f.falcon), (FeatureState::Active, Some(285)));
+        assert_eq!(state_of(&f.vault), (FeatureState::Active, Some(290)));
+        assert_eq!(
+            state_of(&f.coinbase_step2),
+            (FeatureState::Active, Some(305))
+        );
+        assert_eq!(
+            state_of(&f.sapling_no_deposit),
+            (FeatureState::Active, Some(310))
+        );
+        assert!(f.yed_armed);
+
+        // the heights of a public network are never set by hand
+        let t = plain_wallet(Network::Testnet, 1);
+        assert!(t.set_regtest_sapling_no_deposit_height(Some(1)).is_err());
+        assert!(t.set_regtest_pq_coinbase_heights(Some(1), None).is_err());
+    }
+
+    /// YED is armed only when the node is enabled, the vault upgrade is active and it names an
+    /// attestor set.
+    #[test]
+    fn yed_armed_needs_an_attestor_set() {
+        use crate::net::rpc;
+        let info = |network: Network, set: &str, status: &str| rpc::YellowbackInfo {
+            enabled: true,
+            params: Some(rpc::YellowbackParams {
+                attestor_set_id: set.into(),
+                claim_delay: network.claim_delay(),
+                ..Default::default()
+            }),
+            upgrade: Some(rpc::YellowbackActivation {
+                status: status.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let zero = "00".repeat(32);
+        let set = "11".repeat(32);
+        let reg = Network::Regtest;
+        assert!(!sync::yed_armed_of(reg, &info(reg, &zero, "active")));
+        assert!(!sync::yed_armed_of(reg, &info(reg, "", "active")));
+        assert!(!sync::yed_armed_of(reg, &info(reg, &set, "pending")));
+        assert!(sync::yed_armed_of(reg, &info(reg, &set, "active")));
+        let mut off = info(reg, &set, "active");
+        off.enabled = false;
+        assert!(!sync::yed_armed_of(reg, &off));
+        let test = Network::Testnet;
+        assert!(!sync::yed_armed_of(test, &info(test, &zero, "active")));
     }
 
     /// Falcon multisig coins count in the post-quantum total.

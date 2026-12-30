@@ -21,6 +21,12 @@ if grep -rln "src/rust/api.dart' as rust\|src/rust/frb_generated.dart" lib | gre
   echo "check-app-imports: the bridge functions are called from lib/api/rust_wallet_api.dart only" >&2
   bad=1
 fi
+# What a screen offers follows the network's features (AppState.features), never the Yellowback
+# service: `yellowbackUsable` is read only on a line marked `// YED widget`.
+if grep -rn 'yellowbackUsable' lib/screens lib/widgets | grep -v '// YED widget$'; then
+  echo "check-app-imports: a screen reads yellowbackUsable outside a YED widget; use AppState.features" >&2
+  exit 1
+fi
 if [[ $bad -ne 0 ]]; then
   echo "check-app-imports: forbidden import under app/lib (plan §7 W3: no crypto, networking or key persistence outside the core and the keystore)" >&2
   exit 1

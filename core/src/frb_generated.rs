@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 625241616;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 701797497;
 
 // Section: executor
 
@@ -1385,6 +1385,38 @@ fn wire__crate__api__multisig_sign_impl(
             move |context| {
                 transform_result_sse::<_, crate::api::YewError>((move || {
                     let output_ok = crate::api::multisig_sign(api_text, api_accept_unusual_fee)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__network_features_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "network_features",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::api::YewError>((move || {
+                    let output_ok = crate::api::network_features()?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -3347,6 +3379,38 @@ impl SseDecode for crate::api::MultisigOutput {
     }
 }
 
+impl SseDecode for crate::api::NetworkFeatures {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_nextHeight = <i64>::sse_decode(deserializer);
+        let mut var_pqAddresses = <crate::api::FeatureInfo>::sse_decode(deserializer);
+        let mut var_falcon = <crate::api::FeatureInfo>::sse_decode(deserializer);
+        let mut var_slhDsa = <crate::api::FeatureInfo>::sse_decode(deserializer);
+        let mut var_bonsai = <crate::api::FeatureInfo>::sse_decode(deserializer);
+        let mut var_multisig = <crate::api::FeatureInfo>::sse_decode(deserializer);
+        let mut var_sharedSignatures = <crate::api::FeatureInfo>::sse_decode(deserializer);
+        let mut var_saplingNoDeposit = <crate::api::FeatureInfo>::sse_decode(deserializer);
+        let mut var_coinbaseStep1 = <crate::api::FeatureInfo>::sse_decode(deserializer);
+        let mut var_coinbaseStep2 = <crate::api::FeatureInfo>::sse_decode(deserializer);
+        let mut var_vault = <crate::api::FeatureInfo>::sse_decode(deserializer);
+        let mut var_yedArmed = <bool>::sse_decode(deserializer);
+        return crate::api::NetworkFeatures {
+            next_height: var_nextHeight,
+            pq_addresses: var_pqAddresses,
+            falcon: var_falcon,
+            slh_dsa: var_slhDsa,
+            bonsai: var_bonsai,
+            multisig: var_multisig,
+            shared_signatures: var_sharedSignatures,
+            sapling_no_deposit: var_saplingNoDeposit,
+            coinbase_step1: var_coinbaseStep1,
+            coinbase_step2: var_coinbaseStep2,
+            vault: var_vault,
+            yed_armed: var_yedArmed,
+        };
+    }
+}
+
 impl SseDecode for crate::api::NetworkId {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -4118,33 +4182,34 @@ fn pde_ffi_dispatcher_primary_impl(
         38 => wire__crate__api__multisig_new_key_impl(port, ptr, rust_vec_len, data_len),
         39 => wire__crate__api__multisig_send_impl(port, ptr, rust_vec_len, data_len),
         40 => wire__crate__api__multisig_sign_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__new_shielded_address_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__params_status_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__pq_features_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__pq_send_confirm_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__pq_send_confirm_rebuilt_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__pq_send_rebuilt_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__pq_sources_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__private_pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__probe_server_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__receive_address_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__redeem_confirm_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__redeem_preview_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__release_confirm_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__release_preview_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__reset_fee_reference_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__reward_move_preview_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__reward_shield_preview_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__send_yec_confirm_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__send_yec_preview_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__send_yed_confirm_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__send_yed_preview_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__set_server_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__status_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__sync_now_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__unlock_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__vaults_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__network_features_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__new_shielded_address_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__params_status_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__pq_features_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__pq_send_confirm_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__pq_send_confirm_rebuilt_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__pq_send_rebuilt_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__pq_sources_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__private_pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__probe_server_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__receive_address_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__redeem_confirm_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__redeem_preview_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__release_confirm_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__release_preview_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__reset_fee_reference_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__reward_move_preview_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__reward_shield_preview_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__send_yec_confirm_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__send_yec_preview_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__send_yed_confirm_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__send_yed_preview_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__set_server_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__status_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__sync_now_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__unlock_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__vaults_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4162,8 +4227,8 @@ fn pde_ffi_dispatcher_sync_impl(
         11 => wire__crate__api__default_servers_impl(ptr, rust_vec_len, data_len),
         14 => wire__crate__api__generate_seed_words_impl(ptr, rust_vec_len, data_len),
         18 => wire__crate__api__is_unlocked_impl(ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__pq_unindexed_note_impl(ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__validate_address_impl(ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__pq_unindexed_note_impl(ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__validate_address_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4796,6 +4861,34 @@ impl flutter_rust_bridge::IntoDart for crate::api::MultisigOutput {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::MultisigOutput {}
 impl flutter_rust_bridge::IntoIntoDart<crate::api::MultisigOutput> for crate::api::MultisigOutput {
     fn into_into_dart(self) -> crate::api::MultisigOutput {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::NetworkFeatures {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.next_height.into_into_dart().into_dart(),
+            self.pq_addresses.into_into_dart().into_dart(),
+            self.falcon.into_into_dart().into_dart(),
+            self.slh_dsa.into_into_dart().into_dart(),
+            self.bonsai.into_into_dart().into_dart(),
+            self.multisig.into_into_dart().into_dart(),
+            self.shared_signatures.into_into_dart().into_dart(),
+            self.sapling_no_deposit.into_into_dart().into_dart(),
+            self.coinbase_step1.into_into_dart().into_dart(),
+            self.coinbase_step2.into_into_dart().into_dart(),
+            self.vault.into_into_dart().into_dart(),
+            self.yed_armed.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::NetworkFeatures {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::NetworkFeatures>
+    for crate::api::NetworkFeatures
+{
+    fn into_into_dart(self) -> crate::api::NetworkFeatures {
         self
     }
 }
@@ -6040,6 +6133,24 @@ impl SseEncode for crate::api::MultisigOutput {
         <String>::sse_encode(self.address, serializer);
         <i64>::sse_encode(self.amount_zat, serializer);
         <bool>::sse_encode(self.change, serializer);
+    }
+}
+
+impl SseEncode for crate::api::NetworkFeatures {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i64>::sse_encode(self.next_height, serializer);
+        <crate::api::FeatureInfo>::sse_encode(self.pq_addresses, serializer);
+        <crate::api::FeatureInfo>::sse_encode(self.falcon, serializer);
+        <crate::api::FeatureInfo>::sse_encode(self.slh_dsa, serializer);
+        <crate::api::FeatureInfo>::sse_encode(self.bonsai, serializer);
+        <crate::api::FeatureInfo>::sse_encode(self.multisig, serializer);
+        <crate::api::FeatureInfo>::sse_encode(self.shared_signatures, serializer);
+        <crate::api::FeatureInfo>::sse_encode(self.sapling_no_deposit, serializer);
+        <crate::api::FeatureInfo>::sse_encode(self.coinbase_step1, serializer);
+        <crate::api::FeatureInfo>::sse_encode(self.coinbase_step2, serializer);
+        <crate::api::FeatureInfo>::sse_encode(self.vault, serializer);
+        <bool>::sse_encode(self.yed_armed, serializer);
     }
 }
 
