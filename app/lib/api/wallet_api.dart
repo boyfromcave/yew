@@ -36,6 +36,7 @@ export '../src/rust/api.dart'
         MintTerms,
         MiningReward,
         MoveDirection,
+        NetworkFeatures,
         NetworkId,
         ParamsProgress,
         ParamsStatus,
@@ -260,6 +261,10 @@ abstract class WalletApi {
 
   // ---- beta7 (CL-14): feature states, Bonsai keys, Falcon multisig. Every file text is parsed
   // by the core only; nothing here carries a secret.
+
+  /// What the wallet's network supports for the block after the last sync (no network): the one
+  /// source every screen reads to decide what is offered.
+  Future<NetworkFeatures> networkFeatures();
 
   /// The three post-quantum features for the block after the last sync (no network).
   Future<PqFeatures> pqFeatures();

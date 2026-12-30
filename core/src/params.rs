@@ -39,6 +39,14 @@ pub const PQ_FEATURES_USE_HEIGHT_TESTNET: u64 = 543_210;
 /// `pqBonsaiHeight` on testnet-yb-fast (ycash6 `src/chainparams.cpp` `CTestNetFastParams`, beta7
 /// BZ-3). Mainnet has none.
 pub const PQ_BONSAI_HEIGHT_TESTNET: u64 = 510_400;
+/// `nPQCoinbaseHeight` on testnet-yb-fast: step 1 of the post-quantum coinbase rule (ycash6
+/// `src/chainparams.cpp` `CTestNetFastParams`). Mainnet has none.
+pub const PQ_COINBASE_HEIGHT_TESTNET: u64 = 527_008;
+/// `nPQCoinbaseOnlyHeight` on testnet-yb-fast: step 2 (same source). Mainnet has none.
+pub const PQ_COINBASE_ONLY_HEIGHT_TESTNET: u64 = 535_072;
+/// `nSaplingNoDepositHeight` on testnet-yb-fast (same source): from this height no transaction
+/// adds value to the Sapling pool (`bad-txns-sapling-no-deposit`). Mainnet has none.
+pub const SAPLING_NO_DEPOSIT_HEIGHT_TESTNET: u64 = 536_224;
 
 /// The three Ycash networks. The chain name is what `GetLightdInfo.chainName` reports
 /// (`"main"`, `"test"`, `"regtest"`) and what `yellowback::Params::network` holds
@@ -719,6 +727,29 @@ impl Network {
             PqFeature::Bonsai => bonsai?,
         };
         Some(pq.max(own).max(use_height))
+    }
+
+    /// The Sapling no-deposit height compiled into this build (`nSaplingNoDepositHeight`):
+    /// testnet-yb-fast's; `None` on mainnet (unset) and on regtest (`-saplingnodepositheight`,
+    /// which the wallet is told: [`crate::wallet::Wallet::sapling_no_deposit_height`]).
+    pub fn sapling_no_deposit_height(self) -> Option<u64> {
+        match self {
+            Network::Testnet => Some(SAPLING_NO_DEPOSIT_HEIGHT_TESTNET),
+            Network::Mainnet | Network::Regtest => None,
+        }
+    }
+
+    /// Steps 1 and 2 of the post-quantum coinbase rule compiled into this build
+    /// (`nPQCoinbaseHeight`, `nPQCoinbaseOnlyHeight`): testnet-yb-fast's; none on mainnet and on
+    /// regtest ([`crate::wallet::Wallet::pq_coinbase_heights`]).
+    pub fn pq_coinbase_heights(self) -> (Option<u64>, Option<u64>) {
+        match self {
+            Network::Testnet => (
+                Some(PQ_COINBASE_HEIGHT_TESTNET),
+                Some(PQ_COINBASE_ONLY_HEIGHT_TESTNET),
+            ),
+            Network::Mainnet | Network::Regtest => (None, None),
+        }
     }
 
     /// The network's YED attestor set (U-22, `Params::attestorSetId`): unset on mainnet and

@@ -47,7 +47,7 @@ class YellowbackScreen extends StatelessWidget {
               subLines: [
                 if (b.yedPendingCents > 0) '+ ${formatYed(b.yedPendingCents)} pending',
                 if (locked > 0) '${formatYec(locked)} YEC locked as collateral in ${vaults.where((v) => v.open).length} vault${vaults.where((v) => v.open).length == 1 ? '' : 's'}',
-                if (!app.yellowbackUsable && b.syncHeight > 0) 'This server offers no Yellowback service',
+                if (!app.yellowbackUsable && b.syncHeight > 0) 'This server offers no Yellowback service', // YED widget
               ],
             ),
             const SizedBox(height: 16),

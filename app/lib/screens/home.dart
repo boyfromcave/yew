@@ -122,7 +122,7 @@ class _HomeScreenState extends State<HomeScreen> {
               subLines: [
                 if (b.yedPendingCents > 0)
                   '+ ${formatYed(b.yedPendingCents)} pending',
-                if (!app.yellowbackUsable && app.balances.syncHeight > 0)
+                if (!app.yellowbackUsable && app.balances.syncHeight > 0) // YED widget
                   'YED hidden: this server offers no Yellowback service',
               ],
             ),
@@ -321,7 +321,7 @@ class _YecSplit extends StatelessWidget {
         if (b.yecPendingZat > 0)
           note('${formatYec(b.yecPendingZat)} YEC pending'),
         // beta2 D-8: the post-quantum balance by scheme, where the server lists post-quantum coins
-        if (app.yellowbackUsable || b.yecPqZat > 0) ...[
+        if (app.pqActive || b.yecPqZat > 0) ...[
           line(
             const Key('yec-pq-slh'),
             Icons.shield_outlined,

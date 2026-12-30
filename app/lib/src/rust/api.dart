@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `account_by_id`, `active_from`, `claim_intent_of`, `connect`, `download_params_inner`, `download_params_to`, `draft_info`, `ensure_conn`, `format_yec`, `from_network`, `gate_message`, `height_time`, `hex_or_empty`, `history_item`, `join_record`, `locked`, `merge_shielded`, `mint_source_of`, `mint_status_of`, `multisig_infos`, `multisig_total`, `new`, `now_secs`, `open_wallet`, `params_dir_of`, `params_status_of`, `parse_draft`, `parse_outpoint`, `parse_server`, `parse_txid`, `pq_confirm`, `pq_features_of`, `pq_info`, `pq_preview_info`, `pq_rebuilt_info`, `pq_send_refused`, `pq_total_zat`, `price_opt`, `refusal_text`, `refusal`, `renew_lock_blocks`, `row_status`, `runtime`, `saved_key`, `shielded_pair`, `store_err`, `sync_shielded`, `sync_with`, `sync`, `synced_tip`, `to_network`, `vault_summary`, `wallet_id`, `with_open_async`, `with_open`, `with_pending_spend`, `yec_preview_of`, `yellowback_refusal`, `yellowback_status`, `yellowback_usable`
+// These functions are ignored because they are not marked as `pub`: `account_by_id`, `active_from`, `claim_intent_of`, `connect`, `download_params_inner`, `download_params_to`, `draft_info`, `ensure_conn`, `format_yec`, `from_network`, `gate_message`, `height_time`, `hex_or_empty`, `history_item`, `join_record`, `locked`, `merge_shielded`, `mint_source_of`, `mint_status_of`, `multisig_infos`, `multisig_total`, `network_features_of`, `new`, `now_secs`, `open_wallet`, `params_dir_of`, `params_status_of`, `parse_draft`, `parse_outpoint`, `parse_server`, `parse_txid`, `pq_confirm`, `pq_features_of`, `pq_info`, `pq_preview_info`, `pq_rebuilt_info`, `pq_send_refused`, `pq_total_zat`, `price_opt`, `refusal_text`, `refusal`, `renew_lock_blocks`, `row_status`, `runtime`, `saved_key`, `shielded_pair`, `store_err`, `sync_shielded`, `sync_with`, `sync`, `synced_tip`, `to_network`, `vault_summary`, `wallet_id`, `with_open_async`, `with_open`, `with_pending_spend`, `yec_preview_of`, `yellowback_refusal`, `yellowback_status`, `yellowback_usable`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Conn`, `Open`, `PqConfirm`, `Preview`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
 
 /// The line a shell shows while [`SyncEvent::pq_unindexed`] is set
 /// ([`crate::sync::PQ_UNINDEXED_NOTE`]; the web wallet shows the same text, `web/core-wasm`
@@ -456,6 +456,13 @@ Future<MintStatus> claim({
 /// are the ones the wallet was told. Screens offer a feature only when it is [`FeatureState::Active`] (multisig
 /// also while an account exists).
 Future<PqFeatures> pqFeatures() => RustLib.instance.api.crateApiPqFeatures();
+
+/// The network's features for the block after the last sync (no network call). Mainnet and
+/// testnet: this build's height table, which a sync has compared with the server (a server whose
+/// upgrades differ is refused, [`crate::params::signing_branch_id_for`]). Regtest: the heights of
+/// the last sync's server, and those the wallet was told. YED armed is the last sync's node report.
+Future<NetworkFeatures> networkFeatures() =>
+    RustLib.instance.api.crateApiNetworkFeatures();
 
 /// The own Bonsai keys that have a signature counter, by index. Empty on mainnet.
 Future<List<BonsaiKeyInfo>> bonsaiKeys() =>
@@ -2400,6 +2407,96 @@ class MultisigOutput {
           address == other.address &&
           amountZat == other.amountZat &&
           change == other.change;
+}
+
+/// [`network_features`]: what the wallet's network supports, judged for the block after the last
+/// sync. Every screen reads this; nothing else decides what is offered.
+class NetworkFeatures {
+  /// The block after the last sync.
+  final PlatformInt64 nextHeight;
+
+  /// Post-quantum addresses (PQREADY): `sqf…` / `sqs…` may be paid and spent.
+  final FeatureInfo pqAddresses;
+
+  /// Falcon (FN-DSA-512) addresses: PQREADY and the Falcon height.
+  final FeatureInfo falcon;
+
+  /// SLH-DSA addresses: PQREADY.
+  final FeatureInfo slhDsa;
+
+  /// Bonsai addresses ([`PqFeatures::bonsai`]).
+  final FeatureInfo bonsai;
+
+  /// Falcon multisig ([`PqFeatures::multisig`]).
+  final FeatureInfo multisig;
+
+  /// Shared signatures ([`PqFeatures::shared_signatures`]).
+  final FeatureInfo sharedSignatures;
+
+  /// Sapling no-deposit. `Off`: the network has no height and Sapling is open. `Active`: the
+  /// next block refuses value moving into Sapling from the transparent pools; Sapling to
+  /// Sapling stays valid.
+  final FeatureInfo saplingNoDeposit;
+
+  /// Step 1 of the post-quantum coinbase rule.
+  final FeatureInfo coinbaseStep1;
+
+  /// Step 2 of the post-quantum coinbase rule.
+  final FeatureInfo coinbaseStep2;
+
+  /// The vault upgrade.
+  final FeatureInfo vault;
+
+  /// The last sync's node reported YED armed ([`sync::yed_armed_of`]); false before a sync.
+  final bool yedArmed;
+
+  const NetworkFeatures({
+    required this.nextHeight,
+    required this.pqAddresses,
+    required this.falcon,
+    required this.slhDsa,
+    required this.bonsai,
+    required this.multisig,
+    required this.sharedSignatures,
+    required this.saplingNoDeposit,
+    required this.coinbaseStep1,
+    required this.coinbaseStep2,
+    required this.vault,
+    required this.yedArmed,
+  });
+
+  @override
+  int get hashCode =>
+      nextHeight.hashCode ^
+      pqAddresses.hashCode ^
+      falcon.hashCode ^
+      slhDsa.hashCode ^
+      bonsai.hashCode ^
+      multisig.hashCode ^
+      sharedSignatures.hashCode ^
+      saplingNoDeposit.hashCode ^
+      coinbaseStep1.hashCode ^
+      coinbaseStep2.hashCode ^
+      vault.hashCode ^
+      yedArmed.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NetworkFeatures &&
+          runtimeType == other.runtimeType &&
+          nextHeight == other.nextHeight &&
+          pqAddresses == other.pqAddresses &&
+          falcon == other.falcon &&
+          slhDsa == other.slhDsa &&
+          bonsai == other.bonsai &&
+          multisig == other.multisig &&
+          sharedSignatures == other.sharedSignatures &&
+          saplingNoDeposit == other.saplingNoDeposit &&
+          coinbaseStep1 == other.coinbaseStep1 &&
+          coinbaseStep2 == other.coinbaseStep2 &&
+          vault == other.vault &&
+          yedArmed == other.yedArmed;
 }
 
 /// The network a wallet is for.

@@ -196,25 +196,31 @@ void main() {
   );
 
   testWidgets(
-    'receive: private address by default once synced; Public and YED toggles; new private address',
+    'receive: the private address when chosen; the Legacy and YED rows; new private address',
     (tester) async {
       final h = Harness(withWallet: true);
       h.api.balancesAnswer = synced;
       await h.pump(tester);
       await tester.tap(find.byKey(const Key('receive')));
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('receive-row-shielded')));
+      await tester.tap(find.byKey(const Key('receive-row-shielded')));
+      await tester.pumpAndSettle();
       expect(find.text(fakeZ), findsOneWidget);
       expect(find.textContaining('hidden on the chain'), findsOneWidget);
+      await tester.ensureVisible(find.byKey(const Key('new-address')));
       await tester.tap(find.byKey(const Key('new-address')));
       await tester.pumpAndSettle();
       expect(find.text('New private address'), findsOneWidget);
       expect(h.api.freshPrivate, 1);
       expect(h.api.fresh, 0);
       expect(find.text(fakeZ2), findsOneWidget);
-      await tester.tap(find.text('Public'));
+      await tester.ensureVisible(find.byKey(const Key('receive-row-transparent')));
+      await tester.tap(find.byKey(const Key('receive-row-transparent')));
       await tester.pumpAndSettle();
       expect(find.text(fakeS), findsOneWidget);
-      await tester.tap(find.text('YED'));
+      await tester.ensureVisible(find.byKey(const Key('receive-row-yed')));
+      await tester.tap(find.byKey(const Key('receive-row-yed')));
       await tester.pumpAndSettle();
       expect(find.text(fakeYe), findsOneWidget);
       expect(find.text('New address'), findsOneWidget);

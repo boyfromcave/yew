@@ -134,6 +134,12 @@ pub struct Wallet {
     /// Regtest only: the node's multisig first-use height, when the shell was told it
     /// ([`Wallet::set_regtest_multisig_height`]). Not kept in the file.
     regtest_multisig_height: std::sync::Mutex<Option<u64>>,
+    /// Regtest only: the node's `-saplingnodepositheight`, when the shell was told it
+    /// ([`Wallet::set_regtest_sapling_no_deposit_height`]). Not kept in the file.
+    regtest_no_deposit_height: std::sync::Mutex<Option<u64>>,
+    /// Regtest only: the node's `-pqcoinbaseheight` and `-pqcoinbaseonlyheight`, when the shell
+    /// was told them ([`Wallet::set_regtest_pq_coinbase_heights`]). Not kept in the file.
+    regtest_coinbase_heights: std::sync::Mutex<(Option<u64>, Option<u64>)>,
     /// The indices whose cached Bonsai id was compared with the key since this wallet was opened.
     bonsai_checked: std::sync::Mutex<std::collections::HashSet<u32>>,
     /// Why the last server's terms were refused ([`Wallet::note_server_params`]), `None` once a
@@ -460,6 +466,8 @@ impl Wallet {
             terms_refused: std::sync::Mutex::new(None),
             regtest_bonsai_height: std::sync::Mutex::new(None),
             regtest_multisig_height: std::sync::Mutex::new(None),
+            regtest_no_deposit_height: std::sync::Mutex::new(None),
+            regtest_coinbase_heights: std::sync::Mutex::new((None, None)),
             bonsai_checked: std::sync::Mutex::new(std::collections::HashSet::new()),
             shared_refused: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "share-for-test"))]
@@ -751,6 +759,83 @@ impl Wallet {
             .regtest_multisig_height
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = height;
+        Ok(())
+    }
+
+    /// The PQREADY activation height: this build's table; on regtest the one the last sync's
+    /// server listed ([`Wallet::chain_upgrades`]). `None` while the network has none.
+    pub fn pqready_height(&self) -> Option<u64> {
+        match self.network {
+            Network::Mainnet | Network::Testnet => self.network.activation_height("pqready"),
+            Network::Regtest => self.chain_upgrades().ok().flatten().and_then(|spec| {
+                spec.split(',')
+                    .find_map(|u| u.strip_prefix("pqready=")?.parse::<u64>().ok())
+            }),
+        }
+    }
+
+    /// The Sapling no-deposit height: the network's ([`Network::sapling_no_deposit_height`]);
+    /// regtest has none of its own and takes the one it was told. `None`: Sapling stays open.
+    pub fn sapling_no_deposit_height(&self) -> Option<u64> {
+        match self.network {
+            Network::Regtest => *self
+                .regtest_no_deposit_height
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Network::Mainnet | Network::Testnet => self.network.sapling_no_deposit_height(),
+        }
+    }
+
+    /// Regtest: the node's `-saplingnodepositheight` (`None`: it has none). Refused on the other
+    /// networks, whose height is compiled in.
+    pub fn set_regtest_sapling_no_deposit_height(
+        &self,
+        height: Option<u64>,
+    ) -> Result<(), WalletError> {
+        if self.network != Network::Regtest {
+            return Err(WalletError::Other(
+                "the Sapling no-deposit height of this network is not set by hand".into(),
+            ));
+        }
+        *self
+            .regtest_no_deposit_height
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = height;
+        Ok(())
+    }
+
+    /// Steps 1 and 2 of the post-quantum coinbase rule: the network's
+    /// ([`Network::pq_coinbase_heights`]). Regtest: the heights it was told; step 1 is PQREADY's
+    /// height when not told (the node's default), step 2 none.
+    pub fn pq_coinbase_heights(&self) -> (Option<u64>, Option<u64>) {
+        match self.network {
+            Network::Regtest => {
+                let (step1, step2) = *self
+                    .regtest_coinbase_heights
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (step1.or(self.pqready_height()), step2)
+            }
+            Network::Mainnet | Network::Testnet => self.network.pq_coinbase_heights(),
+        }
+    }
+
+    /// Regtest: the node's `-pqcoinbaseheight` and `-pqcoinbaseonlyheight` (`None`: not set).
+    /// Refused on the other networks, whose heights are compiled in.
+    pub fn set_regtest_pq_coinbase_heights(
+        &self,
+        step1: Option<u64>,
+        step2: Option<u64>,
+    ) -> Result<(), WalletError> {
+        if self.network != Network::Regtest {
+            return Err(WalletError::Other(
+                "the coinbase heights of this network are not set by hand".into(),
+            ));
+        }
+        *self
+            .regtest_coinbase_heights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (step1, step2);
         Ok(())
     }
 

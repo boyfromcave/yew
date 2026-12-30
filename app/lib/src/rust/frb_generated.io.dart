@@ -189,6 +189,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MultisigOutput dco_decode_multisig_output(dynamic raw);
 
   @protected
+  NetworkFeatures dco_decode_network_features(dynamic raw);
+
+  @protected
   NetworkId dco_decode_network_id(dynamic raw);
 
   @protected
@@ -475,6 +478,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MultisigOutput sse_decode_multisig_output(SseDeserializer deserializer);
+
+  @protected
+  NetworkFeatures sse_decode_network_features(SseDeserializer deserializer);
 
   @protected
   NetworkId sse_decode_network_id(SseDeserializer deserializer);
@@ -822,6 +828,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_multisig_output(
     MultisigOutput self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_network_features(
+    NetworkFeatures self,
     SseSerializer serializer,
   );
 

@@ -201,6 +201,7 @@ class WalletSettings {
     this.trustAccepted = false,
     this.biometrics = false,
     this.paramsUrl = '',
+    this.receiveKinds = const {},
   });
 
   /// No built-in endpoint: the list is the core's `default_servers(network)` (empty for
@@ -224,6 +225,9 @@ class WalletSettings {
   /// compiled in (yew-shielded plan S0-2: hosting is the owner's decision); empty = not set.
   final String paramsUrl;
 
+  /// The address type last chosen on Receive, by network name (a `ReceiveKind` name).
+  final Map<String, String> receiveKinds;
+
   WalletSettings copyWith({
     String? server,
     bool? plain,
@@ -233,6 +237,7 @@ class WalletSettings {
     bool? trustAccepted,
     bool? biometrics,
     String? paramsUrl,
+    Map<String, String>? receiveKinds,
   }) => WalletSettings(
     server: server ?? this.server,
     plain: plain ?? this.plain,
@@ -242,6 +247,7 @@ class WalletSettings {
     trustAccepted: trustAccepted ?? this.trustAccepted,
     biometrics: biometrics ?? this.biometrics,
     paramsUrl: paramsUrl ?? this.paramsUrl,
+    receiveKinds: receiveKinds ?? this.receiveKinds,
   );
 
   String encode() => jsonEncode({
@@ -253,6 +259,7 @@ class WalletSettings {
     'trustAccepted': trustAccepted,
     'biometrics': biometrics,
     'paramsUrl': paramsUrl,
+    'receiveKinds': receiveKinds,
   });
 
   static WalletSettings decode(String s) {
@@ -269,6 +276,10 @@ class WalletSettings {
       trustAccepted: m['trustAccepted'] as bool? ?? false,
       biometrics: m['biometrics'] as bool? ?? false,
       paramsUrl: m['paramsUrl'] as String? ?? '',
+      receiveKinds: {
+        for (final e in (m['receiveKinds'] as Map<String, dynamic>? ?? const {}).entries)
+          if (e.value is String) e.key: e.value as String,
+      },
     );
   }
 }
