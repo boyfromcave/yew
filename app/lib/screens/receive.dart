@@ -329,8 +329,8 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                   ],
                 ),
               ],
-              // the signatures left only when few are (under 10 %)
-              if (r.kind == ReceiveKind.pqBonsai && r.selectable && left != null && limit != null && left * 10 < limit) ...[
+              // the signatures left only when few are (under half)
+              if (r.kind == ReceiveKind.pqBonsai && r.selectable && left != null && limit != null && left * 2 < limit) ...[
                 const SizedBox(height: 4),
                 Text(
                   'Few signatures left (${groupThousands(left)}). Use a new address.',

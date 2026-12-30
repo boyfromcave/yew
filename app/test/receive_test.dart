@@ -178,7 +178,7 @@ void main() {
     expect(find.byKey(const Key('shared-signature-note')), findsOneWidget);
   });
 
-  testWidgets('Bonsai warns from its key in bonsaiKeys() only below 10 % of its signatures left', (tester) async {
+  testWidgets('Bonsai warns from its key in bonsaiKeys() only below 50 % of its signatures left', (tester) async {
     final h = Harness(withWallet: true, network: NetworkId.testnet);
     h.api.networkFeaturesAnswer = fastTestnetFeatures(543210);
     h.api.features = featuresOn;

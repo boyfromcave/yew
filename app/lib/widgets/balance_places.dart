@@ -39,14 +39,14 @@ List<PlaceAmount> balancePlaces(Balances b, {required int publicZat}) => [
   PlaceAmount(BalancePlace.older, publicZat),
 ].where((p) => p.zat > 0).toList();
 
-/// The fewest signatures left of any Bonsai key, as (left, limit), when under 10 % of its limit;
-/// null otherwise.
+/// The fewest signatures left of any Bonsai key, as (left, limit), when under half of its limit
+/// (the lead architect's guidance, 2026-12-30); null otherwise.
 (int, int)? bonsaiLow(List<BonsaiKeyInfo> keys) {
   (int, int)? low;
   for (final k in keys) {
     final left = k.signaturesLeft.toInt();
     final limit = k.signatureLimit.toInt();
-    if (left * 10 < limit && (low == null || left < low.$1)) low = (left, limit);
+    if (left * 2 < limit && (low == null || left < low.$1)) low = (left, limit);
   }
   return low;
 }

@@ -6,7 +6,8 @@
 // Send and Receive, then Move, Details and Shared as small links, then one line per place that
 // holds YEC (Quantum-safe, Shared, Private, Older address; none at 0). Scheme names, the YED fee
 // reserve and the other notes are on the details screen (balance_detail.dart). The YED card and
-// the price line only where YED is armed (D2).
+// the price line only where YED is armed (D2). A Bonsai key under half its signatures left gets one
+// short warning line here and on the details screen.
 import 'package:flutter/material.dart';
 
 import '../api/wallet_api.dart';
@@ -76,6 +77,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final showBonsai = !mainnet && (_features?.bonsai.state == FeatureState.active || _bonsaiKeys.isNotEmpty);
     final pendingZat = b.yecPendingZat + b.yecShieldedPendingZat;
     final places = balancePlaces(b, publicZat: app.publicYecZat);
+    final bonsaiLowLeft = mainnet ? null : bonsaiLow(_bonsaiKeys);
     final bigButton = FilledButton.styleFrom(minimumSize: const Size.fromHeight(56), textStyle: t.titleMedium);
     void openDetails() => Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -149,6 +151,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     if (app.historyNote.isNotEmpty) (const Key('history-unchecked'), app.historyNote),
                   ])
                     Text(s, key: key, style: t.bodySmall?.copyWith(color: c.pending)),
+                  if (bonsaiLowLeft != null)
+                    Text('Bonsai: few signatures left. See details.', key: const Key('bonsai-low-home'), style: t.bodySmall?.copyWith(color: c.danger)),
                 ],
               ),
             ),

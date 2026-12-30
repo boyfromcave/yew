@@ -102,7 +102,7 @@ void main() {
       }
     });
 
-    testWidgets('P3.4: the Bonsai balance renders once in the details, no signature count above 10 % left', (tester) async {
+    testWidgets('P3.4: the Bonsai balance renders once in the details, no signature count above 50 % left', (tester) async {
       final h = Harness(withWallet: true);
       h.api.networkFeaturesAnswer = regtestFeatures();
       h.api.balancesAnswer = balances(bonsai: 4000);

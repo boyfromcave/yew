@@ -4,7 +4,7 @@
 
 // Balance details, one tap from Home: the YEC by address type with the scheme names, the notes
 // Home leaves out (pending, the YED fee reserve where YED is armed, no-deposit, held or staged
-// coins), a short Bonsai warning only under 10 % of its signatures left, and the Bonsai keys.
+// coins), a short Bonsai warning only under half of its signatures left, and the Bonsai keys.
 import 'package:flutter/material.dart';
 
 import '../address_types.dart';

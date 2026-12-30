@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yew_app/api/wallet_api.dart';
 import 'package:yew_app/format.dart';
+import 'package:yew_app/widgets/balance_places.dart';
 
 import 'fake_wallet_api.dart';
 
@@ -187,6 +188,14 @@ void main() {
     expect(find.byKey(const Key('balance-places')), findsNothing);
   });
 
+  test('bonsaiLow: under half of the limit only, the fewest left of all keys', () {
+    BonsaiKeyInfo k(int left) => BonsaiKeyInfo(index: 0, address: bonsaiAddr, signaturesUsed: 1000 - left, signaturesLeft: left, signatureLimit: 1000);
+    expect(bonsaiLow([k(500)]), isNull);
+    expect(bonsaiLow([k(499)]), (499, 1000));
+    expect(bonsaiLow([k(900), k(10), k(400)]), (10, 1000));
+    expect(bonsaiLow(const []), isNull);
+  });
+
   testWidgets('Home simple: Falcon, SLH-DSA and Bonsai are one Quantum-safe row; the details name them', (tester) async {
     final h = Harness(withWallet: true, network: NetworkId.testnet);
     h.api.networkFeaturesAnswer = regtest;
@@ -227,21 +236,25 @@ void main() {
     h.api.bonsaiKeysAnswer = [BonsaiKeyInfo(index: 0, address: bonsaiAddr, signaturesUsed: 1000 - left, signaturesLeft: left, signatureLimit: 1000)];
     await h.pump(tester);
     await tester.pumpAndSettle();
-    expect(find.textContaining('signatures'), findsNothing); // never on Home
+    expect(find.textContaining('signatures left ('), findsNothing); // never a count on Home
+    expect(find.byKey(const Key('bonsai-low-home')), left * 2 < 1000 ? findsOneWidget : findsNothing, reason: '$left of 1000');
     await tester.tap(find.byKey(const Key('place-quantumSafe')));
     await tester.pumpAndSettle();
     expect(find.textContaining('of 1,000'), findsNothing); // no count of the budget
   }
 
-  testWidgets('Home simple: no Bonsai warning at 10 % of its signatures left', (tester) async {
-    await bonsaiDetails(tester, 100);
+  testWidgets('Home simple: no Bonsai warning at 50 % of its signatures left (500 of 1000)', (tester) async {
+    await bonsaiDetails(tester, 500);
     expect(find.byKey(const Key('yec-pq-bonsai')), findsOneWidget);
     expect(find.byKey(const Key('bonsai-low')), findsNothing);
   });
 
-  testWidgets('Home simple: a short Bonsai warning in the details under 10 % left', (tester) async {
-    await bonsaiDetails(tester, 99);
-    expect((tester.widget(find.byKey(const Key('bonsai-low'))) as Text).data, 'Few signatures left (99). Move these coins to a new address.');
+  testWidgets('Home simple: a short Bonsai warning on Home and in the details under 50 % left (499 of 1000)', (tester) async {
+    await bonsaiDetails(tester, 499);
+    expect((tester.widget(find.byKey(const Key('bonsai-low'))) as Text).data, 'Few signatures left (499). Move these coins to a new address.');
+    Navigator.of(tester.element(find.byKey(const Key('bonsai-low')))).pop();
+    await tester.pumpAndSettle();
+    expect((tester.widget(find.byKey(const Key('bonsai-low-home'))) as Text).data, 'Bonsai: few signatures left. See details.');
   });
 
   testWidgets('history tab lists verdict labels from the bridge', (tester) async {
