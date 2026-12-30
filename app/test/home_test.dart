@@ -9,6 +9,11 @@ import 'package:yew_app/format.dart';
 
 import 'fake_wallet_api.dart';
 
+Future<void> openDetails(WidgetTester tester) async {
+  await tester.tap(find.byKey(const Key('balance-details')));
+  await tester.pumpAndSettle();
+}
+
 void main() {
   testWidgets('home renders balances, reserve, pending and the price line from the bridge', (tester) async {
     final h = Harness(withWallet: true);
@@ -35,18 +40,27 @@ void main() {
     expect(h.api.calls, contains('sync'));
     expect(find.text('\$12,345.67'.replaceAll(',', '')), findsOneWidget);
     expect(find.text('+ \$2.50 pending'), findsOneWidget);
-    // One YEC total (private + public, the reserve included), then the two-line split.
+    // One YEC total (private + public, the reserve included), the pending part, one place.
     expect(find.text('1.23561789'), findsOneWidget);
-    expect((tester.widget(find.byKey(const Key('yec-private'))) as Text).data, '0.00000000 YEC'); // private
-    // beta2 D-8: the post-quantum rows by scheme (zero here), the scheme named
+    expect(find.text('+ 0.00050000 YEC on the way'), findsOneWidget);
+    expect((tester.widget(find.byKey(const Key('place-older-amount'))) as Text).data, '1.23561789 YEC');
+    expect(find.text('Older address'), findsOneWidget);
+    expect(find.text('1 YED = \$1.00 · mint price 1.92 YEC'), findsOneWidget);
+    expect(find.text('Up to date'), findsOneWidget);
+    // no technical captions on Home
+    expect(find.text('SLH-DSA'), findsNothing);
+    expect(find.textContaining('reserved for fees'), findsNothing);
+    expect(find.textContaining('held'), findsNothing);
+    // the details: the schemes named (zero here), the reserve, pending, held
+    await openDetails(tester);
+    expect((tester.widget(find.byKey(const Key('yec-private'))) as Text).data, '0.00000000 YEC');
     expect(find.text('SLH-DSA'), findsOneWidget);
     expect(find.text('Falcon'), findsOneWidget);
-    expect(find.text('1.23561789 YEC'), findsOneWidget); // public
+    expect((tester.widget(find.byKey(const Key('yec-public'))) as Text).data, '1.23561789 YEC');
     expect(find.text('0.00105000 YEC reserved for fees'), findsOneWidget);
     expect(find.text('0.00050000 YEC pending'), findsOneWidget);
     expect(find.textContaining('1 output held'), findsOneWidget);
-    expect(find.text('1 YED = \$1.00 · mint price 1.92 YEC'), findsOneWidget);
-    expect(find.text('synced to 484'), findsOneWidget);
+    expect(find.text('Synced to block 484'), findsOneWidget);
   });
 
   testWidgets('YEC staged for a mint shows on its own row, never in the spendable total', (tester) async {
@@ -64,14 +78,15 @@ void main() {
       yecPqSlhZat: 0, yecPqFalconZat: 0, yecStagedForMintZat: 250000000, yecPqBonsaiZat: 0, yecMultisigZat: 0, yecPqTotalZat: 0, pqCoins: [],
     );
     await h.pump(tester);
+    // the total is the public coins alone
+    expect(find.text('0.00100000'), findsOneWidget);
+    expect(find.textContaining('2.50100000'), findsNothing);
+    await openDetails(tester);
     expect(
       (tester.widget(find.byKey(const Key('yec-staged-for-mint'))) as Text).data,
       '2.50000000 YEC staged for a mint in progress (not spendable until the mint finishes or lapses)',
     );
-    // the total and the public balance are the public coins alone
-    expect(find.text('0.00100000'), findsOneWidget);
     expect(find.text('0.00100000 YEC'), findsOneWidget);
-    expect(find.textContaining('2.50100000'), findsNothing);
   });
 
   testWidgets('a server that cannot look up post-quantum addresses is said, never a silent 0', (tester) async {
@@ -99,7 +114,8 @@ void main() {
     h.api.behindNote = 'balance known up to block 80 of 484';
     await h.pump(tester);
     expect((tester.widget(find.byKey(const Key('server-behind'))) as Text).data, h.api.behindNote);
-    expect(find.textContaining('synced to'), findsNothing);
+    expect(find.text('Up to date'), findsNothing);
+    expect(find.text('Server is behind'), findsOneWidget);
     await tester.tap(find.byKey(const Key('send')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('asset-toggle')), findsOneWidget);
@@ -122,13 +138,18 @@ void main() {
       yecPqSlhZat: 150000000, yecPqFalconZat: 0, yecStagedForMintZat: 0, yecPqBonsaiZat: 0, yecMultisigZat: 0, yecPqTotalZat: 0, pqCoins: [coin],
     );
     await h.pump(tester);
+    // Home: Quantum-safe and Older address, and the total counts both
+    expect((tester.widget(find.byKey(const Key('place-quantumSafe-amount'))) as Text).data, '1.50000000 YEC');
+    expect((tester.widget(find.byKey(const Key('place-older-amount'))) as Text).data, '0.00100000 YEC');
+    expect(find.text('1.50100000'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('place-quantumSafe')));
+    await tester.pumpAndSettle();
     // Not in the public balance: no P2PKH path spends it.
-    expect(find.text('0.00100000 YEC'), findsOneWidget);
-    // beta2 D-8: its scheme's row, and the total counts it
+    expect((tester.widget(find.byKey(const Key('yec-public'))) as Text).data, '0.00100000 YEC');
+    // beta2 D-8: its scheme's row
     expect((tester.widget(find.byKey(const Key('yec-pq-slh'))) as Text).data, '1.50000000 YEC');
     expect((tester.widget(find.byKey(const Key('yec-pq-falcon'))) as Text).data, '0.00000000 YEC');
-    expect(find.text('1.50100000'), findsOneWidget);
-    expect(find.text('1.50000000 YEC at your post-quantum addresses · tap to move it to your wallet'), findsOneWidget);
+    expect(find.text('Tap to move 1.50000000 YEC from your quantum-safe addresses to your wallet'), findsOneWidget);
     await tester.tap(find.byKey(const Key('pq-yec')));
     await tester.pumpAndSettle();
     expect(h.api.calls, contains('releasePreview $coin'));
@@ -139,6 +160,88 @@ void main() {
     await tester.longPress(find.byKey(const Key('slide-to-confirm')));
     await tester.pumpAndSettle();
     expect(h.api.calls, contains('releaseConfirm rl-$coin'));
+  });
+
+  Balances split({int public = 0, int private = 0, int falcon = 0, int slh = 0, int bonsai = 0, int shared = 0, int yedCents = 0}) => Balances(
+    yecZat: public, yecReservedZat: 0, yecPendingZat: 0, yedCents: yedCents, yedPendingCents: 0, priceMicroUsd: 520000, heldCount: 0,
+    syncHeight: 484, yedSendMinZat: 21000, yecShieldedZat: private, yecShieldedSpendableZat: private, yecShieldedPendingZat: 0,
+    shieldedScannedHeight: 484, shieldedSendable: true, yecPqZat: falcon + slh + bonsai, yecPqSlhZat: slh, yecPqFalconZat: falcon,
+    yecStagedForMintZat: 0, yecPqBonsaiZat: bonsai, yecMultisigZat: shared, yecPqTotalZat: falcon + slh + bonsai + shared, pqCoins: const [],
+  );
+  final regtest = networkFeaturesOf(pq: feature('pqaddresses', FeatureState.active, 1), bonsai: feature('bonsai', FeatureState.active, 1));
+  const bonsaiAddr = 'rqbBonsai8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6yb';
+
+  testWidgets('Home simple: a place at 0 has no row', (tester) async {
+    final h = Harness(withWallet: true);
+    h.api.networkFeaturesAnswer = regtest;
+    h.api.balancesAnswer = split(private: 200000000);
+    await h.pump(tester);
+    expect((tester.widget(find.byKey(const Key('place-private-amount'))) as Text).data, '2.00000000 YEC');
+    for (final p in ['quantumSafe', 'shared', 'older']) {
+      expect(find.byKey(Key('place-$p')), findsNothing, reason: p);
+    }
+    // nothing anywhere: no list at all
+    h.api.balancesAnswer = split();
+    await h.state.sync();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('balance-places')), findsNothing);
+  });
+
+  testWidgets('Home simple: Falcon, SLH-DSA and Bonsai are one Quantum-safe row; the details name them', (tester) async {
+    final h = Harness(withWallet: true, network: NetworkId.testnet);
+    h.api.networkFeaturesAnswer = regtest;
+    h.api.balancesAnswer = split(public: 100, falcon: 100000000, slh: 50000000, bonsai: 25000000);
+    await h.pump(tester);
+    expect(find.byKey(const Key('place-quantumSafe')), findsOneWidget);
+    expect((tester.widget(find.byKey(const Key('place-quantumSafe-amount'))) as Text).data, '1.75000000 YEC');
+    expect(find.text('Quantum-safe'), findsOneWidget);
+    for (final name in ['Falcon', 'SLH-DSA', 'Bonsai (test networks only)']) {
+      expect(find.text(name), findsNothing, reason: name);
+    }
+    expect(find.textContaining('signatures'), findsNothing);
+    await tester.tap(find.byKey(const Key('place-quantumSafe')));
+    await tester.pumpAndSettle();
+    expect((tester.widget(find.byKey(const Key('yec-pq-falcon'))) as Text).data, '1.00000000 YEC');
+    expect((tester.widget(find.byKey(const Key('yec-pq-slh'))) as Text).data, '0.50000000 YEC');
+    expect((tester.widget(find.byKey(const Key('yec-pq-bonsai'))) as Text).data, '0.25000000 YEC');
+  });
+
+  testWidgets('Home simple: nothing about YED while YED is not armed, on Home or in the details', (tester) async {
+    final h = Harness(withWallet: true);
+    h.api.networkFeaturesAnswer = regtest;
+    h.api.balancesAnswer = split(public: 150000000, yedCents: 5000);
+    await h.pump(tester);
+    expect(find.byKey(const Key('yed-card')), findsNothing);
+    expect(find.textContaining('YED'), findsNothing);
+    expect(find.textContaining('Yellowback'), findsNothing);
+    await tester.tap(find.byKey(const Key('balance-details')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('YED'), findsNothing);
+    expect(find.textContaining('reserved for fees'), findsNothing);
+  });
+
+  Future<void> bonsaiDetails(WidgetTester tester, int left) async {
+    final h = Harness(withWallet: true, network: NetworkId.testnet);
+    h.api.networkFeaturesAnswer = regtest;
+    h.api.balancesAnswer = split(bonsai: 4000);
+    h.api.bonsaiKeysAnswer = [BonsaiKeyInfo(index: 0, address: bonsaiAddr, signaturesUsed: 1000 - left, signaturesLeft: left, signatureLimit: 1000)];
+    await h.pump(tester);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('signatures'), findsNothing); // never on Home
+    await tester.tap(find.byKey(const Key('place-quantumSafe')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('of 1,000'), findsNothing); // no count of the budget
+  }
+
+  testWidgets('Home simple: no Bonsai warning at 10 % of its signatures left', (tester) async {
+    await bonsaiDetails(tester, 100);
+    expect(find.byKey(const Key('yec-pq-bonsai')), findsOneWidget);
+    expect(find.byKey(const Key('bonsai-low')), findsNothing);
+  });
+
+  testWidgets('Home simple: a short Bonsai warning in the details under 10 % left', (tester) async {
+    await bonsaiDetails(tester, 99);
+    expect((tester.widget(find.byKey(const Key('bonsai-low'))) as Text).data, 'Few signatures left (99). Move these coins to a new address.');
   });
 
   testWidgets('history tab lists verdict labels from the bridge', (tester) async {

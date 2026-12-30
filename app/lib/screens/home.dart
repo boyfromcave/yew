@@ -2,29 +2,26 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
-// Home (plan §1.1, §5.1; UX plan §4): one YEC total split by address type (post-quantum first,
-// then Private and Public, the "reserved for fees" sub-line only where YED is armed) with
-// "Move…", the YED card below it only where YED is armed (D2), the price line, a sync
-// indicator, Receive / Send. beta7: the Falcon multisig balance counts as post-quantum (in the
-// total and on its own line), Bonsai on its own line once, with its signatures left; entries to Shared addresses and Bonsai keys only where
-// the feature is in use or an account or key exists (never Bonsai on mainnet).
+// Home (plan §1.1, §5.1; UX plan §4), kept simple (lead architect, 2026-12-30): one YEC total,
+// Send and Receive, then Move, Details and Shared as small links, then one line per place that
+// holds YEC (Quantum-safe, Shared, Private, Older address; none at 0). Scheme names, the YED fee
+// reserve and the other notes are on the details screen (balance_detail.dart). The YED card and
+// the price line only where YED is armed (D2).
 import 'package:flutter/material.dart';
 
 import '../api/wallet_api.dart';
 
-import '../address_types.dart';
 import '../format.dart';
 import '../state/app_scope.dart';
-import '../state/app_state.dart';
 import '../theme.dart';
 import '../widgets/balance_card.dart';
+import '../widgets/balance_places.dart';
 import '../widgets/claim_warning.dart';
 import '../widgets/mining_rewards.dart';
 import '../widgets/move_sheet.dart';
-import 'keys.dart';
+import 'balance_detail.dart';
 import 'multisig/multisig_screen.dart';
 import 'receive.dart';
-import 'release.dart';
 import 'send.dart';
 import 'settings.dart';
 
@@ -77,6 +74,14 @@ class _HomeScreenState extends State<HomeScreen> {
     final mainnet = app.settings.network == NetworkId.mainnet;
     final showShared = _features?.multisig.state == FeatureState.active || _accounts.isNotEmpty;
     final showBonsai = !mainnet && (_features?.bonsai.state == FeatureState.active || _bonsaiKeys.isNotEmpty);
+    final pendingZat = b.yecPendingZat + b.yecShieldedPendingZat;
+    final places = balancePlaces(b, publicZat: app.publicYecZat);
+    final bigButton = FilledButton.styleFrom(minimumSize: const Size.fromHeight(56), textStyle: t.titleMedium);
+    void openDetails() => Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => BalanceDetailScreen(shared: _accounts.isNotEmpty, bonsaiKeys: _bonsaiKeys, showBonsaiKeys: showBonsai),
+      ),
+    );
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -117,26 +122,107 @@ class _HomeScreenState extends State<HomeScreen> {
             ClaimWarningBanner(vaults: app.vaults),
             BalanceCard(
               key: const Key('yec-card'),
-              title: 'Ycash',
+              title: 'Your balance',
               amount: formatYec(app.totalYecZat + b.yecMultisigZat),
               unit: 'YEC',
               accent: c.yec,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _YecSplit(app: app, shared: _accounts.isNotEmpty, bonsaiKeys: _bonsaiKeys, mainnet: mainnet),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton.icon(
-                      key: const Key('move'),
-                      onPressed: () => showMoveSheet(context),
-                      icon: const Icon(Icons.swap_vert_rounded),
-                      label: const Text('Move…'),
-                    ),
+                  if (pendingZat > 0)
+                    Text('+ ${formatYec(pendingZat)} YEC on the way', key: const Key('yec-pending'), style: t.bodyMedium?.copyWith(color: c.pending)),
+                  Text(
+                    app.syncing
+                        ? '${app.syncMessage} · ${app.syncPercent}%'
+                        : app.behindNote.isNotEmpty
+                        ? 'Server is behind'
+                        : (b.syncHeight > 0 ? 'Up to date' : 'Not synced yet'),
+                    key: const Key('sync-state'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: t.bodySmall?.copyWith(color: c.pending),
                   ),
+                  // the balance may be short: said, never a silent 0
+                  for (final (key, s) in [
+                    if (app.behindNote.isNotEmpty) (const Key('server-behind'), app.behindNote),
+                    if (app.pqUnindexed) (const Key('pq-unindexed'), app.api.pqUnindexedNote()),
+                    if (app.historyNote.isNotEmpty) (const Key('history-unchecked'), app.historyNote),
+                  ])
+                    Text(s, key: key, style: t.bodySmall?.copyWith(color: c.pending)),
                 ],
               ),
             ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    key: const Key('send'),
+                    style: bigButton,
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(builder: (_) => const SendScreen()),
+                    ),
+                    icon: const Icon(Icons.arrow_outward_rounded),
+                    label: const Text('Send'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FilledButton.tonalIcon(
+                    key: const Key('receive'),
+                    style: bigButton,
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(builder: (_) => const ReceiveScreen()),
+                    ),
+                    icon: const Icon(Icons.qr_code_2_rounded),
+                    label: const Text('Receive'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Wrap(
+              alignment: WrapAlignment.center,
+              children: [
+                TextButton.icon(
+                  key: const Key('move'),
+                  onPressed: () => showMoveSheet(context),
+                  icon: const Icon(Icons.swap_vert_rounded),
+                  label: const Text('Move'),
+                ),
+                TextButton.icon(
+                  key: const Key('balance-details'),
+                  onPressed: openDetails,
+                  icon: const Icon(Icons.info_outline_rounded),
+                  label: const Text('Details'),
+                ),
+                if (showShared)
+                  TextButton.icon(
+                    key: const Key('shared-addresses'),
+                    onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const MultisigScreen())),
+                    icon: const Icon(Icons.groups_outlined),
+                    label: const Text('Shared'),
+                  ),
+              ],
+            ),
+            if (places.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Card(
+                key: const Key('balance-places'),
+                child: Column(
+                  children: [
+                    for (final p in places)
+                      ListTile(
+                        key: Key('place-${p.place.name}'),
+                        leading: Icon(placeIcon(p.place), color: c.yec),
+                        title: Text(placeName(p.place)),
+                        trailing: Text('${formatYec(p.zat)} YEC', key: Key('place-${p.place.name}-amount'), style: t.bodyLarge),
+                        onTap: openDetails,
+                      ),
+                  ],
+                ),
+              ),
+            ],
             if (app.yedArmed) ...[
               const SizedBox(height: 12),
               BalanceCard(
@@ -150,71 +236,14 @@ class _HomeScreenState extends State<HomeScreen> {
                     '+ ${formatYed(b.yedPendingCents)} pending',
                   if (!app.yellowbackUsable && app.balances.syncHeight > 0) // YED widget
                     'YED hidden: this server offers no Yellowback service',
+                  formatPriceLine(b.priceMicroUsd),
                 ],
-              ),
-            ],
-            if (showShared || showBonsai) ...[
-              const SizedBox(height: 12),
-              Card(
-                child: Column(
-                  children: [
-                    if (showShared)
-                      ListTile(
-                        key: const Key('shared-addresses'),
-                        leading: const Icon(Icons.groups_outlined),
-                        title: const Text('Shared addresses'),
-                        subtitle: Text(_accounts.isEmpty ? 'k of the n key holders must sign' : '${_accounts.length} followed'),
-                        onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const MultisigScreen())),
-                      ),
-                    if (showBonsai)
-                      ListTile(
-                        key: const Key('bonsai-keys'),
-                        leading: const Icon(Icons.park_outlined),
-                        title: const Text('Bonsai (test networks only)'),
-                        subtitle: Text(_bonsaiKeys.isEmpty ? 'no Bonsai key has signed yet' : '${_bonsaiKeys.length} key${_bonsaiKeys.length == 1 ? '' : 's'} · signatures left'),
-                        onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const BonsaiKeysScreen())),
-                      ),
-                  ],
-                ),
               ),
             ],
             if (app.miningRewards.isNotEmpty) ...[
               const SizedBox(height: 12),
               MiningRewardsCard(rewards: app.miningRewards),
             ],
-            const SizedBox(height: 12),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      formatPriceLine(b.priceMicroUsd),
-                      key: const Key('price'),
-                      style: t.bodyMedium,
-                    ),
-                  ),
-                  // Flexible + ellipsis: a sync message beside the price line overflowed a
-                  // phone-width row (402 pt iPhone: 138 px) while the 800x600 widget tests passed.
-                  Flexible(
-                    child: Text(
-                      app.syncing
-                          ? '${app.syncMessage} · ${app.syncPercent}%'
-                          : app.behindNote.isNotEmpty
-                          ? 'server is behind'
-                          : (b.syncHeight > 0
-                                ? 'synced to ${b.syncHeight}'
-                                : 'not synced'),
-                      key: const Key('sync-state'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.end,
-                      style: t.bodySmall?.copyWith(color: c.pending),
-                    ),
-                  ),
-                ],
-              ),
-            ),
             if (app.lastError != null)
               Padding(
                 padding: const EdgeInsets.only(top: 12),
@@ -229,150 +258,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               ),
-            const SizedBox(height: 24),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    key: const Key('receive'),
-                    onPressed: () => Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => const ReceiveScreen(),
-                      ),
-                    ),
-                    icon: const Icon(Icons.qr_code_2_rounded),
-                    label: const Text('Receive'),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton.icon(
-                    key: const Key('send'),
-                    onPressed: () => Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => const SendScreen(),
-                      ),
-                    ),
-                    icon: const Icon(Icons.arrow_outward_rounded),
-                    label: const Text('Send'),
-                  ),
-                ),
-              ],
-            ),
           ],
         ),
       ),
-    );
-  }
-}
-
-/// The two lines under the YEC total: Private (shielded) and Public (transparent). Plain words
-/// for a non-expert; YED and fees always use the public part (yew-shielded plan §4).
-class _YecSplit extends StatelessWidget {
-  const _YecSplit({required this.app, required this.shared, required this.bonsaiKeys, required this.mainnet});
-  final AppState app;
-  /// The wallet follows a shared address: its line shows also at 0.
-  final bool shared;
-  /// The wallet's Bonsai keys (their signatures left).
-  final List<BonsaiKeyInfo> bonsaiKeys;
-  final bool mainnet;
-
-  @override
-  Widget build(BuildContext context) {
-    final b = app.balances;
-    final c = yewColors(context);
-    final t = Theme.of(context).textTheme;
-    final small = t.bodySmall?.copyWith(color: c.pending);
-    Widget line(Key key, IconData icon, String label, int zat) => Padding(
-      padding: const EdgeInsets.only(top: 4),
-      child: Row(
-        children: [
-          Icon(icon, size: 16, color: c.yec),
-          const SizedBox(width: 6),
-          Flexible(child: Text(label, style: t.bodyMedium, overflow: TextOverflow.ellipsis)),
-          const Spacer(),
-          Text('${formatYec(zat)} YEC', key: key, style: t.bodyMedium),
-        ],
-      ),
-    );
-    Widget note(String s, [Key? key]) => Padding(
-      padding: const EdgeInsets.only(left: 22, top: 2),
-      child: Text(s, key: key, style: small),
-    );
-    final String? privateNote = b.shieldedSendable
-        ? null
-        : app.syncing
-        ? 'Syncing private balance… sending available at 100%'
-        : (app.shieldedNote.isNotEmpty
-              ? app.shieldedNote
-              : 'Private balance not up to date: sync to send from it');
-    final f = app.features;
-    final bonsaiLeft = bonsaiKeys.isEmpty ? null : bonsaiKeys.map((k) => k.signaturesLeft).reduce((x, y) => x < y ? x : y);
-    final showBonsai = b.yecPqBonsaiZat > 0 || (!mainnet && f?.bonsai.state == FeatureState.active);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // UX plan §4: post-quantum first (Falcon, SLH-DSA, Bonsai, Shared), then Private, then
-        // Public, each where it holds YEC or is active on this network
-        if (app.falconActive || b.yecPqFalconZat > 0)
-          line(const Key('yec-pq-falcon'), Icons.shield_outlined, 'Falcon', b.yecPqFalconZat),
-        if (f?.slhDsa.state == FeatureState.active || b.yecPqSlhZat > 0)
-          line(const Key('yec-pq-slh'), Icons.shield_outlined, 'SLH-DSA', b.yecPqSlhZat),
-        if (showBonsai) ...[
-          line(const Key('yec-pq-bonsai'), Icons.park_outlined, 'Bonsai (test networks only)', b.yecPqBonsaiZat),
-          if (bonsaiLeft != null) note('${groupThousands(bonsaiLeft)} of ${groupThousands(bonsaiKeys.first.signatureLimit)} signatures left', const Key('bonsai-left')),
-        ],
-        if (shared || b.yecMultisigZat > 0)
-          line(
-            const Key('yec-pq-multisig'),
-            Icons.groups_outlined,
-            'Shared address',
-            b.yecMultisigZat,
-          ),
-        line(
-          const Key('yec-private'),
-          Icons.lock_rounded,
-          'Private',
-          b.yecShieldedZat,
-        ),
-        if (app.noDepositActive) note('Receives from private (Sapling) addresses only', const Key('private-no-deposit')),
-        if (privateNote != null) note(privateNote, const Key('private-note')),
-        if (b.yecShieldedPendingZat > 0)
-          note('${formatYec(b.yecShieldedPendingZat)} YEC pending'),
-        line(
-          const Key('yec-public'),
-          Icons.public_rounded,
-          'Public (ECC)',
-          app.publicYecZat,
-        ),
-        if (app.yedArmed) note('${formatYec(b.yecReservedZat)} YEC reserved for fees'),
-        if (b.yecPendingZat > 0)
-          note('${formatYec(b.yecPendingZat)} YEC pending'),
-        if (app.pqUnindexed) note(app.api.pqUnindexedNote(), const Key('pq-unindexed')),
-        if (app.behindNote.isNotEmpty) note(app.behindNote, const Key('server-behind')),
-        if (app.historyNote.isNotEmpty) note(app.historyNote, const Key('history-unchecked')),
-        if (b.yecPqZat > 0 && b.pqCoins.isNotEmpty)
-          InkWell(
-            key: const Key('pq-yec'),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(builder: (_) => ReleaseScreen.pqCoin(coin: b.pqCoins.first)),
-            ),
-            child: note(
-              '${formatYec(b.yecPqZat)} YEC at your post-quantum addresses · tap to move it to your wallet',
-            ),
-          ),
-        // never in a spendable total: YEC staged for a mint in progress is listed on its own
-        // (build::mint::staged_for_mint_zat, as the web wallet shows it)
-        if (b.yecStagedForMintZat > 0)
-          note(
-            '${formatYec(b.yecStagedForMintZat)} YEC staged for a mint in progress (not spendable until the mint finishes or lapses)',
-            const Key('yec-staged-for-mint'),
-          ),
-        if (b.heldCount > 0)
-          note(
-            '${b.heldCount} output${b.heldCount == 1 ? '' : 's'} held: not spent as YEC until ${b.heldCount == 1 ? 'it is' : 'they are'} shown to carry no YED',
-          ),
-      ],
     );
   }
 }

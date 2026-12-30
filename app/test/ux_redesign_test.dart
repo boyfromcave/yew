@@ -91,21 +91,28 @@ void main() {
       h.api.networkFeaturesAnswer = regtestFeatures();
       h.api.balancesAnswer = balances(private: 1000, falcon: 2000, slh: 3000, bonsai: 4000);
       await h.pump(tester);
+      final places = ['place-quantumSafe', 'place-private', 'place-older'].map((k) => dy(tester, k)).toList();
+      expect(places[1], greaterThan(places[0]));
+      expect(places[2], greaterThan(places[1]));
+      await tester.tap(find.byKey(const Key('balance-details')));
+      await tester.pumpAndSettle();
       final order = ['yec-pq-falcon', 'yec-pq-slh', 'yec-pq-bonsai', 'yec-private', 'yec-public'].map((k) => dy(tester, k)).toList();
       for (var i = 1; i < order.length; i++) {
         expect(order[i], greaterThan(order[i - 1]));
       }
     });
 
-    testWidgets('P3.4: the Bonsai balance renders once, with its signatures left', (tester) async {
+    testWidgets('P3.4: the Bonsai balance renders once in the details, no signature count above 10 % left', (tester) async {
       final h = Harness(withWallet: true);
       h.api.networkFeaturesAnswer = regtestFeatures();
       h.api.balancesAnswer = balances(bonsai: 4000);
       h.api.bonsaiKeysAnswer = const [BonsaiKeyInfo(index: 0, address: bonsaiAddr, signaturesUsed: 52, signaturesLeft: 2097100, signatureLimit: 2097152)];
       await h.pump(tester);
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('balance-details')));
+      await tester.pumpAndSettle();
       expect(find.byKey(const Key('yec-pq-bonsai')), findsOneWidget);
-      expect(find.text('2,097,100 of 2,097,152 signatures left'), findsOneWidget);
+      expect(find.textContaining('signatures left'), findsNothing);
     });
 
     testWidgets('P3.5: a Vaults tab only with the vault upgrade active and a vault held', (tester) async {

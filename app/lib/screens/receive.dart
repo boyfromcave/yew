@@ -7,7 +7,8 @@
 // post-quantum addresses are active, else Private (Sapling). A scheduled type is greyed with its
 // height and cannot be chosen; a type the network does not have is not listed. YED is listed only
 // when the node reports it armed. Bonsai is never listed on mainnet. The post-quantum rows carry
-// the ratings of lib/address_types.dart. The chosen type is remembered per network.
+// the ratings of lib/address_types.dart, one short line each; the chosen type's sentence is under
+// its QR code. The chosen type is remembered per network.
 import 'package:flutter/material.dart';
 
 import '../address_types.dart';
@@ -211,6 +212,10 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                           ReceiveKind.multisig => '$_sharedTitle. YEC only, public on the chain: ${_shared?.path ?? ''} to spend it.',
                         },
                       ),
+                    if (chosen?.type.sentence case final sentence?) ...[
+                      const SizedBox(height: 8),
+                      Text(sentence, key: Key('rating-${kind!.name}-sentence'), textAlign: TextAlign.center, style: t.bodySmall),
+                    ],
                     if (pq || kind == ReceiveKind.pqBonsai || kind == ReceiveKind.multisig) ...[
                       const SizedBox(height: 12),
                       Text(
@@ -323,18 +328,15 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                     RatingDots(key: Key('rating-${r.kind.name}-keycare'), label: ratingKeyCareLabel, value: rating.keyCare, color: grey ? c.pending : scheme.primary),
                   ],
                 ),
-                const SizedBox(height: 4),
-                Text(type.sentence ?? '', key: Key('rating-${r.kind.name}-sentence'), style: t.bodySmall?.copyWith(color: ink)),
               ],
-              if (r.kind == ReceiveKind.pqBonsai && r.selectable && left != null && limit != null) ...[
+              // the signatures left only when few are (under 10 %)
+              if (r.kind == ReceiveKind.pqBonsai && r.selectable && left != null && limit != null && left * 10 < limit) ...[
                 const SizedBox(height: 4),
-                Text('${groupThousands(left)} of ${groupThousands(limit)} signatures left', key: const Key('bonsai-signatures-left'), style: t.bodySmall),
-                if (left * 10 < limit)
-                  Text(
-                    'Fewer than 10 % of this key\'s signatures are left. Move its coins to a new address.',
-                    key: const Key('bonsai-low'),
-                    style: t.bodySmall?.copyWith(color: c.danger),
-                  ),
+                Text(
+                  'Few signatures left (${groupThousands(left)}). Use a new address.',
+                  key: const Key('bonsai-low'),
+                  style: t.bodySmall?.copyWith(color: c.danger),
+                ),
               ],
               if (r.kind == ReceiveKind.shielded && noDeposit != null && noDeposit.state != FeatureState.off && noDeposit.height != null) ...[
                 const SizedBox(height: 4),
