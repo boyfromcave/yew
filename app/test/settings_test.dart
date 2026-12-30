@@ -17,7 +17,7 @@ Future<void> openSettings(WidgetTester tester, Harness h) async {
 }
 
 void main() {
-  testWidgets('the Server screen takes a pinned certificate and passes it to probe and save (audit G-4)', (tester) async {
+  testWidgets('the Server screen takes an own-server certificate under Advanced and passes it to probe and save (audit G-4)', (tester) async {
     final h = Harness(withWallet: true);
     await openSettings(tester, h);
     await tester.tap(find.byKey(const Key('server')));
@@ -27,6 +27,10 @@ void main() {
     await tester.tap(find.byKey(const Key('plain')));
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('server')), 'lwd.example.org:443');
+    // The certificate sits under Advanced, collapsed until opened.
+    expect(find.byKey(const Key('ca-pem')), findsNothing);
+    await tester.tap(find.byKey(const Key('advanced')));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('ca-pem')), '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----');
     await tester.tap(find.byKey(const Key('probe')));
     await tester.pumpAndSettle();
@@ -36,7 +40,7 @@ void main() {
     expect(h.api.calls, contains('setServer lwd.example.org:443 false pinned'));
     expect(h.state.settings.caPem, contains('BEGIN CERTIFICATE'));
     // Settings shows the pin; the next unlock passes it to the core.
-    expect(find.textContaining('(pinned)'), findsOneWidget);
+    expect(find.textContaining('(own certificate)'), findsOneWidget);
   });
 
   testWidgets('the device-unlock toggle moves the seed into the presence-bound keystore entry (audit G-10)', (tester) async {

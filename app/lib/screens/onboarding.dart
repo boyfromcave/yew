@@ -270,19 +270,6 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                   title: const Text('Plain connection (no TLS; regtest only)'),
                   contentPadding: EdgeInsets.zero,
                 ),
-              if (!_plain) ...[
-                const SizedBox(height: 12),
-                TextField(
-                  key: const Key('ca-pem'),
-                  controller: _caPem,
-                  autocorrect: false,
-                  maxLines: 3,
-                  decoration: const InputDecoration(
-                    labelText: 'Pinned certificate (PEM, optional)',
-                    hintText: 'The server\'s own certificate or its CA; when set, nothing else is trusted',
-                  ),
-                ),
-              ],
               const SizedBox(height: 12),
               OutlinedButton(
                 key: const Key('probe'),

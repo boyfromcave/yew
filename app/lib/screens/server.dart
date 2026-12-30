@@ -107,20 +107,26 @@ class _ServerScreenState extends State<ServerScreen> {
               title: const Text('Plain connection (no TLS)'),
               contentPadding: EdgeInsets.zero,
             ),
-          if (!_plain) ...[
-            const SizedBox(height: 12),
-            TextField(
-              key: const Key('ca-pem'),
-              controller: _caPem,
-              autocorrect: false,
-              maxLines: 4,
-              onChanged: (_) => setState(() => _ok = false),
-              decoration: const InputDecoration(
-                labelText: 'Pinned certificate (PEM, optional)',
-                hintText: 'The server\'s own certificate or its CA; when set, nothing else is trusted',
-              ),
+          if (!_plain)
+            ExpansionTile(
+              key: const Key('advanced'),
+              title: const Text('Advanced'),
+              tilePadding: EdgeInsets.zero,
+              initiallyExpanded: _caPem.text.isNotEmpty,
+              children: [
+                TextField(
+                  key: const Key('ca-pem'),
+                  controller: _caPem,
+                  autocorrect: false,
+                  maxLines: 4,
+                  onChanged: (_) => setState(() => _ok = false),
+                  decoration: const InputDecoration(
+                    labelText: 'Own server certificate (optional)',
+                    hintText: 'Leave empty. Only for a server you run yourself: paste its certificate and the wallet trusts nothing else',
+                  ),
+                ),
+              ],
             ),
-          ],
           const SizedBox(height: 12),
           OutlinedButton(key: const Key('probe'), onPressed: _busy ? null : _probe, child: Text(_busy ? 'Checking…' : 'Check')),
           if (_note != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_note!, key: const Key('note'), style: TextStyle(color: _ok ? null : c.danger))),
