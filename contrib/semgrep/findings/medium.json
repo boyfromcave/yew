@@ -774,7 +774,7 @@
    "fingerprint": "90e29344f7accec1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "web/core-wasm/src/lib.rs",
-   "line": 2741,
+   "line": 2759,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -782,7 +782,7 @@
    "fingerprint": "90e29344f7accec1-1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "web/core-wasm/src/lib.rs",
-   "line": 2761,
+   "line": 2779,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -790,7 +790,7 @@
    "fingerprint": "eb383301ca6697e5-14",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "web/core-wasm/src/lib.rs",
-   "line": 2812,
+   "line": 2830,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
