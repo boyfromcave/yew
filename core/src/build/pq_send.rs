@@ -935,7 +935,7 @@ fn finish_to_sapling(
     let raw = tests::tampered(raw);
     let sign_millis = millis_since(started);
     // the final bytes, parsed: every signature checked against the digest it signed (as the
-    // transparent send and `release::pq_move`)
+    // transparent send and `release::sign_own_coin`)
     let (signed, txid) = Transaction::parse(&raw)?;
     if shared {
         // over the Sapling part of the bytes themselves, not of the prepared bundle: the one
@@ -1532,6 +1532,55 @@ mod tests {
         );
         assert_eq!((p.amount, p.fee), (500_000_000, 26_500));
         assert_eq!(p.amount + p.fee + p.change, 1_000_000_000);
+    }
+
+    /// The coins a vault leaves at this wallet's post-quantum keys need no move: Send spends a
+    /// claim's release (at [`super::super::claim::release_recipient`], Falcon or, before
+    /// Falcon, SLH-DSA) and a residual at the vault owner's key, each listed by `pq_sources`.
+    #[test]
+    fn send_spends_released_vault_coins() {
+        let to = ecc_to();
+        let branch = params::PQREADY_BRANCH_ID;
+        for falcon in [true, false] {
+            let (mut w, _, _) = wallet_with(&[]);
+            let dest = mint::fresh_external(&w).unwrap();
+            let claim = super::super::claim::release_recipient(&w, &dest, falcon).unwrap();
+            let owner = crate::pq::pqpkh_script(&w.pq_owner_id(dest.index + 1)).unwrap();
+            assert!(
+                crate::script::p2pkh_hash(&claim).is_none(),
+                "never an ECC key"
+            );
+            let want = if falcon { 2 } else { 1 };
+            assert_eq!(crate::pq::pq_coin_of(&claim).unwrap().scheme, want);
+            let coins: Vec<Utxo> = [(&claim, 700_000_000), (&owner, 300_000_000)]
+                .iter()
+                .enumerate()
+                .map(|(i, (spk, v))| Utxo {
+                    outpoint: OutPoint {
+                        txid: [i as u8 + 0x40; 32],
+                        n: 0,
+                    },
+                    address: keys::encode_pq_yec(
+                        Network::Regtest,
+                        &crate::pq::pq_coin_of(spk).unwrap(),
+                    )
+                    .unwrap(),
+                    script: spk.to_vec(),
+                    value: *v,
+                    height: 10,
+                    class: UtxoClass::PqOwned,
+                    cents: 0,
+                })
+                .collect();
+            w.store.replace_utxos(&coins).unwrap();
+            let sources = pq_balances(&w).unwrap();
+            assert_eq!(sources.len(), 2, "falcon {falcon}");
+            for c in &coins {
+                let p = build_pq_send(&w, &c.address, &to, 100_000_000, 100, branch).unwrap();
+                assert_eq!(p.inputs, vec![c.clone()], "falcon {falcon}");
+                assert_eq!(p.amount + p.fee + p.change, c.value);
+            }
+        }
     }
 
     /// D3a: SLH-DSA only pays; Falcon is preferred over Bonsai; Bonsai pays when Falcon holds

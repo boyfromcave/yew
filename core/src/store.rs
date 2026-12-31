@@ -407,11 +407,11 @@ pub enum IntentState {
     Pending,
     /// The release was broadcast.
     Releasing,
-    /// The release confirmed: the value is the recipient's YEC — or, for a residual paying the
-    /// vault owner's `PQPKH` (quantum spec F-3), a post-quantum coin still to be moved to a
-    /// P2PKH key ([`IntentRow::pq_spend_txid`]).
+    /// The release confirmed: the value is the recipient's YEC, at its own key (post-quantum
+    /// for the residual and for claims of this build).
     Released,
-    /// A residual's post-quantum coin was moved to an own P2PKH key, confirmed (schema v5).
+    /// A residual's post-quantum coin moved to a P2PKH key by an older build, confirmed (schema
+    /// v5; kept so such rows still load).
     Swept,
     /// The attestor set cancelled the claim (I-2): the collateral went back into the vault and
     /// the claim's burn came back as one YED token to [`IntentRow::refund`]'s holder (CAN-1,
@@ -474,8 +474,8 @@ pub struct IntentRow {
     pub state: IntentState,
     /// The release (or cancel) transaction, zero until known.
     pub spend_txid: [u8; 32],
-    /// A residual paying the owner's `PQPKH`: the transaction moving that post-quantum coin
-    /// (`spend_txid:0`) to an own P2PKH key, zero until broadcast (schema v5).
+    /// The coin move an older build broadcast for a released residual (schema v5), zero
+    /// otherwise; this build writes none.
     pub pq_spend_txid: [u8; 32],
     /// What the screen says about it.
     pub note: String,

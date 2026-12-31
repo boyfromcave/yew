@@ -266,7 +266,7 @@ class FakeWalletApi implements WalletApi {
                 : '',
   );
 
-  ClaimIntent intent({required String txid, String role = 'claimant', String state = 'PENDING', int height = 480, int delay = 10, int tip = 484, int valueZat = 937499000, bool pqMove = false, String heldReason = '', int refundCents = 0, String refundAddress = '', bool refundOwn = false}) {
+  ClaimIntent intent({required String txid, String role = 'claimant', String state = 'PENDING', int height = 480, int delay = 10, int tip = 484, int valueZat = 937499000, String heldReason = '', int refundCents = 0, String refundAddress = '', bool refundOwn = false}) {
     final release = height == 0 ? 0 : height + delay;
     return ClaimIntent(
       intent: '$txid:0',
@@ -277,8 +277,7 @@ class FakeWalletApi implements WalletApi {
       height: height,
       releaseHeight: release,
       blocksUntilRelease: release == 0 ? 0 : (release - (tip + 1)).clamp(0, 1 << 30),
-      releasable: pqMove || (state == 'PENDING' && height > 0 && release <= tip + 1 && heldReason.isEmpty),
-      pqMove: pqMove,
+      releasable: state == 'PENDING' && height > 0 && release <= tip + 1 && heldReason.isEmpty,
       cancelled: state == 'CANCELLED',
       refundCents: refundCents,
       refundAddress: refundAddress,
@@ -473,26 +472,19 @@ class FakeWalletApi implements WalletApi {
   Future<ReleasePreview> releasePreview({required String intent}) async {
     calls.add('releasePreview $intent');
     if (releaseError != null) throw releaseError!;
-    // An own post-quantum coin (Balances.pqCoins): the core moves it like a released residual.
-    if (balancesAnswer.pqCoins.contains(intent)) {
-      return ReleasePreview(previewId: 'rl-$intent', kind: 'pq_move', intent: intent, valueZat: balancesAnswer.yecPqZat - 3000, recipientAddress: fakeS, feeZat: 3000, txid: 're' * 32);
-    }
     final i = intentsAnswer.firstWhere((x) => x.intent == intent);
-    return ReleasePreview(previewId: 'rl-$intent', kind: i.pqMove ? 'pq_move' : 'release', intent: intent, valueZat: i.pqMove ? i.valueZat - 1000 : i.valueZat, recipientAddress: i.pqMove || i.role != 'residual' ? fakeS : fakeOwnerPq, feeZat: 1000, txid: 're' * 32);
+    return ReleasePreview(previewId: 'rl-$intent', intent: intent, valueZat: i.valueZat, recipientAddress: i.role == 'residual' ? fakeOwnerPq : fakePqFalcon, feeZat: 1000, txid: 're' * 32);
   }
 
   @override
   Future<ReleaseResult> releaseConfirm({required String previewId, String? acceptUnusualFee}) async {
     calls.add('releaseConfirm $previewId');
     final intent = previewId.substring(3);
-    if (balancesAnswer.pqCoins.contains(intent)) {
-      return ReleaseResult(txid: 're' * 32, verdict: 'ok', valueZat: balancesAnswer.yecPqZat - 3000);
-    }
     final i = intentsAnswer.firstWhere((x) => x.intent == intent);
     intentsAnswer = [
       for (final x in intentsAnswer)
         if (x.intent == intent)
-          ClaimIntent(intent: x.intent, vaultTxid: x.vaultTxid, role: x.role, valueZat: x.valueZat, state: 'RELEASING', height: x.height, releaseHeight: x.releaseHeight, blocksUntilRelease: 0, releasable: false, pqMove: false, cancelled: false, refundCents: x.refundCents, refundAddress: x.refundAddress, refundOwn: x.refundOwn, releaseTimeSecs: x.releaseTimeSecs, held: false, heldReason: '', spendTxid: 're' * 32, note: '')
+          ClaimIntent(intent: x.intent, vaultTxid: x.vaultTxid, role: x.role, valueZat: x.valueZat, state: 'RELEASING', height: x.height, releaseHeight: x.releaseHeight, blocksUntilRelease: 0, releasable: false, cancelled: false, refundCents: x.refundCents, refundAddress: x.refundAddress, refundOwn: x.refundOwn, releaseTimeSecs: x.releaseTimeSecs, held: false, heldReason: '', spendTxid: 're' * 32, note: '')
         else
           x,
     ];

@@ -710,11 +710,11 @@ class Balances {
   final bool shieldedSendable;
 
   /// YEC at the wallet's own post-quantum keys (class `PQ_OWNED`: a payment to a Falcon
-  /// holder's `sq…` form, a vault owner's residual), zat. In neither YEC balance: no P2PKH
-  /// path spends it; [`release_preview`] of a coin in [`Balances::pq_coins`] moves it.
+  /// holder's `sq…` form, a vault owner's residual, a claim's release), zat. In neither YEC
+  /// balance; Send spends it ([`pq_sources`]).
   final PlatformInt64 yecPqZat;
 
-  /// The `PQ_OWNED` coins not already being moved, `txid:n`, oldest first.
+  /// The unlocked `PQ_OWNED` coins, `txid:n`, oldest first.
   final List<String> pqCoins;
 
   /// [`Balances::yec_pq_zat`] at SLH-DSA-SHA2-128s keys (`sqs…`, the vault owners), zat
@@ -886,8 +886,8 @@ class ClaimIntent {
   /// The intent's value, zat (what the release pays).
   final PlatformInt64 valueZat;
 
-  /// `PENDING`, `RELEASING`, `RELEASED`, `CANCELLED` or `SWEPT` (a residual's post-quantum
-  /// coin moved to the wallet).
+  /// `PENDING`, `RELEASING`, `RELEASED`, `CANCELLED` or `SWEPT` (a residual coin an older
+  /// build moved).
   final String state;
 
   /// The height the claim confirmed at, 0 while unconfirmed.
@@ -899,13 +899,8 @@ class ClaimIntent {
   /// Blocks until then (0 once reached).
   final PlatformInt64 blocksUntilRelease;
 
-  /// The release can be built now — or, with [`ClaimIntent::pq_move`], the move.
+  /// The release can be built now.
   final bool releasable;
-
-  /// The residual was released to the vault owner's post-quantum key (quantum spec F-3) and
-  /// [`release_preview`] now builds the move of that coin into the wallet (one ~8 KB
-  /// post-quantum spend; its size-priced fee comes out of the coin).
-  final bool pqMove;
 
   /// The attestor set cancelled the claim: the collateral went back into the vault and the
   /// claim's burn came back as YED to [`ClaimIntent::refund_address`] (CAN-1, U-24 revised); the
@@ -949,7 +944,6 @@ class ClaimIntent {
     required this.releaseHeight,
     required this.blocksUntilRelease,
     required this.releasable,
-    required this.pqMove,
     required this.cancelled,
     required this.refundCents,
     required this.refundAddress,
@@ -972,7 +966,6 @@ class ClaimIntent {
       releaseHeight.hashCode ^
       blocksUntilRelease.hashCode ^
       releasable.hashCode ^
-      pqMove.hashCode ^
       cancelled.hashCode ^
       refundCents.hashCode ^
       refundAddress.hashCode ^
@@ -997,7 +990,6 @@ class ClaimIntent {
           releaseHeight == other.releaseHeight &&
           blocksUntilRelease == other.blocksUntilRelease &&
           releasable == other.releasable &&
-          pqMove == other.pqMove &&
           cancelled == other.cancelled &&
           refundCents == other.refundCents &&
           refundAddress == other.refundAddress &&
@@ -3168,27 +3160,22 @@ class RedeemResult {
           expiryHeight == other.expiryHeight;
 }
 
-/// [`release_preview`]: the signed RELEASE (or post-quantum move) waiting for [`release_confirm`].
+/// [`release_preview`]: the signed RELEASE waiting for [`release_confirm`].
 class ReleasePreview {
   /// Pass to [`release_confirm`].
   final String previewId;
 
-  /// `release`, or `pq_move` (a released residual's post-quantum coin, or any own
-  /// post-quantum coin of [`Balances::pq_coins`], into the wallet).
-  final String kind;
-
-  /// The intent released (or the post-quantum coin moved), `txid:n`.
+  /// The intent released, `txid:n`.
   final String intent;
 
   /// What the recipient receives, zat.
   final PlatformInt64 valueZat;
 
-  /// The address it pays: an own `s…` key, or (a residual's release) the vault owner's
-  /// 53-character post-quantum address.
+  /// The address it pays: an own post-quantum address (`sqf…`/`sqs…`), or an own `s…` key for
+  /// a claim made before claims paid post-quantum keys.
   final String recipientAddress;
 
-  /// The network fee, zat: from the wallet's YEC (a release), or out of the coin, priced by
-  /// size (a move: `max(1,000, pqfeerate × size)`).
+  /// The network fee, zat, from the wallet's YEC.
   final PlatformInt64 feeZat;
 
   /// The txid the broadcast will have.
@@ -3210,7 +3197,6 @@ class ReleasePreview {
 
   const ReleasePreview({
     required this.previewId,
-    required this.kind,
     required this.intent,
     required this.valueZat,
     required this.recipientAddress,
@@ -3224,7 +3210,6 @@ class ReleasePreview {
   @override
   int get hashCode =>
       previewId.hashCode ^
-      kind.hashCode ^
       intent.hashCode ^
       valueZat.hashCode ^
       recipientAddress.hashCode ^
@@ -3240,7 +3225,6 @@ class ReleasePreview {
       other is ReleasePreview &&
           runtimeType == other.runtimeType &&
           previewId == other.previewId &&
-          kind == other.kind &&
           intent == other.intent &&
           valueZat == other.valueZat &&
           recipientAddress == other.recipientAddress &&

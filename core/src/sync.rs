@@ -2668,13 +2668,13 @@ pub async fn refresh_intents(
     let set_hex = txid_hex(&vt.attestor_set_id);
     let mut live: Option<HashSet<OutPoint>> = None;
     for i in wallet.store.intents()? {
-        // A released residual's post-quantum coin being moved (quantum spec F-3): confirmed ⇒
-        // `Swept`; dropped unconfirmed ⇒ offered again.
+        // A residual coin move broadcast by an older build: confirmed ⇒ `Swept`; dropped
+        // unconfirmed ⇒ plain `Released` (Send spends the coin).
         if i.state == IntentState::Released && i.pq_spend_txid != [0; 32] {
             let mut row = i.clone();
             if confirmed_height(wallet, &i.pq_spend_txid)?.is_some() {
                 row.state = IntentState::Swept;
-                row.note = "the residual is in your wallet".into();
+                row.note = "released".into();
             } else if wallet
                 .store
                 .pending_txs()?
@@ -2682,7 +2682,7 @@ pub async fn refresh_intents(
                 .all(|(t, _, _)| *t != i.pq_spend_txid)
             {
                 row.pq_spend_txid = [0; 32];
-                row.note = "the move expired unconfirmed; move it again".into();
+                row.note = "released".into();
             }
             if row != i {
                 wallet
@@ -2707,11 +2707,7 @@ pub async fn refresh_intents(
         if row.state == IntentState::Releasing {
             if confirmed_height(wallet, &row.spend_txid)?.is_some() {
                 row.state = IntentState::Released;
-                row.note = if crate::build::release::pq_coin(&row).is_some() {
-                    "released to your vault-owner (post-quantum) key: move it to your wallet".into()
-                } else {
-                    "released".into()
-                };
+                row.note = "released".into();
             } else if wallet
                 .store
                 .pending_txs()?
@@ -2785,7 +2781,7 @@ pub async fn refresh_intents(
                         // The coin is `PQPKH(owner)` in a transaction this wallet did not make:
                         // the sync finds it on the owner's sq… form (lightwalletd-dd q/pqaddr) as
                         // a PQ_OWNED row, moved from Home like any own post-quantum coin.
-                        "released by another party to your vault-owner (post-quantum) key; it shows on Home as YEC at your post-quantum addresses, to move into your wallet".into()
+                        "released by another party to your vault-owner (post-quantum) key; Send spends it from that address".into()
                     } else {
                         "released (by another party: a release needs no signature, U-15)".into()
                     };
