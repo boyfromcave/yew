@@ -670,7 +670,7 @@
    "fingerprint": "bdc1a9fc4e0353c7",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5876,
+   "line": 5898,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -678,7 +678,7 @@
    "fingerprint": "11aae5fd11e72b2b",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5879,
+   "line": 5901,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -686,7 +686,7 @@
    "fingerprint": "dd845252874764d2",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5890,
+   "line": 5912,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -694,7 +694,7 @@
    "fingerprint": "effd0c7a0744e6a8",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5891,
+   "line": 5913,
    "first_seen": "2026-12-26",
    "due": "2027-03-26"
   },
@@ -726,7 +726,7 @@
    "fingerprint": "d563c6eb7481d91c-1",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5015,
+   "line": 5037,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -734,7 +734,7 @@
    "fingerprint": "d563c6eb7481d91c-2",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5035,
+   "line": 5057,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
@@ -742,7 +742,7 @@
    "fingerprint": "7e320c7ad845ba19-16",
    "rule": "trailofbits.rs.panic-in-function-returning-result",
    "path": "core/src/api.rs",
-   "line": 5080,
+   "line": 5102,
    "first_seen": "2026-12-27",
    "due": "2027-03-27"
   },
