@@ -312,6 +312,13 @@ lower fee shows.
 - **Shared address.** Each key holder makes a co-signer key (its own `sqf…` address, never a
   receive key) and gives that address to the others, by QR code or text. The account file and the
   payment files travel as files (share sheet, file open and save). Only the core reads them. The
+  app (`app/lib/screens/multisig/`) says "my key" for the co-signer key and shows the steps on the
+  list screen: each person has a wallet of their own; one collects the keys and sets the address
+  up; the others join with the account file (copy and paste, no server) and then see the same
+  address and balance; a payment is started and signed by one, passed on and signed by the next,
+  and sent by whoever holds it once k have signed. Each payment shows one status line with the
+  next step ("1 of 2 signed, 1 more needed. Copy the payment and send it to a key holder who has
+  not signed yet." / "2 of 2 signed. Ready: tap Send."). The
   shared address is shown only after its account file was saved: "Save the account file. Your
   recovery phrase alone cannot restore this address." A co-signer sees every recipient, the change,
   the fee, the coins and the expiry, all computed from the transaction, and can sign only after the
