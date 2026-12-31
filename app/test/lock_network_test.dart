@@ -172,6 +172,22 @@ void main() {
     expect(h.api.calls, contains('sync'));
   });
 
+  testWidgets('a screen pushed while the lock is pending is closed too', (tester) async {
+    final h = Harness(withWallet: true);
+    await h.pump(tester);
+    h.api.lockGate = Completer<void>();
+    final done = h.state.lockAndReset();
+    expect(h.state.explicitLock, isTrue);
+    h.state.navigatorKey.currentState!.push(MaterialPageRoute<void>(builder: (_) => const Scaffold(body: Text('late screen'))));
+    await tester.pumpAndSettle();
+    expect(find.text('late screen'), findsOneWidget);
+    h.api.lockGate!.complete();
+    await done;
+    await tester.pumpAndSettle();
+    expect(find.text('late screen'), findsNothing);
+    expect(find.text('Locked'), findsOneWidget);
+  });
+
   test('settings written before profiles existed still decode, and profiles round-trip', () {
     const old = '{"server":"a:443","plain":false,"caPem":"","network":"mainnet","birthday":7,"trustAccepted":true,"biometrics":false,"paramsUrl":"","receiveKinds":{}}';
     final s = WalletSettings.decode(old);

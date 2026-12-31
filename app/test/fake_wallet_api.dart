@@ -540,8 +540,12 @@ class FakeWalletApi implements WalletApi {
   /// Holds unlock until completed (progress shown meanwhile).
   Completer<void>? unlockGate;
 
+  /// Holds lock until completed (a screen pushed meanwhile).
+  Completer<void>? lockGate;
+
   @override
   Future<void> lock() async {
+    if (lockGate != null) await lockGate!.future;
     calls.add('lock');
     unlockedFlag = false;
   }

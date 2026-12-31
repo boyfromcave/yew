@@ -223,9 +223,12 @@ class AppState extends ChangeNotifier {
   Future<void> lockAndReset() async {
     navigatorKey.currentState?.popUntil((r) => r.isFirst);
     await lock();
+    // a screen pushed while the core was locking
+    navigatorKey.currentState?.popUntil((r) => r.isFirst);
   }
 
   Future<void> lock() async {
+    explicitLock = true;
     await _sync?.cancel();
     _sync = null;
     syncing = false;
