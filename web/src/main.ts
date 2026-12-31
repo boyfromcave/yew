@@ -80,15 +80,19 @@ async function main() {
   let unsub: (() => void) | undefined;
 
   const thirdTab = () => fv.yedArmed ? "Yellowback" : fv.vaultActive && yb.state.vaults.length > 0 ? "Vaults" : null;
-  let shownThird: string | null = null;
-  const shell = (name: string, body: HTMLElement) => {
-    shownThird = thirdTab();
-    clear(app);
-    const link = (n: string, label: string) => h("a", { href: `#/${n}`, class: name === n ? "active" : "" }, label);
+  /** The bottom bar: drawn with the screen, and on its own when the third tab comes or goes (a sync), so the
+   *  screen under the user (a form, a slider being dragged) is never drawn again for it. */
+  let nav: HTMLElement | null = null, navRoute = "", shownThird: string | null = null;
+  const link = (n: string, label: string) => h("a", { href: `#/${n}`, class: navRoute === n ? "active" : "" }, label);
+  const drawNav = () => {
     // the third tab only where YED is armed ("Yellowback"), or where vaults are active and the wallet holds one ("Vaults")
-    const third = thirdTab();
-    app.append(h("header", { class: "top" }, h("h1", null, "YEW"), h("span", null, link("settings", "Settings"))), body,
-      h("nav", null, link("home", "Home"), link("send", "Send"), link("receive", "Receive"), link("history", "History"), third ? link("yellowback", third) : null));
+    shownThird = thirdTab();
+    const fresh = h("nav", null, link("home", "Home"), link("send", "Send"), link("receive", "Receive"), link("history", "History"), shownThird ? link("yellowback", shownThird) : null);
+    nav?.replaceWith(fresh); nav = fresh; return fresh;
+  };
+  const shell = (name: string, body: HTMLElement) => {
+    clear(app); navRoute = name; nav = null;
+    app.append(h("header", { class: "top" }, h("h1", null, "YEW"), h("span", null, link("settings", "Settings"))), body, drawNav());
   };
 
   // Receive's addresses are asked for here, before the first sync takes the core: the core answers one
@@ -96,7 +100,7 @@ async function main() {
   const opened = async () => { open = true; meta = await keystore.walletMeta(); setNetwork(meta?.network || network); settings.restoreMirror(meta?.paramsMirror); receive.clear(); fv.clear(); void receive.prime(); method = await keystore.unlockMethod(); await home.attach(); await home.load(); void ms.load(); void fv.load(); home.sync(); home.autoSync(meta ? tipProbe(meta.serverUrl, meta.network || network) : undefined); go("home"); route(); };
   // a sync can use up the shown public / post-quantum / YED address (the core moves to the next unused one)
   // the nav follows the features and the vaults (the third tab), so the shell is drawn again when they change
-  home.onSynced(() => { yb.onSynced(); void receive.refreshRotating(); void ms.load(); void fv.load().then(() => yb.load()).then(() => { if (open && thirdTab() !== shownThird) route(); }); });
+  home.onSynced(() => { yb.onSynced(); void receive.refreshRotating(); void ms.load(); void fv.load().then(() => yb.load()).then(() => { if (open && nav && thirdTab() !== shownThird) drawNav(); }); });
   const unlockScreen = async (method: "prf" | "passphrase") => {
     clear(app); const body = h("div"); app.append(body);
     renderUnlock(body, method, async (u) => {

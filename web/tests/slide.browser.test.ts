@@ -28,13 +28,12 @@ async function onboard(b: Browser) {
   await b.click(next); await b.click("//button[text()='Check server']"); await b.see("Server ok");
   await b.click(next); await b.click("//input[@type='checkbox']"); await b.click(next);
   await b.see("Passphrase"); for (const i of [0, 1]) await b.type("//input[@type='password']", PASS, i);
-  await b.click("//button[text()='Create wallet']"); await b.see("$125.00");
+  await b.click("//button[text()='Create wallet']"); await b.see("Your balance");
 }
-const asset = (name: string) => `//div[@class='seg']/button[text()='${name}']`;
 /** The Send form for YEC, its From choices loaded (their arrival redraws the form, and would lose input).
  *  Tried again as a whole: Home redraws just after the wallet opens, and a click then is lost. */
 async function sendForm(b: Browser) {
-  await b.until("the From choices", async () => { await b.click("//nav/a[text()='Send']", 500); await b.click(asset("YEC"), 500); return b.run("return document.querySelector('select')?.options.length > 1"); });
+  await b.until("the From choices", async () => { await b.click("//nav/a[text()='Send']", 500); return b.run("return document.querySelector('select')?.options.length > 1"); });
 }
 const TO = "//input[@type='text']", AMOUNT = "//input[@inputmode='decimal']";
 /** Fills the form and asks for its preview until `shown` is on the page. An answer (the From choices, the
@@ -50,11 +49,14 @@ async function preview(b: Browser, to: string, amount: string, shown: string) {
   });
 }
 async function review(b: Browser) {
-  await sendForm(b); await b.click(asset("YED")); await b.see("Amount, $");
-  await preview(b, "yrfRecipient000000000000000000000000", "25.00", "Node check before signing");
+  // YED is not armed on the mock network (yew #122): the review card is a YEC send's
+  await sendForm(b); await b.see("Amount, YEC");
+  await preview(b, "smMockTransparentAddress000000000000", "2", "your public balance");
 }
 /** Drags the thumb from its rest to `share` of the track. */
 async function slide(b: Browser, share: number) {
+  // the YEC review card is taller than the YED one: the track is brought into view before the drag
+  await b.run("document.querySelector('input.slide').scrollIntoView({ block: 'center' })");
   const r = await b.rect("input.slide"), y = (r.top + r.bottom) / 2, thumb = 22;
   await b.drag({ x: r.left + thumb, y }, { x: r.left + thumb + (r.right - r.left - 2 * thumb) * share, y });
 }
@@ -107,7 +109,7 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
           expect(s.max).toBeGreaterThan(share * 100 - 5); expect(s.max).toBeLessThan(100);
           await new Promise((r) => setTimeout(r, 500)); // ten times the mock core's answer
           const text = await b.text();
-          expect(text).not.toContain("Copy txid"); expect(text).toContain("Node check before signing");
+          expect(text).not.toContain("Copy txid"); expect(text).toContain("your public balance");
           expect(await b.run("const s = document.querySelector('input.slide'); return [s.value, s.disabled]")).toEqual(["0", false]);
         }
       }, 60000);
@@ -211,7 +213,7 @@ describe.skipIf(!env.CI && !haveDriver())("slide to send, real pointer input", (
       await b.type(source, "mirror.example/p"); await b.click("//h3[text()='Import private key']"); await b.see("must be a web address that starts with https://");
       await b.type(source, mirror); await b.click("//h3[text()='Import private key']");
       await b.see(`fetched once from ${mirror}/ and kept`); await b.until("the refusal gone", async () => !(await b.text()).includes("must be a web address")); expect(await overflows()).toBe(false);
-      await b.run("location.hash = ''"); await b.open(url); await b.type("//input[@type='password']", PASS); await b.click("//button[text()='Unlock']"); await b.see("$125.00");
+      await b.run("location.hash = ''"); await b.open(url); await b.type("//input[@type='password']", PASS); await b.click("//button[text()='Unlock']"); await b.see("Your balance");
       await settings(); await b.see(`fetched once from ${mirror}/ and kept`);
       expect(await b.run("return document.querySelector('input[type=url]').value")).toBe(`${mirror}/`);
       await b.run("const { errorCard } = await import('/src/widgets.ts'); document.getElementById('app').append(errorCard('f'.repeat(128)));");
