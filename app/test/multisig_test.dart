@@ -92,7 +92,7 @@ void main() {
     await tester.tap(find.byKey(const Key('ms-my-key')));
     await tester.pumpAndSettle();
     expect(find.text(fakeCosigner), findsOneWidget);
-    expect(find.byKey(const Key('ms-my-key-note')), findsOneWidget);
+    expect(find.text(myKeyNote), findsOneWidget);
     expectPlainWords(tester);
     await scroll(tester, const Key('ms-create'));
     await tester.tap(find.byKey(const Key('ms-create')));
@@ -100,7 +100,10 @@ void main() {
     expect(find.byKey(const Key('ms-need-keys')), findsOneWidget);
     await tester.tap(find.byKey(const Key('ms-add-my-key')));
     await tester.pumpAndSettle();
-    expect(find.text('My key'), findsOneWidget);
+    expect(find.text('My key code'), findsOneWidget);
+    // the code shown before and the code added are the same key
+    expect(h.api.calls.where((c) => c == 'multisig.myKey').length, 2);
+    expect(h.api.calls, isNot(contains('multisig.newKey')));
     expect(find.byKey(const Key('ms-add-my-key')), findsNothing);
     await tester.enterText(find.byKey(const Key('ms-key-entry')), fakeCosigner2);
     await tester.tap(find.byKey(const Key('ms-key-add')));
@@ -128,9 +131,29 @@ void main() {
     expect(find.text(fakeMultisig), findsNothing);
     expect(find.byKey(const Key('ms-new-payment')), findsNothing);
     expectPlainWords(tester);
+    // the check code, and nothing to save until the three checks are ticked
+    expect(find.text(fakeCheckCode), findsOneWidget);
+    expect(find.text('2. rqfCosigne…v6y8vy'), findsOneWidget);
+    expect(find.textContaining('· yours'), findsOneWidget);
+    expect((tester.widget(find.byKey(const Key('ms-key-row-0'))) as Text).data, endsWith('· yours'));
+    await scroll(tester, const Key('ms-save'));
+    await tester.tap(find.byKey(const Key('ms-save')));
+    await tester.pumpAndSettle();
+    expect(h.api.calls, isNot(contains('multisig.saved')));
+    for (final k in ['ms-ok-code', 'ms-ok-count', 'ms-ok-needed']) {
+      expect(tester.widget<FilledButton>(find.byKey(const Key('ms-save'))).onPressed, isNull);
+      await scroll(tester, Key(k));
+      await tester.tap(find.byKey(Key(k)));
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('We are 3 people, one key each. This address has 3 keys.'), findsOneWidget);
+    expect(find.text('We agreed that 2 of us must sign a payment.'), findsOneWidget);
+    await scroll(tester, const Key('ms-save'));
     await tester.tap(find.byKey(const Key('ms-save')));
     await tester.pumpAndSettle();
     expect(h.api.calls, containsAllInOrder(['multisig.export', 'multisig.saved']));
+    expect(find.text(fakeCheckCode), findsOneWidget);
+    expect(find.byKey(const Key('ms-test-first')), findsNothing);
     expect(clip, 'multisig account file ${'ab' * 32}');
     expect(find.text(fakeMultisig), findsOneWidget);
     await scroll(tester, const Key('ms-new-payment'));
@@ -320,6 +343,8 @@ void main() {
         label: 'Club',
         keyAddresses: const [fakeCosigner, fakeCosigner2, fakePqFalcon],
         ownKey: null,
+        ownPlace: null,
+        checkCode: fakeCheckCode,
         balanceZat: 300000000,
         lockedZat: 0,
         coins: 2,
@@ -409,6 +434,38 @@ void main() {
     await tester.tap(find.byKey(const Key('ms-join-confirm')));
     await tester.pumpAndSettle();
     expect(find.text('This wallet holds none of the keys of this shared address.'), findsOneWidget);
+    // told what it means; no tick on this screen turns a key holder into a watcher
+    expect(find.text(noKeyHelp), findsOneWidget);
+    expect(find.byKey(const Key('ms-watch-only')), findsNothing);
+    expect(find.byType(Checkbox), findsNothing);
+  });
+
+  testWidgets('watching an address is a way of its own; joining asks as a key holder', (tester) async {
+    final h = Harness(withWallet: true);
+    h.api.features = featuresOn;
+    await h.pump(tester);
+    await openShared(tester);
+    await scroll(tester, const Key('ms-join'));
+    await tester.tap(find.byKey(const Key('ms-join')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('ms-join-file')), '{"policy":"x"}');
+    await tester.tap(find.byKey(const Key('ms-join-confirm')));
+    await tester.pumpAndSettle();
+    expect(h.api.calls.last, 'multisig.join holder');
+    // joined: the same check before use as for the one who set it up
+    expect(find.text(fakeCheckCode), findsOneWidget);
+    expect(tester.widget<FilledButton>(find.byKey(const Key('ms-save'))).onPressed, isNull);
+    Navigator.of(tester.element(find.byKey(const Key('ms-code')))).pop();
+    await tester.pumpAndSettle();
+    await scroll(tester, const Key('ms-watch'));
+    await tester.tap(find.byKey(const Key('ms-watch')));
+    await tester.pumpAndSettle();
+    expect(find.text('Watch a shared address'), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('ms-join-file')), '{"policy":"x"}');
+    await tester.tap(find.byKey(const Key('ms-join-confirm')));
+    await tester.pumpAndSettle();
+    expect(h.api.calls.last, 'multisig.join view');
+    expectPlainWords(tester);
   });
 
   testWidgets('Bonsai: the receive tab and the signature count on a test network where it is in use', (tester) async {

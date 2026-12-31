@@ -263,6 +263,9 @@ class RustWalletApi implements WalletApi {
   Future<CosignerKeyInfo> multisigNewKey() => rust.multisigNewKey();
 
   @override
+  Future<CosignerKeyInfo> multisigMyKey() => rust.multisigMyKey();
+
+  @override
   Future<MultisigAccountInfo> multisigCreate({required int k, required List<String> keys, required String label}) =>
       rust.multisigCreate(k: k, keys: keys, label: label);
 

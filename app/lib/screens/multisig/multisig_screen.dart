@@ -3,10 +3,12 @@
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
 // Shared addresses (beta7 CL-15): an address several people control, each with a key in a wallet
-// of their own. One person collects the keys (QR or text) and sets it up, the others join with its
-// account file; a payment is made by one, signed by k of them and sent by whoever holds it when
-// enough have signed (payment_screen.dart). Keys and files travel as text between the people (copy
-// and paste, no server); only the core reads them.
+// of their own. Everyone gives the group a key code (public: the address of a key that signs, never
+// a secret); anyone builds the address from the codes, or joins with the account file of someone
+// who did; before the address is used every key holder compares its check code and counts the keys.
+// A payment is made by one, signed by k of them and sent by whoever holds it when enough have
+// signed (payment_screen.dart). Codes and files travel as text between the people (copy and paste,
+// no server); only the core reads them.
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -24,14 +26,19 @@ const String saveFirst = 'Save the account file. Your recovery phrase alone cann
 
 /// "How it works", the same steps the screens follow.
 const List<String> sharedSteps = [
-  'Each person uses their own phone and their own wallet. Nobody gives away a recovery phrase.',
-  'One person sets it up. Everyone else taps "Show my key" and sends that key to them.',
-  'The one who sets it up adds every key and chooses how many must sign a payment, for example 2 of 3.',
-  'They send the account file to the others, who tap "Join". Now everyone sees the same address and balance.',
+  'Each person uses their own phone and their own wallet. No secret ever leaves a phone: no recovery phrase, no private key.',
+  'Everyone taps "Show my key code" and posts the code to the group. It is public: nobody can spend with it.',
+  'Everyone adds all the codes and chooses how many must sign, for example 2 of 3. The same codes give the same address on every phone. Or one person does it and sends the others the account file to join.',
+  'Every phone shows a check code. Compare it on a call, and count the keys: one per person. Same code, right count: it is the address you agreed on.',
   'To pay, one person makes the payment and signs it, then passes it on. When enough have signed, whoever holds it taps Send.',
 ];
 const String sharedNoServer =
-    'You pass keys and files to each other yourselves, in any message app. They hold no secret, but anyone with the account file can see the balance.';
+    'You pass codes and files to each other yourselves, in any message app. They hold no secret, but anyone with the account file can see the balance.';
+
+/// The fixed text of the core when a file holds none of this wallet's keys, and what to do then.
+const String noKeyRefusal = 'This wallet holds none of the keys of this shared address.';
+const String noKeyHelp = 'Your key code is not in this address. If you are meant to sign, do not use it and do not pay to it: ask the group to set it up again with your code.';
+const String myKeyNote = 'Post this code to the group. It is public: nobody can spend with it, and it is not an address to pay to.';
 
 class HowItWorks extends StatelessWidget {
   const HowItWorks({super.key});
@@ -59,6 +66,25 @@ class HowItWorks extends StatelessWidget {
           ),
         const SizedBox(height: 4),
         Text(sharedNoServer, style: t.bodySmall),
+      ],
+    );
+  }
+}
+
+/// The check code of a shared address, large enough to read out.
+class _CheckCode extends StatelessWidget {
+  const _CheckCode(this.code);
+  final String code;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Check code', style: t.labelMedium),
+        SelectableText(code, key: const Key('ms-code'), style: t.headlineSmall),
+        Text('The same on the phone of every key holder of this address.', style: t.bodySmall),
       ],
     );
   }
@@ -118,7 +144,7 @@ class _MultisigScreenState extends State<MultisigScreen> {
 
   Future<void> _newKey() async {
     try {
-      final k = await AppScope.read(context).api.multisigNewKey();
+      final k = await AppScope.read(context).api.multisigMyKey();
       setState(() => _key = k);
     } catch (e) {
       setState(() => _error = messageOf(e));
@@ -171,15 +197,15 @@ class _MultisigScreenState extends State<MultisigScreen> {
               _Choice(
                 key: const Key('ms-create'),
                 icon: Icons.group_add_outlined,
-                title: 'Set up a new shared address',
-                when: 'You collect one key from each person.',
+                title: 'Set up a shared address',
+                when: 'You have the key code of each person.',
                 onTap: () => _open(const MultisigCreateScreen()),
               ),
               _Choice(
                 key: const Key('ms-my-key'),
                 icon: Icons.key_rounded,
-                title: 'Show my key',
-                when: 'Someone else sets it up and asked for your key.',
+                title: 'Show my key code',
+                when: 'The first step for everyone. Public, safe to send.',
                 onTap: _newKey,
               ),
               if (_key != null)
@@ -188,15 +214,11 @@ class _MultisigScreenState extends State<MultisigScreen> {
                     padding: const EdgeInsets.all(16),
                     child: Column(
                       children: [
-                        Text(
-                          'Send this key to the person who sets up the shared address. It is not a secret, and it is not an address to pay to.',
-                          key: const Key('ms-my-key-note'),
-                          style: t.bodyMedium,
-                        ),
+                        Text(myKeyNote, key: const Key('ms-my-key-note'), style: t.bodyMedium),
                         const SizedBox(height: 12),
-                        AddressQr(data: _key!.address, caption: 'My key ${_key!.index + 1}'),
+                        AddressQr(data: _key!.address, caption: 'My key code ${_key!.index + 1}'),
                         const SizedBox(height: 8),
-                        Text('Each tap makes a new key. Use one key for one shared address.', style: t.bodySmall),
+                        Text('This code stays the same until a shared address uses it. The next shared address gets a new one.', style: t.bodySmall),
                       ],
                     ),
                   ),
@@ -206,8 +228,15 @@ class _MultisigScreenState extends State<MultisigScreen> {
               key: const Key('ms-join'),
               icon: Icons.file_open_outlined,
               title: 'Join with an account file',
-              when: 'The person who set it up sent you the file.',
+              when: 'Someone set it up with your key code and sent you the file.',
               onTap: () => _open(const MultisigJoinScreen()),
+            ),
+            _Choice(
+              key: const Key('ms-watch'),
+              icon: Icons.visibility_outlined,
+              title: 'Watch an address I hold no key of',
+              when: 'See its balance only. You cannot sign.',
+              onTap: () => _open(const MultisigJoinScreen(viewOnly: true)),
             ),
             if (_error != null)
               Padding(
@@ -262,7 +291,7 @@ class _MultisigCreateScreenState extends State<MultisigCreateScreen> {
 
   Future<void> _myKey() async {
     try {
-      final k = await AppScope.read(context).api.multisigNewKey();
+      final k = await AppScope.read(context).api.multisigMyKey();
       _add(k.address);
       if (_keys.isNotEmpty && _keys.last == k.address) setState(() => _mine = _keys.length - 1);
     } catch (e) {
@@ -320,19 +349,19 @@ class _MultisigCreateScreenState extends State<MultisigCreateScreen> {
               decoration: const InputDecoration(labelText: 'Name (only you see it)', hintText: 'Family savings'),
             ),
             const SizedBox(height: 20),
-            Text('2. Add one key per person', style: t.titleSmall),
-            Text('Yours, and the key each other person sent you ("Show my key" in their wallet). 2 to 16 keys.', style: t.bodySmall),
+            Text('2. Add one key code per person', style: t.titleSmall),
+            Text('Yours, and the code each other person posted ("Show my key code" in their wallet). 2 to 16 codes. Everyone who adds the same codes gets the same address.', style: t.bodySmall),
             for (final (i, key) in _keys.indexed)
               ListTile(
                 key: Key('ms-key-$i'),
                 dense: true,
                 leading: CircleAvatar(radius: 11, child: Text('${i + 1}', style: t.labelSmall)),
-                title: Text(i == _mine ? 'My key' : shorten(key, head: 10, tail: 6)),
+                title: Text(i == _mine ? 'My key code' : shorten(key, head: 10, tail: 6)),
                 trailing: IconButton(icon: const Icon(Icons.close), tooltip: 'Remove', onPressed: () => _remove(i)),
               ),
             if (_mine == null) ...[
               const SizedBox(height: 8),
-              FilledButton.tonalIcon(key: const Key('ms-add-my-key'), onPressed: _myKey, icon: const Icon(Icons.key_rounded), label: const Text('Add my key')),
+              FilledButton.tonalIcon(key: const Key('ms-add-my-key'), onPressed: _myKey, icon: const Icon(Icons.key_rounded), label: const Text('Add my key code')),
             ],
             Row(
               children: [
@@ -340,7 +369,7 @@ class _MultisigCreateScreenState extends State<MultisigCreateScreen> {
                   child: TextField(
                     key: const Key('ms-key-entry'),
                     controller: _entry,
-                    decoration: const InputDecoration(labelText: 'Another person\'s key'),
+                    decoration: const InputDecoration(labelText: 'Another person\'s key code'),
                     onSubmitted: _add,
                   ),
                 ),
@@ -350,7 +379,7 @@ class _MultisigCreateScreenState extends State<MultisigCreateScreen> {
             ),
             const SizedBox(height: 20),
             Text('3. How many must sign a payment', style: t.titleSmall),
-            if (n < 2) Text('Add at least 2 keys first.', key: const Key('ms-need-keys'), style: t.bodySmall),
+            if (n < 2) Text('Add at least 2 key codes first.', key: const Key('ms-need-keys'), style: t.bodySmall),
             if (n >= 2)
               Row(
                 children: [
@@ -383,9 +412,13 @@ class _MultisigCreateScreenState extends State<MultisigCreateScreen> {
   }
 }
 
-/// Join: an account file pasted as text; view only when none of its keys is the wallet's.
+/// Join: an account file pasted as text. As a key holder, or ([viewOnly]) to watch only.
 class MultisigJoinScreen extends StatefulWidget {
-  const MultisigJoinScreen({super.key});
+  const MultisigJoinScreen({super.key, this.viewOnly = false});
+
+  /// Follow an address this wallet holds no key of. A way of its own, so that a key holder whose
+  /// key is missing from a file is refused instead of joining by a tick.
+  final bool viewOnly;
 
   @override
   State<MultisigJoinScreen> createState() => _MultisigJoinScreenState();
@@ -394,7 +427,6 @@ class MultisigJoinScreen extends StatefulWidget {
 class _MultisigJoinScreenState extends State<MultisigJoinScreen> {
   final _file = TextEditingController();
   final _label = TextEditingController();
-  bool _watchOnly = false;
   String? _error;
 
   @override
@@ -411,7 +443,7 @@ class _MultisigJoinScreenState extends State<MultisigJoinScreen> {
 
   Future<void> _join() async {
     try {
-      final a = await AppScope.read(context).api.multisigJoin(record: _file.text, label: _label.text.trim(), watchOnly: _watchOnly);
+      final a = await AppScope.read(context).api.multisigJoin(record: _file.text, label: _label.text.trim(), watchOnly: widget.viewOnly);
       if (!mounted) return;
       await Navigator.of(context).pushReplacement(MaterialPageRoute<void>(builder: (_) => MultisigAccountScreen(account: a)));
     } catch (e) {
@@ -422,13 +454,15 @@ class _MultisigJoinScreenState extends State<MultisigJoinScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Join a shared address')),
+      appBar: AppBar(title: Text(widget.viewOnly ? 'Watch a shared address' : 'Join a shared address')),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
           children: [
             Text(
-              'Paste the account file the person who set up the shared address sent you. It lists the keys; it holds no secret.',
+              widget.viewOnly
+                  ? 'Paste the account file of the shared address. You will see its balance. This wallet will not be able to sign.'
+                  : 'Paste the account file you were sent. It lists the key codes and holds no secret. Your own key code must be in it.',
               key: const Key('ms-join-help'),
               style: Theme.of(context).textTheme.bodyMedium,
             ),
@@ -449,14 +483,13 @@ class _MultisigJoinScreenState extends State<MultisigJoinScreen> {
               controller: _label,
               decoration: const InputDecoration(labelText: 'Name (only you see it)'),
             ),
-            CheckboxListTile(
-              key: const Key('ms-watch-only'),
-              value: _watchOnly,
-              onChanged: (v) => setState(() => _watchOnly = v ?? false),
-              title: const Text('View only'),
-              subtitle: const Text('None of the keys is mine. I only want to see the balance.'),
-            ),
-            FilledButton(key: const Key('ms-join-confirm'), onPressed: _join, child: const Text('Join')),
+            const SizedBox(height: 12),
+            FilledButton(key: const Key('ms-join-confirm'), onPressed: _join, child: Text(widget.viewOnly ? 'Watch' : 'Join')),
+            if (_error == noKeyRefusal)
+              const Padding(
+                padding: EdgeInsets.only(top: 12),
+                child: Text(noKeyHelp, key: Key('ms-no-key-help')),
+              ),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.only(top: 12),
@@ -481,6 +514,11 @@ class MultisigAccountScreen extends StatefulWidget {
 class _MultisigAccountScreenState extends State<MultisigAccountScreen> {
   late MultisigAccountInfo _a = widget.account;
   String? _error;
+  // the three things each key holder confirms before the address is used; asked again each time
+  // the screen opens while the account file is not saved
+  bool _countOk = false;
+  bool _neededOk = false;
+  bool _codeOk = false;
 
   /// The account file goes to the clipboard (to paste into a message, a note, a file); then the
   /// address may be shown.
@@ -533,7 +571,7 @@ class _MultisigAccountScreenState extends State<MultisigAccountScreen> {
             const SizedBox(height: 8),
             Text('${sharedTitle(a.k, a.n)}: ${sharedRule(a.k, a.n)}.', key: const Key('ms-rule')),
             Text(
-              viewOnly ? 'View only: this wallet has no key here and cannot sign.' : 'You are one of the key holders (my key ${a.ownKey! + 1}).',
+              viewOnly ? 'View only: this wallet has no key here and cannot sign.' : 'You are one of the key holders.',
               key: const Key('ms-role'),
               style: t.bodySmall,
             ),
@@ -545,15 +583,43 @@ class _MultisigAccountScreenState extends State<MultisigAccountScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Text('Next step', style: t.titleSmall),
+                      Text('Check before you use it', style: t.titleSmall),
                       const SizedBox(height: 4),
+                      Text('Whoever set this up could have added a key or changed the number that must sign. These three checks rule that out.', style: t.bodySmall),
+                      const SizedBox(height: 8),
+                      _CheckCode(a.checkCode),
+                      CheckboxListTile(
+                        key: const Key('ms-ok-code'),
+                        contentPadding: EdgeInsets.zero,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        value: _codeOk,
+                        onChanged: (v) => setState(() => _codeOk = v ?? false),
+                        title: Text(viewOnly ? 'A key holder read me the same check code, on a call or in person.' : 'Everyone read out the same check code, on a call or in person.'),
+                      ),
+                      CheckboxListTile(
+                        key: const Key('ms-ok-count'),
+                        contentPadding: EdgeInsets.zero,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        value: _countOk,
+                        onChanged: (v) => setState(() => _countOk = v ?? false),
+                        title: Text(viewOnly ? 'There are ${a.n} key holders, one key each. This address has ${a.n} keys.' : 'We are ${a.n} people, one key each. This address has ${a.n} keys.'),
+                      ),
+                      CheckboxListTile(
+                        key: const Key('ms-ok-needed'),
+                        contentPadding: EdgeInsets.zero,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        value: _neededOk,
+                        onChanged: (v) => setState(() => _neededOk = v ?? false),
+                        title: Text(viewOnly ? 'They agreed that ${a.k} of them must sign a payment.' : 'We agreed that ${a.k} of us must sign a payment.'),
+                      ),
+                      const Divider(),
                       Text(saveFirst, key: const Key('ms-save-first'), style: t.bodyMedium),
                       const SizedBox(height: 4),
-                      Text('Send the same file to every other key holder. They join with it.', key: const Key('ms-send-file'), style: t.bodyMedium),
+                      Text('A key holder who did not set it up themselves can join with the same file.', key: const Key('ms-send-file'), style: t.bodySmall),
                       const SizedBox(height: 8),
                       FilledButton.icon(
                         key: const Key('ms-save'),
-                        onPressed: _save,
+                        onPressed: _countOk && _neededOk && _codeOk ? _save : null,
                         icon: const Icon(Icons.copy_rounded),
                         label: const Text('Copy the account file'),
                       ),
@@ -562,8 +628,12 @@ class _MultisigAccountScreenState extends State<MultisigAccountScreen> {
                 ),
               )
             else ...[
+              _CheckCode(a.checkCode),
+              const SizedBox(height: 12),
               Text('Receive', style: t.titleSmall),
               Text('Anyone can pay to this address.', style: t.bodySmall),
+              if (a.balanceZat == 0)
+                Text('First time? Pay a small amount in and pay it out again before you send real money.', key: const Key('ms-test-first'), style: t.bodySmall),
               const SizedBox(height: 8),
               AddressQr(data: a.address, caption: sharedTitle(a.k, a.n)),
               const SizedBox(height: 16),
@@ -591,7 +661,8 @@ class _MultisigAccountScreenState extends State<MultisigAccountScreen> {
             ],
             const SizedBox(height: 12),
             Text('The ${a.n} keys', style: t.titleSmall),
-            for (final (i, k) in a.keyAddresses.indexed) Text('${i + 1}. ${shorten(k, head: 10, tail: 6)}', style: t.bodySmall),
+            for (final (i, k) in a.keyAddresses.indexed)
+              Text('${i + 1}. ${shorten(k, head: 10, tail: 6)}${i == a.ownPlace ? ' · yours' : ''}', key: Key('ms-key-row-$i'), style: t.bodySmall),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.only(top: 12),

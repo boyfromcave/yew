@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1805217351;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1041295555;
 
 // Section: executor
 
@@ -1285,6 +1285,38 @@ fn wire__crate__api__multisig_join_impl(
                 transform_result_sse::<_, crate::api::YewError>((move || {
                     let output_ok =
                         crate::api::multisig_join(api_record, api_label, api_watch_only)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__multisig_my_key_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "multisig_my_key",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::api::YewError>((move || {
+                    let output_ok = crate::api::multisig_my_key()?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -3326,6 +3358,8 @@ impl SseDecode for crate::api::MultisigAccountInfo {
         let mut var_label = <String>::sse_decode(deserializer);
         let mut var_keyAddresses = <Vec<String>>::sse_decode(deserializer);
         let mut var_ownKey = <Option<u32>>::sse_decode(deserializer);
+        let mut var_ownPlace = <Option<u32>>::sse_decode(deserializer);
+        let mut var_checkCode = <String>::sse_decode(deserializer);
         let mut var_balanceZat = <i64>::sse_decode(deserializer);
         let mut var_lockedZat = <i64>::sse_decode(deserializer);
         let mut var_coins = <u32>::sse_decode(deserializer);
@@ -3338,6 +3372,8 @@ impl SseDecode for crate::api::MultisigAccountInfo {
             label: var_label,
             key_addresses: var_keyAddresses,
             own_key: var_ownKey,
+            own_place: var_ownPlace,
+            check_code: var_checkCode,
             balance_zat: var_balanceZat,
             locked_zat: var_lockedZat,
             coins: var_coins,
@@ -4224,38 +4260,39 @@ fn pde_ffi_dispatcher_primary_impl(
         35 => wire__crate__api__multisig_export_impl(port, ptr, rust_vec_len, data_len),
         36 => wire__crate__api__multisig_file_saved_impl(port, ptr, rust_vec_len, data_len),
         37 => wire__crate__api__multisig_join_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__multisig_new_key_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__multisig_send_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__multisig_sign_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__network_features_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__new_shielded_address_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__params_status_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__pq_features_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__pq_send_confirm_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__pq_send_confirm_rebuilt_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__pq_send_preview_auto_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__pq_send_rebuilt_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__pq_sources_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__private_pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__probe_server_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__receive_address_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__redeem_confirm_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__redeem_preview_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__release_confirm_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__release_preview_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__reset_fee_reference_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__reward_move_preview_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__reward_shield_preview_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__send_yec_confirm_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__send_yec_preview_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__send_yed_confirm_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__send_yed_preview_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__set_server_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__status_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__sync_now_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__unlock_impl(port, ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__vaults_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__multisig_my_key_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__multisig_new_key_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__multisig_send_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__multisig_sign_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__network_features_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__new_shielded_address_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__params_status_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__pq_features_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__pq_send_confirm_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__pq_send_confirm_rebuilt_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__pq_send_preview_auto_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__pq_send_rebuilt_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__pq_sources_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__private_pq_send_preview_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__probe_server_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__receive_address_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__redeem_confirm_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__redeem_preview_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__release_confirm_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__release_preview_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__reset_fee_reference_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__reward_move_preview_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__reward_shield_preview_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__send_yec_confirm_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__send_yec_preview_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__send_yed_confirm_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__send_yed_preview_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__set_server_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__status_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__sync_now_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__unlock_impl(port, ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__vaults_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4273,8 +4310,8 @@ fn pde_ffi_dispatcher_sync_impl(
         11 => wire__crate__api__default_servers_impl(ptr, rust_vec_len, data_len),
         14 => wire__crate__api__generate_seed_words_impl(ptr, rust_vec_len, data_len),
         18 => wire__crate__api__is_unlocked_impl(ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__pq_unindexed_note_impl(ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__validate_address_impl(ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__pq_unindexed_note_impl(ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__validate_address_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4826,6 +4863,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::MultisigAccountInfo {
             self.label.into_into_dart().into_dart(),
             self.key_addresses.into_into_dart().into_dart(),
             self.own_key.into_into_dart().into_dart(),
+            self.own_place.into_into_dart().into_dart(),
+            self.check_code.into_into_dart().into_dart(),
             self.balance_zat.into_into_dart().into_dart(),
             self.locked_zat.into_into_dart().into_dart(),
             self.coins.into_into_dart().into_dart(),
@@ -6136,6 +6175,8 @@ impl SseEncode for crate::api::MultisigAccountInfo {
         <String>::sse_encode(self.label, serializer);
         <Vec<String>>::sse_encode(self.key_addresses, serializer);
         <Option<u32>>::sse_encode(self.own_key, serializer);
+        <Option<u32>>::sse_encode(self.own_place, serializer);
+        <String>::sse_encode(self.check_code, serializer);
         <i64>::sse_encode(self.balance_zat, serializer);
         <i64>::sse_encode(self.locked_zat, serializer);
         <u32>::sse_encode(self.coins, serializer);

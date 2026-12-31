@@ -1207,6 +1207,40 @@ pub fn new_cosigner_key(wallet: &Wallet) -> Result<(CosignerKeyRef, String), Wal
     })
 }
 
+/// The co-signer key to give out now: the one handed out last while no followed account uses it
+/// (asking twice gives the same key, so every member can build one address from the same keys),
+/// else a new one ([`new_cosigner_key`]). One key serves one account.
+pub fn current_cosigner_key(wallet: &Wallet) -> Result<(CosignerKeyRef, String), WalletError> {
+    let next = next_cosigner(wallet)?;
+    if let Some(last) = next.checked_sub(1) {
+        let hash = cosigner_hash(wallet, last)?;
+        let used = (wallet.store.multisig_accounts()?.iter())
+            .map(|row| MultisigPolicy::parse(&row.policy))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|p| p.key_hashes().contains(&hash));
+        if !used {
+            let id = PqKeyId {
+                scheme: SCHEME_FN_DSA_512,
+                hash,
+            };
+            let address = keys::encode_pq_yec(wallet.network, &id)
+                .ok_or_else(|| other("a co-signer key has no address"))?;
+            return Ok((CosignerKeyRef::new(last), address));
+        }
+    }
+    new_cosigner_key(wallet)
+}
+
+/// The place of this wallet's key in the policy of `account`; `None`: watch-only.
+pub fn own_place(wallet: &Wallet, account: &MultisigAccount) -> Result<Option<usize>, WalletError> {
+    let Some(key) = account.own_key else {
+        return Ok(None);
+    };
+    let hash = cosigner_hash(wallet, key.index())?;
+    Ok(account.policy.key_hashes().iter().position(|h| *h == hash))
+}
+
 /// Follow the account of an account file ([`MultisigPolicy::from_record`]). Refused with
 /// [`MultisigError::NoKey`] when none of its keys is this wallet's, unless
 /// [`ImportOptions::watch_only`]. A key found counts as handed out.
@@ -3059,6 +3093,43 @@ mod tests {
 
     // -----------------------------------------------------------------------------------------
     // Accounts and drafts
+
+    /// The key to give out stays the same until an account uses it; then it is a new one.
+    #[test]
+    fn current_key_is_stable_until_used() {
+        let w = wallet();
+        let (first, address) = current_cosigner_key(&w).unwrap();
+        assert_eq!(first.index(), 0);
+        assert_eq!(current_cosigner_key(&w).unwrap(), (first, address.clone()));
+        let foreign = PqKeyId {
+            scheme: 2,
+            hash: [3; 32],
+        };
+        let foreign = keys::encode_pq_yec(Network::Regtest, &foreign).unwrap();
+        let policy = MultisigPolicy::create(Network::Regtest, 2, &[&address, &foreign]).unwrap();
+        let record = policy.to_record(Network::Regtest);
+        let a = import_account(&w, &record, &ImportOptions::default()).unwrap();
+        assert_eq!(a.own_key, Some(first));
+        let place = own_place(&w, &a).unwrap().unwrap();
+        assert_eq!(policy.key_address(Network::Regtest, place), address);
+        let (second, other_address) = current_cosigner_key(&w).unwrap();
+        assert_eq!(second.index(), 1);
+        assert_ne!(other_address, address);
+        assert_eq!(current_cosigner_key(&w).unwrap().0, second);
+        // watch-only: no place
+        let gone = PqKeyId {
+            scheme: 2,
+            hash: [4; 32],
+        };
+        let gone = keys::encode_pq_yec(Network::Regtest, &gone).unwrap();
+        let theirs = MultisigPolicy::create(Network::Regtest, 2, &[&gone, &foreign]).unwrap();
+        let options = ImportOptions {
+            watch_only: true,
+            ..Default::default()
+        };
+        let b = import_account(&w, &theirs.to_record(Network::Regtest), &options).unwrap();
+        assert_eq!(own_place(&w, &b).unwrap(), None);
+    }
 
     #[test]
     fn keys_and_accounts() {

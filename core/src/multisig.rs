@@ -26,6 +26,8 @@ pub const MAX_CONTAINER: usize = 2_097_152;
 pub const POLICY_TAG: &[u8; 16] = b"YcashPQMultisig1";
 /// The scriptSig bytes of one signer: signature and key, each in two pushes.
 pub const SIGNER_PUSHES_SIZE: usize = 672 + 903;
+/// The tag in front of a policy hash when its check code is made.
+pub const CHECK_CODE_TAG: &[u8; 21] = b"YcashPQMultisigCheck1";
 /// The longest account record read. The longest one written is about 1,100 bytes.
 pub const MAX_RECORD_SIZE: usize = 8_192;
 
@@ -292,6 +294,20 @@ impl MultisigPolicy {
         h.finalize().into()
     }
 
+    /// The check code the key holders compare before they use the address: 16 digits in four
+    /// groups, from the policy hash, so the same for everyone with the same k and keys and
+    /// different for any other k or key set (about 53 bits).
+    pub fn check_code(&self) -> String {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(CHECK_CODE_TAG);
+        h.update(self.hash());
+        let d: [u8; 32] = h.finalize().into();
+        let v = u64::from_be_bytes(d[..8].try_into().expect("8 bytes")) % 10_000_000_000_000_000;
+        let digits = format!("{v:016}");
+        [&digits[..4], &digits[4..8], &digits[8..12], &digits[12..]].join(" ")
+    }
+
     /// The output script.
     pub fn script(&self) -> Vec<u8> {
         script::pq_multisig_script(&self.hash())
@@ -510,6 +526,33 @@ mod tests {
                 assert_eq!(script_sig_policy(&s), Some(policy), "{k}-of-{n}");
             }
         }
+    }
+
+    /// The check code is one of k and the key set: any order of the keys gives the same code, any
+    /// other k or key another one; and it is a pinned value, so a wallet of another version shows
+    /// the same digits.
+    #[test]
+    fn check_codes() {
+        let key = |b: u8| [b; 32];
+        let p = MultisigPolicy::new(2, &[key(1), key(2), key(3)]).unwrap();
+        let code = p.check_code();
+        assert_eq!(code.len(), 19);
+        assert!(code
+            .split(' ')
+            .all(|g| g.len() == 4 && g.bytes().all(|c| c.is_ascii_digit())));
+        let shuffled = MultisigPolicy::new(2, &[key(3), key(1), key(2)]).unwrap();
+        assert_eq!(shuffled.check_code(), code);
+        let others = [
+            MultisigPolicy::new(1, &[key(1), key(2), key(3)]).unwrap(),
+            MultisigPolicy::new(3, &[key(1), key(2), key(3)]).unwrap(),
+            MultisigPolicy::new(2, &[key(1), key(2), key(4)]).unwrap(),
+            MultisigPolicy::new(2, &[key(1), key(2), key(3), key(4)]).unwrap(),
+            MultisigPolicy::new(2, &[key(1), key(2)]).unwrap(),
+        ];
+        for o in &others {
+            assert_ne!(o.check_code(), code);
+        }
+        assert_eq!(code, "0593 6834 1513 6416");
     }
 
     #[test]

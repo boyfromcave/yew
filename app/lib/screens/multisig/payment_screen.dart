@@ -185,7 +185,7 @@ class _PaymentPanelState extends State<PaymentPanel> {
                     children: [
                       Icon(d.signers.contains(k) ? Icons.check_circle : Icons.radio_button_unchecked, size: 16),
                       const SizedBox(width: 8),
-                      Expanded(child: Text('Key ${i + 1} · ${shorten(k, head: 8, tail: 6)} · ${d.signers.contains(k) ? 'signed' : 'not yet'}', style: t.bodySmall)),
+                      Expanded(child: Text('Key ${i + 1}${i == a.ownPlace ? ' (yours)' : ''} · ${shorten(k, head: 8, tail: 6)} · ${d.signers.contains(k) ? 'signed' : 'not yet'}', style: t.bodySmall)),
                     ],
                   ),
               ],
