@@ -202,7 +202,12 @@ class WalletSettings {
     this.biometrics = false,
     this.paramsUrl = '',
     this.receiveKinds = const {},
+    this.autoLockSeconds = defaultAutoLockSeconds,
+    this.profiles = const {},
   });
+
+  /// The auto-lock grace period after the app leaves the foreground.
+  static const int defaultAutoLockSeconds = 60;
 
   /// No built-in endpoint: the list is the core's `default_servers(network)` (empty for
   /// mainnet until the Yellowback lead architect supplies it, the fast testnet's server for
@@ -228,6 +233,16 @@ class WalletSettings {
   /// The address type last chosen on Receive, by network name (a `ReceiveKind` name).
   final Map<String, String> receiveKinds;
 
+  /// Seconds in the background before the wallet locks itself (0 = at once).
+  final int autoLockSeconds;
+
+  /// The server and birthday of each network other than [network], by network name; the
+  /// top-level fields are [network]'s. A network without an entry has no wallet opened yet.
+  final Map<String, NetworkProfile> profiles;
+
+  /// This network's fields as a profile (kept in [profiles] while another network is open).
+  NetworkProfile get profile => NetworkProfile(server: server, plain: plain, caPem: caPem, birthday: birthday);
+
   WalletSettings copyWith({
     String? server,
     bool? plain,
@@ -238,6 +253,8 @@ class WalletSettings {
     bool? biometrics,
     String? paramsUrl,
     Map<String, String>? receiveKinds,
+    int? autoLockSeconds,
+    Map<String, NetworkProfile>? profiles,
   }) => WalletSettings(
     server: server ?? this.server,
     plain: plain ?? this.plain,
@@ -248,7 +265,28 @@ class WalletSettings {
     biometrics: biometrics ?? this.biometrics,
     paramsUrl: paramsUrl ?? this.paramsUrl,
     receiveKinds: receiveKinds ?? this.receiveKinds,
+    autoLockSeconds: autoLockSeconds ?? this.autoLockSeconds,
+    profiles: profiles ?? this.profiles,
   );
+
+  /// Open [to]: this network's fields go to [profiles], [to]'s come out of it. Birthday is
+  /// replaced, not merged (copyWith cannot clear it).
+  WalletSettings switchedTo(NetworkId to, NetworkProfile p) {
+    final rest = {...profiles, network.name: profile}..remove(to.name);
+    return WalletSettings(
+      server: p.server,
+      plain: p.plain,
+      caPem: p.caPem,
+      network: to,
+      birthday: p.birthday,
+      trustAccepted: trustAccepted,
+      biometrics: biometrics,
+      paramsUrl: paramsUrl,
+      receiveKinds: receiveKinds,
+      autoLockSeconds: autoLockSeconds,
+      profiles: rest,
+    );
+  }
 
   String encode() => jsonEncode({
     'server': server,
@@ -260,6 +298,8 @@ class WalletSettings {
     'biometrics': biometrics,
     'paramsUrl': paramsUrl,
     'receiveKinds': receiveKinds,
+    'autoLockSeconds': autoLockSeconds,
+    'profiles': {for (final e in profiles.entries) e.key: e.value.toJson()},
   });
 
   static WalletSettings decode(String s) {
@@ -280,6 +320,31 @@ class WalletSettings {
         for (final e in (m['receiveKinds'] as Map<String, dynamic>? ?? const {}).entries)
           if (e.value is String) e.key: e.value as String,
       },
+      autoLockSeconds: m['autoLockSeconds'] as int? ?? defaultAutoLockSeconds,
+      profiles: {
+        for (final e in (m['profiles'] as Map<String, dynamic>? ?? const {}).entries)
+          if (e.value is Map<String, dynamic>) e.key: NetworkProfile.fromJson(e.value as Map<String, dynamic>),
+      },
     );
   }
+}
+
+/// One network's server and birthday (the wallet database itself is the core's, one file per
+/// network: `yew-<chain>.sqlite`).
+class NetworkProfile {
+  const NetworkProfile({required this.server, this.plain = false, this.caPem = '', this.birthday});
+
+  final String server;
+  final bool plain;
+  final String caPem;
+  final int? birthday;
+
+  Map<String, dynamic> toJson() => {'server': server, 'plain': plain, 'caPem': caPem, 'birthday': birthday};
+
+  static NetworkProfile fromJson(Map<String, dynamic> m) => NetworkProfile(
+    server: m['server'] as String? ?? '',
+    plain: m['plain'] as bool? ?? false,
+    caPem: m['caPem'] as String? ?? '',
+    birthday: m['birthday'] as int?,
+  );
 }

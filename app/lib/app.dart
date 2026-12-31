@@ -5,6 +5,8 @@
 // The root: theme (light and dark), the one AppState, and the choice between Onboarding, the
 // lock screen and the shell: Wallet and History, and a third tab only where YED is armed
 // (Yellowback) or the wallet holds vaults under an active vault upgrade (Vaults; UX plan D2).
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'screens/history.dart';
@@ -43,14 +45,55 @@ class _Root extends StatefulWidget {
   State<_Root> createState() => _RootState();
 }
 
-class _RootState extends State<_Root> {
+class _RootState extends State<_Root> with WidgetsBindingObserver {
+  /// When the app left the foreground while unlocked; null in the foreground.
+  DateTime? _awayAt;
+  Timer? _autoLock;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final app = AppScope.read(context);
       if (!app.loaded) app.load();
     });
+  }
+
+  @override
+  void dispose() {
+    _autoLock?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Auto-lock: past the grace period in the background the wallet locks as an explicit lock
+  /// does (keys dropped, the lock screen waits for a tap). The timer locks while away where the
+  /// platform lets it run; the check on return covers a suspended process.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState s) {
+    final app = AppScope.read(context);
+    final grace = Duration(seconds: app.settings.autoLockSeconds);
+    if (s == AppLifecycleState.hidden || s == AppLifecycleState.paused) {
+      if (!app.unlocked || _awayAt != null) return;
+      _awayAt = DateTime.now();
+      if (grace == Duration.zero) {
+        _lockAway(app);
+      } else {
+        _autoLock = Timer(grace, () => _lockAway(app));
+      }
+    } else if (s == AppLifecycleState.resumed) {
+      final away = _awayAt;
+      _autoLock?.cancel();
+      _autoLock = null;
+      _awayAt = null;
+      if (away != null && app.unlocked && DateTime.now().difference(away) >= grace) app.lock();
+    }
+  }
+
+  void _lockAway(AppState app) {
+    _autoLock = null;
+    if (app.unlocked) app.lock();
   }
 
   @override

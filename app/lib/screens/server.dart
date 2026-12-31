@@ -87,7 +87,7 @@ class _ServerScreenState extends State<ServerScreen> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
         children: [
-          Text('Network: ${app.settings.network.name} (fixed at setup)', style: Theme.of(context).textTheme.bodyMedium),
+          Text('Network: ${app.settings.network.name} (switch in Settings → Network)', style: Theme.of(context).textTheme.bodyMedium),
           const SizedBox(height: 12),
           TextField(
             key: const Key('server'),

@@ -22,6 +22,7 @@ import '../widgets/mining_rewards.dart';
 import '../widgets/move_sheet.dart';
 import 'balance_detail.dart';
 import 'multisig/multisig_screen.dart';
+import 'network_switch.dart';
 import 'receive.dart';
 import 'send.dart';
 import 'settings.dart';
@@ -86,12 +87,18 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          'YEW',
-          style: t.titleLarge?.copyWith(
-            color: app.yedArmed ? c.yed : c.yec,
-            fontWeight: FontWeight.w700,
-          ),
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'YEW',
+              style: t.titleLarge?.copyWith(
+                color: app.yedArmed ? c.yed : c.yec,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            if (!mainnet) ...[const SizedBox(width: 8), NetworkBadge(network: app.settings.network)],
+          ],
         ),
         actions: [
           IconButton(
@@ -105,6 +112,12 @@ class _HomeScreenState extends State<HomeScreen> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.sync_rounded),
+          ),
+          IconButton(
+            key: const Key('lock-now'),
+            tooltip: 'Lock',
+            onPressed: app.lock,
+            icon: const Icon(Icons.lock_outline_rounded),
           ),
           IconButton(
             key: const Key('settings'),
