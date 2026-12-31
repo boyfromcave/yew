@@ -1679,7 +1679,11 @@ async fn w4_mint_resume_lapse_redeem_import_and_claim() {
     confirm(&dn, &mut c, &txid_hex(&mc.carrier_txid)).await;
     let r = sync(&mut a, &mut c, v.client_mut()).await.unwrap();
     assert_eq!(mint_state(&a, idc), MintState::CarrierConfirmed);
-    let (yed_before, yec_before) = (r.yed.0, r.yec.0 + r.yec.1);
+    // YEC everywhere: private, public and post-quantum (the release pays a post-quantum key)
+    let yec_all = |r: &yew_core::sync::SyncReport, a: &Wallet| {
+        r.yec.0 + r.yec.1 + a.balances().unwrap().yec_pq_zat
+    };
+    let (yed_before, yec_before) = (r.yed.0, yec_all(&r, &a));
     // The start asked nothing (its estimate is under the guard's floor); the real CLAIM is above
     // it, so the finish is refused once and then passes with the acknowledgement it names.
     let fc = finish_claim_acknowledged(&a, &mut c, &mut v, idc, r.tip, r.branch_id).await;
@@ -1833,9 +1837,9 @@ async fn w4_mint_resume_lapse_redeem_import_and_claim() {
         ("claim_release", "ok")
     );
     assert!(
-        r.yec.0 + r.yec.1 > yec_before + target_collateral / 2,
-        "the collateral came to A: {yec_before} -> {}",
-        r.yec.0 + r.yec.1
+        yec_all(&r, &a) > yec_before + target_collateral / 2,
+        "the collateral came to A's post-quantum address: {yec_before} -> {}",
+        yec_all(&r, &a)
     );
     let row = a
         .store
