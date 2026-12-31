@@ -2,7 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or https://www.opensource.org/licenses/mit-license.php .
 
-// Settings (plan §5.1): server, this network's features (UX plan P5), trust statement, seed backup, export private key (WIF, per
+// Settings (plan §5.1): server, network switch, auto-lock, this network's features (UX plan P5), trust statement, seed backup, export private key (WIF, per
 // address), import private key, private sending files (download address), lock, about
 // (build, rpcversion), forget wallet.
 import 'package:flutter/material.dart';
@@ -13,6 +13,7 @@ import '../trust_text.dart';
 import '../widgets/params_sheet.dart';
 import 'keys.dart';
 import 'network.dart';
+import 'network_switch.dart';
 import 'seed_backup.dart';
 import 'server.dart';
 
@@ -34,6 +35,13 @@ class SettingsScreen extends StatelessWidget {
             title: const Text('Server'),
             subtitle: Text('${s.server}${s.plain ? ' (plain)' : ''}${s.caPem.isNotEmpty ? ' (own certificate)' : ''} · ${s.network.name}'),
             onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const ServerScreen())),
+          ),
+          ListTile(
+            key: const Key('network-switch'),
+            leading: const Icon(Icons.swap_horiz_rounded),
+            title: const Text('Network'),
+            subtitle: Text('${networkLabel(s.network)} · each network keeps its own wallet from the same phrase'),
+            onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const NetworkSwitchScreen())),
           ),
           ListTile(
             key: const Key('this-network'),
@@ -92,6 +100,29 @@ class SettingsScreen extends StatelessWidget {
             subtitle: const Text('Ask before opening the wallet or showing the phrase'),
           ),
           ListTile(
+            key: const Key('auto-lock'),
+            leading: const Icon(Icons.timer_outlined),
+            title: const Text('Auto-lock'),
+            subtitle: Text('In the background: ${autoLockLabel(s.autoLockSeconds)}'),
+            onTap: () async {
+              final v = await showDialog<int>(
+                context: context,
+                builder: (ctx) => SimpleDialog(
+                  title: const Text('Lock when YEW is in the background'),
+                  children: [
+                    for (final secs in autoLockChoices)
+                      SimpleDialogOption(
+                        key: Key('auto-lock-$secs'),
+                        onPressed: () => Navigator.of(ctx).pop(secs),
+                        child: Text(autoLockLabel(secs), style: TextStyle(fontWeight: secs == s.autoLockSeconds ? FontWeight.w700 : null)),
+                      ),
+                  ],
+                ),
+              );
+              if (v != null) await app.saveSettings(app.settings.copyWith(autoLockSeconds: v));
+            },
+          ),
+          ListTile(
             key: const Key('fee-reference'),
             leading: const Icon(Icons.price_change_outlined),
             title: const Text('Reset fee reference'),
@@ -110,8 +141,7 @@ class SettingsScreen extends StatelessWidget {
             title: const Text('Lock'),
             subtitle: const Text('Drop the keys from memory'),
             onTap: () async {
-              await app.lock();
-              if (context.mounted) Navigator.of(context).popUntil((r) => r.isFirst);
+              await app.lockAndReset();
             },
           ),
           ListTile(
@@ -150,6 +180,11 @@ class SettingsScreen extends StatelessWidget {
     );
   }
 }
+
+/// The auto-lock choices, in seconds.
+const List<int> autoLockChoices = [0, 60, 300, 900];
+
+String autoLockLabel(int secs) => secs == 0 ? 'Immediately' : secs < 60 ? 'After $secs seconds' : secs == 60 ? 'After 1 minute' : 'After ${secs ~/ 60} minutes';
 
 class TrustScreen extends StatelessWidget {
   const TrustScreen({super.key});

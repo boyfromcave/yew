@@ -520,6 +520,7 @@ class FakeWalletApi implements WalletApi {
 
   @override
   Future<Created> createWallet({String? seedWords, required String passphrase, int? birthday, required NetworkId network, required String server, required bool plain, String? caPem, required String dataDir}) async {
+    if (createError != null) throw createError!;
     calls.add('create words=${seedWords != null} birthday=$birthday ${network.name} $server plain=$plain${caPem == null ? '' : ' pinned'}');
     if (seedWords != null) checkSeedWords(seedWords: seedWords);
     unlockedFlag = true;
@@ -528,13 +529,24 @@ class FakeWalletApi implements WalletApi {
 
   @override
   Future<String> unlock({required String seedWords, required String passphrase, required NetworkId network, required String server, required bool plain, String? caPem, required String dataDir}) async {
+    if (unlockGate != null) await unlockGate!.future;
     calls.add('unlock${caPem == null ? '' : ' pinned'}');
     unlockedFlag = true;
     return 'yew-test';
   }
 
+  /// Makes the next createWallet throw (the network switch's failure path).
+  Object? createError;
+
+  /// Holds unlock until completed (progress shown meanwhile).
+  Completer<void>? unlockGate;
+
+  /// Holds lock until completed (a screen pushed meanwhile).
+  Completer<void>? lockGate;
+
   @override
   Future<void> lock() async {
+    if (lockGate != null) await lockGate!.future;
     calls.add('lock');
     unlockedFlag = false;
   }

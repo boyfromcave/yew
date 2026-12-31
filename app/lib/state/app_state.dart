@@ -8,7 +8,7 @@
 // the seed is read from the keystore and handed to the core.
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 
 import '../api/wallet_api.dart';
 import 'secrets.dart';
@@ -215,7 +215,20 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// The root navigator (MaterialApp's): [lockAndReset] closes every pushed screen, dialog and
+  /// sheet so nothing stays drawn over the lock screen.
+  final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
+
+  /// Every lock the user or the app starts (Home's icon, Settings → Lock, auto-lock).
+  Future<void> lockAndReset() async {
+    navigatorKey.currentState?.popUntil((r) => r.isFirst);
+    await lock();
+    // a screen pushed while the core was locking
+    navigatorKey.currentState?.popUntil((r) => r.isFirst);
+  }
+
   Future<void> lock() async {
+    explicitLock = true;
     await _sync?.cancel();
     _sync = null;
     syncing = false;
@@ -224,6 +237,71 @@ class AppState extends ChangeNotifier {
     explicitLock = true;
     status = null;
     notifyListeners();
+  }
+
+  /// Open [to]'s wallet from the same seed, keeping this network's (its database, server and
+  /// sync state stay as they are). A network opened before reopens with its saved server;
+  /// a first one needs [first] (its server and birthday) and creates that network's database.
+  /// On failure the previous network is reopened and the error is returned.
+  Future<String?> switchNetwork(NetworkId to, {NetworkProfile? first}) async {
+    final from = settings;
+    if (to == from.network) return null;
+    final saved = from.profiles[to.name];
+    final p = saved ?? first;
+    if (p == null) return 'Choose a server for ${to.name}';
+    if (!await _presence('Switch to ${to.name}')) return 'Not confirmed';
+    final words = await secrets.read(_kSeed);
+    if (words == null) return 'No recovery phrase on this device';
+    final passphrase = await secrets.read(_kPassphrase) ?? '';
+    final dataDir = await dirs.dataDir();
+    await _sync?.cancel();
+    _sync = null;
+    syncing = false;
+    await api.lock();
+    try {
+      if (saved != null) {
+        await api.unlock(seedWords: words, passphrase: passphrase, network: to, server: p.server, plain: p.plain, caPem: p.caPem.isEmpty ? null : p.caPem, dataDir: dataDir);
+      } else {
+        await api.createWallet(seedWords: words, passphrase: passphrase, birthday: p.birthday, network: to, server: p.server, plain: p.plain, caPem: p.caPem.isEmpty ? null : p.caPem, dataDir: dataDir);
+      }
+    } catch (e) {
+      final err = messageOf(e);
+      try {
+        await api.unlock(seedWords: words, passphrase: passphrase, network: from.network, server: from.server, plain: from.plain, caPem: from.caPem.isEmpty ? null : from.caPem, dataDir: dataDir);
+        unawaited(sync());
+      } catch (_) {
+        unlocked = false;
+        explicitLock = true;
+        notifyListeners();
+      }
+      return err;
+    }
+    await saveSettings(from.switchedTo(to, p));
+    _clearNetworkView();
+    await refresh();
+    return null;
+  }
+
+  /// Drop what was read from the previous network's database.
+  void _clearNetworkView() {
+    status = null;
+    features = null;
+    receive = null;
+    receivePrivate = null;
+    receivePqFalcon = null;
+    receivePqSlh = null;
+    pqSources = const [];
+    miningRewards = const [];
+    history = const [];
+    mints = const [];
+    vaults = const [];
+    intents = const [];
+    shieldedNote = '';
+    pqUnindexed = false;
+    historyNote = '';
+    behindNote = '';
+    yellowbackUsable = false;
+    lastError = null;
   }
 
   /// The seed for the backup screen: gated by the device prompt, read from the keystore
