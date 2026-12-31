@@ -1135,6 +1135,24 @@ pub struct FeatureInfo {
     pub height: Option<u64>,
 }
 
+/// `api::NetworkFeatures`: every feature of the network for the block after the last sync.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkFeatures {
+    pub next_height: u64,
+    pub pq_addresses: FeatureInfo,
+    pub falcon: FeatureInfo,
+    pub slh_dsa: FeatureInfo,
+    pub bonsai: FeatureInfo,
+    pub multisig: FeatureInfo,
+    pub shared_signatures: FeatureInfo,
+    pub sapling_no_deposit: FeatureInfo,
+    pub coinbase_step1: FeatureInfo,
+    pub coinbase_step2: FeatureInfo,
+    pub vault: FeatureInfo,
+    pub yed_armed: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PqFeatures {

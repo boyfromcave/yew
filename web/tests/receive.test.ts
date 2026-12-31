@@ -60,7 +60,7 @@ describe("receive: the address shown is always the current tab's", () => {
     core.release("shielded"); await tick();
     expect(copyBtn().disabled).toBe(false); expect(root.querySelector("code.addr")?.textContent?.startsWith("yregtestsapling1")).toBe(true);
     expect(root.querySelector(".qr")).not.toBeNull();
-    ([...root.querySelectorAll(".seg button")].find((b) => b.textContent === "Public (ECC)") as HTMLButtonElement).click();
+    (root.querySelector('[data-receive-row="transparent"]') as HTMLButtonElement).click();
     expect(copyBtn().disabled).toBe(true); expect(root.querySelector("code.addr")).toBeNull(); expect(root.querySelector(".qr")).toBeNull();
     core.release("transparent"); await tick();
     expect(root.querySelector("code.addr")?.textContent?.startsWith("sm")).toBe(true);
@@ -240,7 +240,7 @@ describe("a server that is behind", () => {
       const home = document.createElement("div"), send = document.createElement("div");
       const stop = [renderHome(home, vm), renderSend(send, new SendVm(core), () => vm.state.behindNote)];
       expect(home.querySelector('[data-sync="behind"]')?.textContent ?? "").toBe(behindNote);
-      expect(home.querySelector('[data-sync="last"]') === null).toBe(behindNote !== "");
+      expect(home.querySelector('[data-sync="state"]')?.textContent).toBe(behindNote ? "Server is behind" : "Up to date");
       expect(send.querySelector('[data-sync="behind"]')?.textContent ?? "").toBe(behindNote);
       for (const f of stop) f?.();
     }

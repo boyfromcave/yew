@@ -1,12 +1,14 @@
 import { mount } from "../dom";
 import { clear, go, h, keepingFocus } from "../dom";
-import { formatPriceLine, formatYec, formatYed, shorten } from "../format";
+import { formatPriceLine, formatYec, formatYed } from "../format";
 import { rewardFeeZat } from "../core";
 import type { PqSendRebuilt } from "../core";
 import { HomeVm } from "../vm/home";
 import { withoutLabel } from "../plain";
+import type { FeaturesVm } from "../vm/features";
+import { PLACE_NAMES, balancePlaces, bonsaiLow, groupThousands, publicYecZat, totalYecZat } from "../vm/features";
 import { downloadControls, errorCard, progressBar, showDownload } from "../widgets";
-import { localize } from "../prefixes";
+import { currentNetwork } from "../prefixes";
 import type { MultisigVm } from "../vm/multisig";
 import { BONSAI_LABEL } from "../plain";
 
@@ -61,59 +63,89 @@ export function syncedLine(at: number, tip: number | null): string {
   return tip === null ? `Synced ${time}` : `Synced ${time} · block ${tip.toLocaleString("en-US")}`;
 }
 
-/** beta7: the shared addresses' balance (post-quantum) and Bonsai's, and their entries, only where the feature is
- *  in use or an account or key exists (`ms.offered`, `ms.bonsaiOffered`: never Bonsai on mainnet). */
-function beta7Rows(b: { multisigZat: string; pqBonsaiZat: string } | null, ms: MultisigVm | undefined): (HTMLElement | null)[] {
-  const bonsaiHeld = !!b && BigInt(b.pqBonsaiZat) !== 0n;
-  if (!ms) return [bonsaiHeld ? h("div", { class: "row", "data-balance": "bonsai" }, h("span", null, BONSAI_LABEL), h("span", { class: "yec" }, `${formatYec(b!.pqBonsaiZat)} YEC`)) : null];
-  const shared = ms.offered || (!!b && BigInt(b.multisigZat) !== 0n), bonsai = ms.bonsaiOffered || bonsaiHeld;
-  return [
-    shared ? h("div", { class: "row", "data-balance": "multisig" }, h("span", null, localize("PQ · Shared address (sqk…)")), h("span", { class: "yec" }, b ? `${formatYec(b.multisigZat)} YEC` : "—")) : null,
-    bonsai ? h("div", { class: "row", "data-balance": "bonsai" }, h("span", null, BONSAI_LABEL), h("span", { class: "yec" }, b ? `${formatYec(b.pqBonsaiZat)} YEC` : "—")) : null,
-    bonsai && ms.state.bonsaiKeys.length ? h("div", { class: "small", "data-bonsai": "signatures" }, ms.state.bonsaiKeys.map((k) => h("div", null, `${shorten(k.address)}: ${k.signaturesLeft} of ${k.signatureLimit} signatures left`))) : null,
-    ms.offered ? h("div", { class: "actions" }, h("button", { class: "secondary", "data-go": "multisig", on: { click: () => go("multisig") } }, "Shared addresses")) : null,
-  ];
-}
-
-export function renderHome(root: HTMLElement, vm: HomeVm, ms?: MultisigVm) {
+/** Home (home.dart, yew #126): one total, a short sync line, Send and Receive, the places that hold YEC (a tap
+ *  opens the details), the notes that say the balance may be incomplete, and YED only where it is armed. */
+export function renderHome(root: HTMLElement, vm: HomeVm, ms?: MultisigVm, fv?: FeaturesVm) {
   const draw = () => keepingFocus(root, () => {
     clear(root);
     const s = vm.state; const b = s.balances;
     const p = s.progress;
-    mount(root, 
-      h("div", { class: "card" }, h("h3", null, "Yellowback"), h("div", { class: "big yed" }, b && !b.termsRefused ? formatYed(b.yedCents) : "—"),
-        b && BigInt(b.yedPendingCents) !== 0n ? h("div", { class: "small pending" }, `${formatYed(b.yedPendingCents)} pending`) : null,
-        h("div", { class: "actions" }, h("button", { class: "secondary", on: { click: () => go("yellowback") } }, "Mint, vaults, claims"))),
-      h("div", { class: "card" }, h("h3", null, "Ycash"),
-        h("div", { class: "row" }, h("span", null, "Private"), h("span", { class: "yec" }, b ? `${formatYec(b.shieldedZat)} YEC` : "—")),
-        b && b.shieldedSpendableZat !== b.shieldedZat ? h("div", { class: "small pending" }, `${formatYec(b.shieldedSpendableZat)} spendable now`) : null,
-        h("div", { class: "row" }, h("span", null, "Public (ECC)"), h("span", { class: "yec" }, b ? `${formatYec(b.yecZat)} YEC` : "—")),
-        b && BigInt(b.yecPendingZat) !== 0n ? h("div", { class: "small pending" }, `${formatYec(b.yecPendingZat)} YEC pending`) : null,
-        // beta2 D-8: balances by type; post-quantum YEC is spent only from its own address (Send → From)
-        h("div", { class: "row" }, h("span", null, localize("PQ · SLH-DSA (sqs…)")), h("span", { class: "yec" }, b ? `${formatYec(b.pqSlhZat)} YEC` : "—")),
-        h("div", { class: "row" }, h("span", null, localize("PQ · FN-DSA-512 (sqf…)")), h("span", { class: "yec" }, b && !b.termsRefused ? `${formatYec(b.pqFalconZat)} YEC` : "—")),
-        ...beta7Rows(b, ms),
+    const armed = !!fv?.yedArmed;
+    const pending = b ? BigInt(b.yecPendingZat) + BigInt(b.shieldedPendingZat) : 0n;
+    const low = currentNetwork() === "mainnet" || !ms ? null : bonsaiLow(ms.state.bonsaiKeys);
+    const showShared = !!ms?.offered;
+    const syncState = s.syncing ? (p ? `${p.phase} · ${p.pct}%` : "Syncing…") : s.behindNote ? "Server is behind" : b && b.syncHeight > 0 ? "Up to date" : "Not synced yet";
+    const link = (label: string, route: string) => h("button", { class: "link", "data-go": route, on: { click: () => go(route) } }, label);
+    mount(root,
+      h("div", { class: "card", "data-card": "yec" }, h("h3", null, "Your balance"),
+        h("div", { class: "big yec", "data-balance": "total" }, b && !b.termsRefused ? `${formatYec(totalYecZat(b))} YEC` : "—"),
+        pending > 0n ? h("div", { class: "small pending", "data-balance": "pending" }, `+ ${formatYec(pending.toString())} YEC on the way`) : null,
+        h("div", { class: "small pending", "data-sync": "state" }, syncState),
+        // the balance may be short: said, never a silent 0
+        s.behindNote ? h("div", { class: "small pending", "data-sync": "behind" }, s.behindNote) : null,
         s.pqNote ? h("div", { class: "small pending", "data-balance": "pq-unindexed" }, s.pqNote) : null,
-        // never in a spendable total: held outputs and YEC staged for a mint are listed on their own
-        b && BigInt(b.stagedForMintZat) !== 0n ? h("div", { class: "small pending", "data-balance": "staged" }, `${formatYec(b.stagedForMintZat)} YEC staged for a mint in progress (not spendable until the mint finishes or lapses)`) : null,
-        b && b.heldCount > 0 ? h("div", { class: "small pending", "data-balance": "held" }, `${b.heldCount} output${b.heldCount === 1 ? "" : "s"} held: in no balance and never spent as plain YEC (${b.heldCount === 1 ? "it may carry" : "they may carry"} YED, or the origin could not be verified)`) : null,
-        h("div", { class: "actions" }, h("button", { class: "secondary", on: { click: () => go("move") } }, "Move…"))),
+        s.historyNote ? h("div", { class: "small pending", "data-sync": "history" }, s.historyNote) : null,
+        low ? h("div", { class: "small error", "data-bonsai": "low-home" }, "Bonsai: few signatures left. See details.") : null),
+      h("div", { class: "actions big-actions" },
+        h("button", { "data-go": "send", on: { click: () => go("send") } }, "Send"),
+        h("button", { "data-go": "receive", on: { click: () => go("receive") } }, "Receive")),
+      h("div", { class: "links" }, link("Move", "move"), link("Details", "details"), showShared ? link("Shared", "multisig") : null,
+        h("button", { class: "link", disabled: s.syncing, on: { click: () => vm.sync() } }, s.syncing ? "Syncing…" : "Sync")),
+      b ? (() => { const places = balancePlaces(b); return places.length ? h("div", { class: "card", "data-card": "places" }, places.map((x) =>
+        h("button", { class: "place row", "data-place": x.place, on: { click: () => go("details") } }, h("span", null, PLACE_NAMES[x.place]), h("span", { class: "yec" }, `${formatYec(x.zat)} YEC`)))) : null; })() : null,
+      armed ? h("div", { class: "card", "data-card": "yed" }, h("h3", null, "Yellowback"), h("div", { class: "big yed" }, b && !b.termsRefused ? formatYed(b.yedCents) : "—"),
+        b && BigInt(b.yedPendingCents) !== 0n ? h("div", { class: "small pending" }, `+ ${formatYed(b.yedPendingCents)} pending`) : null,
+        b ? h("div", { class: "small" }, formatPriceLine(b.priceCents ?? "0")) : null) : null,
       rewardsCard(vm),
-      h("p", { class: "small" }, b ? formatPriceLine(b.priceCents ?? "0") : "", s.network ? ` · ${s.network}` : ""),
-      // beta4 list item 6: a quiet line, not a flashing state; progress only for a sync the user sees
-      s.behindNote ? h("p", { class: "small pending", "data-sync": "behind" }, s.behindNote)
-        : s.lastSyncAt !== null ? h("p", { class: "small", "data-sync": "last" }, syncedLine(s.lastSyncAt, s.tip)) : null,
-      s.historyNote ? h("p", { class: "small pending", "data-sync": "history" }, s.historyNote) : null,
       p && s.syncing ? progressBar(p.pct, `${p.phase} · ${p.height} / ${p.tip}`, "Sync") : null,
       errorCard(s.error),
-      b?.termsRefused ? errorCard(termsRefusedText(b.termsRefused)) : null,
-      h("div", { class: "actions" },
-        h("button", { on: { click: () => go("receive") } }, "Receive"),
-        h("button", { on: { click: () => go("send") } }, "Send"),
-        h("button", { class: "secondary", disabled: s.syncing, on: { click: () => vm.sync() } }, s.syncing ? "Syncing…" : "Sync")));
+      b?.termsRefused ? errorCard(termsRefusedText(b.termsRefused)) : null);
   });
   draw();
-  const off = ms?.subscribe(draw);
+  const off = ms?.subscribe(draw), offF = fv?.subscribe(draw);
   const unwatch = vm.watch(draw, () => showDownload(root, vm.state.rewardFetching));
-  return () => { off?.(); unwatch(); };
+  return () => { off?.(); offF?.(); unwatch(); };
+}
+
+/** Balance details (balance_detail.dart): the YEC by type with the scheme names, pending coins, the fee reserve
+ *  (YED armed only), the no-deposit and private-sync notes, staged and held coins, the synced block. */
+export function renderDetails(root: HTMLElement, vm: HomeVm, ms?: MultisigVm, fv?: FeaturesVm) {
+  const draw = () => keepingFocus(root, () => {
+    clear(root);
+    const b = vm.state.balances; const f = fv?.state.features ?? null;
+    const armed = !!fv?.yedArmed; const mainnet = currentNetwork() === "mainnet";
+    const nz = (z: string) => BigInt(z) > 0n;
+    const line = (key: string, label: string, zat: string) => h("div", { class: "row", "data-balance": key }, h("span", null, label), h("span", { class: "yec" }, `${formatYec(zat)} YEC`));
+    const note = (text: string, key?: string, cls = "small pending") => h("div", { class: cls, ...(key ? { "data-note": key } : {}) }, text);
+    if (!b) { mount(root, h("h2", null, "Balance details"), h("p", { class: "small" }, "Not synced yet")); return; }
+    const low = mainnet || !ms ? null : bonsaiLow(ms.state.bonsaiKeys);
+    const showBonsai = nz(b.pqBonsaiZat) || (!mainnet && f?.bonsai.state === "active");
+    const shared = (ms?.state.accounts.length ?? 0) > 0 || nz(b.multisigZat);
+    const privateNote = b.shieldedSendable ? null : vm.state.syncing ? "Syncing private balance… sending available at 100%" : "Private balance not up to date: sync to send from it";
+    mount(root, h("h2", null, "Balance details"), h("div", { class: "card" },
+      f?.falcon.state === "active" || nz(b.pqFalconZat) ? line("pq-falcon", "Falcon", b.termsRefused ? "0" : b.pqFalconZat) : null,
+      f?.slhDsa.state === "active" || nz(b.pqSlhZat) ? line("pq-slh", "SLH-DSA", b.pqSlhZat) : null,
+      showBonsai ? line("pq-bonsai", BONSAI_LABEL, b.pqBonsaiZat) : null,
+      showBonsai && low ? note(`Few signatures left (${groupThousands(low.left)}). Move these coins to a new address.`, "bonsai-low", "small error") : null,
+      shared ? line("multisig", "Shared address", b.multisigZat) : null,
+      line("private", "Private (Sapling)", b.shieldedZat),
+      fv?.noDepositActive ? note("Receives from private (Sapling) addresses only", "private-no-deposit") : null,
+      privateNote ? note(privateNote, "private-note") : null,
+      b.shieldedSpendableZat !== b.shieldedZat ? note(`${formatYec(b.shieldedSpendableZat)} YEC spendable now`) : null,
+      nz(b.shieldedPendingZat) ? note(`${formatYec(b.shieldedPendingZat)} YEC pending`) : null,
+      line("public", "Older address (ECC)", publicYecZat(b).toString()),
+      armed ? note(`${formatYec(b.yecReservedZat)} YEC reserved for fees`, "reserve") : null,
+      nz(b.yecPendingZat) ? note(`${formatYec(b.yecPendingZat)} YEC pending`) : null,
+      // never in a spendable total: YEC staged for a mint in progress is listed on its own
+      nz(b.stagedForMintZat) ? note(`${formatYec(b.stagedForMintZat)} YEC staged for a mint in progress (not spendable until the mint finishes or lapses)`, "staged") : null,
+      b.heldCount > 0 ? note(armed
+        ? `${b.heldCount} output${b.heldCount === 1 ? "" : "s"} held: not spent as YEC until ${b.heldCount === 1 ? "it is" : "they are"} shown to carry no YED`
+        : `${b.heldCount} output${b.heldCount === 1 ? "" : "s"} held, not spendable yet`, "held") : null),
+      h("p", { class: "small", "data-sync": "height" }, b.syncHeight > 0 ? `Synced to block ${b.syncHeight}` : "Not synced yet"),
+      vm.state.lastSyncAt !== null ? h("p", { class: "small", "data-sync": "last" }, syncedLine(vm.state.lastSyncAt, vm.state.tip)) : null,
+      h("div", { class: "actions" }, h("button", { class: "secondary", on: { click: () => go("home") } }, "Back")));
+  });
+  draw();
+  const off = ms?.subscribe(draw), offF = fv?.subscribe(draw), offH = vm.subscribe(draw);
+  return () => { off?.(); offF?.(); offH(); };
 }

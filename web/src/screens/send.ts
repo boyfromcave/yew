@@ -2,7 +2,7 @@ import { mount } from "../dom";
 import { clear, go, h, keepingFocus } from "../dom";
 import { formatSigning, formatYec, formatYed, shorten } from "../format";
 import type { PqSendPreview, PqSendRebuilt, YedPreview } from "../core";
-import { SendVm } from "../vm/send";
+import { SendVm, feeClassOf } from "../vm/send";
 import { errorCard, downloadControls, feeLine, resultCard, reviewCard, showDownload, slideToConfirm, unusualFeeCard } from "../widgets";
 import { localize } from "../prefixes";
 import { BONSAI_LABEL } from "../plain";
@@ -23,12 +23,14 @@ export function renderSend(root: HTMLElement, vm: SendVm, behindNote: () => stri
     const previewing = s.yed || s.yec || s.pq;
     // beta2 D-8: the From chooser (YEC only), the post-quantum sources with their balances; a shape
     // this build cannot run is one line of text, never an option
+    // yew #127: Automatic pays from every YEC source; each source row with its balance and fee class, off for a
+    // private recipient under no-deposit (only the private balance pays it)
     const fromSelect = h("select", { disabled: !!previewing, "aria-label": "From", on: { change: () => vm.setFrom(fromSelect.value) } },
-      h("option", { value: "", selected: s.from === "" }, "Automatic: private first, then public"),
-      s.sources.map((x) => h("option", { value: x.address, selected: s.from === x.address }, `${x.scheme === 3 ? BONSAI_LABEL : `Post-quantum ${x.schemeName}`} · ${shorten(x.address, 6, 4)} · ${formatYec(x.balanceZat)} YEC`)));
+      h("option", { value: "", selected: s.from === "" }, vm.pqActive ? "Automatic: private, public, then post-quantum" : "Automatic: private first, then public"),
+      s.sources.map((x) => h("option", { value: x.address, selected: s.from === x.address, disabled: vm.privateOnly }, `${x.scheme === 3 ? BONSAI_LABEL : `Post-quantum ${x.schemeName}`} · ${shorten(x.address, 6, 4)} · ${formatYec(x.balanceZat)} YEC · ${feeClassOf(x.scheme)}`)));
     // only the automatic source could have paid it privately
     const privateToPq = s.from ? null : vm.unavailableReason("private_to_pq");
-    mount(root, h("h2", null, "Send"), h("div", { class: "seg" }, seg("yed", "YED"), seg("yec", "YEC")),
+    mount(root, h("h2", null, "Send"), vm.yedArmed ? h("div", { class: "seg" }, seg("yed", "YED"), seg("yec", "YEC")) : null,
       behindNote() ? h("p", { class: "small pending", "data-sync": "behind" }, behindNote()) : null,
       s.asset === "yec" ? [h("label", null, "From"), fromSelect,
         privateToPq ? h("p", { class: "small", "data-shape": "private_to_pq" }, localize(`Private → post-quantum (sqf…/sqs…): ${privateToPq}`)) : null] : null,
@@ -51,7 +53,7 @@ export function renderSend(root: HTMLElement, vm: SendVm, behindNote: () => stri
         slideToConfirm(s.rebuilt ? `Slide to send at the new fee of ${formatYec(s.pq.feeZat)} YEC` : `Slide to send ${formatYec(s.pq.amountZat)} YEC`, () => vm.confirm(), s.busy || (!!s.pq.unusualFeeAck && !s.feeAccepted), !!s.pq.unusualFeeAck && !s.feeAccepted && "fee-why"), h("button", { class: "secondary", on: { click: () => vm.reset() } }, "Change")] : null);
   });
   // the From chooser's balances change with every send and sync: read them again on every visit
-  draw(); vm.loadSources(); vm.recheckParams(); return vm.watch(draw, () => showDownload(root, vm.state.fetching));
+  vm.syncAsset(); draw(); vm.loadSources(); vm.recheckParams(); return vm.watch(draw, () => showDownload(root, vm.state.fetching));
 }
 
 /** The private sending files' download, while the preview shown waits for them (its slider is off). */
@@ -109,10 +111,13 @@ export function renderMove(root: HTMLElement, vm: SendVm) {
   const draw = () => keepingFocus(root, () => {
     clear(root);
     const s = vm.state;
+    // Sapling no-deposit: public YEC cannot move into the private balance (yew #122, D5)
+    const canPrivate = !vm.noDepositActive;
+    if (!canPrivate) direction = "to_public";
     if (s.txid) { mount(root, resultCard("Moved", s.txid, () => { vm.reset(); go("home"); })); return; }
     const amount = h("input", { type: "text", inputmode: "decimal", placeholder: "0.5", value: s.amount, disabled: s.busy || !!(s.move && s.moveDirection === direction), on: { input: () => (vm.state.amount = amount.value) } });
     const seg = (d: typeof direction, label: string) => h("button", { class: direction === d ? "on" : "", on: { click: () => { direction = d; vm.reset(); } } }, label);
-    mount(root, h("h2", null, "Move YEC"), h("div", { class: "seg" }, seg("to_private", "Public → private"), seg("to_public", "Private → public")),
+    mount(root, h("h2", null, "Move YEC"), h("div", { class: "seg" }, canPrivate ? seg("to_private", "Public → private") : null, seg("to_public", "Private → public")),
       h("p", { class: "small" }, direction === "to_private" ? "Shield: public YEC becomes private. Needs the private sending files (52 MB, downloaded once)." : "Unshield: private YEC becomes public; the amount is visible on the chain."),
       h("label", null, "Amount, YEC"), amount, errorCard(s.error, s.errorKind, vm.paramsMissing),
       !(s.move && s.moveDirection === direction) ? h("div", { class: "actions" }, h("button", { disabled: s.busy, on: { click: () => vm.movePreview(direction, amount.value) } }, "Preview")) : null,

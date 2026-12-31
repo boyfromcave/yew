@@ -44,6 +44,12 @@ export interface Balances {
 export type FeatureState = "unavailable" | "off" | "scheduled" | "active";
 export interface FeatureInfo { name: string; state: FeatureState; height: number | null }
 export interface PqFeatures { nextHeight: number; sharedSignatures: FeatureInfo; multisig: FeatureInfo; bonsai: FeatureInfo }
+/** What the network supports for the block after the last sync (`network_features`): every screen decides
+ *  what to offer from this. `yedArmed`: the last sync's node reported YED armed. */
+export interface NetworkFeatures extends PqFeatures {
+  pqAddresses: FeatureInfo; falcon: FeatureInfo; slhDsa: FeatureInfo; saplingNoDeposit: FeatureInfo;
+  coinbaseStep1: FeatureInfo; coinbaseStep2: FeatureInfo; vault: FeatureInfo; yedArmed: boolean;
+}
 /** An own Bonsai key and its signature counter (counts as strings). */
 export interface BonsaiKeyInfo { index: number; address: string; signaturesUsed: string; signaturesLeft: string; signatureLimit: string }
 export interface CosignerKeyInfo { index: number; address: string }
@@ -213,6 +219,9 @@ export interface Core {
   reward_move_preview(from: string): Promise<RewardPreview>;
   /** A send from the own post-quantum address `from` to an `s…` or post-quantum address; confirm with `confirm`. */
   pq_send_preview(from: string, to: string, zat: string): Promise<PqSendPreview>;
+  /** Automatic from post-quantum YEC, for when the private and public path falls short: the first own address,
+   *  Falcon, then SLH-DSA, then Bonsai, that covers `zat` and its own fee; null when none does. */
+  pq_send_preview_auto(to: string, zat: string): Promise<PqSendPreview | null>;
   /** The shapes the app supports that this build cannot run (hidden by the screens; the core refuses them anyway). */
   unavailable_shapes(): Promise<Unavailable[]>;
   move_preview(direction: MoveDirection, zat: string): Promise<MovePreview>;
@@ -241,6 +250,7 @@ export interface Core {
   validate_address(s: string, network?: string): Promise<AddressCheck>;
   // ---- beta7 (CL-14): feature states, Bonsai keys, Falcon multisig. Files are read by the core only.
   pq_features(): Promise<PqFeatures>;
+  network_features(): Promise<NetworkFeatures>;
   bonsai_keys(): Promise<BonsaiKeyInfo[]>;
   multisig_new_key(): Promise<CosignerKeyInfo>;
   multisig_create(k: number, keys: string[], label: string): Promise<MultisigAccountInfo>;
@@ -328,6 +338,7 @@ export class CoreClient implements Core {
   mining_rewards() { return this.call<MiningReward[]>("mining_rewards"); }
   reward_move_preview(from: string) { return this.call<RewardPreview>("reward_move_preview", from); }
   pq_send_preview(from: string, to: string, zat: string) { return this.call<PqSendPreview>("pq_send_preview", from, to, zat); }
+  pq_send_preview_auto(to: string, zat: string) { return this.call<PqSendPreview | null>("pq_send_preview_auto", to, zat); }
   unavailable_shapes() { return this.call<Unavailable[]>("unavailable_shapes"); }
   move_preview(direction: MoveDirection, zat: string) { return this.call<MovePreview>("move_preview", direction, zat); }
   mint_availability() { return this.call<MintAvailability>("mint_availability"); }
@@ -347,6 +358,7 @@ export class CoreClient implements Core {
   import_wif(wif: string, birthday?: number) { return this.call<AddressPair>("import_wif", wif, birthday === undefined ? undefined : BigInt(birthday)); }
   validate_address(s: string, network?: string) { return this.call<AddressCheck>("validate_address", s, network); }
   pq_features() { return this.call<PqFeatures>("pq_features"); }
+  network_features() { return this.call<NetworkFeatures>("network_features"); }
   bonsai_keys() { return this.call<BonsaiKeyInfo[]>("bonsai_keys"); }
   multisig_new_key() { return this.call<CosignerKeyInfo>("multisig_new_key"); }
   multisig_create(k: number, keys: string[], label: string) { return this.call<MultisigAccountInfo>("multisig_create", k, keys, label); }

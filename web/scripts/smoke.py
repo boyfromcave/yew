@@ -18,7 +18,7 @@ running chromedriver.
       it the page's own default (its origin when served over https) is kept. --insecure accepts the
       gateway's self-signed certificate. Timings are printed at the end.
 """
-import json, re, sys, time, urllib.request
+import base64, json, os, re, sys, time, urllib.request
 
 args = sys.argv[1:]
 DRV, PAGE = args[0], args[1]
@@ -116,21 +116,35 @@ def unlock():
     wait_text("Unlock", 30)
     type_into("input[type=password]", PASS, 0); click("//button[text()='Unlock']")
 
+def shot(name):
+    """Saves the page as $YEW_WEB_SHOTS-<name>.png when that prefix is set (the UX review's screenshots)."""
+    prefix = os.environ.get("YEW_WEB_SHOTS")
+    if not prefix: return
+    with open(f"{prefix}-{name}.png", "wb") as f: f.write(base64.b64decode(req("GET", S + "/screenshot")))
+
 def walk_mock():
     onboard("")
-    wait_text("$125.00"); wait_text("1.50000000 YEC"); wait_text("mint price 1.92 YEC")
-    click("//button[text()='Send']")
-    wait_text("Preview")
-    type_into("input[type=text]", "ye1Recipient000000000000000000000000", 0)
-    type_into("input[inputmode=decimal]", "25.00", 0)
+    # Home (yew #126): one total, Send and Receive, the places; no YED while it is not armed
+    wait_text("Your balance"); wait_text("4.80000000 YEC"); wait_text("Quantum-safe"); wait_text("Up to date")
+    assert "YED" not in body_text(), body_text()
+    shot("home")
+    # Receive (yew #121): the picker opens on the recommended type
+    click("//button[@data-go='receive']"); wait_text("Recommended"); wait_text("Cheapest to spend")
+    assert text_of("code.addr").startswith("rqf"), text_of("code.addr")
+    shot("receive")
+    click("//nav/a[text()='Send']")
+    wait_text("Preview"); wait_text("Automatic: private, public, then post-quantum")
+    type_into("input[type=text]", "smMockTransparentAddress000000000000", 0)
+    type_into("input[inputmode=decimal]", "2", 0)
     click("//button[text()='Preview']")
-    wait_text("Node verdict"); wait_text("ok: valid, burns nothing, would be accepted")
+    wait_text("your public balance")
+    shot("send")
     slide("send")
     wait_text("Sent"); wait_text("Copy txid")
     # reload: the seed is at rest, the unlock screen asks for the passphrase
     req("POST", S + "/url", {"url": PAGE}); unlock()
-    wait_text("$125.00")
-    print("smoke ok: onboarding → home → send preview → confirm → unlock after reload")
+    wait_text("Your balance")
+    print("smoke ok: onboarding → home → receive → send preview → confirm → unlock after reload")
 
 def walk_kind():
     timings = []
@@ -150,7 +164,8 @@ def walk_kind():
         raise SystemExit(f"'{needle}' {'still' if absent else 'never'} on the home screen after {timeout}s; page:\n{body_text()}")
     def send_yec(to, amount, memo, paid_from):
         click("//nav/a[text()='Send']"); wait_text("Preview")
-        click("//div[@class='seg']/button[text()='YEC']")
+        # the asset toggle only where YED is armed (yew #122)
+        req("POST", S + "/execute/sync", {"script": "const b = [...document.querySelectorAll('.seg button')].find((x) => x.textContent === 'YEC'); if (b) b.click();", "args": []})
         type_into("input[type=text]", to, 0)
         click("//h2[text()='Send']")  # blur: the recipient is checked, a memo field appears for ys1…
         if memo: wait_text("Message (")
@@ -162,11 +177,11 @@ def walk_kind():
         t0 = time.time(); slide("send"); wait_text("Copy txid", 120); return t0
 
     t0 = time.time(); onboard(SERVER)
-    wait_text("$0.00", 60); wait_text("0.00000000 YEC"); lap("onboarding (new seed, open, first sync)", t0)
+    wait_text("0.00000000 YEC", 60); lap("onboarding (new seed, open, first sync)", t0)
     # the addresses
-    click("//nav/a[text()='Receive']"); wait_text("Private YEC")
+    click("//nav/a[text()='Receive']"); click("//button[@data-receive-row='shielded']"); wait_text("Send YEC here privately")
     addr_z = text_of("code.addr"); assert addr_z.startswith("yregtestsapling1"), addr_z
-    click("//div[@class='seg']/button[text()='Public']"); wait_text("Public YEC")
+    click("//button[@data-receive-row='transparent']"); wait_text("Your public Ycash address")
     # the heading flips before the address re-renders: poll the address itself
     for _ in range(50):
         addr_t = text_of("code.addr")
@@ -193,12 +208,12 @@ def walk_kind():
     wait_text("Not fetched"); t0 = time.time(); click("//button[starts-with(text(),'Fetch')]")
     wait_text("Ready (", 120); lap("fetch params (52 MB from the helper, verified, loaded)", t0)
     # move 0.4 YEC to private (a shield, proved in the worker)
-    home(); click("//button[text()='Move…']"); wait_text("Move YEC")
+    home(); click("//button[@data-go='move']"); wait_text("Move YEC")
     type_into("input[inputmode=decimal]", "0.4"); click("//button[text()='Preview']"); wait_text("your public balance", 60)
     t0 = time.time(); slide("move"); wait_text("Copy txid", 120); lap("move 0.4 YEC to private: confirm (prove + broadcast) → Moved", t0)
     click("//button[text()='Done']")
     # a private send with a memo to the wallet's own new address
-    click("//nav/a[text()='Receive']"); click("//div[@class='seg']/button[text()='Private']"); wait_text("Private YEC"); click("//button[text()='New private address']")
+    click("//nav/a[text()='Receive']"); click("//button[@data-receive-row='shielded']"); wait_text("Send YEC here privately"); click("//button[text()='New private address']")
     time.sleep(1); addr_z2 = text_of("code.addr"); assert addr_z2 != addr_z and addr_z2.startswith("yregtestsapling1"), addr_z2
     t0 = send_yec(addr_z2, "0.3", "hello from the web", "your private balance"); lap("private send 0.3 YEC z→z with a memo: confirm (prove + broadcast) → Sent", t0)
     click("//button[text()='Done']")
@@ -219,18 +234,19 @@ def walk_kind():
     t0 = time.time(); req("POST", S + "/url", {"url": PAGE}); unlock()
     for line in priv: wait_text(line, 60)
     lap("reload → unlock → balances back", t0)
-    # Yellowback: no vault, nothing claimable; the mint gate as the node reports it
-    click("//nav/a[text()='Yellowback']"); wait_text("No open vault"); wait_text("$0.00")
-    # A closed gate reads as the node's reason ("halted …") or, since upgrade/vault's plain-language
-    # halts, as core/src/build/terms.rs WAITING_FOR_PRICE on an unarmed cluster.
-    closed = ("halted", "Waiting for a price")
-    click("//button[text()='Mint']")
-    gate = wait_text("Minting is open", 30) if MINT else wait_text(" or ".join(closed), 30, pred=lambda t: any(k in t for k in closed))
-    print("  mint: " + next(l for l in gate.splitlines() if any(k in l for k in ("Minting is open",) + closed)), flush=True)
-    click("//nav/a[text()='Yellowback']"); wait_text("No open vault"); click("//button[text()='Claimable']")
-    # a shared cluster may hold other wallets' claimable vaults (an earlier --mint run's, left unredeemed)
-    cl = wait_text("", 30, pred=lambda t: "Nothing is claimable right now." in t or " debt · " in t)
-    print("  claimable: " + ("nothing" if "Nothing is claimable" in cl else f"{cl.count(' debt · ')} vault(s) of other wallets"), flush=True)
+    # Yellowback: the tab only where YED is armed (yew #122); there no vault, nothing claimable, the mint gate
+    if MINT or "Yellowback" in req("POST", S + "/execute/sync", {"script": "return document.querySelector('nav').innerText", "args": []}):
+        click("//nav/a[text()='Yellowback']"); wait_text("No open vault"); wait_text("$0.00")
+        # A closed gate reads as the node's reason ("halted …") or, since upgrade/vault's plain-language
+        # halts, as core/src/build/terms.rs WAITING_FOR_PRICE on an unarmed cluster.
+        closed = ("halted", "Waiting for a price")
+        click("//button[text()='Mint']")
+        gate = wait_text("Minting is open", 30) if MINT else wait_text(" or ".join(closed), 30, pred=lambda t: any(k in t for k in closed))
+        print("  mint: " + next(l for l in gate.splitlines() if any(k in l for k in ("Minting is open",) + closed)), flush=True)
+        click("//nav/a[text()='Yellowback']"); wait_text("No open vault"); click("//button[text()='Claimable']")
+        # a shared cluster may hold other wallets' claimable vaults (an earlier --mint run's, left unredeemed)
+        cl = wait_text("", 30, pred=lambda t: "Nothing is claimable right now." in t or " debt · " in t)
+        print("  claimable: " + ("nothing" if "Nothing is claimable" in cl else f"{cl.count(' debt · ')} vault(s) of other wallets"), flush=True)
     if MINT: walk_mint(lap, home, sync_until, helper, addr_t)
     print(f"smoke ok (kind{', mint' if MINT else ''}, {PAGE}): {time.time() - t_all:.0f}s total")
     for what, secs in timings: print(f"  {secs:6.1f}s  {what}")
@@ -299,7 +315,7 @@ def walk_mint(lap, home, sync_until, helper, addr_t):
     t0 = time.time(); slide("send"); wait_text("Copy txid", 120); lap("send 1 YED to the node: confirm → Sent", t0)
     click("//button[text()='Done']")
     home(); sync_until("$99.00", 180, pred=lambda t: "$99.00" in t and "pending" not in t)
-    click("//nav/a[text()='Receive']"); click("//div[@class='seg']/button[text()='YED']"); wait_text("YED and the public YEC")
+    click("//nav/a[text()='Receive']"); click("//button[@data-receive-row='yed']"); wait_text("Send YED here")
     for _ in range(50):
         addr_ye = text_of("code.addr")
         if addr_ye.startswith("yr"): break

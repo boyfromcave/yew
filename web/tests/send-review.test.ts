@@ -93,7 +93,7 @@ describe("private sending files on the review card", () => {
     button(root, DOWNLOAD)!.click(); await vi.waitFor(() => expect(vm.state.downloading).toBe(false));
     expect(asked).toEqual([["https://mirror.example/p/"]]);
     const made = [...mainSource.matchAll(/new SendVm\(([^)]*)\)/g)].map((m) => m[1]);
-    expect(made).toEqual(['core, "yed", undefined, sources', 'core, "yec", undefined, sources']);
+    expect(made).toEqual(['core, "yec", undefined, sources, features, balances', 'core, "yec", undefined, sources, features, balances']);
     expect(mainSource).toContain("const sources = () => settings.paramsSources();");
   });
   it("the cache lost before confirm: the error is shown and the download offered again", async () => {

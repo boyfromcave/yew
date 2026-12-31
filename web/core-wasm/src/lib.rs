@@ -1372,31 +1372,19 @@ pub async fn send_yec_preview(
 #[wasm_bindgen]
 pub fn pq_sources() -> Result<JsValue, JsValue> {
     with_session_sync(|s| {
-        let mut by: HashMap<Vec<u8>, i64> = HashMap::new();
-        for u in s.wallet.spendable_utxos().map_err(wallet_err)? {
-            if u.class == UtxoClass::PqOwned && u.height > 0 {
-                *by.entry(u.script.clone()).or_default() += u.value;
-            }
-        }
-        let mut out: Vec<(i64, dto::PqSource)> = by
+        let out: Vec<dto::PqSource> = yew_core::build::pq_send::pq_balances(&s.wallet)
+            .map_err(wallet_err)?
             .into_iter()
-            .filter_map(|(script, balance)| {
-                let id = yew_core::pq::pqpkh_of(&script)?;
-                Some((
-                    balance,
-                    dto::PqSource {
-                        address: keys::encode_pq_yec(s.network, &id)?,
-                        scheme: id.scheme,
-                        scheme_name: keys::pq_scheme_name(id.scheme)
-                            .unwrap_or("unknown")
-                            .to_string(),
-                        balance_zat: dto::amt(balance),
-                    },
-                ))
+            .map(|b| dto::PqSource {
+                address: b.address,
+                scheme: b.scheme,
+                scheme_name: keys::pq_scheme_name(b.scheme)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                balance_zat: dto::amt(b.balance),
             })
             .collect();
-        out.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.address.cmp(&b.1.address)));
-        to_js(&out.into_iter().map(|(_, p)| p).collect::<Vec<_>>())
+        to_js(&out)
     })
 }
 
@@ -1519,6 +1507,38 @@ pub async fn pq_send_preview(from: String, to: String, zat: JsValue) -> Result<J
                 r.branch_id,
             )
             .map_err(wallet_err)?;
+            let id = format!("q{}", txid_hex(&p.txid));
+            let out = dto::pq_send_preview(id.clone(), &p);
+            s.previews.insert(id, Preview::Pq(Box::new(p)));
+            to_js(&out)
+        })
+    })
+    .await
+}
+
+/// Automatic funding from post-quantum YEC (`api::pq_send_preview_auto`, UX plan D3a), after a
+/// sync: the first own address, Falcon, then SLH-DSA, then Bonsai, largest first, that holds more
+/// than `zat`, paying its own fee with change back to it. `null` when none does. A private
+/// (`ys1…`) recipient is refused as in [`pq_send_preview`].
+#[wasm_bindgen]
+pub async fn pq_send_preview_auto(to: String, zat: JsValue) -> Result<JsValue, JsValue> {
+    let zat = amount_arg(&zat, "zat")?;
+    with_session(|s| {
+        Box::pin(async move {
+            if yew_core::shielded_keys::is_sapling_address(s.network, to.trim()) {
+                return Err(err(
+                    "unsupported",
+                    "Sending from a post-quantum address to a private (ys1…) address is not available in the browser (the app has it).",
+                ));
+            }
+            let r = s.sync().await?;
+            let Some(p) = yew_core::build::pq_send::build_pq_send_automatic(
+                &s.wallet, None, &to, zat, r.tip, r.branch_id,
+            )
+            .map_err(wallet_err)?
+            else {
+                return Ok(JsValue::NULL);
+            };
             let id = format!("q{}", txid_hex(&p.txid));
             let out = dto::pq_send_preview(id.clone(), &p);
             s.previews.insert(id, Preview::Pq(Box::new(p)));
@@ -1700,7 +1720,7 @@ fn mint_source_of(network: Network, from: &str) -> Result<MintSource, JsValue> {
             "Fund the mint from your public balance or one of your post-quantum (sqf…/sqs…) addresses.",
         )
     })?;
-    yew_core::build::mint::no_bonsai_source(&id).map_err(|e| err("invalid", &e.to_string()))?;
+    yew_core::build::mint::no_bonsai_source(&id).map_err(|e| err("invalid", e.to_string()))?;
     Ok(MintSource::Pq(id))
 }
 
@@ -2472,8 +2492,12 @@ fn draft_js(
 /// The three post-quantum features for the block after the last sync (`api::pq_features`).
 #[wasm_bindgen]
 pub fn pq_features() -> Result<JsValue, JsValue> {
+    with_session_sync(|s| to_js(&pq_features_of(s)?))
+}
+
+fn pq_features_of(s: &Session) -> Result<dto::PqFeatures, JsValue> {
     use yew_core::params::PqFeature;
-    with_session_sync(|s| {
+    {
         let w = &s.wallet;
         let tip = s.synced_tip()?;
         let next = tip.saturating_add(1);
@@ -2505,7 +2529,7 @@ pub fn pq_features() -> Result<JsValue, JsValue> {
                 w.bonsai_usable_after(tip).is_ok(),
             )
         };
-        to_js(&dto::PqFeatures {
+        Ok(dto::PqFeatures {
             next_height: next,
             shared_signatures: info(
                 PqFeature::SharedSignatures,
@@ -2514,6 +2538,61 @@ pub fn pq_features() -> Result<JsValue, JsValue> {
             ),
             multisig: info(PqFeature::Multisig, multisig, multisig_active),
             bonsai,
+        })
+    }
+}
+
+/// What the network supports for the block after the last sync (`api::network_features`): every
+/// screen decides what to offer from this. Mainnet and testnet: this build's table; regtest: the
+/// last sync's server. `yedArmed`: the last sync's node report.
+#[wasm_bindgen]
+pub fn network_features() -> Result<JsValue, JsValue> {
+    with_session_sync(|s| {
+        let w = &s.wallet;
+        let tip = s.synced_tip()?;
+        let next = tip.saturating_add(1);
+        let info = |name: &str, height: Option<u64>| dto::FeatureInfo {
+            name: name.into(),
+            state: match height {
+                None => "off",
+                Some(h) if next >= h => "active",
+                Some(_) => "scheduled",
+            }
+            .into(),
+            height,
+        };
+        let pq = w.pqready_height();
+        let terms = w.pq_terms();
+        let falcon_own = w.network.pq_falcon_height().or(if terms.falcon_active {
+            Some(0)
+        } else {
+            terms.falcon_height
+        });
+        let falcon = pq.zip(falcon_own).map(|(p, f)| p.max(f));
+        let vault = match w.network {
+            Network::Regtest => w.vault_activation().map_err(wallet_err)?,
+            Network::Mainnet | Network::Testnet => w.network.vault_activation_height(),
+        };
+        let (step1, step2) = w.pq_coinbase_heights();
+        let f = pq_features_of(s)?;
+        let yed_armed = w
+            .store
+            .meta(yew_core::sync::YED_ARMED)
+            .map_err(store_err)?
+            .is_some_and(|v| v == "1");
+        to_js(&dto::NetworkFeatures {
+            next_height: next,
+            pq_addresses: info("pqaddresses", pq),
+            falcon: info("falcon", falcon),
+            slh_dsa: info("slhdsa", pq),
+            bonsai: f.bonsai,
+            multisig: f.multisig,
+            shared_signatures: f.shared_signatures,
+            sapling_no_deposit: info("saplingnodeposit", w.sapling_no_deposit_height()),
+            coinbase_step1: info("coinbasestep1", step1),
+            coinbase_step2: info("coinbasestep2", step2),
+            vault: info("vault", vault),
+            yed_armed,
         })
     })
 }

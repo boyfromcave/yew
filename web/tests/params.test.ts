@@ -89,7 +89,7 @@ describe("the mirror set in Settings", () => {
   });
   it("main.ts hands Settings' source to Home, Send and Move, and the wallet's kept mirror to Settings", () => {
     const made = [...mainSource.matchAll(/new (?:HomeVm|SendVm)\(([^)]*)\)/g)].map((m) => m[1]);
-    expect(made).toEqual(["core, sources", 'core, "yed", undefined, sources', 'core, "yec", undefined, sources']);
+    expect(made).toEqual(["core, sources", 'core, "yec", undefined, sources, features, balances', 'core, "yec", undefined, sources, features, balances']);
     expect(mainSource).toContain("const sources = () => settings.paramsSources();");
     expect(mainSource).toContain("settings.restoreMirror(meta?.paramsMirror);");
   });

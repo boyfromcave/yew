@@ -42,6 +42,21 @@ export class ReceiveVm extends Vm<ReceiveState> {
     super({ kind: "shielded", address: "", addressKind: null, loading: false, error: "" });
   }
 
+  /** The network the addresses are checked against. */
+  get net(): Network { return this.network(); }
+  /** The address already fetched for `kind` (its tab's prefix checked), if any. */
+  cached(kind: AddressKind): string | undefined { return this.cache.get(kind); }
+
+  /** The type the user chose last on this network (the picker opens on it while it is offered). */
+  remembered(): AddressKind | null {
+    try { return (globalThis.localStorage?.getItem(`yew.receiveKind.${this.network()}`) as AddressKind | null) ?? null; } catch { return null; }
+  }
+  /** A row of the picker was chosen: shown, and remembered for this network. */
+  choose(kind: AddressKind): Promise<void> {
+    try { globalThis.localStorage?.setItem(`yew.receiveKind.${this.network()}`, kind); } catch { /* storage off: not remembered */ }
+    return this.show(kind);
+  }
+
   /** The address the screen may show, copy and encode: "" unless it is the current tab's and carries its prefix. */
   get shown(): string {
     const s = this.state;
