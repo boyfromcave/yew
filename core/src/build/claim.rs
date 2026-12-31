@@ -759,6 +759,25 @@ pub fn plan_claim(s: &ClaimShape) -> Result<ClaimPlan, WalletError> {
     Ok(plan)
 }
 
+/// The claimant's release recipient: a post-quantum address of this wallet, never an ECC key
+/// (PQREADY moves funds away from ECC). The Falcon holder paired with `dest` once Falcon is in
+/// force (`falcon`), else the SLH-DSA owner key of the same index. Send spends either directly.
+pub(crate) fn release_recipient(
+    wallet: &Wallet,
+    dest: &crate::store::AddressRow,
+    falcon: bool,
+) -> Result<Vec<u8>, WalletError> {
+    let id = if falcon {
+        wallet
+            .falcon_holder_id(dest)
+            .ok_or_else(|| WalletError::Other("the release key has no post-quantum pair".into()))?
+    } else {
+        wallet.pq_owner_id(dest.index)
+    };
+    crate::pq::pqpkh_script(&id)
+        .ok_or_else(|| WalletError::Other("the scheme has no TX_PQPKH form".into()))
+}
+
 /// The CLAIM over a confirmed carrier (`BuildClaim` → `BuildVaultSpend`, branch
 /// `upgrade/vault`), called by `build::mint::finish` for a row of kind `Claim`: the vault spent
 /// with selector 4 (`OP_4`, the APP branch) into the claimant intent (and the owner's residual
@@ -821,6 +840,7 @@ pub async fn finish(
         .iter()
         .any(|u| crate::pq::pqpkh_of(&u.script).is_some());
     let dest = mint::fresh_external(wallet)?;
+    let claimant_script = release_recipient(wallet, &dest, falcon)?;
     let change_row = if change_cents > 0 {
         Some(mint::fresh_external(wallet)?)
     } else {
@@ -876,7 +896,7 @@ pub async fn finish(
             owner_script: crate::pq::pqpkh_script(&owner).ok_or_else(|| {
                 WalletError::Other("the vault owner's scheme is not registered".into())
             })?,
-            claimant_script: script::p2pkh_script(&dest.hash160),
+            claimant_script: claimant_script.clone(),
             funding: funding.clone(),
             funding_change_script: script::p2pkh_script(&fund_change_row.hash160),
             carrier: carrier_op,
@@ -999,7 +1019,7 @@ pub async fn finish(
         vault_txid: m.vault_txid,
         role: ROLE_CLAIMANT.into(),
         value: plan.claimant_value,
-        recipient_script: script::p2pkh_script(&dest.hash160),
+        recipient_script: claimant_script.clone(),
         intent_script: plan.claimant_intent.clone(),
         delay: vault.delay,
         height: 0,

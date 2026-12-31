@@ -35,8 +35,8 @@
 //!    [`Path::YecToPq`], [`Path::Shield`],
 //!    [`Path::PqSpend`], and the YEC fee inputs of the YED builders' paths [`Path::Carrier`],
 //!    [`Path::Mint`], [`Path::YedTransfer`], [`Path::Redeem`] / [`Path::Release`],
-//!    [`Path::Claim`], [`Path::IntentRelease`], and the coins of [`Path::Sweep`] and
-//!    [`Path::PqSweep`] ([`spent_as_yec`] names the inputs checked);
+//!    [`Path::Claim`], [`Path::IntentRelease`], and the coins of [`Path::Sweep`]
+//!    ([`spent_as_yec`] names the inputs checked);
 //!    review YEW-REVIEW-3, the structural finding): consensus does not pin a
 //!    YED output's value, so "listed by `GetAddressTokens`, or exactly `TOKEN_VALUE`" is not
 //!    enough against a server that omits a token and answers the dry run "burned 0". For every
@@ -218,12 +218,6 @@ pub enum Path {
     /// `build::release`): the named intent at `vin[0]` (a template output, never classified),
     /// fee inputs `YEC` / `FeeReserve` only, no payload.
     IntentRelease(OutPoint),
-    /// The move of an own post-quantum coin (`TX_PQPKH`: a released residual's, quantum spec
-    /// F-3, or a `PQ_OWNED` row the sync found on an own `sq…` address; `build::release`) to an
-    /// own P2PKH key: the named coin is the **only** input (one SLH-DSA or Falcon spend), no
-    /// payload. Named, never classified here: the builders check a `PQ_OWNED` row's class
-    /// themselves, and a residual's coin is known from the intent it released.
-    PqSweep(OutPoint),
     /// A spend of the wallet's Sapling notes (`shielded.rs`): no transparent input.
     Shielded,
     /// A shield (S4, `build::yec_move`): transparent `YEC` inputs only (never the fee reserve,
@@ -373,7 +367,6 @@ impl Path {
             Path::Claim(_) => "claim",
             Path::Sweep => "sweep",
             Path::IntentRelease(_) => "intent release",
-            Path::PqSweep(_) => "post-quantum coin move",
             Path::Shielded => "shielded",
             Path::Shield => "shield",
             Path::PqSpend => "post-quantum send",
@@ -395,7 +388,6 @@ impl Path {
             Path::Claim(_) => c.claim_spendable(),
             Path::Sweep => c == UtxoClass::Carrier,
             Path::IntentRelease(_) => c.yec_spendable(),
-            Path::PqSweep(_) => false,
             Path::Shielded => false,
             // beta4: a mining reward is moved only into Sapling, with no transparent output
             // (checked below, after the inputs)
@@ -474,7 +466,7 @@ pub fn check_with_scripts(
     for (n, i) in tx.vin.iter().enumerate() {
         // The claim path's vault is another wallet's output, and a released intent a template
         // output: each is named, never classified.
-        if let Path::Claim(named) | Path::IntentRelease(named) | Path::PqSweep(named) = path {
+        if let Path::Claim(named) | Path::IntentRelease(named) = path {
             if n == 0 {
                 if i.prevout != named {
                     return Err(GateError::VaultShape(path.name(), named.display()));
@@ -679,13 +671,6 @@ pub fn check_with_scripts(
                 .position(|o| o.value == crate::params::TOKEN_VALUE)
             {
                 return Err(GateError::TokenValuedOutput(i));
-            }
-        }
-        Path::PqSweep(named) => {
-            no_payload(&tx)?;
-            no_multisig(&tx)?;
-            if tx.vin.len() != 1 {
-                return Err(GateError::VaultShape(path.name(), named.display()));
             }
         }
         Path::PqToSapling(source) => {
@@ -1185,9 +1170,7 @@ pub fn output_provenance(
 ///   omitted it from `GetAddressTokens` classifies `YEC`, so it is checked);
 /// - every `CARRIER` (the mint and the claim spend it into fees, the sweep back to YEC; its
 ///   creating transaction is the wallet's own payload-free carrier funding, so an honest server
-///   always passes it);
-/// - the named coin at `vin[0]` of [`Path::PqSweep`] (a released residual, or any `PQ_OWNED` row
-///   the sync found: it is moved as plain YEC).
+///   always passes it).
 ///
 /// Not checked, because they are not spent as plain YEC: `TOKEN` inputs (spent as YED: their
 /// creating payload assigns them, which is the point), the own `VAULT`, and the named `vin[0]` of
@@ -1202,7 +1185,6 @@ pub fn spent_as_yec(
         .enumerate()
         .filter(|(n, i)| match path {
             Path::Claim(_) | Path::IntentRelease(_) if *n == 0 => false,
-            Path::PqSweep(_) if *n == 0 => true,
             _ => matches!(
                 class_of(&i.prevout),
                 Some(
@@ -1425,7 +1407,6 @@ mod tests {
                 | Path::Claim(_)
                 | Path::Sweep
                 | Path::IntentRelease(_)
-                | Path::PqSweep(_)
                 | Path::Shielded
                 | Path::Shield
                 | Path::PqSpend
@@ -1447,7 +1428,6 @@ mod tests {
             Path::Claim(op),
             Path::Sweep,
             Path::IntentRelease(op),
-            Path::PqSweep(op),
             Path::Shielded,
             Path::Shield,
             Path::PqSpend,
@@ -1472,7 +1452,7 @@ mod tests {
         let (named, coin) = (op(1), op(2));
         let class = |o: &OutPoint| (*o == coin).then_some(UtxoClass::PqMultisig);
         let paths = every_path(named);
-        assert_eq!(paths.len(), 19);
+        assert_eq!(paths.len(), 18);
         for path in paths {
             // the path made to spend one, tested with the multisig spends
             if let Path::PqMultisigSpend(_) = path {
@@ -1481,10 +1461,7 @@ mod tests {
             }
             assert!(!path.allows(UtxoClass::PqMultisig), "{path:?}");
             // the named paths do not classify their first input, so the coin is the second there
-            let is_named = matches!(
-                path,
-                Path::Claim(_) | Path::IntentRelease(_) | Path::PqSweep(_)
-            );
+            let is_named = matches!(path, Path::Claim(_) | Path::IntentRelease(_));
             let inputs = if is_named {
                 vec![named, coin]
             } else {
@@ -1620,12 +1597,11 @@ mod tests {
         for path in [
             Path::PqSpend,
             Path::Shield,
-            Path::PqSweep(op(1)),
             Path::IntentRelease(op(1)),
             Path::Release,
             Path::Sweep,
         ] {
-            let bonsai_open = matches!(path, Path::PqSpend | Path::PqSweep(_));
+            let bonsai_open = matches!(path, Path::PqSpend);
             if bonsai_open {
                 let outs = [p2pkh.clone(), (50_000, spk(3))];
                 assert_eq!(run(path, &outs, &[]), Ok(()), "{path:?} 3");
@@ -3315,14 +3291,13 @@ mod tests {
         );
         let r = confirm(&mut v, Path::Yec, &raw, |_| Some(UtxoClass::Yec)).await;
         assert!(matches!(r, Ok((_, None))));
-        // the YED paths (and the PQ coin move of the vault flows) still need the service
+        // the YED paths still need the service
         for p in [
             Path::YedTransfer,
             Path::Mint,
             Path::Redeem,
             Path::Release,
             Path::Sweep,
-            Path::PqSweep(pq),
         ] {
             assert!(p.needs_yellowback(), "{p:?}");
         }
@@ -3863,15 +3838,6 @@ mod tests {
             layer3(Path::Sweep, &raw, as_carrier, &all),
             Err(GateError::InputCarriesYed { .. })
         ));
-        // PqSweep: the named coin (never classified) is checked: a payload-free parent passes,
-        // a coin a TRANSFER assigns (an FN-DSA holder's YED the server left unlisted) is refused.
-        let raw = build(&[honest], p2pkh.clone(), None);
-        assert_eq!(layer3(Path::PqSweep(honest), &raw, |_| None, &all), Ok(()));
-        let raw = build(&[smuggled], p2pkh, None);
-        assert!(matches!(
-            layer3(Path::PqSweep(smuggled), &raw, |_| None, &all),
-            Err(GateError::InputCarriesYed { .. })
-        ));
     }
 
     /// Property: on every path, [`spent_as_yec`] is exactly the inputs of class `YEC`,
@@ -3914,13 +3880,11 @@ mod tests {
                 Path::Claim(named),
                 Path::Sweep,
                 Path::IntentRelease(named),
-                Path::PqSweep(named),
                 Path::Shield,
                 Path::PqSpend,
             ] {
                 let got = spent_as_yec(path, &t, class);
                 let skips_named = matches!(path, Path::Claim(_) | Path::IntentRelease(_));
-                let takes_named = matches!(path, Path::PqSweep(_));
                 for (k, i) in t.vin.iter().enumerate() {
                     let plain = matches!(
                         class(&i.prevout),
@@ -3933,11 +3897,7 @@ mod tests {
                                 | UtxoClass::PqCoinbase
                         )
                     );
-                    let want = if k == 0 && skips_named {
-                        false
-                    } else {
-                        plain || (k == 0 && takes_named)
-                    };
+                    let want = if k == 0 && skips_named { false } else { plain };
                     if want {
                         assert!(got.contains(&i.prevout), "{path:?} {k}");
                     }

@@ -13,19 +13,10 @@
 //! Translation source: `ycash-dd/src/rpc/vault.cpp` `vault_release` (branch `upgrade/vault`)
 //! and the Python reference `build_release_tx` (`qa/rpc-tests/test_framework/vault.py`).
 //!
-//! **The post-quantum residual (quantum spec F-3, §3.3).** The owner's RED-5 residual intent pays
-//! `PQPKH(owner)` (35 bytes), not a P2PKH key. Its release is built as above; the coin it makes is
-//! then moved to an own P2PKH key by a second transaction ([`ReleaseKind::PqSweep`], one ~8 KB
-//! SLH-DSA spend signed with `Wallet::pq_key_for_owner`), offered on the same intent row once the
-//! release has confirmed: the coin is `spend_txid:0` of a release this wallet broadcast.
-//!
-//! **Any own post-quantum coin.** Since lightwalletd-dd q/pqaddr indexes `TX_PQPKH` under the
-//! plain `sq…` address, the sync lists the YEC at the wallet's own post-quantum keys (a residual
-//! released by someone else — allowed, the release needs no signature, U-15 — or a payment to a
-//! Falcon holder's `sq…` form) as `PQ_OWNED` UTXO rows. [`build_pq_coin_move`] moves one such
-//! coin to an own P2PKH key the same way (one input, signed by the owner's SLH-DSA key or the
-//! holder's Falcon key, the fee out of the coin); the remote gate layer must say `ok, burned 0`,
-//! so a coin that is in fact a YED token is never moved as YEC.
+//! **Post-quantum recipients (quantum spec F-3; PQREADY).** The owner's RED-5 residual intent pays
+//! `PQPKH(owner)`, and a claim this wallet makes commits its claimant intent to a fresh own
+//! post-quantum key ([`super::claim::release_recipient`]). The release pays that key and the coin
+//! stays there: the sync lists it as `PQ_OWNED`, and Send spends it (`build::pq_send`).
 
 use crate::coins::{self, Utxo};
 use crate::gate::{self, Validator};
@@ -41,30 +32,17 @@ use crate::wallet::{Wallet, WalletError};
 use super::mint;
 use super::yec_send::MIN_CHANGE;
 
-/// What a [`ReleaseBuild`] does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReleaseKind {
-    /// The release of a matured intent to the recipient it commits to.
-    Release,
-    /// The move of a released residual's post-quantum coin to an own P2PKH key.
-    PqSweep,
-}
-
 /// What the release screen shows and what is broadcast.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseBuild {
-    /// Release or post-quantum move.
-    pub kind: ReleaseKind,
     /// The intent released.
     pub intent: OutPoint,
-    /// What the recipient receives: the intent's whole value (a release), or the coin's value
-    /// less the size-priced fee (a move).
+    /// What the recipient receives: the intent's whole value.
     pub value: i64,
-    /// The recipient: `s…` (a P2PKH key; a move's own key), or the vault owner's 53-character
-    /// post-quantum address (a residual's release).
+    /// The recipient: an own post-quantum address (`sqf…`/`sqs…`), or `s…` for a claim made
+    /// before claims paid post-quantum keys.
     pub recipient_address: String,
-    /// The network fee, zat: `FEE_ZAT` from the wallet's YEC (a release), or `max(FEE_ZAT,
-    /// pqfeerate × size)` out of the coin (a move).
+    /// The network fee, zat, from the wallet's YEC.
     pub fee: i64,
     /// The fee inputs.
     pub inputs: Vec<Utxo>,
@@ -81,28 +59,8 @@ pub struct ReleaseBuild {
     pub fee_guard: super::terms::FeeGuard,
 }
 
-/// The post-quantum coin of a released residual that still waits to be moved: `spend_txid:0`
-/// paying `PQPKH(owner)`, released by this wallet (its txid known), not yet moved.
-pub fn pq_coin(row: &IntentRow) -> Option<(OutPoint, PqKeyId)> {
-    let owner = crate::pq::pqpkh_of(&row.recipient_script)?;
-    (row.role == super::claim::ROLE_RESIDUAL
-        && row.state == IntentState::Released
-        && row.spend_txid != [0; 32]
-        && row.pq_spend_txid == [0; 32])
-        .then_some((
-            OutPoint {
-                txid: row.spend_txid,
-                n: 0,
-            },
-            owner,
-        ))
-}
-
-/// Why an intent cannot be released (or its post-quantum coin moved) now.
+/// Why an intent cannot be released now.
 pub fn not_releasable(row: &IntentRow, tip: u64) -> Option<String> {
-    if pq_coin(row).is_some() {
-        return None;
-    }
     if !row.state.open() || row.state == IntentState::Releasing {
         return Some(format!(
             "intent-not-open: the intent is {}",
@@ -127,7 +85,7 @@ pub fn not_releasable(row: &IntentRow, tip: u64) -> Option<String> {
 /// node's own test reads every reference height a claim may cite, so its refusal
 /// (`intent-residual-held`) still stands where the two differ.
 pub fn residual_held(row: &IntentRow, vaults: &[VaultRow], tip: u64) -> Option<String> {
-    if pq_coin(row).is_some() || !row.state.open() {
+    if !row.state.open() {
         return None;
     }
     let v = vaults
@@ -175,9 +133,6 @@ pub fn build_release(
     if let Some(why) = residual_held(row, &wallet.store.vaults()?, tip) {
         return Err(WalletError::Other(why));
     }
-    if let Some((coin, owner)) = pq_coin(row) {
-        return build_pq_sweep(wallet, row, coin, &owner, tip, branch_id);
-    }
     let ip = vault::parse_intent(&row.intent_script).ok_or_else(|| {
         WalletError::Other("intent-malformed: the stored intent does not parse".into())
     })?;
@@ -186,19 +141,16 @@ pub fn build_release(
             "intent-recipient: the stored recipient is not the intent's".into(),
         ));
     }
-    // The recipient: an own P2PKH key (a claimant intent), or an own vault owner's PQPKH (the
-    // residual, quantum spec F-3): released the same way, its coin moved afterwards.
-    let recipient_address = if let Some(h) = script::p2pkh_hash(&row.recipient_script)
+    // The recipient: an own post-quantum key (the residual's owner, quantum spec F-3, or the
+    // claimant's [`super::claim::release_recipient`]), or an own P2PKH key (an older claim).
+    let recipient_address = if let Some(id) = crate::pq::pq_coin_of(&row.recipient_script)
+        .filter(|id| own_coin_key(wallet, id).ok().flatten().is_some())
+    {
+        crate::keys::encode_pq_yec(wallet.network, &id).unwrap_or_default()
+    } else if let Some(h) = script::p2pkh_hash(&row.recipient_script)
         .filter(|h| wallet.own_hashes().map(|o| o.contains(h)).unwrap_or(false))
     {
         crate::keys::encode_p2pkh(wallet.network, &h)
-    } else if let Some(id) = crate::pq::pqpkh_of(&row.recipient_script).filter(|id| {
-        wallet
-            .own_pq_owners()
-            .map(|o| o.contains_key(id))
-            .unwrap_or(false)
-    }) {
-        crate::keys::encode_pq_yellowback(wallet.network, &id).unwrap_or_default()
     } else {
         return Err(WalletError::Other(
             "intent-not-ours: the intent does not pay this wallet".into(),
@@ -271,7 +223,6 @@ pub fn build_release(
         &txid_hex(&txid),
     )?;
     Ok(ReleaseBuild {
-        kind: ReleaseKind::Release,
         intent: row.outpoint,
         value: row.value,
         recipient_address,
@@ -285,40 +236,6 @@ pub fn build_release(
     })
 }
 
-/// Move a released residual's post-quantum coin (`coin`, paying `PQPKH(owner)`) to an own fresh
-/// P2PKH change key: one input, signed by the owner's SLH-DSA key (7,938-byte scriptSig), one
-/// output of the coin's value less `max(FEE_ZAT, pqfeerate × size)` (the size is exact: one
-/// post-quantum input of a fixed size). The signature is checked before it leaves, and the
-/// scriptSig against the 9,000-byte relay limit.
-fn build_pq_sweep(
-    wallet: &Wallet,
-    row: &IntentRow,
-    coin: OutPoint,
-    owner: &PqKeyId,
-    tip: u64,
-    branch_id: u32,
-) -> Result<ReleaseBuild, WalletError> {
-    let paired = wallet.own_pq_owners()?.get(owner).copied().ok_or_else(|| {
-        WalletError::Other(
-            "intent-not-ours: the residual's owner is not a key of this wallet".into(),
-        )
-    })?;
-    let key = wallet
-        .pq_key_for_owner(owner, &paired)?
-        .ok_or_else(|| WalletError::Other("vault-not-owned: owner key missing".into()))?;
-    pq_move(
-        wallet,
-        row.outpoint,
-        coin,
-        row.value,
-        &row.recipient_script,
-        owner,
-        &CoinKey::Pq(key),
-        tip,
-        branch_id,
-    )
-}
-
 /// The key of an own post-quantum id: a vault owner (SLH-DSA, through its paired external key)
 /// or a Falcon YED holder.
 pub(crate) fn own_pq_key(
@@ -329,6 +246,15 @@ pub(crate) fn own_pq_key(
         return wallet.pq_key_for_owner(id, &paired);
     }
     wallet.falcon_key_for_id(id)
+}
+
+/// The external key hash an own post-quantum id is paired with (a vault owner's, or a Falcon
+/// holder's address row), as the sync records its outputs.
+fn own_pq_paired(wallet: &Wallet, id: &PqKeyId) -> Result<Option<[u8; 20]>, WalletError> {
+    if let Some(h) = wallet.own_pq_owners()?.get(id) {
+        return Ok(Some(*h));
+    }
+    Ok(wallet.own_falcon_holders()?.get(id).map(|r| r.hash160))
 }
 
 /// What signs an own plain post-quantum coin. A Bonsai key signs only through the wallet, which
@@ -416,326 +342,6 @@ fn sign_own_coin_with(
     Ok(())
 }
 
-/// The move of an own post-quantum coin the sync found (class `PQ_OWNED`: plain YEC at a vault
-/// owner's or a Falcon holder's `TX_PQPKH`, never a listed token, never exactly `TOKEN_VALUE`)
-/// to a fresh own P2PKH change key, its fee out of the coin. `intent` of the result is the coin.
-pub fn build_pq_coin_move(
-    wallet: &Wallet,
-    coin: &OutPoint,
-    tip: u64,
-    branch_id: u32,
-) -> Result<ReleaseBuild, WalletError> {
-    let u = wallet
-        .spendable_utxos()?
-        .into_iter()
-        .find(|u| u.outpoint == *coin)
-        .ok_or_else(|| {
-            WalletError::Other(format!(
-                "pq-coin-unknown: {} is not an unspent coin of this wallet",
-                coin.display()
-            ))
-        })?;
-    if u.class != coins::UtxoClass::PqOwned {
-        return Err(WalletError::Other(format!(
-            "pq-coin-class: {} is {}, not post-quantum YEC",
-            coin.display(),
-            u.class.as_str()
-        )));
-    }
-    let id = crate::pq::pq_coin_of(&u.script).ok_or_else(|| {
-        WalletError::Other(format!(
-            "pq-coin-script: {} is not a TX_PQPKH",
-            coin.display()
-        ))
-    })?;
-    let key = own_coin_key(wallet, &id)?.ok_or_else(|| {
-        WalletError::Other(format!(
-            "pq-coin-not-ours: no key of this wallet signs for {}",
-            coin.display()
-        ))
-    })?;
-    pq_move(
-        wallet, *coin, *coin, u.value, &u.script, &id, &key, tip, branch_id,
-    )
-}
-
-/// One post-quantum input `coin` (`value` zat, `script` its `TX_PQPKH`) to a fresh own P2PKH
-/// change key, signed by `key`, which is `owner`'s; `intent` names what the result is recorded under.
-#[allow(clippy::too_many_arguments)]
-fn pq_move(
-    wallet: &Wallet,
-    intent: OutPoint,
-    coin: OutPoint,
-    value_in: i64,
-    script_pubkey: &[u8],
-    owner: &PqKeyId,
-    key: &CoinKey,
-    tip: u64,
-    branch_id: u32,
-) -> Result<ReleaseBuild, WalletError> {
-    if matches!(key, CoinKey::Pq(k) if k.id() != *owner)
-        || crate::pq::pq_coin_of(script_pubkey) != Some(*owner)
-    {
-        return Err(WalletError::Other(
-            "the post-quantum key does not match the coin's script".into(),
-        ));
-    }
-    if owner.scheme == crate::pq::SCHEME_BONSAI {
-        wallet.bonsai_usable_after(tip)?;
-    }
-    let dest = wallet.change_address()?;
-    let mut tx = Transaction::new_v4();
-    tx.expiry_height = (tip as u32).saturating_add(TX_EXPIRY_DELTA);
-    tx.vin.push(TxIn::new(coin));
-    tx.vout.push(TxOut {
-        value: value_in,
-        script_pubkey: script::p2pkh_script(&dest.hash160),
-    });
-    let ss = crate::pq::plain_sig_pushes_size(owner.scheme)
-        .ok_or_else(|| WalletError::Other("the key's scheme is not registered".into()))?;
-    // At least the 6.20.0 line's ZIP-317 conventional fee (audit 04/N-1; as `CreateTransaction`
-    // on both node lines, outside the cap).
-    let priced_size = tx.size_with_script_sigs(&[ss])?;
-    let conventional = tx.zip317_conventional_fee(&[ss])?;
-    let fee = wallet.pq_terms().fee(priced_size).max(conventional);
-    let mut value = value_in - fee;
-    if value == TOKEN_VALUE {
-        value -= 1; // never a YEC output that looks like a token
-    }
-    if value < MIN_CHANGE {
-        return Err(WalletError::Other(format!(
-            "pq-coin-too-small: the coin ({value_in} zat) does not cover the {fee} zat fee of a post-quantum spend"
-        )));
-    }
-    tx.vout[0].value = value;
-    sign_own_coin(
-        wallet,
-        &mut tx,
-        0,
-        owner,
-        key,
-        script_pubkey,
-        value_in,
-        tip,
-        branch_id,
-    )?;
-    tx.check_script_sig_sizes()?;
-    let raw = tx.serialize()?;
-    let txid = tx.txid()?;
-    gate::check(gate::Path::PqSweep(coin), &raw, |op| {
-        wallet.store.utxo_class(op).ok().flatten()
-    })?;
-    gate::check_network(wallet.network, &raw)?;
-    // review YEW-REVIEW-4 M2: a plain post-quantum spend's fee, bounded and flagged
-    let fee_guard = wallet.guard_fee(
-        super::terms::FeeKind::Plain,
-        value_in - value,
-        priced_size.max(raw.len()),
-        conventional,
-        &txid_hex(&txid),
-    )?;
-    Ok(ReleaseBuild {
-        kind: ReleaseKind::PqSweep,
-        intent,
-        value,
-        recipient_address: dest.address_s.clone(),
-        fee: value_in - value,
-        inputs: Vec::new(),
-        change: 0,
-        expiry_height: tx.expiry_height,
-        raw,
-        txid,
-        fee_guard,
-    })
-}
-
-/// The move's broadcast: both gate layers on the named coin, the own output, the history row,
-/// the intent row's `pq_spend_txid`.
-async fn broadcast_pq_sweep(
-    wallet: &Wallet,
-    client: &mut CompactClient,
-    validator: &mut Validator,
-    p: &ReleaseBuild,
-    row: IntentRow,
-) -> Result<(String, Validation), WalletError> {
-    let coin = OutPoint {
-        txid: row.spend_txid,
-        n: 0,
-    };
-    gate::check_network(wallet.network, &p.raw)?;
-    let tx = gate::check_local(
-        validator,
-        gate::Path::PqSweep(coin),
-        &p.raw,
-        |op| wallet.store.utxo_class(op).ok().flatten(),
-        |_| None,
-    )?;
-    // layer 3 on the named coin, moved as plain YEC; its value and script are the intent row's
-    // (what build_pq_sweep signed over), compared with the release that created it
-    let named = TxOut {
-        value: row.value,
-        script_pubkey: row.recipient_script.clone(),
-    };
-    gate::confirm_provenance(
-        client,
-        gate::Path::PqSweep(coin),
-        &p.raw,
-        |op| wallet.store.utxo_class(op).ok().flatten(),
-        |op| {
-            if *op == coin {
-                Some(named.clone())
-            } else {
-                wallet.store.utxo_txout(op).ok().flatten()
-            }
-        },
-    )
-    .await?;
-    // the sync lists it as an own coin (`PQ_OWNED`)
-    let locked = Utxo {
-        outpoint: coin,
-        address: String::new(),
-        script: row.recipient_script.clone(),
-        value: row.value,
-        height: 0,
-        class: coins::UtxoClass::PqOwned,
-        cents: 0,
-    };
-    let original = row.clone();
-    let persist = || -> Result<(), WalletError> {
-        if let Some(h) = tx
-            .vout
-            .first()
-            .and_then(|o| script::p2pkh_hash(&o.script_pubkey))
-        {
-            wallet.store.mark_used(&h)?;
-            wallet.ensure_gap()?;
-            wallet
-                .store
-                .insert_own_output(&OutPoint { txid: p.txid, n: 0 }, p.value, &h)?;
-        }
-        wallet.store.upsert_history(&HistoryRow {
-            txid: p.txid,
-            height: 0,
-            yec_delta: p.value,
-            has_payload: false,
-            pending: true,
-            shielded: false,
-            yed_delta: 0,
-            kind: "pq_sweep".into(),
-            verdict: String::new(),
-            label: format!(
-                "moving {} from your vault-owner key",
-                crate::wallet::yec(p.value)
-            ),
-            labelled: false,
-        })?;
-        wallet.store.upsert_intent(&IntentRow {
-            pq_spend_txid: p.txid,
-            note: format!(
-                "moving the residual to your wallet ({} broadcast)",
-                &txid_hex(&p.txid)[..8]
-            ),
-            ..row
-        })?;
-        Ok(())
-    };
-    let validation = mint::send_recorded(
-        wallet,
-        &p.txid,
-        &p.raw,
-        p.expiry_height,
-        std::slice::from_ref(&locked),
-        persist,
-        || Ok(wallet.store.upsert_intent(&original)?),
-        mint::try_and_send(client, validator, &p.raw, &p.txid, 0),
-    )
-    .await?
-    .ok_or(gate::GateError::YellowbackAbsent)?;
-    Ok((txid_hex(&p.txid), validation))
-}
-
-/// The broadcast of a [`build_pq_coin_move`]: the coin still `PQ_OWNED` and unlocked, both gate
-/// layers on the named coin (the remote one must say `ok, burned 0`), then the coin locked
-/// until the move confirms or expires, the own output and the history row.
-async fn broadcast_pq_coin_move(
-    wallet: &Wallet,
-    client: &mut CompactClient,
-    validator: &mut Validator,
-    p: &ReleaseBuild,
-) -> Result<(String, Validation), WalletError> {
-    let coin = p.intent;
-    let u = wallet
-        .spendable_utxos()?
-        .into_iter()
-        .find(|u| u.outpoint == coin && u.class == coins::UtxoClass::PqOwned)
-        .ok_or_else(|| {
-            WalletError::Other(format!(
-                "pq-coin-unknown: {} is no longer an unspent post-quantum coin of this wallet",
-                coin.display()
-            ))
-        })?;
-    gate::check_network(wallet.network, &p.raw)?;
-    let tx = gate::check_local(
-        validator,
-        gate::Path::PqSweep(coin),
-        &p.raw,
-        |op| wallet.store.utxo_class(op).ok().flatten(),
-        |_| None,
-    )?;
-    // layer 3 on the named coin, moved as plain YEC
-    gate::confirm_provenance(
-        client,
-        gate::Path::PqSweep(coin),
-        &p.raw,
-        |op| wallet.store.utxo_class(op).ok().flatten(),
-        |op| wallet.store.utxo_txout(op).ok().flatten(),
-    )
-    .await?;
-    let persist = || -> Result<(), WalletError> {
-        if let Some(h) = tx
-            .vout
-            .first()
-            .and_then(|o| script::p2pkh_hash(&o.script_pubkey))
-        {
-            wallet.store.mark_used(&h)?;
-            wallet.ensure_gap()?;
-            wallet
-                .store
-                .insert_own_output(&OutPoint { txid: p.txid, n: 0 }, p.value, &h)?;
-        }
-        wallet.store.upsert_history(&HistoryRow {
-            txid: p.txid,
-            height: 0,
-            yec_delta: -p.fee,
-            has_payload: false,
-            pending: true,
-            shielded: false,
-            yed_delta: 0,
-            kind: "pq_sweep".into(),
-            verdict: String::new(),
-            label: format!(
-                "moving {} from your post-quantum address",
-                crate::wallet::yec(p.value)
-            ),
-            labelled: false,
-        })?;
-        Ok(())
-    };
-    let validation = mint::send_recorded(
-        wallet,
-        &p.txid,
-        &p.raw,
-        p.expiry_height,
-        std::slice::from_ref(&u),
-        persist,
-        || Ok(()),
-        mint::try_and_send(client, validator, &p.raw, &p.txid, 0),
-    )
-    .await?
-    .ok_or(gate::GateError::YellowbackAbsent)?;
-    Ok((txid_hex(&p.txid), validation))
-}
-
 /// Both gate layers, broadcast, locks, the history row; the intent row to `Releasing`.
 pub async fn broadcast(
     wallet: &Wallet,
@@ -746,21 +352,13 @@ pub async fn broadcast(
 ) -> Result<(String, Validation), WalletError> {
     // YEW-PORT-6 item 2: a flagged fee is never confirmed by the normal button
     super::terms::require_ack(&p.fee_guard, accept_unusual_fee)?;
-    let row = match wallet.store.intent(&p.intent)? {
-        Some(r) => r,
-        None if p.kind == ReleaseKind::PqSweep => {
-            return broadcast_pq_coin_move(wallet, client, validator, p).await
-        }
-        None => {
-            return Err(WalletError::Other(
-                "intent-unknown: not an intent of this wallet".into(),
-            ))
-        }
-    };
-    if p.kind == ReleaseKind::PqSweep {
-        return broadcast_pq_sweep(wallet, client, validator, p, row).await;
-    }
-    let to_pq = crate::pq::pqpkh_of(&row.recipient_script).is_some();
+    let row = wallet
+        .store
+        .intent(&p.intent)?
+        .ok_or_else(|| WalletError::Other("intent-unknown: not an intent of this wallet".into()))?;
+    // vout[0]'s own post-quantum key, by the external key it is paired with.
+    let pq_paired = crate::pq::pq_coin_of(&row.recipient_script)
+        .and_then(|id| own_pq_paired(wallet, &id).ok().flatten());
     let tx = gate::check_local(
         validator,
         gate::Path::IntentRelease(p.intent),
@@ -781,7 +379,8 @@ pub async fn broadcast(
     let persist = || -> Result<(), WalletError> {
         // vout[0] pays the intent's own recipient; vout[1] (if any) is the change key peeked at build.
         for (n, o) in tx.vout.iter().enumerate() {
-            if let Some(h) = script::p2pkh_hash(&o.script_pubkey) {
+            let h = script::p2pkh_hash(&o.script_pubkey).or(if n == 0 { pq_paired } else { None });
+            if let Some(h) = h {
                 if n == 1 {
                     wallet.store.mark_used(&h)?;
                     wallet.ensure_gap()?;
@@ -800,8 +399,7 @@ pub async fn broadcast(
         wallet.store.upsert_history(&HistoryRow {
             txid: p.txid,
             height: 0,
-            // A residual paid to the owner's PQPKH is not spendable YEC until it is moved.
-            yec_delta: if to_pq { 0 } else { p.value } + p.change - spent,
+            yec_delta: p.value + p.change - spent,
             has_payload: false,
             pending: true,
             shielded: false,
@@ -846,7 +444,6 @@ pub async fn broadcast(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::FEE_ZAT;
 
     fn row(height: u64, state: IntentState) -> IntentRow {
         IntentRow {
@@ -946,11 +543,10 @@ mod tests {
         assert!(vault::bip68_ok(100, 10, 110) && !vault::bip68_ok(100, 10, 109));
     }
 
-    /// Quantum spec F-3: the residual pays `PQPKH(owner)`; once released by this wallet, the
-    /// same row builds the move of that coin into the wallet, signed with the owner's SLH-DSA key
-    /// (verified), priced by its exact size, gated by name; a non-owned or unreleased row cannot.
+    /// The owner's residual pays `PQPKH(owner)` (quantum spec F-3) and stays there: its release
+    /// pays that own key, and a released row is not releasable again (Send spends the coin).
     #[test]
-    fn residual_pq_coin_moves_into_the_wallet() {
+    fn residual_is_released_to_the_owner_key() {
         const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let seed = crate::keys::seed_from_mnemonic(PHRASE, "").unwrap();
         let w = Wallet::from_parts(
@@ -961,178 +557,28 @@ mod tests {
         )
         .unwrap();
         let owner = w.pq_owner_id(0);
-        let pqpkh = crate::pq::pqpkh_script(&owner).unwrap();
         let mut r = IntentRow {
             role: super::super::claim::ROLE_RESIDUAL.into(),
-            recipient_script: pqpkh.clone(),
+            recipient_script: crate::pq::pqpkh_script(&owner).unwrap(),
             value: 5_000_000,
-            ..row(100, IntentState::Pending)
+            ..row(100, IntentState::Released)
         };
-        // Pending: a release (the intent itself), not a move.
-        assert!(pq_coin(&r).is_none());
-        // Released by this wallet: the coin is spend_txid:0, and the row is actionable again.
-        r.state = IntentState::Released;
         r.spend_txid = [0xab; 32];
-        assert_eq!(
-            pq_coin(&r),
-            Some((
-                OutPoint {
-                    txid: [0xab; 32],
-                    n: 0
-                },
-                owner
-            ))
-        );
-        assert!(not_releasable(&r, 500).is_none());
-        let b = build_release(&w, &r, 500, 0x6d5b_7a31).unwrap();
-        assert_eq!(b.kind, ReleaseKind::PqSweep);
-        assert!(b.inputs.is_empty());
-        let (tx, _) = Transaction::parse(&b.raw).unwrap();
-        assert_eq!(tx.vin.len(), 1);
-        assert_eq!(tx.vin[0].prevout.txid, [0xab; 32]);
-        assert_eq!(tx.vin[0].script_sig.len(), 7_938);
-        assert_eq!(b.fee, 5_000_000 - tx.vout[0].value);
-        // 1x the relay floor: the size fee is under the flat 1,000 (C-5), but the 7,981 vin bytes
-        // are 54 ZIP-317 actions, so the 6.20.0 conventional fee, 27,000, is paid (04/N-1).
-        assert_eq!(b.fee, 27_000);
-        assert_eq!(b.fee, tx.zip317_conventional_fee(&[7_938]).unwrap());
-        assert!(b.raw.len() > 8_000);
-        assert!(b.recipient_address.starts_with("sm"));
-        // In flight, released by another party (no txid), or another wallet's owner: no move.
-        let mut moving = r.clone();
-        moving.pq_spend_txid = [1; 32];
-        assert!(pq_coin(&moving).is_none() && not_releasable(&moving, 500).is_some());
-        let mut by_other = r.clone();
-        by_other.spend_txid = [0; 32];
-        assert!(pq_coin(&by_other).is_none());
-        let mut foreign = r.clone();
+        assert!(not_releasable(&r, 500).is_some());
+        assert!(build_release(&w, &r, 500, 0x6d5b_7a31)
+            .unwrap_err()
+            .to_string()
+            .starts_with("intent-not-open"));
+        let mut foreign = IntentRow {
+            state: IntentState::Pending,
+            ..r.clone()
+        };
         foreign.recipient_script = crate::pq::pqpkh_script(&crate::pq::PqKeyId {
             scheme: 1,
             hash: [9; 32],
         })
         .unwrap();
-        assert!(build_release(&w, &foreign, 500, 0x6d5b_7a31)
-            .unwrap_err()
-            .to_string()
-            .starts_with("intent-not-ours"));
-        // A coin too small for the fee is refused.
-        let mut tiny = r.clone();
-        tiny.value = FEE_ZAT + MIN_CHANGE - 1;
-        assert!(build_release(&w, &tiny, 500, 0x6d5b_7a31)
-            .unwrap_err()
-            .to_string()
-            .starts_with("pq-coin-too-small"));
-        // The gate takes the named coin only, alone.
-        assert!(gate::check(
-            gate::Path::PqSweep(OutPoint {
-                txid: [0xab; 32],
-                n: 0
-            }),
-            &b.raw,
-            |_| None
-        )
-        .is_ok());
-        assert!(gate::check(
-            gate::Path::PqSweep(OutPoint {
-                txid: [0xac; 32],
-                n: 0
-            }),
-            &b.raw,
-            |_| None
-        )
-        .is_err());
-    }
-
-    /// The sync's `PQ_OWNED` rows (lightwalletd-dd q/pqaddr): plain YEC at a Falcon holder's
-    /// `sq…` form or at a vault owner's key, moved one coin at a time through `release_preview`;
-    /// a HELD (token-marked) or locked coin, or one no own key signs, is never moved.
-    #[test]
-    fn own_pq_coins_move_into_the_wallet() {
-        use crate::coins::{Utxo, UtxoClass};
-        const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let seed = crate::keys::seed_from_mnemonic(PHRASE, "").unwrap();
-        let mut w = Wallet::from_parts(
-            crate::store::Store::open_in_memory().unwrap(),
-            crate::params::Network::Regtest,
-            &seed,
-            None,
-        )
-        .unwrap();
-        let first = w.addresses().unwrap()[0].clone();
-        let falcon = w.falcon_holder_id(&first).unwrap();
-        let owner = w.pq_owner_id(0);
-        let stranger = crate::pq::PqKeyId {
-            scheme: 2,
-            hash: [9; 32],
-        };
-        let op = |n| OutPoint {
-            txid: [0xc0; 32],
-            n,
-        };
-        let pq_row = |n, id: &crate::pq::PqKeyId, value, class| Utxo {
-            outpoint: op(n),
-            address: crate::keys::encode_pq_yec(w.network, id).unwrap(),
-            script: crate::pq::pqpkh_script(id).unwrap(),
-            value,
-            height: 300 + n as u64,
-            class,
-            cents: 0,
-        };
-        w.store
-            .replace_utxos(&[
-                pq_row(0, &falcon, 150_000_000, UtxoClass::PqOwned),
-                pq_row(1, &owner, 4_000_000, UtxoClass::PqOwned),
-                pq_row(2, &falcon, 77_777, UtxoClass::Held),
-                pq_row(3, &stranger, 9_000_000, UtxoClass::PqOwned),
-            ])
-            .unwrap();
-        let b = w.balances().unwrap();
-        assert_eq!(b.yec_pq_zat, 163_000_000);
-        assert_eq!((b.yec_zat, b.yec_reserved_zat), (0, 0));
-        assert_eq!(b.pq_coins, vec![op(0), op(1), op(3)]);
-
-        // The Falcon holder's coin: one 1,577-byte Falcon scriptSig, the fee out of the coin.
-        let f = w.release_preview(&op(0), 500, 0x6d5b_7a31).unwrap();
-        assert_eq!((f.kind, f.intent), (ReleaseKind::PqSweep, op(0)));
-        let (tx, _) = Transaction::parse(&f.raw).unwrap();
-        assert_eq!(tx.vin.len(), 1);
-        assert_eq!(tx.vin[0].prevout, op(0));
-        assert_eq!(tx.vin[0].script_sig.len(), 1_577);
-        assert_eq!(tx.vout.len(), 1);
-        assert_eq!(f.value + f.fee, 150_000_000);
-        // audit 04/N-1: a Falcon input is 1,620 vin bytes, 11 ZIP-317 actions, so the
-        // conventional 5,500 zat is the fee (above the 1,000 flat and the relay-rate size fee).
-        assert_eq!(tx.zip317_conventional_fee(&[1_577]).unwrap(), 5_500);
-        assert!(w.pq_terms().fee(f.raw.len()) < 5_500);
-        assert_eq!(f.fee, 5_500);
-        let to = script::p2pkh_hash(&tx.vout[0].script_pubkey).unwrap();
-        assert!(w.own_hashes().unwrap().contains(&to));
-        assert!(gate::check(gate::Path::PqSweep(op(0)), &f.raw, |_| None).is_ok());
-        // The vault owner's coin: one 7,938-byte SLH-DSA scriptSig.
-        let o = w.release_preview(&op(1), 500, 0x6d5b_7a31).unwrap();
-        let (tx, _) = Transaction::parse(&o.raw).unwrap();
-        assert_eq!(tx.vin[0].script_sig.len(), 7_938);
-        assert_eq!(o.value + o.fee, 4_000_000);
-        // A token-marked (HELD) coin is not post-quantum YEC; a stranger's key signs nothing here.
-        let held = build_pq_coin_move(&w, &op(2), 500, 0x6d5b_7a31).unwrap_err();
-        assert!(held.to_string().starts_with("pq-coin-class"), "{held}");
-        assert!(w
-            .release_preview(&op(2), 500, 0x6d5b_7a31)
-            .unwrap_err()
-            .to_string()
-            .starts_with("intent-unknown"));
-        let foreign = build_pq_coin_move(&w, &op(3), 500, 0x6d5b_7a31).unwrap_err();
-        assert!(
-            foreign.to_string().starts_with("pq-coin-not-ours"),
-            "{foreign}"
-        );
-        // A coin being moved (locked) is not offered again.
-        w.store.lock(&op(0), "spent-by:x", 524).unwrap();
-        assert!(build_pq_coin_move(&w, &op(0), 500, 0x6d5b_7a31)
-            .unwrap_err()
-            .to_string()
-            .starts_with("pq-coin-unknown"));
-        assert_eq!(w.balances().unwrap().pq_coins, vec![op(1), op(3)]);
+        assert!(build_release(&w, &foreign, 500, 0x6d5b_7a31).is_err());
     }
 
     /// A signature is checked before it leaves, whatever the scheme: one bit wrong in it, or the
@@ -1174,112 +620,5 @@ mod tests {
                 assert_eq!(e.to_string(), text, "scheme {}", id.scheme);
             }
         }
-    }
-
-    /// `pq_move` signs only with the owner's key and only for the owner's script.
-    #[test]
-    fn a_coin_move_needs_the_owners_key_and_script() {
-        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let seed = crate::keys::seed_from_mnemonic(phrase, "").unwrap();
-        let store = crate::store::Store::open_in_memory().unwrap();
-        let w = Wallet::from_parts(store, crate::params::Network::Regtest, &seed, None).unwrap();
-        let (owner, other) = (w.pq_owner_id(0), w.pq_owner_id(1));
-        let key = |id: &PqKeyId| own_coin_key(&w, id).unwrap().unwrap();
-        let script = |id: &PqKeyId| crate::pq::pqpkh_script(id).unwrap();
-        let coin = OutPoint {
-            txid: [0xc2; 32],
-            n: 0,
-        };
-        let go = |spk: &[u8], owner: &PqKeyId, key: &CoinKey| {
-            pq_move(&w, coin, coin, 4_000_000, spk, owner, key, 500, 0x6d5b_7a31)
-        };
-        go(&script(&owner), &owner, &key(&owner)).unwrap();
-        let mismatch = "the post-quantum key does not match the coin's script";
-        // the key of another id
-        let e = go(&script(&owner), &owner, &key(&other)).unwrap_err();
-        assert_eq!(e.to_string(), mismatch);
-        // the script of another id, and no post-quantum script at all
-        for spk in [script(&other), script::p2pkh_script(&[5; 20])] {
-            let e = go(&spk, &owner, &key(&owner)).unwrap_err();
-            assert_eq!(e.to_string(), mismatch);
-        }
-    }
-
-    /// A Bonsai coin is moved like the others: 7,902 bytes of scriptSig, the fee of that size, one
-    /// counted signature; none before the key's history was read.
-    #[test]
-    fn a_bonsai_coin_is_moved() {
-        use crate::coins::{Utxo, UtxoClass};
-        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let seed = crate::keys::seed_from_mnemonic(phrase, "").unwrap();
-        let store = crate::store::Store::open_in_memory().unwrap();
-        let mut w =
-            Wallet::from_parts(store, crate::params::Network::Regtest, &seed, None).unwrap();
-        w.set_regtest_bonsai_height(Some(501)).unwrap();
-        let id = w.bonsai_key_id(0).unwrap();
-        let coin = OutPoint {
-            txid: [0xc0; 32],
-            n: 0,
-        };
-        let row = Utxo {
-            outpoint: coin,
-            address: w.bonsai_address(0).unwrap(),
-            script: crate::pq::pqpkh_script(&id).unwrap(),
-            value: 4_000_000,
-            height: 300,
-            class: UtxoClass::PqOwned,
-            cents: 0,
-        };
-        w.store.replace_utxos(std::slice::from_ref(&row)).unwrap();
-        let split = w.balances().unwrap().yec_pq_by_scheme;
-        assert_eq!((split.scheme(3), split.pq_total()), (4_000_000, 4_000_000));
-        let e = build_pq_coin_move(&w, &coin, 500, 0x6d5b_7a31).unwrap_err();
-        assert!(e.to_string().contains("no signature counter"), "{e}");
-        // not before Bonsai's first block, and that is said before the coin is looked at closer:
-        // one too small for its fee
-        let dust = Utxo {
-            outpoint: OutPoint {
-                txid: [0xc1; 32],
-                n: 0,
-            },
-            value: 2_000,
-            ..row.clone()
-        };
-        w.store.replace_utxos(&[row.clone(), dust.clone()]).unwrap();
-        let small = build_pq_coin_move(&w, &dust.outpoint, 500, 0x6d5b_7a31).unwrap_err();
-        assert!(
-            small.to_string().starts_with("pq-coin-too-small"),
-            "{small}"
-        );
-        for early in [(dust.outpoint, 499), (coin, 499), (coin, 0)] {
-            let e = build_pq_coin_move(&w, &early.0, early.1, 0x6d5b_7a31).unwrap_err();
-            assert!(e.to_string().contains("from block 501 on"), "{e}");
-        }
-        w.set_regtest_bonsai_height(None).unwrap();
-        let e = build_pq_coin_move(&w, &dust.outpoint, 500, 0x6d5b_7a31).unwrap_err();
-        assert!(
-            e.to_string().contains("cannot be used on this network"),
-            "{e}"
-        );
-        w.set_regtest_bonsai_height(Some(501)).unwrap();
-        w.store.replace_utxos(std::slice::from_ref(&row)).unwrap();
-        assert_eq!(w.store.pq_sig_counter(&id).unwrap(), None);
-        let start = w.start_bonsai_counter(&id, &[]).unwrap().used;
-        let m = build_pq_coin_move(&w, &coin, 500, 0x6d5b_7a31).unwrap();
-        assert_eq!(
-            w.store.pq_sig_counter(&id).unwrap().unwrap().used,
-            start + 1
-        );
-        let (tx, _) = Transaction::parse(&m.raw).unwrap();
-        assert_eq!(tx.vin[0].script_sig.len(), 7_902);
-        assert_eq!(m.value + m.fee, 4_000_000);
-        // 7,945 bytes of input: 53 ZIP-317 actions
-        let want = w.pq_terms().fee(m.raw.len()).max(53 * 500);
-        assert_eq!(m.fee, want);
-        let (sig, pk) = crate::pq::parse_pqpkh_script_sig(&tx.vin[0].script_sig).unwrap();
-        let digest = tx
-            .sighash(0, &row.script, row.value, 1, 0x6d5b_7a31)
-            .unwrap();
-        assert_eq!(crate::bonsai::verify(&pk, &sig[..7_812], &digest), Ok(true));
     }
 }

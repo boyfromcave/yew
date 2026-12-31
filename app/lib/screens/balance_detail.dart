@@ -14,7 +14,6 @@ import '../state/app_scope.dart';
 import '../theme.dart';
 import '../widgets/balance_places.dart';
 import 'keys.dart';
-import 'release.dart';
 
 class BalanceDetailScreen extends StatelessWidget {
   const BalanceDetailScreen({super.key, required this.shared, required this.bonsaiKeys, required this.showBonsaiKeys});
@@ -78,14 +77,6 @@ class BalanceDetailScreen extends StatelessWidget {
           ],
           if (shared || b.yecMultisigZat > 0)
             line(const Key('yec-pq-multisig'), placeIcon(BalancePlace.shared), 'Shared address', b.yecMultisigZat),
-          if (b.yecPqZat > 0 && b.pqCoins.isNotEmpty)
-            InkWell(
-              key: const Key('pq-yec'),
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute<void>(builder: (_) => ReleaseScreen.pqCoin(coin: b.pqCoins.first)),
-              ),
-              child: note('Tap to move ${formatYec(b.yecPqZat)} YEC from your quantum-safe addresses to your wallet'),
-            ),
           line(const Key('yec-private'), placeIcon(BalancePlace.private), 'Private (Sapling)', b.yecShieldedZat),
           if (app.noDepositActive) note('Receives from private (Sapling) addresses only', const Key('private-no-deposit')),
           if (privateNote != null) note(privateNote, const Key('private-note')),

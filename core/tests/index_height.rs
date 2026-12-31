@@ -3957,94 +3957,71 @@ async fn a_void_release_at_the_server() {
     }
 }
 
-/// The release of a claim's intent or of an owner's residual, the move of a released residual's
-/// coin, and the move of any own post-quantum coin: nothing is burned, and the wallet's coins are
-/// locked for it before the server has it.
+/// The release of a claim's intent (to an own post-quantum key, or to a P2PKH key for a claim
+/// made before claims paid post-quantum keys) or of an owner's residual: nothing is burned, and
+/// the wallet's coins are locked for it before the server has it.
 #[tokio::test]
 async fn a_release_at_the_server() {
-    use yew_core::build::release::{self, ReleaseKind};
+    use yew_core::build::release;
     use yew_core::store::IntentRow;
-    for way in ["claimant", "residual", "residual's coin", "coin"] {
+    for way in ["claimant", "older claimant", "residual"] {
         // the cents the node finds burned, the send's answer
         for (burned, send) in [(0, Ok(0)), (0, Err(4)), (7, Ok(0))] {
             let case = format!("{way}, burned {burned}, send {send:?}");
             let (mut w, mut c, chain) = wallet(100, true).await;
-            // the coin at the vault owner's key: the output of a release
-            let coin = pay_pq(&w, 0, 5 * YEC);
-            let mut txs = vec![(101, pay(&w, 1, 5 * YEC, &[]))];
-            if way.ends_with("coin") {
-                txs = vec![(101, coin.clone())];
-            }
-            chain.lock().unwrap().txs = txs;
+            // an own post-quantum key: the vault owner's
+            let pq = pay_pq(&w, 0, 5 * YEC);
+            chain.lock().unwrap().txs = vec![(101, pay(&w, 1, 5 * YEC, &[]))];
             at(&chain, 102, 102);
             run(&mut w, &mut c).await;
             let recipient = match way {
-                "claimant" => script::p2pkh_script(&w.addresses().unwrap()[2].hash160),
-                _ => coin.vout[0].script_pubkey.clone(),
+                "older claimant" => script::p2pkh_script(&w.addresses().unwrap()[2].hash160),
+                _ => pq.vout[0].script_pubkey.clone(),
             };
             let vault = yew_core::keys::unhex(&vault_at(&w, 9).script_pub_key).unwrap();
             let terms = yew_core::vault::parse_vault(&vault).unwrap();
             let intent = yew_core::vault::intent_for(&terms, &vault, &recipient);
-            let moved = way == "residual's coin";
             let row = IntentRow {
                 outpoint: OutPoint {
                     txid: [8; 32],
                     n: 0,
                 },
                 vault_txid: [9; 32],
-                role: String::from(if way == "claimant" { way } else { "residual" }),
+                role: String::from(if way == "residual" { way } else { "claimant" }),
                 value: 5 * YEC,
-                recipient_script: recipient,
+                recipient_script: recipient.clone(),
                 intent_script: yew_core::vault::build_intent(&intent).unwrap(),
                 delay: intent.delay,
                 height: 90,
-                state: match moved {
-                    true => IntentState::Released,
-                    false => IntentState::Pending,
-                },
-                spend_txid: if moved { out(&coin).txid } else { [0; 32] },
+                state: IntentState::Pending,
+                spend_txid: [0; 32],
                 pq_spend_txid: [0; 32],
                 note: String::new(),
                 refund: Default::default(),
             };
-            let named = if way == "coin" {
-                out(&coin)
-            } else {
-                w.store.upsert_intent(&row).unwrap();
-                row.outpoint
-            };
+            w.store.upsert_intent(&row).unwrap();
             {
                 let mut c = chain.lock().unwrap();
                 (c.send, c.dry_burned, c.node) = (Some(send), burned, 102);
                 c.methods.clear();
             }
             let mut v = validator(&chain, true).await;
-            let p = w.release_preview(&named, 102, VAULT_BRANCH).unwrap();
-            let kind = match way.ends_with("coin") {
-                true => ReleaseKind::PqSweep,
-                false => ReleaseKind::Release,
-            };
-            assert_eq!(p.kind, kind, "{case}");
+            let p = w.release_preview(&row.outpoint, 102, VAULT_BRANCH).unwrap();
+            let t = Transaction::parse(&p.raw).unwrap().0;
+            assert_eq!(t.vout[0].script_pubkey, recipient, "{case}");
             let r = release::broadcast(&w, &mut c, &mut v, &p, None).await;
             let e = r.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
             assert_eq!(r.is_ok(), burned == 0 && send == Ok(0), "{case}: {e}");
             assert_eq!(sent(&chain), burned == 0, "{case}: {e}");
             // all but the intent, which is not a coin of this wallet
-            let t = Transaction::parse(&p.raw).unwrap().0;
             let inputs: Vec<OutPoint> = (t.vin.iter().map(|i| i.prevout))
                 .filter(|o| *o != row.outpoint)
                 .collect();
             recorded(&w, &inputs, p.expiry_height, &case);
             assert!(w.spendable_utxos().unwrap().is_empty(), "{case}");
-            if way != "coin" {
-                let now = w.store.intent(&row.outpoint).unwrap().unwrap();
-                let (state, spend, pq_spend) = match moved {
-                    true => (IntentState::Released, row.spend_txid, p.txid),
-                    false => (IntentState::Releasing, p.txid, [0; 32]),
-                };
-                assert_eq!(now.state, state, "{case}");
-                assert_eq!((now.spend_txid, now.pq_spend_txid), (spend, pq_spend));
-            }
+            let now = w.store.intent(&row.outpoint).unwrap().unwrap();
+            assert_eq!(now.state, IntentState::Releasing, "{case}");
+            assert_eq!((now.spend_txid, now.pq_spend_txid), (p.txid, [0; 32]));
         }
     }
 }

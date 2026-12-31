@@ -123,7 +123,7 @@ void main() {
     expect((tester.widget(find.byKey(const Key('server-behind')).last) as Text).data, h.api.behindNote);
   });
 
-  testWidgets('YEC at an own post-quantum address shows apart from the balance and moves to the wallet', (tester) async {
+  testWidgets('YEC at an own post-quantum address shows apart from the balance, with no move', (tester) async {
     final h = Harness(withWallet: true);
     final coin = '${'c0' * 32}:0';
     h.api.balancesAnswer = Balances(
@@ -150,17 +150,9 @@ void main() {
     // beta2 D-8: its scheme's row
     expect((tester.widget(find.byKey(const Key('yec-pq-slh'))) as Text).data, '1.50000000 YEC');
     expect((tester.widget(find.byKey(const Key('yec-pq-falcon'))) as Text).data, '0.00000000 YEC');
-    expect(find.text('Tap to move 1.50000000 YEC from your quantum-safe addresses to your wallet'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('pq-yec')));
-    await tester.pumpAndSettle();
-    expect(h.api.calls, contains('releasePreview $coin'));
-    expect(find.text('Move to wallet'), findsOneWidget);
-    expect(find.text('1.49997000 YEC'), findsOneWidget);
-    expect(find.text('0.00003000 YEC (out of the coin, priced by size)'), findsOneWidget);
-    expect(find.text('Coin'), findsOneWidget);
-    await tester.longPress(find.byKey(const Key('slide-to-confirm')));
-    await tester.pumpAndSettle();
-    expect(h.api.calls, contains('releaseConfirm rl-$coin'));
+    expect(find.textContaining('move it'), findsNothing);
+    expect(find.textContaining('to your wallet'), findsNothing);
+    expect(find.byKey(const Key('pq-yec')), findsNothing);
   });
 
   Balances split({int public = 0, int private = 0, int falcon = 0, int slh = 0, int bonsai = 0, int shared = 0, int yedCents = 0}) => Balances(

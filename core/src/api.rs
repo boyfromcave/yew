@@ -364,10 +364,10 @@ pub struct Balances {
     /// Scanned to the tip: private sending is available ("sending available at 100%").
     pub shielded_sendable: bool,
     /// YEC at the wallet's own post-quantum keys (class `PQ_OWNED`: a payment to a Falcon
-    /// holder's `sq…` form, a vault owner's residual), zat. In neither YEC balance: no P2PKH
-    /// path spends it; [`release_preview`] of a coin in [`Balances::pq_coins`] moves it.
+    /// holder's `sq…` form, a vault owner's residual, a claim's release), zat. In neither YEC
+    /// balance; Send spends it ([`pq_sources`]).
     pub yec_pq_zat: i64,
-    /// The `PQ_OWNED` coins not already being moved, `txid:n`, oldest first.
+    /// The unlocked `PQ_OWNED` coins, `txid:n`, oldest first.
     pub pq_coins: Vec<String>,
     /// [`Balances::yec_pq_zat`] at SLH-DSA-SHA2-128s keys (`sqs…`, the vault owners), zat
     /// (beta2 D-8: balances by type; the split of `build::any_to_any::TypeSplit`).
@@ -1031,8 +1031,8 @@ pub struct ClaimIntent {
     pub role: String,
     /// The intent's value, zat (what the release pays).
     pub value_zat: i64,
-    /// `PENDING`, `RELEASING`, `RELEASED`, `CANCELLED` or `SWEPT` (a residual's post-quantum
-    /// coin moved to the wallet).
+    /// `PENDING`, `RELEASING`, `RELEASED`, `CANCELLED` or `SWEPT` (a residual coin an older
+    /// build moved).
     pub state: String,
     /// The height the claim confirmed at, 0 while unconfirmed.
     pub height: i64,
@@ -1040,12 +1040,8 @@ pub struct ClaimIntent {
     pub release_height: i64,
     /// Blocks until then (0 once reached).
     pub blocks_until_release: i64,
-    /// The release can be built now — or, with [`ClaimIntent::pq_move`], the move.
+    /// The release can be built now.
     pub releasable: bool,
-    /// The residual was released to the vault owner's post-quantum key (quantum spec F-3) and
-    /// [`release_preview`] now builds the move of that coin into the wallet (one ~8 KB
-    /// post-quantum spend; its size-priced fee comes out of the coin).
-    pub pq_move: bool,
     /// The attestor set cancelled the claim: the collateral went back into the vault and the
     /// claim's burn came back as YED to [`ClaimIntent::refund_address`] (CAN-1, U-24 revised); the
     /// claim's YEC fees did not.
@@ -1071,23 +1067,19 @@ pub struct ClaimIntent {
     pub note: String,
 }
 
-/// [`release_preview`]: the signed RELEASE (or post-quantum move) waiting for [`release_confirm`].
+/// [`release_preview`]: the signed RELEASE waiting for [`release_confirm`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleasePreview {
     /// Pass to [`release_confirm`].
     pub preview_id: String,
-    /// `release`, or `pq_move` (a released residual's post-quantum coin, or any own
-    /// post-quantum coin of [`Balances::pq_coins`], into the wallet).
-    pub kind: String,
-    /// The intent released (or the post-quantum coin moved), `txid:n`.
+    /// The intent released, `txid:n`.
     pub intent: String,
     /// What the recipient receives, zat.
     pub value_zat: i64,
-    /// The address it pays: an own `s…` key, or (a residual's release) the vault owner's
-    /// 53-character post-quantum address.
+    /// The address it pays: an own post-quantum address (`sqf…`/`sqs…`), or an own `s…` key for
+    /// a claim made before claims paid post-quantum keys.
     pub recipient_address: String,
-    /// The network fee, zat: from the wallet's YEC (a release), or out of the coin, priced by
-    /// size (a move: `max(1,000, pqfeerate × size)`).
+    /// The network fee, zat, from the wallet's YEC.
     pub fee_zat: i64,
     /// The txid the broadcast will have.
     pub txid: String,
@@ -3765,7 +3757,6 @@ fn claim_intent_of(
             (rh as i64 - (tip as i64 + 1)).max(0)
         },
         releasable: crate::build::release::not_releasable(i, tip).is_none() && held.is_none(),
-        pq_move: crate::build::release::pq_coin(i).is_some(),
         cancelled: i.state == crate::store::IntentState::Cancelled,
         refund_cents: i.refund.cents as i64,
         refund_address: refund_addr,
@@ -4238,11 +4229,6 @@ pub fn release_preview(intent: String) -> Result<ReleasePreview, YewError> {
             let id = txid_hex(&p.txid);
             let out = ReleasePreview {
                 preview_id: id.clone(),
-                kind: match p.kind {
-                    crate::build::release::ReleaseKind::Release => "release",
-                    crate::build::release::ReleaseKind::PqSweep => "pq_move",
-                }
-                .into(),
                 intent: format!("{}:{}", txid_hex(&p.intent.txid), p.intent.n),
                 value_zat: p.value,
                 recipient_address: p.recipient_address.clone(),
