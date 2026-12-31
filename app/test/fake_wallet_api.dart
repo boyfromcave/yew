@@ -29,7 +29,7 @@ const fakeBonsai = 'rqbBonsai8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y';
 const fakeMultisig = 'rqkShared8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y';
 const fakeCosigner = 'rqfCosigner6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y';
 const fakeCosigner2 = 'rqfCosignerTwo8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8vy';
-const fakeCheckCode = '0593 6834 1513 6416';
+const fakeCheckCode = 'JJ02-AGP9-QXWA-14WD-SXEP';
 const multisigSaveFirst = 'Save the account file. Your recovery phrase alone cannot restore this address.';
 
 FeatureInfo feature(String name, FeatureState state, [int? height]) => FeatureInfo(name: name, state: state, height: height);

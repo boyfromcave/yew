@@ -28,6 +28,8 @@ pub const POLICY_TAG: &[u8; 16] = b"YcashPQMultisig1";
 pub const SIGNER_PUSHES_SIZE: usize = 672 + 903;
 /// The tag in front of a policy hash when its check code is made.
 pub const CHECK_CODE_TAG: &[u8; 21] = b"YcashPQMultisigCheck1";
+/// The bits of a check code.
+pub const CHECK_CODE_BITS: u32 = 100;
 /// The longest account record read. The longest one written is about 1,100 bytes.
 pub const MAX_RECORD_SIZE: usize = 8_192;
 
@@ -294,18 +296,29 @@ impl MultisigPolicy {
         h.finalize().into()
     }
 
-    /// The check code the key holders compare before they use the address: 16 digits in four
-    /// groups, from the policy hash, so the same for everyone with the same k and keys and
-    /// different for any other k or key set (about 53 bits).
+    /// The check code the key holders compare before they use the address: the first
+    /// [`CHECK_CODE_BITS`] bits of SHA-256(tag ‖ policy hash) as 20 Crockford base32 characters in
+    /// five groups of four. The same for everyone with the same k and keys, another one for any
+    /// other k or key set. 100 bits: a key hash needs no key behind it to stand in a policy, so a
+    /// second policy with the same code costs only hashes, about 2^100 of them.
     pub fn check_code(&self) -> String {
         use sha2::Digest;
+        const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
         let mut h = sha2::Sha256::new();
         h.update(CHECK_CODE_TAG);
         h.update(self.hash());
         let d: [u8; 32] = h.finalize().into();
-        let v = u64::from_be_bytes(d[..8].try_into().expect("8 bytes")) % 10_000_000_000_000_000;
-        let digits = format!("{v:016}");
-        [&digits[..4], &digits[4..8], &digits[8..12], &digits[12..]].join(" ")
+        let mut top = [0u8; 16];
+        top.copy_from_slice(&d[..16]);
+        let bits = u128::from_be_bytes(top) >> (128 - CHECK_CODE_BITS);
+        let chars: Vec<u8> = (0..CHECK_CODE_BITS / 5)
+            .rev()
+            .map(|i| ALPHABET[((bits >> (5 * i)) & 31) as usize])
+            .collect();
+        let groups: Vec<&str> = (chars.chunks(4))
+            .map(|g| std::str::from_utf8(g).expect("ASCII"))
+            .collect();
+        groups.join("-")
     }
 
     /// The output script.
@@ -528,31 +541,51 @@ mod tests {
         }
     }
 
-    /// The check code is one of k and the key set: any order of the keys gives the same code, any
-    /// other k or key another one; and it is a pinned value, so a wallet of another version shows
-    /// the same digits.
+    /// The check code is one of k and the key set: 100 bits as 20 Crockford base32 characters in
+    /// five groups; any order of the keys gives the same code, any other k, n or key another one;
+    /// and it is a pinned value, so a wallet of another version shows the same characters.
     #[test]
     fn check_codes() {
+        use sha2::Digest;
+        const ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
         let key = |b: u8| [b; 32];
         let p = MultisigPolicy::new(2, &[key(1), key(2), key(3)]).unwrap();
         let code = p.check_code();
-        assert_eq!(code.len(), 19);
-        assert!(code
-            .split(' ')
-            .all(|g| g.len() == 4 && g.bytes().all(|c| c.is_ascii_digit())));
+        let groups: Vec<&str> = code.split('-').collect();
+        assert_eq!(groups.len(), 5);
+        assert!(groups
+            .iter()
+            .all(|g| g.len() == 4 && g.chars().all(|c| ALPHABET.contains(c))));
+        // 20 characters of 5 bits: exactly the first 100 bits of the digest, none dropped
+        assert_eq!(CHECK_CODE_BITS, 100);
+        let mut h = sha2::Sha256::new();
+        h.update(CHECK_CODE_TAG);
+        h.update(p.hash());
+        let d: [u8; 32] = h.finalize().into();
+        let decoded = (code.chars().filter(|c| *c != '-'))
+            .fold(0u128, |v, c| (v << 5) | ALPHABET.find(c).unwrap() as u128);
+        let mut top = [0u8; 16];
+        top.copy_from_slice(&d[..16]);
+        assert_eq!(decoded, u128::from_be_bytes(top) >> 28);
         let shuffled = MultisigPolicy::new(2, &[key(3), key(1), key(2)]).unwrap();
         assert_eq!(shuffled.check_code(), code);
-        let others = [
+        // another k, another n, any one key changed
+        let mut others = vec![
             MultisigPolicy::new(1, &[key(1), key(2), key(3)]).unwrap(),
             MultisigPolicy::new(3, &[key(1), key(2), key(3)]).unwrap(),
-            MultisigPolicy::new(2, &[key(1), key(2), key(4)]).unwrap(),
             MultisigPolicy::new(2, &[key(1), key(2), key(3), key(4)]).unwrap(),
             MultisigPolicy::new(2, &[key(1), key(2)]).unwrap(),
         ];
-        for o in &others {
-            assert_ne!(o.check_code(), code);
+        for changed in 0..3 {
+            let mut keys = [key(1), key(2), key(3)];
+            keys[changed][31] ^= 1;
+            others.push(MultisigPolicy::new(2, &keys).unwrap());
         }
-        assert_eq!(code, "0593 6834 1513 6416");
+        let mut seen = std::collections::HashSet::from([code.clone()]);
+        for o in &others {
+            assert!(seen.insert(o.check_code()), "{}", o.check_code());
+        }
+        assert_eq!(code, "JJ02-AGP9-QXWA-14WD-SXEP");
     }
 
     #[test]

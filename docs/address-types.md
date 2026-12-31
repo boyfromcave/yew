@@ -320,9 +320,10 @@ lower fee shows.
   signed by one, passed on and signed by the next, and sent by whoever holds it once k have
   signed. `multisig_my_key` gives the same key code until a shared address uses it.
   **Check before use.** Whoever builds the address could add a key, lower k or leave a key out.
-  So each wallet shows the address's check code (`MultisigPolicy::check_code`: 16 digits from
-  SHA-256 of "YcashPQMultisigCheck1" and the policy hash, the same wherever k and the keys are the
-  same), marks its own key in the list, and offers the account file (and with it the address)
+  So each wallet shows the address's check code (`MultisigPolicy::check_code`: the first 100 bits
+  of SHA-256 of "YcashPQMultisigCheck1" and the policy hash, as 20 Crockford base32 characters in
+  five groups of four, such as `JJ02-AGP9-QXWA-14WD-SXEP`; the same wherever k and the keys are
+  the same, and 100 bits because a second address with the same code costs only hashes), marks its own key in the list, and offers the account file (and with it the address)
   only after three ticks: every key holder read out the same code, there are n people with one
   key each, and k is the agreed number. With all three the address is exactly one key per member
   with the agreed k. A file without this wallet's key is refused; watching an address without a

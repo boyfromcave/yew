@@ -83,8 +83,12 @@ class _CheckCode extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text('Check code', style: t.labelMedium),
-        SelectableText(code, key: const Key('ms-code'), style: t.headlineSmall),
-        Text('The same on the phone of every key holder of this address.', style: t.bodySmall),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: SelectableText(code, key: const Key('ms-code'), maxLines: 1, style: t.headlineSmall),
+        ),
+        Text('The same on the phone of every key holder of this address. Compare all five groups.', style: t.bodySmall),
       ],
     );
   }
