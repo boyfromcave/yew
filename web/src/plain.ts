@@ -130,3 +130,19 @@ export const SHARED_SAVE_FIRST = "Save the account file. Your recovery phrase al
 export const BONSAI_LABEL = "Bonsai (test networks only)";
 export function sharedTitle(k: number, n: number): string { return `Shared address (${k} of ${n})`; }
 export function sharedRule(k: number, n: number): string { return `${k} of the ${n} key holders must sign`; }
+
+/** Shared addresses, how it works (the app's sharedSteps, yew #130). */
+export const SHARED_INTRO = "Money that several people control together. No one can spend it alone.";
+export const SHARED_STEPS = [
+  "Each person uses their own device and their own wallet. No secret ever leaves a device: no recovery phrase, no private key.",
+  "Everyone taps \"Show my key code\" and posts the code to the group. It is public: nobody can spend with it.",
+  "Everyone adds all the codes and chooses how many must sign, for example 2 of 3. The same codes give the same address in every wallet. Or one person does it and sends the others the account file to join.",
+  "Every wallet shows a check code. Compare it on a call, and count the keys: one per person. Same code, right count: it is the address you agreed on.",
+  "To pay, one person makes the payment and signs it, then passes it on. When enough have signed, whoever holds it taps Send.",
+];
+export const SHARED_NO_SERVER = "You pass codes and files to each other yourselves, in any message app. They hold no secret, but anyone with the account file can see the balance.";
+export const NO_KEY_REFUSAL = "This wallet holds none of the keys of this shared address.";
+export const NO_KEY_HELP = "Your key code is not in this address. If you are meant to sign, do not use it and do not pay to it: ask the group to set it up again with your code.";
+export const MY_KEY_NOTE = "Post this code to the group. It is public: nobody can spend with it, and it is not an address to pay to.";
+export const CHECK_CODE_NOTE = "The same in the wallet of every key holder of this address. Compare all five groups.";
+export const TEST_FIRST = "First time? Pay a small amount in and pay it out again before you send real money.";

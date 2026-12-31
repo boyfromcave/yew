@@ -2441,6 +2441,10 @@ fn multisig_infos(w: &Wallet) -> Result<Vec<dto::MultisigAccountInfo>, JsValue> 
                 .map(|i| a.policy.key_address(w.network, i))
                 .collect(),
             own_key: a.own_key.map(|k| k.index()),
+            own_place: yew_core::multisig_send::own_place(w, &a)
+                .map_err(wallet_err)?
+                .map(|p| p as u32),
+            check_code: a.policy.check_code(),
             balance_zat: dto::amt(a.balance),
             locked_zat: dto::amt(a.locked),
             coins: a.coins as u32,
@@ -2634,6 +2638,20 @@ pub fn multisig_new_key() -> Result<JsValue, JsValue> {
     with_session_sync(|s| {
         let (key, address) =
             yew_core::multisig_send::new_cosigner_key(&s.wallet).map_err(wallet_err)?;
+        to_js(&dto::CosignerKeyInfo {
+            index: key.index(),
+            address,
+        })
+    })
+}
+
+/// The co-signer key to give out now: the same one until a shared address uses it
+/// (`api::multisig_my_key`).
+#[wasm_bindgen]
+pub fn multisig_my_key() -> Result<JsValue, JsValue> {
+    with_session_sync(|s| {
+        let (key, address) =
+            yew_core::multisig_send::current_cosigner_key(&s.wallet).map_err(wallet_err)?;
         to_js(&dto::CosignerKeyInfo {
             index: key.index(),
             address,

@@ -1191,6 +1191,10 @@ pub struct MultisigAccountInfo {
     pub label: String,
     pub key_addresses: Vec<String>,
     pub own_key: Option<u32>,
+    /// The place of the own key in `key_addresses`.
+    pub own_place: Option<u32>,
+    /// The check code the key holders compare (`MultisigPolicy::check_code`).
+    pub check_code: String,
     pub balance_zat: String,
     pub locked_zat: String,
     pub coins: u32,

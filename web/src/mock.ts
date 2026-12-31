@@ -21,6 +21,8 @@ const PQ_SLH = "rqs1MockSlhAddress000000000000000000000000000000000000";
 export const MOCK_BONSAI = "rqb1MockBonsaiAddress000000000000000000000000000000000";
 export const MOCK_COSIGNER = "rqf1MockCosignerKey00000000000000000000000000000000000";
 export const MOCK_OTHER_KEYS = ["rqf1MockOtherKeyOne000000000000000000000000000000000", "rqf1MockOtherKeyTwo000000000000000000000000000000000"];
+/** The check code of the mock's shared address (the core's pinned vector, `multisig::tests::check_codes`). */
+export const MOCK_CHECK_CODE = "JJ02-AGP9-QXWA-14WD-SXEP";
 export const MOCK_MULTISIG = "rqk1MockSharedAddress0000000000000000000000000000000000";
 const ACCOUNT_FILE = "yew-mock-account:";
 const PAYMENT_FILE = "yew-mock-payment:";
@@ -458,7 +460,7 @@ export class MockCore implements Core {
   private savedFiles = new Set<string>();
   private ms(code: string, detail: string): Error { return new Error(`build: ${code}: ${detail}`); }
   private accountInfo(saved: boolean, label: string): MultisigAccountInfo {
-    return { id: "ab".repeat(32), address: saved ? MOCK_MULTISIG : "", saved, k: 2, n: 3, label, keyAddresses: [MOCK_COSIGNER, ...MOCK_OTHER_KEYS], ownKey: 0, balanceZat: "300000000", lockedZat: "0", coins: 1 };
+    return { id: "ab".repeat(32), address: saved ? MOCK_MULTISIG : "", saved, k: 2, n: 3, label, keyAddresses: [MOCK_COSIGNER, ...MOCK_OTHER_KEYS], ownKey: 0, ownPlace: 0, checkCode: MOCK_CHECK_CODE, balanceZat: "300000000", lockedZat: "0", coins: 1 };
   }
   private draftOf(p: MockPayment, checked: boolean): MultisigDraftInfo {
     return {
@@ -486,6 +488,7 @@ export class MockCore implements Core {
   }
   pq_features() { return this.step(() => { this.need(); return mockFeatures(this.tip, this.featureHeight); }); }
   bonsai_keys() { return this.step(() => { this.need(); return this.bonsaiKeyRows.map((k) => ({ ...k })); }); }
+  multisig_my_key() { return this.step((): CosignerKeyInfo => { this.need(); return { index: 0, address: MOCK_COSIGNER }; }); }
   multisig_new_key() { return this.step((): CosignerKeyInfo => { this.need(); return { index: 0, address: MOCK_COSIGNER }; }); }
   multisig_create(k: number, keys: string[], label: string) {
     return this.step(() => {
@@ -504,7 +507,7 @@ export class MockCore implements Core {
       this.need();
       if (!record.trim().startsWith(ACCOUNT_FILE)) throw this.ms("pqmultisig-record-mismatch", "not an account file");
       if (!record.includes(MOCK_COSIGNER) && !watchOnly) throw this.ms("pqmultisig-no-key", "this wallet has none of the keys");
-      const a = { ...this.accountInfo(this.savedFiles.has("ab".repeat(32)), label), ownKey: record.includes(MOCK_COSIGNER) ? 0 : null };
+      const a = { ...this.accountInfo(this.savedFiles.has("ab".repeat(32)), label), ownKey: record.includes(MOCK_COSIGNER) ? 0 : null, ownPlace: record.includes(MOCK_COSIGNER) ? 0 : null };
       this.accountRows = [a]; return { ...a };
     });
   }

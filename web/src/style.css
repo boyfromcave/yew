@@ -58,3 +58,9 @@ button.pick.on { border: 2px solid var(--yed); }
 .ratings { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; margin-top: 4px; }
 .rating span { color: var(--yed); letter-spacing: 2px; }
 .small.error { color: var(--danger); }
+/* yew #130/#132 parity: the check code read out, the ticks, a payment's next step, the top bar's lock */
+.checkcode { font-family: ui-monospace, Menlo, monospace; font-size: 22px; font-weight: 700; letter-spacing: 1px; margin: 4px 0; overflow-wrap: anywhere; }
+label.tick { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; }
+p.status { font-weight: 600; }
+header.top button.lock { margin-left: 12px; padding: 4px 10px; }
+span.badge[data-network-badge] { display: inline-block; margin-bottom: 8px; color: var(--danger); border-color: var(--danger); font-weight: 700; }

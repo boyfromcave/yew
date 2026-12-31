@@ -6,6 +6,7 @@ import { Vm } from "./base";
 import type { WalletMeta } from "../keystore";
 import { storeDirOf } from "../keystore";
 import { downloadSource, mirrorBase } from "../plain";
+import { DEFAULT_AUTO_LOCK_SECONDS, autoLockSecondsOf } from "./lock";
 import { type DownloadResult, STARTING, downloadParamsFiles } from "./params";
 export interface SettingsState {
   params: ParamsStatus | null; fetching: ParamsProgress | null; wif: string; error: string; status: string;
@@ -13,6 +14,8 @@ export interface SettingsState {
   wifFor: string;
   /** The Source field as typed (`mirrorBase` checks it); "" = this page's own server, `/sapling-params/`. */
   paramsSource: string;
+  /** Seconds hidden before the wallet locks itself (Settings → Auto-lock; 0 = at once). */
+  autoLockSeconds: number;
 }
 export interface Forgettable { forget(): Promise<void>; updateMeta?(patch: Partial<WalletMeta>): Promise<void> }
 export class SettingsVm extends Vm<SettingsState> {
@@ -21,7 +24,7 @@ export class SettingsVm extends Vm<SettingsState> {
   private link: string;
   /** `hosted`: a hosted build, which fetches the proving files from its own site only (no mirror). */
   constructor(private core: Core, private keystore: Forgettable, paramsSource = "", private network = "regtest", private hosted = false) {
-    super({ params: null, fetching: null, wif: "", wifFor: "", error: "", status: "", paramsSource: hosted ? "" : paramsSource });
+    super({ params: null, fetching: null, wif: "", wifFor: "", error: "", status: "", paramsSource: hosted ? "" : paramsSource, autoLockSeconds: DEFAULT_AUTO_LOCK_SECONDS });
     this.link = hosted ? "" : paramsSource.trim();
   }
   /** `fresh`: whether the answer is still wanted; a stale call's error is dropped like its answer (beta3 review). */
@@ -47,6 +50,15 @@ export class SettingsVm extends Vm<SettingsState> {
    *  this visit, and the kept one stays as it is. `kept`: as read from the browser's storage. */
   restoreMirror(kept?: unknown) {
     if (!this.hosted && !this.link) this.set({ paramsSource: typeof kept === "string" ? kept : "" });
+  }
+  /** Called with the new grace period when Auto-lock changes (main.ts: the AutoLock). */
+  onAutoLock?: (seconds: number) => void;
+  /** On opening the wallet: the kept grace period, else 1 minute. */
+  restoreAutoLock(kept?: unknown) { const s = autoLockSecondsOf(kept); this.set({ autoLockSeconds: s }); this.onAutoLock?.(s); }
+  async setAutoLock(seconds: number) {
+    const s = autoLockSecondsOf(seconds);
+    this.set({ autoLockSeconds: s }); this.onAutoLock?.(s);
+    await this.keystore.updateMeta?.({ autoLockSeconds: s }).catch(() => {}); // this visit still has it
   }
   async fetchParams(): Promise<DownloadResult> {
     if (this.state.fetching) return "failed";
