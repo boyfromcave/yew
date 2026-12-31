@@ -4696,6 +4696,11 @@ pub struct MultisigAccountInfo {
     pub key_addresses: Vec<String>,
     /// This wallet's own key in it; `None`: watch-only.
     pub own_key: Option<u32>,
+    /// The place of that key in `key_addresses`.
+    pub own_place: Option<u32>,
+    /// The check code of k and the keys (`MultisigPolicy::check_code`): the same in every wallet
+    /// that follows this address. The key holders compare it before they use the address.
+    pub check_code: String,
     /// Its confirmed coins, zat (post-quantum; in no spendable total).
     pub balance_zat: i64,
     /// The part a payment under way spends, zat.
@@ -4803,6 +4808,10 @@ fn multisig_infos(w: &Wallet) -> Result<Vec<MultisigAccountInfo>, YewError> {
                 .map(|i| a.policy.key_address(w.network, i))
                 .collect(),
             own_key: a.own_key.map(|k| k.index()),
+            own_place: crate::multisig_send::own_place(w, &a)
+                .map_err(refusal)?
+                .map(|p| p as u32),
+            check_code: a.policy.check_code(),
             balance_zat: a.balance,
             locked_zat: a.locked,
             coins: a.coins as u32,
@@ -4824,6 +4833,19 @@ fn account_by_id(w: &Wallet, id: &str) -> Result<crate::multisig_send::MultisigA
 pub fn multisig_new_key() -> Result<CosignerKeyInfo, YewError> {
     with_open(|o| {
         let (key, address) = crate::multisig_send::new_cosigner_key(&o.wallet).map_err(refusal)?;
+        Ok(CosignerKeyInfo {
+            index: key.index(),
+            address,
+        })
+    })
+}
+
+/// The co-signer key to give out now: the same one until a shared address uses it, then a new
+/// one (`multisig_send::current_cosigner_key`).
+pub fn multisig_my_key() -> Result<CosignerKeyInfo, YewError> {
+    with_open(|o| {
+        let (key, address) =
+            crate::multisig_send::current_cosigner_key(&o.wallet).map_err(refusal)?;
         Ok(CosignerKeyInfo {
             index: key.index(),
             address,
@@ -6594,6 +6616,15 @@ mod tests {
         assert!(!a.saved && a.address.is_empty());
         assert_eq!((a.k, a.n, a.own_key), (2, 3, Some(0)));
         assert_eq!(a.key_addresses.len(), 3);
+        // the place of the own key in the list, and the code every member sees
+        assert_eq!(a.key_addresses[a.own_place.unwrap() as usize], keys[0]);
+        assert_eq!(a.check_code, policy.check_code());
+        for other in &ws[1..] {
+            crate::multisig_send::import_account(other, &record, &Default::default()).unwrap();
+            let b = &multisig_infos(other).unwrap()[0];
+            assert_eq!(b.check_code, a.check_code);
+            assert_ne!(b.own_place, a.own_place);
+        }
         w.store.set_meta(&saved_key(&a.id), "1").unwrap();
         let a = &multisig_infos(w).unwrap()[0];
         assert!(a.saved);

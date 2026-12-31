@@ -280,6 +280,9 @@ abstract class WalletApi {
   /// A new co-signer key: give its `sqf…` address to the other key holders.
   Future<CosignerKeyInfo> multisigNewKey();
 
+  /// The key code to give out now: the same one until a shared address uses it, then a new one.
+  Future<CosignerKeyInfo> multisigMyKey();
+
   /// Make a k-of-n shared address from `sqf…` keys (one of them the wallet's own) and follow it.
   Future<MultisigAccountInfo> multisigCreate({required int k, required List<String> keys, required String label});
 

@@ -482,6 +482,11 @@ Future<List<BonsaiKeyInfo>> bonsaiKeys() =>
 Future<CosignerKeyInfo> multisigNewKey() =>
     RustLib.instance.api.crateApiMultisigNewKey();
 
+/// The co-signer key to give out now: the same one until a shared address uses it, then a new
+/// one (`multisig_send::current_cosigner_key`).
+Future<CosignerKeyInfo> multisigMyKey() =>
+    RustLib.instance.api.crateApiMultisigMyKey();
+
 /// Make the account file of a `k` of `keys.len()` shared address and follow it. The wallet's own
 /// key must be one of `keys`. The address stays hidden until the file was saved
 /// ([`multisig_export`], then [`multisig_file_saved`]).
@@ -2194,6 +2199,13 @@ class MultisigAccountInfo {
   /// This wallet's own key in it; `None`: watch-only.
   final int? ownKey;
 
+  /// The place of that key in `key_addresses`.
+  final int? ownPlace;
+
+  /// The check code of k and the keys (`MultisigPolicy::check_code`): the same in every wallet
+  /// that follows this address. The key holders compare it before they use the address.
+  final String checkCode;
+
   /// Its confirmed coins, zat (post-quantum; in no spendable total).
   final PlatformInt64 balanceZat;
 
@@ -2212,6 +2224,8 @@ class MultisigAccountInfo {
     required this.label,
     required this.keyAddresses,
     this.ownKey,
+    this.ownPlace,
+    required this.checkCode,
     required this.balanceZat,
     required this.lockedZat,
     required this.coins,
@@ -2227,6 +2241,8 @@ class MultisigAccountInfo {
       label.hashCode ^
       keyAddresses.hashCode ^
       ownKey.hashCode ^
+      ownPlace.hashCode ^
+      checkCode.hashCode ^
       balanceZat.hashCode ^
       lockedZat.hashCode ^
       coins.hashCode;
@@ -2244,6 +2260,8 @@ class MultisigAccountInfo {
           label == other.label &&
           keyAddresses == other.keyAddresses &&
           ownKey == other.ownKey &&
+          ownPlace == other.ownPlace &&
+          checkCode == other.checkCode &&
           balanceZat == other.balanceZat &&
           lockedZat == other.lockedZat &&
           coins == other.coins;

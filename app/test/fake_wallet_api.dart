@@ -29,6 +29,7 @@ const fakeBonsai = 'rqbBonsai8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y';
 const fakeMultisig = 'rqkShared8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y';
 const fakeCosigner = 'rqfCosigner6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y';
 const fakeCosigner2 = 'rqfCosignerTwo8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8v6y8vy';
+const fakeCheckCode = 'JJ02-AGP9-QXWA-14WD-SXEP';
 const multisigSaveFirst = 'Save the account file. Your recovery phrase alone cannot restore this address.';
 
 FeatureInfo feature(String name, FeatureState state, [int? height]) => FeatureInfo(name: name, state: state, height: height);
@@ -967,6 +968,8 @@ class FakeWalletApi implements WalletApi {
     label: label,
     keyAddresses: const [fakeCosigner, fakeCosigner2, fakePqFalcon],
     ownKey: 0,
+    ownPlace: 0,
+    checkCode: fakeCheckCode,
     balanceZat: 300000000,
     lockedZat: 0,
     coins: 2,
@@ -1025,6 +1028,12 @@ class FakeWalletApi implements WalletApi {
   }
 
   @override
+  Future<CosignerKeyInfo> multisigMyKey() async {
+    calls.add('multisig.myKey');
+    return const CosignerKeyInfo(index: 0, address: fakeCosigner);
+  }
+
+  @override
   Future<MultisigAccountInfo> multisigCreate({required int k, required List<String> keys, required String label}) async {
     _msFail('create');
     calls.add('multisig.create $k ${keys.length}');
@@ -1036,6 +1045,7 @@ class FakeWalletApi implements WalletApi {
   @override
   Future<MultisigAccountInfo> multisigJoin({required String record, required String label, required bool watchOnly}) async {
     _msFail('join');
+    calls.add('multisig.join ${watchOnly ? 'view' : 'holder'}');
     final a = _account(saved: false, label: label);
     msAccounts = [a];
     return a;

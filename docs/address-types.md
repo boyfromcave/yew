@@ -312,6 +312,24 @@ lower fee shows.
 - **Shared address.** Each key holder makes a co-signer key (its own `sqf…` address, never a
   receive key) and gives that address to the others, by QR code or text. The account file and the
   payment files travel as files (share sheet, file open and save). Only the core reads them. The
+  app (`app/lib/screens/multisig/`) says "key code" for the co-signer key's address (public: a
+  hash of the key that signs; no secret leaves a phone) and shows the steps on the list screen:
+  each person has a wallet of their own and posts their key code to the group; anyone builds the
+  address from the codes and k (the keys are sorted, so the same codes give the same address in
+  every wallet), or joins with the account file of someone who did; a payment is started and
+  signed by one, passed on and signed by the next, and sent by whoever holds it once k have
+  signed. `multisig_my_key` gives the same key code until a shared address uses it.
+  **Check before use.** Whoever builds the address could add a key, lower k or leave a key out.
+  So each wallet shows the address's check code (`MultisigPolicy::check_code`: the first 100 bits
+  of SHA-256 of "YcashPQMultisigCheck1" and the policy hash, as 20 Crockford base32 characters in
+  five groups of four, such as `JJ02-AGP9-QXWA-14WD-SXEP`; the same wherever k and the keys are
+  the same, and 100 bits because a second address with the same code costs only hashes), marks its own key in the list, and offers the account file (and with it the address)
+  only after three ticks: every key holder read out the same code, there are n people with one
+  key each, and k is the agreed number. With all three the address is exactly one key per member
+  with the agreed k. A file without this wallet's key is refused; watching an address without a
+  key is a separate entry, never a tick while joining. Each payment shows one status line with
+  the next step ("1 of 2 signed, 1 more needed. Copy the payment and send it to a key holder who has
+  not signed yet." / "2 of 2 signed. Ready: tap Send."). The
   shared address is shown only after its account file was saved: "Save the account file. Your
   recovery phrase alone cannot restore this address." A co-signer sees every recipient, the change,
   the fee, the coins and the expiry, all computed from the transaction, and can sign only after the
