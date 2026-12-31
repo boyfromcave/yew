@@ -56,7 +56,7 @@ class AddressType {
   /// Only the single-key post-quantum types are rated.
   final AddressRating? rating;
 
-  /// The sentence under the ratings.
+  /// The sentence under the QR code of the chosen type.
   final String? sentence;
 }
 
@@ -73,42 +73,41 @@ const List<AddressType> addressTypes = [
   AddressType(
     kind: ReceiveKind.pqFalcon,
     name: 'Falcon',
-    line: 'Post-quantum. Small spends, low fees. For everyday use.',
+    line: 'Quantum-safe. Low fees. For everyday use.',
     signatureBytes: 666,
     publicKeyBytes: 897,
     rating: AddressRating(lowFees: 3, security: 2, keyCare: 2),
-    sentence: 'The smallest and cheapest to spend; your device adds fresh randomness to every signature.',
+    sentence: 'Cheapest to spend. Each signature uses fresh randomness.',
   ),
   AddressType(
     kind: ReceiveKind.pqSlh,
     name: 'SLH-DSA',
-    line: 'Post-quantum, hash-based. The conservative choice for long-term holding. Larger fees, slower signing.',
+    line: 'Quantum-safe. Most cautious. Higher fees.',
     signatureBytes: 7856,
     publicKeyBytes: 32,
     rating: AddressRating(lowFees: 1, security: 3, keyCare: 3),
-    sentence: 'The most conservative security, resting on hash functions alone, with the largest spends and fees.',
+    sentence: 'Rests on hash functions alone. Largest fees.',
   ),
   AddressType(
     kind: ReceiveKind.pqBonsai,
     name: 'Bonsai',
-    line: 'Test networks only. Post-quantum, hash-based, with a signature budget.',
+    line: 'Quantum-safe. Test networks only.',
     signatureBytes: 7812,
     publicKeyBytes: 40,
     signatureBudget: 2097152,
     rating: AddressRating(lowFees: 1, security: 2, keyCare: 1),
-    sentence: 'As large to spend as SLH-DSA; each key has a budget of about 2 million signatures, kept by a counter in this wallet, so never copy the wallet to a second device.',
+    sentence: 'Fees like SLH-DSA. Limited signatures: never copy this wallet to a second device.',
   ),
-  AddressType(kind: ReceiveKind.multisig, name: 'Shared address', line: 'k of n key holders must sign.'),
-  AddressType(kind: ReceiveKind.shielded, name: 'Private', line: 'Sapling. Hidden amounts and addresses.'),
-  AddressType(kind: ReceiveKind.transparent, name: 'Legacy', line: 'Transparent. For older wallets and exchanges. Not post-quantum.'),
-  AddressType(kind: ReceiveKind.yed, name: 'YED', line: 'Your Yellowback (YED) address.'),
+  AddressType(kind: ReceiveKind.multisig, name: 'Shared address', line: 'Several people must sign.'),
+  AddressType(kind: ReceiveKind.shielded, name: 'Private', line: 'Hides amounts and addresses.'),
+  AddressType(kind: ReceiveKind.transparent, name: 'Older address', line: 'For older wallets and exchanges.'),
+  AddressType(kind: ReceiveKind.yed, name: 'YED', line: 'For YED.'),
 ];
 
 AddressType addressTypeOf(ReceiveKind kind) => addressTypes.firstWhere((t) => t.kind == kind);
 
 /// The D5 note of the Private row where Sapling no-deposit has a height.
-String saplingNoDepositNote(int height) =>
-    'From block $height this address receives only from other private (Sapling) addresses: Sapling-to-Sapling payments are still accepted. Payments from public or post-quantum addresses are refused by the network.';
+String saplingNoDepositNote(int height) => 'From block $height: receives from private addresses only.';
 
 /// `2097152` as `2,097,152`.
 String groupThousands(int n) => n.toString().replaceAllMapped(RegExp(r'\B(?=(\d{3})+$)'), (_) => ',');

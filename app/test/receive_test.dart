@@ -154,16 +154,14 @@ void main() {
     final note = find.descendant(of: find.byKey(const Key('receive-row-shielded')), matching: find.byKey(const Key('sapling-no-deposit-note')));
     expect(note, findsOneWidget);
     final text = tester.widget<Text>(note).data!;
-    expect(text, contains('From block 536224'));
-    expect(text, contains('Sapling-to-Sapling payments are still accepted'));
-    expect(text, contains('Payments from public or post-quantum addresses are refused by the network.'));
+    expect(text, 'From block 536224: receives from private addresses only.');
     await choose(tester, ReceiveKind.shielded);
     expect(find.text(fakeZ), findsOneWidget);
     expect(find.byKey(const Key('qr-text')), findsOneWidget);
   });
 
   // P2.4 (D4).
-  testWidgets('Bonsai active: third row, directly after Falcon and SLH-DSA, with its signatures left; the full budget for an unused key', (tester) async {
+  testWidgets('Bonsai active: third row, directly after Falcon and SLH-DSA; no signature count for an unused key', (tester) async {
     final h = Harness(withWallet: true, network: NetworkId.testnet);
     h.api.networkFeaturesAnswer = fastTestnetFeatures(543210);
     h.api.features = featuresOn;
@@ -171,8 +169,8 @@ void main() {
     await openReceive(tester);
     expect(rowOrder(tester).take(3), ['pqFalcon', 'pqSlh', 'pqBonsai']);
     expect(find.text('More'), findsNothing);
-    // no key has signed: the full budget
-    expect(find.descendant(of: find.byKey(const Key('receive-row-pqBonsai')), matching: find.text('2,097,152 of 2,097,152 signatures left')), findsOneWidget);
+    // no key has signed: no count, no warning
+    expect(find.descendant(of: find.byKey(const Key('receive-row-pqBonsai')), matching: find.textContaining('signatures')), findsNothing);
     expect(find.byKey(const Key('bonsai-low')), findsNothing);
     await choose(tester, ReceiveKind.pqBonsai);
     expect(find.text(fakeBonsai), findsOneWidget);
@@ -180,21 +178,19 @@ void main() {
     expect(find.byKey(const Key('shared-signature-note')), findsOneWidget);
   });
 
-  testWidgets('Bonsai shows the signatures left of its key from bonsaiKeys(), and warns below 10 %', (tester) async {
+  testWidgets('Bonsai warns from its key in bonsaiKeys() only below 50 % of its signatures left', (tester) async {
     final h = Harness(withWallet: true, network: NetworkId.testnet);
     h.api.networkFeaturesAnswer = fastTestnetFeatures(543210);
     h.api.features = featuresOn;
     h.api.bonsaiKeysAnswer = const [BonsaiKeyInfo(index: 0, address: fakeBonsai, signaturesUsed: 12, signaturesLeft: 2097140, signatureLimit: 2097152)];
     await h.pump(tester);
     await openReceive(tester);
-    expect(find.text('2,097,140 of 2,097,152 signatures left'), findsOneWidget);
     expect(find.byKey(const Key('bonsai-low')), findsNothing);
     Navigator.of(tester.element(find.byKey(const Key('receive-picker')))).pop();
     await tester.pumpAndSettle();
     h.api.bonsaiKeysAnswer = const [BonsaiKeyInfo(index: 0, address: fakeBonsai, signaturesUsed: 1900000, signaturesLeft: 197152, signatureLimit: 2097152)];
     await openReceive(tester);
-    expect(find.text('197,152 of 2,097,152 signatures left'), findsOneWidget);
-    expect(find.byKey(const Key('bonsai-low')), findsOneWidget);
+    expect(tester.widget<Text>(find.byKey(const Key('bonsai-low'))).data, 'Few signatures left (197,152). Use a new address.');
   });
 
   testWidgets('mainnet lists no Bonsai even if the features say it is active', (tester) async {
@@ -231,7 +227,7 @@ void main() {
 
   // The ratings: one table (lib/address_types.dart), pinned here with the published sizes
   // (ycash-pq-paperwallet docs/address-schemes.md; ycashd doc/pqready.md).
-  testWidgets('each post-quantum row shows the ratings and sentence of the one table', (tester) async {
+  testWidgets('each post-quantum row shows the ratings and one short line of the one table; the sentence under its QR code', (tester) async {
     final falcon = addressTypeOf(ReceiveKind.pqFalcon);
     final slh = addressTypeOf(ReceiveKind.pqSlh);
     final bonsai = addressTypeOf(ReceiveKind.pqBonsai);
@@ -246,10 +242,9 @@ void main() {
     int spend(AddressType t) => t.signatureBytes! + t.publicKeyBytes!;
     expect([spend(falcon), spend(slh), spend(bonsai)], [1563, 7888, 7852]);
     expect(bonsai.rating!.lowFees, slh.rating!.lowFees);
-    expect(bonsai.sentence, contains('As large to spend as SLH-DSA'));
-    expect(bonsai.sentence, contains('budget of about 2 million signatures'));
-    expect(bonsai.sentence, contains('counter in this wallet'));
-    expect(bonsai.sentence, contains('never copy the wallet to a second device'));
+    expect(bonsai.sentence, contains('Fees like SLH-DSA'));
+    expect(bonsai.sentence, contains('Limited signatures'));
+    expect(bonsai.sentence, contains('never copy this wallet to a second device'));
     expect(falcon.sentence, contains('fresh randomness'));
     // only the single-key post-quantum types are rated
     expect([for (final t in addressTypes) if (t.rating != null) t.kind], [ReceiveKind.pqFalcon, ReceiveKind.pqSlh, ReceiveKind.pqBonsai]);
@@ -262,10 +257,16 @@ void main() {
     for (final t in [falcon, slh, bonsai]) {
       expect([dots(tester, t.kind, 'fees'), dots(tester, t.kind, 'security'), dots(tester, t.kind, 'keycare')], r(t), reason: t.name);
       final row = find.byKey(Key('receive-row-${t.kind.name}'));
-      expect(find.descendant(of: row, matching: find.text(t.sentence!)), findsOneWidget);
+      expect(find.descendant(of: row, matching: find.text(t.sentence!)), findsNothing);
       expect(find.descendant(of: row, matching: find.text(t.line)), findsOneWidget);
+      expect(t.line.length, lessThanOrEqualTo(45), reason: t.name);
       expect(find.descendant(of: row, matching: find.byWidgetPredicate((w) => w is Semantics && w.properties.label == '$ratingFeesLabel: ${t.rating!.lowFees} of 3')), findsOneWidget);
     }
     expect(find.byType(RatingDots), findsNWidgets(9));
+    // the chosen type's sentence, under its QR code
+    for (final t in [falcon, slh, bonsai]) {
+      await choose(tester, t.kind);
+      expect(tester.widget<Text>(find.byKey(Key('rating-${t.kind.name}-sentence'))).data, t.sentence, reason: t.name);
+    }
   });
 }
