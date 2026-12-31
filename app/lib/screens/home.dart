@@ -116,7 +116,7 @@ class _HomeScreenState extends State<HomeScreen> {
           IconButton(
             key: const Key('lock-now'),
             tooltip: 'Lock',
-            onPressed: app.lock,
+            onPressed: app.lockAndReset,
             icon: const Icon(Icons.lock_outline_rounded),
           ),
           IconButton(

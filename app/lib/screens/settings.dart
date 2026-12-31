@@ -141,8 +141,7 @@ class SettingsScreen extends StatelessWidget {
             title: const Text('Lock'),
             subtitle: const Text('Drop the keys from memory'),
             onTap: () async {
-              await app.lock();
-              if (context.mounted) Navigator.of(context).popUntil((r) => r.isFirst);
+              await app.lockAndReset();
             },
           ),
           ListTile(

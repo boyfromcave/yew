@@ -32,6 +32,7 @@ class YewApp extends StatelessWidget {
         theme: buildTheme(Brightness.light),
         darkTheme: buildTheme(Brightness.dark),
         themeMode: ThemeMode.system,
+        navigatorKey: state.navigatorKey,
         home: const _Root(),
       ),
     );
@@ -87,13 +88,13 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
       _autoLock?.cancel();
       _autoLock = null;
       _awayAt = null;
-      if (away != null && app.unlocked && DateTime.now().difference(away) >= grace) app.lock();
+      if (away != null && app.unlocked && DateTime.now().difference(away) >= grace) app.lockAndReset();
     }
   }
 
   void _lockAway(AppState app) {
     _autoLock = null;
-    if (app.unlocked) app.lock();
+    if (app.unlocked) app.lockAndReset();
   }
 
   @override

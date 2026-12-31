@@ -8,7 +8,7 @@
 // the seed is read from the keystore and handed to the core.
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 
 import '../api/wallet_api.dart';
 import 'secrets.dart';
@@ -215,6 +215,16 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// The root navigator (MaterialApp's): [lockAndReset] closes every pushed screen, dialog and
+  /// sheet so nothing stays drawn over the lock screen.
+  final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
+
+  /// Every lock the user or the app starts (Home's icon, Settings → Lock, auto-lock).
+  Future<void> lockAndReset() async {
+    navigatorKey.currentState?.popUntil((r) => r.isFirst);
+    await lock();
+  }
+
   Future<void> lock() async {
     await _sync?.cancel();
     _sync = null;
@@ -255,6 +265,7 @@ class AppState extends ChangeNotifier {
       final err = messageOf(e);
       try {
         await api.unlock(seedWords: words, passphrase: passphrase, network: from.network, server: from.server, plain: from.plain, caPem: from.caPem.isEmpty ? null : from.caPem, dataDir: dataDir);
+        unawaited(sync());
       } catch (_) {
         unlocked = false;
         explicitLock = true;

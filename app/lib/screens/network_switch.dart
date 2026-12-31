@@ -58,6 +58,7 @@ class _NetworkSwitchScreenState extends State<NetworkSwitchScreen> {
   bool _plain = false;
   bool _busy = false;
   String? _error;
+  String? _progress;
 
   @override
   void dispose() {
@@ -83,8 +84,8 @@ class _NetworkSwitchScreenState extends State<NetworkSwitchScreen> {
     });
   }
 
-  /// First time on [_target]: the birthday defaults to the server's tip (as for a new seed);
-  /// an earlier height scans back for coins this phrase already holds there.
+  /// First time on [_target]: empty = start from now (the server's latest block, as for a new
+  /// seed); an earlier block looks back for coins this phrase already holds there.
   Future<void> _createFirst() async {
     final app = AppScope.read(context);
     final n = _target!;
@@ -118,6 +119,7 @@ class _NetworkSwitchScreenState extends State<NetworkSwitchScreen> {
     setState(() {
       _busy = true;
       _error = null;
+      _progress = 'Switching to ${networkLabel(n)}…';
     });
     final err = await app.switchNetwork(n, first: first);
     if (err == null) {
@@ -128,6 +130,7 @@ class _NetworkSwitchScreenState extends State<NetworkSwitchScreen> {
     if (mounted) {
       setState(() {
         _busy = false;
+        _progress = null;
         _error = err;
       });
     }
@@ -183,14 +186,19 @@ class _NetworkSwitchScreenState extends State<NetworkSwitchScreen> {
               controller: _birthday,
               keyboardType: TextInputType.number,
               decoration: const InputDecoration(
-                labelText: 'Birthday height (optional)',
-                helperText: 'Empty = the server\'s tip. Enter an earlier block if this phrase already holds coins here.',
+                labelText: 'Look for coins from block (optional)',
+                helperText: 'Leave empty to start from now. Enter an earlier block if this phrase already holds coins on this network.',
                 helperMaxLines: 2,
               ),
             ),
             const SizedBox(height: 16),
             FilledButton(key: const Key('switch-go'), onPressed: _busy ? null : _createFirst, child: Text(_busy ? 'Opening…' : 'Open ${networkLabel(target)}')),
           ],
+          if (_progress != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Row(key: const Key('switch-progress'), children: [const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)), const SizedBox(width: 12), Text(_progress!)]),
+            ),
           if (_error != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(_error!, key: const Key('switch-error'), style: TextStyle(color: c.danger))),
         ],
       ),
