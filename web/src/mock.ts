@@ -6,7 +6,7 @@ import type {
   AddressCheck, AddressKind, AddressPair, Balances, ClaimPreview, ClaimableItem, Confirmed, Core, HistoryRow,
   MiningReward, MintAvailability, MintEstimate, MintStart, MintStatus, MintStep, MintStartAcks, MoveDirection, MovePreview, ParamsProgress, ParamsStatus,
   PqSendPreview, PqSendRebuilt, PqSource, Progress, ProgressEvent, RedeemPreview, ShieldedBalance, Status, SyncResult, Unavailable, Vault, YecPreview, YedPreview,
-  BonsaiKeyInfo, CosignerKeyInfo, FeatureInfo, MultisigAccountInfo, MultisigDraftInfo, PqFeatures,
+  BonsaiKeyInfo, CosignerKeyInfo, FeatureInfo, MultisigAccountInfo, MultisigDraftInfo, NetworkFeatures, PqFeatures,
 } from "./core";
 
 export const MOCK_SEED = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -185,7 +185,7 @@ export class MockCore implements Core {
       if (amount <= 0n) throw new Error("invalid: amount");
       const priv = BigInt(this.bal.shieldedSpendableZat);
       const fromPrivate = amount + BigInt(FEE) <= priv;
-      if (!fromPrivate && amount + BigInt(FEE) > BigInt(this.bal.yecZat) + priv) throw new Error("build: insufficient YEC");
+      if (!fromPrivate && amount + BigInt(FEE) > BigInt(this.bal.yecZat) + priv) throw new Error(`build: insufficient-yec: need ${amount + BigInt(FEE)} zat, have ${BigInt(this.bal.yecZat) + priv} zat available`);
       if (fromPrivate && check.kind !== "sapling" && !this.params.present) throw new Error("params: the proving files are not fetched");
       return yec(this.preview("yec", { zat, fromPrivate }), to, zat, fromPrivate ? (priv - amount - BigInt(FEE)).toString() : (BigInt(this.bal.yecZat) - amount - BigInt(FEE)).toString(),
         fromPrivate ? "shielded" : "transparent", fromPrivate && check.kind !== "sapling", memo ?? null, this.tip);
@@ -233,6 +233,29 @@ export class MockCore implements Core {
       return this.pqPreview({ previewId: "", from, schemeName: src.schemeName, to, amountZat: zat, amountBumped: false, feeZat: fee.toString(),
         changeZat: (BigInt(src.balanceZat) - BigInt(zat) - fee).toString(), inputs: 1, sizeBytes: slh ? 8300 : 1900, signMillis: null,
         feeNote: this.unusualPqFee, unusualFeeAck: ack, feePriceMicroUsd: null, expiryHeight: this.tip + 40, txid: "", fromPrivate: false } as PqSendPreview, false);
+    });
+  }
+  /** As the core's `build_pq_send_automatic`: Falcon, then SLH-DSA, then Bonsai, largest first; the first address
+   *  that covers `zat` and its own fee pays it, or null. */
+  pq_send_preview_auto(to: string, zat: string) {
+    const order = (x: PqSource) => (x.scheme === 2 ? 0 : x.scheme === 1 ? 1 : 2);
+    const fee = (x: PqSource) => (x.scheme === 2 ? 20000n : 84000n);
+    const src = [...this.pqSourceRows].sort((a, b) => order(a) - order(b) || (BigInt(b.balanceZat) > BigInt(a.balanceZat) ? 1 : -1))
+      .find((x) => BigInt(x.balanceZat) >= BigInt(zat) + fee(x));
+    return src ? this.pq_send_preview(src.address, to, zat) : this.step((): PqSendPreview | null => { this.need(); return null; });
+  }
+  /** What `network_features` answers: post-quantum addresses from `pqHeight` (null: none), YED armed or not. */
+  pqHeight: number | null = 100;
+  noDepositHeight: number | null = null;
+  vaultHeight: number | null = 100;
+  yedArmed = false;
+  network_features() {
+    return this.step((): NetworkFeatures => {
+      this.need();
+      const f = (name: string, height: number | null): FeatureInfo => ({ name, state: height === null ? "off" : this.tip + 1 >= height ? "active" : "scheduled", height });
+      return { ...mockFeatures(this.tip, this.featureHeight), pqAddresses: f("pqaddresses", this.pqHeight), falcon: f("falcon", this.pqHeight), slhDsa: f("slhdsa", this.pqHeight),
+        saplingNoDeposit: f("saplingnodeposit", this.noDepositHeight), coinbaseStep1: f("coinbasestep1", this.pqHeight), coinbaseStep2: f("coinbasestep2", null),
+        vault: f("vault", this.vaultHeight), yedArmed: this.yedArmed };
     });
   }
   /** Review YEW-REVIEW-5 L4: when set, a YED send's fee is flagged with this note, and confirm needs the ack. */

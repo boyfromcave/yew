@@ -12,10 +12,11 @@ import { MultisigVm } from "../src/vm/multisig";
 import { SAVE_TOO_LARGE, SAVE_URL_LIMIT, renderMultisig, saveAsFile } from "../src/screens/multisig";
 import { renderReceive } from "../src/screens/receive";
 import { ReceiveVm } from "../src/vm/receive";
-import { renderHome } from "../src/screens/home";
+import { renderDetails, renderHome } from "../src/screens/home";
 import { HomeVm } from "../src/vm/home";
+import { FeaturesVm } from "../src/vm/features";
 import { REFUSAL_TEXTS, SHARED_SAVE_FIRST, refusalText } from "../src/plain";
-import { localize, receiveKindOf } from "../src/prefixes";
+import { localize, receiveKindOf, setNetwork } from "../src/prefixes";
 
 async function opened(core = new MockCore()) { await core.open(MOCK_SEED, 0, "http://localhost:8080", "regtest"); return core; }
 
@@ -167,7 +168,8 @@ describe("Bonsai and the shared address in Receive and Home", () => {
     const ms = new MultisigVm(core); await ms.load();
     expect(ms.bonsaiOffered).toBe(true);
     const vm = new ReceiveVm(core, () => "regtest"); const root = document.createElement("div");
-    renderReceive(root, vm, () => ({ bonsai: ms.bonsaiOffered, shared: false }));
+    const f = await core.network_features();
+    renderReceive(root, vm, () => ({ features: f, bonsaiKeys: ms.state.bonsaiKeys, accounts: [] }));
     await vm.show("pq_bonsai");
     expect(vm.shown).toBe(MOCK_BONSAI);
     expect(root.textContent).toContain("Bonsai (test networks only)");
@@ -175,8 +177,9 @@ describe("Bonsai and the shared address in Receive and Home", () => {
     const ms2 = new MultisigVm(late); await ms2.load();
     expect(ms2.bonsaiOffered).toBe(false);
     const vm2 = new ReceiveVm(late, () => "regtest"); const root2 = document.createElement("div");
-    renderReceive(root2, vm2, () => ({ bonsai: ms2.bonsaiOffered, shared: false }));
-    expect([...root2.querySelectorAll("button")].map((b) => b.textContent)).not.toContain("Bonsai");
+    const f2 = await late.network_features();
+    renderReceive(root2, vm2, () => ({ features: f2, bonsaiKeys: [], accounts: [] }));
+    expect(root2.querySelector('[data-receive-row="pq_bonsai"]')?.hasAttribute("disabled")).toBe(true);
   });
 
   it("mainnet offers no Bonsai: the core's state 'unavailable' hides it", async () => {
@@ -192,9 +195,19 @@ describe("Bonsai and the shared address in Receive and Home", () => {
     const home = new HomeVm(core); await home.load();
     const root = document.createElement("div");
     renderHome(root, home, ms); await flush();
-    expect(root.querySelector('[data-balance="multisig"]')?.textContent).toContain("PQ · Shared address");
-    expect(root.querySelector('[data-bonsai="signatures"]')?.textContent).toContain("2097140 of 2097152 signatures left");
-    expect(root.querySelectorAll('[data-balance="bonsai"]').length).toBe(1);
+    // no signature count on Home; the shared entry where shared addresses are in use
+    expect(root.textContent).not.toContain("signatures left");
+    expect(root.querySelector('[data-bonsai="low-home"]')).toBeNull();
     expect(root.querySelector('[data-go="multisig"]')).not.toBeNull();
+    // the Bonsai warning only when half of a key's signatures or fewer remain (Home and details)
+    setNetwork("regtest");
+    ms.set({ bonsaiKeys: [{ ...ms.state.bonsaiKeys[0], signaturesLeft: "1048576" }] });
+    expect(root.querySelector('[data-bonsai="low-home"]')?.textContent).toBe("Bonsai: few signatures left. See details.");
+    const fv = new FeaturesVm(core); await fv.load();
+    const details = document.createElement("div"); renderDetails(details, home, ms, fv);
+    expect(details.querySelector('[data-note="bonsai-low"]')?.textContent).toContain("Few signatures left (1,048,576)");
+    ms.set({ bonsaiKeys: [{ ...ms.state.bonsaiKeys[0], signaturesLeft: "1048577" }] });
+    expect(root.querySelector('[data-bonsai="low-home"]')).toBeNull();
+    setNetwork("mainnet");
   });
 });

@@ -2,7 +2,9 @@ import { mount } from "../dom";
 import { clear, go, h, keepingFocus } from "../dom";
 import { SettingsVm } from "../vm/settings";
 import { trustParagraphsFor, trustTitle } from "../trust";
-import { localize } from "../prefixes";
+import { currentNetwork, localize } from "../prefixes";
+import type { FeaturesVm } from "../vm/features";
+import { networkRows } from "../vm/features";
 import { MIRROR_NEEDS, hostedServerText } from "../plain";
 import { buildCommit } from "../format";
 import { downloadControls, errorCard, showDownload } from "../widgets";
@@ -43,10 +45,26 @@ export function renderSettings(root: HTMLElement, vm: SettingsVm, meta: WalletMe
       h("div", { class: "card" }, h("h3", null, "Import private key"), h("p", { class: "small" }, "A WIF from YecWallet, outside the seed: the phrase will not restore it."), wifIn, h("label", null, "Birthday height"), wifBday,
         h("div", { class: "actions" }, h("button", { class: "secondary", on: { click: () => vm.importWif(wifIn.value, Number(wifBday.value)) } }, "Import"))),
       s.status ? h("p", { class: "small" }, s.status) : null, errorCard(s.error),
+      h("div", { class: "card" }, h("h3", null, "This network"), h("p", { class: "small" }, "What the connected network supports, and from which block."),
+        h("button", { class: "secondary", "data-go": "network", on: { click: () => go("network") } }, "Open")),
       h("div", { class: "card" }, h("h3", null, "About"), h("p", { class: "small" }, `yew-web-core ${version}`), build),
       h("div", { class: "actions" },
         h("button", { class: "secondary", on: { click: async () => { await vm.lock(); onLocked(); } } }, "Lock"),
         h("button", { class: "danger", on: { click: async () => { if (confirm("Forget this wallet? The seed is removed from this browser. Without your written recovery phrase the YEC and YED are lost.")) { await vm.forget(meta); go("home"); location.reload(); } } } }, "Forget this wallet")));
   });
   draw(); vm.loadParams(); return vm.watch(draw, () => showDownload(root, vm.state.fetching));
+}
+
+/** Settings › This network (network.dart, yew #122 P5): one row per feature with its state and height. */
+export function renderNetwork(root: HTMLElement, fv: FeaturesVm) {
+  const draw = () => {
+    clear(root);
+    const f = fv.state.features;
+    mount(root, h("h2", null, "This network"),
+      h("p", { class: "small", "data-network": "head" }, f ? `As of block ${f.nextHeight}, the next block` : "Not synced yet: sync to see what this network supports."),
+      f ? h("div", { class: "card" }, networkRows(f, currentNetwork() === "mainnet").map((r) =>
+        h("div", { class: "row", "data-network": r.key }, h("span", null, r.name), h("span", { class: r.active ? "" : "pending" }, r.state)))) : null,
+      h("div", { class: "actions" }, h("button", { class: "secondary", on: { click: () => go("settings") } }, "Back")));
+  };
+  draw(); void fv.load(); return fv.subscribe(draw);
 }

@@ -7,12 +7,13 @@
 // (post-quantum to ys1…, private to post-quantum) are named by the core (`unavailable_shapes`)
 // and shown as one line instead of an option. A post-quantum preview shows the fee, the signed
 // size and the signing time ("not measured" here), and a flagged fee its separate confirmation.
-import type { Core, MoveDirection, ParamsProgress, PqSendPreview, PqSendRebuilt, PqSource, Unavailable, YecPreview, YedPreview } from "../core";
+import type { Balances, Core, MoveDirection, NetworkFeatures, ParamsProgress, PqSendPreview, PqSendRebuilt, PqSource, Unavailable, YecPreview, YedPreview } from "../core";
 import { kindOf, messageOf } from "../core";
 import { parseYecZat, parseYedCents } from "../format";
 import { Vm } from "./base";
 import { localize } from "../prefixes";
-import { downloadSource } from "../plain";
+import { downloadSource, withoutLabel } from "../plain";
+import { formatYec } from "../format";
 import { type DownloadResult, STARTING, downloadParamsFiles } from "./params";
 
 export type Asset = "yed" | "yec";
@@ -51,13 +52,43 @@ export function destinationMismatch(asset: Asset, kind: string): string | null {
   return null;
 }
 
+/** The core's refusal of a send over the post-quantum input limit names a node RPC; the wallet says what to do
+ *  instead (send.dart `sendErrorText`). Every other text is shown as the core gave it. */
+export function sendErrorText(core: string): string {
+  const m = /This send needs (\d+) post-quantum inputs, more than the (\d+) one transaction may carry/.exec(core);
+  if (!m) return core;
+  return `This send needs ${m[1]} post-quantum coins, more than the ${m[2]} one transaction may carry. Send a smaller amount, or first move part of this address's YEC to your own Falcon address in smaller sends.`;
+}
+
+/** A YEC send no source can cover (the core's `insufficient-yec: need N zat, have H zat available`), in YEC
+ *  (send.dart `yecShortText`). Without post-quantum YEC: N with the public path's fee. With it (Automatic tried
+ *  every address) no fee is quoted, each source has its own; the largest one balance is named. */
+export function yecShortText(core: string, sources: PqSource[], zat: bigint): string {
+  const m = /insufficient-yec: need (\d+) zat, have (\d+) zat available/.exec(core);
+  if (!m) return sendErrorText(core);
+  const have = BigInt(m[2]);
+  if (!sources.length) return `Not enough YEC: this send needs ${formatYec(m[1])} YEC with its fee, and ${formatYec(have.toString())} YEC is private and public.`;
+  const most = sources.reduce((a, x) => (BigInt(x.balanceZat) > a ? BigInt(x.balanceZat) : a), have);
+  return `Not enough YEC: one send pays from one place, and none holds ${formatYec(zat.toString())} YEC plus its fee. The most one place holds is ${formatYec(most.toString())} YEC.`;
+}
+
+/** Under Sapling no-deposit only the private balance pays a ys1… (D5). */
+export function noDepositShortText(privateZat: string): string {
+  return `Only your private balance can pay a private address on this network. You have ${formatYec(privateZat)} YEC private.`;
+}
+
+/** The fee class of a source row: null = the private balance, 1 SLH-DSA, 2 Falcon, 3 Bonsai. */
+export function feeClassOf(scheme: number | null): string { return scheme === null || scheme === 2 ? "low fee" : "higher fee"; }
+
 export class SendVm extends Vm<SendState> {
   /** Bumped by every change that makes an answer in flight stale (reset: the asset, the source, the
    *  direction, "Change"): a preview asked for before it is dropped, never shown (beta3). */
   private gen = 0;
   /** `hosted`: a hosted build, whose download errors must not name the mirror field it does not show.
    *  `paramsSources`: where the download fetches from (Settings' Source; none = the core's). */
-  constructor(private core: Core, asset: Asset = "yed", private hosted = !!import.meta.env.VITE_DEFAULT_SERVER, private paramsSources: () => string[] = () => []) {
+  /** `features`: the network's features (YED armed, post-quantum, no-deposit); `balances`: Home's last balances. */
+  constructor(private core: Core, asset: Asset = "yec", private hosted = !!import.meta.env.VITE_DEFAULT_SERVER, private paramsSources: () => string[] = () => [],
+    private features: () => NetworkFeatures | null = () => null, private balances: () => Balances | null = () => null) {
     super({ asset, to: "", amount: "", memo: "", toKind: "", busy: false, error: "", errorKind: "", yec: null, yed: null, move: null, txid: "", feeAccepted: false, from: "", sources: [], unavailable: [], pq: null, rebuilt: null, moveDirection: null, yecToPrivate: false, paramsReady: false, downloading: false, fetching: null, downloaded: false });
   }
   /** `g`: the generation a preview was asked for in; its error is dropped, like its answer, once the
@@ -68,6 +99,13 @@ export class SendVm extends Vm<SendState> {
   }
   reset() { this.gen++; this.set({ yec: null, yed: null, move: null, moveDirection: null, pq: null, rebuilt: null, error: "", errorKind: "", txid: "", feeAccepted: false, downloaded: false }); }
   setAsset(asset: Asset) { this.set({ asset }); this.reset(); }
+  get yedArmed(): boolean { return !!this.features()?.yedArmed; }
+  get pqActive(): boolean { return this.features()?.pqAddresses.state === "active"; }
+  get noDepositActive(): boolean { return this.features()?.saplingNoDeposit.state === "active"; }
+  /** YED is offered only where it is armed: elsewhere the screen is YEC. */
+  syncAsset() { if (this.features() && !this.yedArmed && this.state.asset !== "yec") this.setAsset("yec"); }
+  /** A private recipient under no-deposit: only the private balance can pay it, every other source is off (D5). */
+  get privateOnly(): boolean { return this.state.asset === "yec" && this.noDepositActive && this.state.toKind === "sapling"; }
   /** The From chooser's contents: the post-quantum sources and what this build cannot do. A source that
    *  dropped out of the list (spent, a refresh) falls back to Automatic (review YEW-REVIEW-3 L5). */
   async loadSources() {
@@ -121,13 +159,29 @@ export class SendVm extends Vm<SendState> {
           // from a post-quantum address: the core plans and signs (build::pq_send); its refusals verbatim
           const blocked = check.kind === "sapling" ? this.unavailableReason("pq_to_private") : null;
           if (blocked) throw new Error(`unsupported: ${blocked}`);
-          const pq = await this.core.pq_send_preview(s.from, to, zat.toString());
+          const pq = await this.core.pq_send_preview(s.from, to, zat.toString()).catch((e) => { throw new Error(`${kindOf(e) || "build"}: ${sendErrorText(withoutLabel(messageOf(e)))}`); });
           if (g === this.gen) this.set({ pq, yec: null, yed: null, feeAccepted: false });
           return;
         }
-        const yec = await this.core.send_yec_preview(to, zat.toString(), toPrivate && s.memo ? s.memo : undefined);
+        const toSapling = check.valid && check.kind === "sapling";
+        const noDeposit = toSapling && this.noDepositActive;
+        // D5: under no-deposit only the private balance pays a ys1…; said before any build
+        const priv = this.balances()?.shieldedSpendableZat;
+        if (noDeposit && priv !== undefined && zat > BigInt(priv)) throw new Error(`invalid: ${noDepositShortText(priv)}`);
+        let yec: YecPreview;
+        try { yec = await this.core.send_yec_preview(to, zat.toString(), toPrivate && s.memo ? s.memo : undefined); }
+        catch (e) {
+          // D3a: private and public fall short; where post-quantum is active the core pays from the first own
+          // post-quantum address (Falcon, SLH-DSA, then Bonsai) that covers the send and its own fee
+          const short = /insufficient-yec: need/.test(messageOf(e));
+          if (!short) throw new Error(`${kindOf(e) || "build"}: ${sendErrorText(withoutLabel(messageOf(e)))}`);
+          const auto = noDeposit || toSapling || !this.pqActive || !s.sources.length ? null : await this.core.pq_send_preview_auto(to, zat.toString());
+          if (!auto) throw new Error(`build: ${yecShortText(messageOf(e), s.sources, zat)}`);
+          if (g === this.gen) this.set({ pq: auto, yec: null, yed: null, feeAccepted: false });
+          return;
+        }
         const paramsReady = await this.paramsReadyFor(yec);
-        if (g === this.gen) this.set({ yec, paramsReady, yed: null, yecToPrivate: check.valid && check.kind === "sapling" });
+        if (g === this.gen) this.set({ yec, paramsReady, yed: null, yecToPrivate: toSapling });
       }
     }, g);
   }

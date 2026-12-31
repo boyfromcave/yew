@@ -40,17 +40,18 @@ function pendingList(vm: YellowbackVm, rows: MintStatus[]): HTMLElement | null {
       h("button", { class: "secondary", "data-resume": String(m.mintId), disabled: vm.state.busy, on: { click: () => { void vm.resume(m.mintId).then(() => go(m.kind === "claim" ? "claimable" : "mint")); } } }, "Continue")))));
 }
 
-export function renderYellowback(root: HTMLElement, vm: YellowbackVm, yedCents: string) {
+/** `armed`: YED is armed on this network. Elsewhere the tab is "Vaults", the vault list only (yew #122, D2). */
+export function renderYellowback(root: HTMLElement, vm: YellowbackVm, yedCents: string, armed = true) {
   const draw = () => {
     clear(root);
     const s = vm.state;
     if (s.txid && !s.mint && s.mintId === null) { mount(root, resultCard("Sent", s.txid, () => { vm.reset(); draw(); })); return; }
     const vaults = s.vaults.filter((v) => v.open);
-    mount(root, h("h2", null, "Yellowback"), h("div", { class: "card" }, h("h3", null, "YED you hold"), h("div", { class: "big yed" }, yedCents ? formatYed(yedCents) : "—"),
-        h("div", { class: "actions" }, h("button", { on: { click: () => go("mint") } }, "Mint"), h("button", { class: "secondary", on: { click: () => go("claimable") } }, "Claimable"))),
+    mount(root, h("h2", null, armed ? "Yellowback" : "Vaults"), armed ? h("div", { class: "card" }, h("h3", null, "YED you hold"), h("div", { class: "big yed" }, yedCents ? formatYed(yedCents) : "—"),
+        h("div", { class: "actions" }, h("button", { on: { click: () => go("mint") } }, "Mint"), h("button", { class: "secondary", on: { click: () => go("claimable") } }, "Claimable"))) : null,
       errorCard(s.error, s.errorKind),
       pendingList(vm, s.pending),
-      h("h3", null, "Your vaults"), vaults.length === 0 ? h("p", { class: "small" }, "No open vault. Mint YED to open one.") : null,
+      h("h3", null, "Your vaults"), vaults.length === 0 ? h("p", { class: "small" }, armed ? "No open vault. Mint YED to open one." : "No open vault.") : null,
       h("ul", { class: "list" }, vaults.map((v) => h("li", { on: { click: () => go("vault", v.vaultTxid) } },
         h("span", null, h("div", null, `${formatYed(v.cents)} · ${formatYec(v.collateralZat)} YEC`), h("div", { class: "small" }, `class ${v.termClass} · ${v.status} · ${redeemLabel(v)}`)),
         h("span", { class: "small" }, shorten(v.vaultTxid, 6, 4))))),
