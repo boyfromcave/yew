@@ -8,7 +8,7 @@ import { withoutLabel } from "../plain";
 import type { FeaturesVm } from "../vm/features";
 import { PLACE_NAMES, balancePlaces, bonsaiLow, groupThousands, publicYecZat, totalYecZat } from "../vm/features";
 import { downloadControls, errorCard, progressBar, showDownload } from "../widgets";
-import { currentNetwork } from "../prefixes";
+import { currentNetwork, networkBadge } from "../prefixes";
 import type { MultisigVm } from "../vm/multisig";
 import { BONSAI_LABEL } from "../plain";
 
@@ -76,7 +76,9 @@ export function renderHome(root: HTMLElement, vm: HomeVm, ms?: MultisigVm, fv?: 
     const showShared = !!ms?.offered;
     const syncState = s.syncing ? (p ? `${p.phase} · ${p.pct}%` : "Syncing…") : s.behindNote ? "Server is behind" : b && b.syncHeight > 0 ? "Up to date" : "Not synced yet";
     const link = (label: string, route: string) => h("button", { class: "link", "data-go": route, on: { click: () => go(route) } }, label);
+    const badge = networkBadge(currentNetwork());
     mount(root,
+      badge ? h("span", { class: "badge", "data-network-badge": currentNetwork() }, badge) : null,
       h("div", { class: "card", "data-card": "yec" }, h("h3", null, "Your balance"),
         h("div", { class: "big yec", "data-balance": "total" }, b && !b.termsRefused ? `${formatYec(totalYecZat(b))} YEC` : "—"),
         pending > 0n ? h("div", { class: "small pending", "data-balance": "pending" }, `+ ${formatYec(pending.toString())} YEC on the way`) : null,

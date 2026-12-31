@@ -44,6 +44,16 @@ export function networkBanner(network: string): string | null {
   return network === "testnet" ? "Fast testnet: coins here have no value" : null;
 }
 
+/** The badge Home shows whenever the wallet is not on mainnet (yew #132), or null. */
+export function networkBadge(network: string): string | null {
+  return network === "testnet" ? "Testnet" : network === "regtest" ? "Regtest" : null;
+}
+
+/** The name of a network in the switch (Settings → Network). */
+export function networkLabel(network: string): string {
+  return network === "testnet" ? "Testnet" : network === "regtest" ? "Regtest" : "Mainnet";
+}
+
 /** Whether this page runs on MockCore (src/mock.ts: canned data, a public seed). Only a build made
  *  for it can: the dev server (`dev`), where `?mock=1` asks for it, or a build with `VITE_MOCK=1`
  *  (`flag`), which is always the mock. Any other build, the hosted wallet among them, ignores

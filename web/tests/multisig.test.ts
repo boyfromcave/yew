@@ -29,6 +29,7 @@ async function made(core: MockCore) {
   return vm;
 }
 
+const tickAll = (vm: MultisigVm) => { vm.check("code", true); vm.check("count", true); vm.check("needed", true); };
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
 describe("refusal texts", () => {
@@ -85,6 +86,9 @@ describe("shared addresses", () => {
     expect(root.querySelector('[data-ms="build"]')).toBeNull();
     let saved = "";
     await vm.saveFile((t) => { saved = t; });
+    expect(saved).toBe("");                       // not before the three confirmations
+    vm.check("code", true); vm.check("count", true); vm.check("needed", true);
+    await vm.saveFile((t) => { saved = t; });
     expect(saved).toContain(MOCK_COSIGNER);
     expect(root.querySelector('[data-ms="address"]')?.textContent).toBe(MOCK_MULTISIG);
     expect(root.textContent).toContain("2 of the 3 key holders must sign");
@@ -109,12 +113,13 @@ describe("shared addresses", () => {
 
   it("a payment: made, co-signed after its coins were checked, combined to 2 of 2 and sent", async () => {
     const core = await opened();
-    const vm = await made(core); await vm.saveFile(() => {});
+    const vm = await made(core); tickAll(vm); await vm.saveFile(() => {});
     await vm.newPayment("smMockRecipient00000000000000000000", "100000000", 3);
     expect(vm.state.error).toBe("The expiry must be 4 to 34,560 blocks.");
     await vm.newPayment("smMockRecipient00000000000000000000", "100000000", 2000);
     const file = vm.state.draft!.text;
-    expect(vm.state.draft!.checked).toBe(false); expect(vm.canSign).toBe(false);
+    // compared with the chain on the same screen: it can be signed at once
+    expect(vm.state.draft!.checked).toBe(true); expect(vm.canSign).toBe(true);
     await vm.show(file);
     expect(vm.state.draft!.checked).toBe(true); expect(vm.canSign).toBe(true);
     await vm.sign();
@@ -130,7 +135,7 @@ describe("shared addresses", () => {
 
   it("a co-sign with a changed amount is refused in the browser: nothing can be signed", async () => {
     const core = await opened();
-    const vm = await made(core); await vm.saveFile(() => {});
+    const vm = await made(core); tickAll(vm); await vm.saveFile(() => {});
     await vm.newPayment("smMockRecipient00000000000000000000", "100000000", 1152);
     const changed = vm.state.draft!.text.replace('"amountZat":"300000000"', '"amountZat":"900000000"');
     await vm.show(changed);
@@ -143,7 +148,7 @@ describe("shared addresses", () => {
 
   it("refuses files of different payments, too few signatures and an expired payment with fixed texts", async () => {
     const core = await opened();
-    const vm = await made(core); await vm.saveFile(() => {});
+    const vm = await made(core); tickAll(vm); await vm.saveFile(() => {});
     await vm.newPayment("smMockRecipient00000000000000000000", "100000000", 1152);
     const file = vm.state.draft!.text;
     await vm.combine([file, file.replace("smMockRecipient", "smOtherRecipient")]);

@@ -18,7 +18,14 @@ export interface WalletMeta {
   storeDir?: string;
   /** The mirror the private sending files are fetched from (Settings' Source); none = the page's own site. */
   paramsMirror?: string;
+  /** Seconds hidden before the wallet locks itself (0 = at once; none = 60). */
+  autoLockSeconds?: number;
+  /** The wallet of each network other than `network` opened before, by network name: the top-level fields
+   *  are `network`'s. The seed is the same for all of them and stays in this record only, encrypted. */
+  profiles?: Record<string, NetworkProfile>;
 }
+/** A network's own wallet: its server, birthday and store (yew #132: one wallet per network, one seed). */
+export interface NetworkProfile { serverUrl: string; birthday: number; storeDir?: string }
 /** The core's store directory for a wallet: `meta.storeDir`, else the network's default `yew/<network>`. */
 export function storeDirOf(meta: WalletMeta | null, network: string): string { return meta?.storeDir ?? `yew/${meta?.network || network}`; }
 interface Record_ {

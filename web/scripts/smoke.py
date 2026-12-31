@@ -144,7 +144,28 @@ def walk_mock():
     # reload: the seed is at rest, the unlock screen asks for the passphrase
     req("POST", S + "/url", {"url": PAGE}); unlock()
     wait_text("Your balance")
-    print("smoke ok: onboarding → home → receive → send preview → confirm → unlock after reload")
+    # yew #132: the top bar's Lock locks at once; Settings has Network and Auto-lock
+    click("//header//button[@data-lock='top']"); unlock(); wait_text("Your balance")
+    click("//header//a[text()='Settings']"); wait_text("Auto-lock"); wait_text("Switch network")
+    assert "1 minute" in text_of("select[data-autolock]"), text_of("select[data-autolock]")
+    shot("settings")
+    # the switch: Testnet's first time (its block optional), the passphrase, then Home with the badge
+    click("//button[text()='Switch network']"); wait_text("Not opened yet")
+    click("//div[@data-switch-network='testnet']"); wait_text("Look for coins from block (optional)")
+    type_into("input[data-switch=server]", "http://localhost:8080"); type_into("input[data-switch=passphrase]", PASS)
+    click("//button[@data-switch='go']"); wait_text("Your balance", 30)
+    assert text_of("[data-network-badge]") == "Testnet", body_text()
+    shot("home-testnet")
+    # yew #130: a shared address, the check code before the account file
+    req("POST", S + "/execute/sync", {"script": "location.hash = '#/multisig'", "args": []})
+    wait_text("How it works"); click("//div[@data-ms-choice='create']"); wait_text("New shared address")
+    click("//button[@data-ms='add-my-key']")
+    for k in ("rqf1MockOtherKeyOne000000000000000000000000000000000", "rqf1MockOtherKeyTwo000000000000000000000000000000000"):
+        type_into("input[data-ms=entry]", k); click("//button[@data-ms='add-key']")
+    wait_text("2 of the 3 key holders must sign"); click("//button[@data-ms='create']")
+    wait_text("Check before you use it"); assert len(text_of("[data-ms=code]").split("-")) == 5, body_text()
+    shot("check-code")
+    print("smoke ok: onboarding → home → receive → send preview → confirm → unlock after reload → lock → settings → testnet → shared check code")
 
 def walk_kind():
     timings = []

@@ -9,6 +9,10 @@ import { MIRROR_NEEDS, hostedServerText } from "../plain";
 import { buildCommit } from "../format";
 import { downloadControls, errorCard, showDownload } from "../widgets";
 import type { WalletMeta } from "../keystore";
+import { AUTO_LOCK_CHOICES } from "../vm/lock";
+import { networkLabel } from "../prefixes";
+import type { NetworkVm } from "../vm/network";
+import { offeredNetworks } from "../vm/network";
 
 /** `hosted`: the server of a hosted build (VITE_DEFAULT_SERVER), else "": such a build cannot change its
  *  server and takes the proving files from its own site only.
@@ -30,6 +34,15 @@ export function renderSettings(root: HTMLElement, vm: SettingsVm, meta: WalletMe
     const build = h("p", { class: "small", "data-build": "commit" }, `yew commit ${buildCommit(commit)}`);
     build.style.overflowWrap = "anywhere"; // 40 characters: wider than a narrow phone
     mount(root, h("h2", null, "Settings"),
+      h("div", { class: "card", "data-settings": "network" }, h("h3", null, "Network"),
+        h("p", null, networkLabel(meta?.network ?? currentNetwork())),
+        hosted ? h("p", { class: "small" }, `This hosted wallet is for ${networkLabel(meta?.network ?? currentNetwork())} only: its page may reach its own server only.`)
+          : [h("p", { class: "small" }, "Each network has its own wallet from the same recovery phrase."),
+            h("button", { class: "secondary", "data-go": "switch", on: { click: () => go("switch") } }, "Switch network")]),
+      h("div", { class: "card", "data-settings": "auto-lock" }, h("h3", null, "Auto-lock"),
+        h("p", { class: "small" }, "Lock the wallet when this tab is hidden for:"),
+        h("select", { "data-autolock": "", "aria-label": "Auto-lock", on: { change: (e: Event) => { void vm.setAutoLock(Number((e.target as HTMLSelectElement).value)); } } },
+          AUTO_LOCK_CHOICES.map((c) => h("option", { value: String(c.seconds), selected: c.seconds === s.autoLockSeconds }, c.label)))),
       h("div", { class: "card" }, h("h3", null, "Server"), h("p", { class: "wrap" }, meta ? `${meta.serverUrl} · ${meta.network} · birthday ${meta.birthday}` : "—"), h("p", { class: "small" }, hosted ? hostedServerText(hosted) : "Set at onboarding; to change it, forget this wallet and restore with the phrase.")),
       h("div", { class: "card" }, h("h3", null, "Private sending files"),
         h("p", { class: "wrap", tabindex: -1, "data-focus": "params-done" }, s.params === null ? "Checking…" : s.params.present ? `Ready (${mb.toFixed(1)} MB in the browser cache).` : ["Not fetched. Needed before any private send or shield; 52 MB, fetched once from ", from, " and kept only if the fingerprints built into YEW match."]),
@@ -49,7 +62,7 @@ export function renderSettings(root: HTMLElement, vm: SettingsVm, meta: WalletMe
         h("button", { class: "secondary", "data-go": "network", on: { click: () => go("network") } }, "Open")),
       h("div", { class: "card" }, h("h3", null, "About"), h("p", { class: "small" }, `yew-web-core ${version}`), build),
       h("div", { class: "actions" },
-        h("button", { class: "secondary", on: { click: async () => { await vm.lock(); onLocked(); } } }, "Lock"),
+        h("button", { class: "secondary", "data-lock": "settings", on: { click: () => onLocked() } }, "Lock"),
         h("button", { class: "danger", on: { click: async () => { if (confirm("Forget this wallet? The seed is removed from this browser. Without your written recovery phrase the YEC and YED are lost.")) { await vm.forget(meta); go("home"); location.reload(); } } } }, "Forget this wallet")));
   });
   draw(); vm.loadParams(); return vm.watch(draw, () => showDownload(root, vm.state.fetching));
@@ -67,4 +80,33 @@ export function renderNetwork(root: HTMLElement, fv: FeaturesVm) {
       h("div", { class: "actions" }, h("button", { class: "secondary", on: { click: () => go("settings") } }, "Back")));
   };
   draw(); void fv.load(); return fv.subscribe(draw);
+}
+
+/** Settings › Network (network_switch.dart, yew #132): Mainnet / Testnet (Regtest in dev builds), one wallet
+ *  per network from the same phrase; the switch asks for the passphrase or passkey that unlocks the seed. */
+export function renderNetworkSwitch(root: HTMLElement, vm: NetworkVm, method: "prf" | "passphrase", dev: boolean) {
+  const form = { server: "", birthday: "", pass: "" };
+  const draw = () => keepingFocus(root, () => {
+    clear(root);
+    const s = vm.state, t = s.target;
+    form.server = s.server; form.birthday = s.birthday;
+    const field = (name: "server" | "birthday", attrs: Record<string, unknown>) => h("input", { ...attrs, "data-switch": name, value: form[name], on: { input: (e: Event) => vm.state[name] = (e.target as HTMLInputElement).value } });
+    const pass = h("input", { type: "password", "data-switch": "passphrase", placeholder: "Passphrase", autocomplete: "current-password" });
+    mount(root, h("h2", null, "Network"),
+      h("p", null, "Each network has its own wallet from the same recovery phrase. Switching keeps the other network's wallet, server and sync as they are."),
+      offeredNetworks(s.current, dev).map((n) => h("div", { class: `card row${n === t ? " on" : ""}`, "data-switch-network": n, on: { click: () => vm.choose(n) } },
+        h("span", null, h("div", null, `${n === s.current ? "● " : "○ "}${networkLabel(n)}`),
+          h("div", { class: "small" }, n === s.current ? "Open now" : s.profiles[n] ? `Opened before · ${s.profiles[n].serverUrl}` : "Not opened yet")))),
+      t ? h("div", { class: "card", "data-switch": "form" },
+        vm.firstTime ? [h("h3", null, `First time on ${networkLabel(t)}`),
+          h("label", null, "Server"), field("server", { type: "url", spellcheck: false }),
+          h("label", null, "Look for coins from block (optional)"), field("birthday", { inputmode: "numeric" }),
+          h("p", { class: "small" }, "Leave empty to start from now. Enter an earlier block if this phrase already holds coins on this network.")] : null,
+        method === "passphrase" ? [h("label", null, "Confirm with your passphrase"), pass] : h("p", { class: "small" }, "Confirm with your passkey."),
+        h("button", { "data-switch": "go", disabled: s.busy, on: { click: () => { void vm.switchTo(method === "prf" ? { method: "prf" } : { method: "passphrase", passphrase: pass.value }); pass.value = ""; } } }, s.busy ? "Opening…" : `Open ${networkLabel(t)}`)) : null,
+      s.progress ? h("p", { class: "small pending", "data-switch": "progress", role: "status" }, s.progress) : null,
+      s.error ? h("p", { class: "warn", "data-switch": "error", role: "alert" }, s.error) : null,
+      h("div", { class: "actions" }, h("button", { class: "secondary", disabled: s.busy, on: { click: () => go("settings") } }, "Back")));
+  });
+  draw(); void vm.load(); return vm.subscribe(draw);
 }

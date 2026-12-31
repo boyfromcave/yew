@@ -56,7 +56,12 @@ export interface CosignerKeyInfo { index: number; address: string }
 /** A shared address the wallet follows; `address` is "" until its account file was saved. */
 export interface MultisigAccountInfo {
   id: string; address: string; saved: boolean; k: number; n: number; label: string; keyAddresses: string[];
-  ownKey: number | null; balanceZat: string; lockedZat: string; coins: number;
+  ownKey: number | null;
+  /** The place of the own key in `keyAddresses` (null: watch only). */
+  ownPlace: number | null;
+  /** The check code every key holder compares: 20 characters in five groups (`JJ02-AGP9-QXWA-14WD-SXEP`). */
+  checkCode: string;
+  balanceZat: string; lockedZat: string; coins: number;
 }
 /** A multisig payment as the core computed it from the transaction; `text` is the payment file (no secret). */
 export interface MultisigDraftInfo {
@@ -253,6 +258,8 @@ export interface Core {
   network_features(): Promise<NetworkFeatures>;
   bonsai_keys(): Promise<BonsaiKeyInfo[]>;
   multisig_new_key(): Promise<CosignerKeyInfo>;
+  /** The key code to give out now: the same until a shared address uses it (`api::multisig_my_key`). */
+  multisig_my_key(): Promise<CosignerKeyInfo>;
   multisig_create(k: number, keys: string[], label: string): Promise<MultisigAccountInfo>;
   multisig_join(record: string, label: string, watchOnly: boolean): Promise<MultisigAccountInfo>;
   multisig_accounts(): Promise<MultisigAccountInfo[]>;
@@ -361,6 +368,7 @@ export class CoreClient implements Core {
   network_features() { return this.call<NetworkFeatures>("network_features"); }
   bonsai_keys() { return this.call<BonsaiKeyInfo[]>("bonsai_keys"); }
   multisig_new_key() { return this.call<CosignerKeyInfo>("multisig_new_key"); }
+  multisig_my_key() { return this.call<CosignerKeyInfo>("multisig_my_key"); }
   multisig_create(k: number, keys: string[], label: string) { return this.call<MultisigAccountInfo>("multisig_create", k, keys, label); }
   multisig_join(record: string, label: string, watchOnly: boolean) { return this.call<MultisigAccountInfo>("multisig_join", record, label, watchOnly); }
   multisig_accounts() { return this.call<MultisigAccountInfo[]>("multisig_accounts"); }
