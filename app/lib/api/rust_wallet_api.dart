@@ -131,6 +131,9 @@ class RustWalletApi implements WalletApi {
       rust.pqSendPreview(from: from, to: to, zat: zat);
 
   @override
+  Future<PqSendPreviewInfo?> pqSendPreviewAuto({required String to, required int zat}) => rust.pqSendPreviewAuto(to: to, zat: zat);
+
+  @override
   Future<SendResult> pqSendConfirm({required String previewId, String? acceptUnusualFee}) =>
       rust.pqSendConfirm(previewId: previewId, acceptUnusualFee: acceptUnusualFee);
 

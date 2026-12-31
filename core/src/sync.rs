@@ -934,7 +934,10 @@ pub async fn sync_with_progress(
         )
         .await?;
     utxos.extend(falcon_rows);
-    coins::apply_fee_reserve(&mut utxos);
+    // the YED fee reserve only where YED is armed: elsewhere no YED operation can use it
+    if yed_armed {
+        coins::apply_fee_reserve(&mut utxos);
+    }
     wallet.store.in_run(&run, || {
         for u in &utxos {
             if let Some(h) = script::p2pkh_hash(&u.script) {

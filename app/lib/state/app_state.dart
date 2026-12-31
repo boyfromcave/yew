@@ -369,10 +369,14 @@ class AppState extends ChangeNotifier {
     try {
       receivePqFalcon = f.falcon.state == FeatureState.active ? await api.receiveAddress(kind: ReceiveKind.pqFalcon, fresh: false) : null;
       receivePqSlh = f.slhDsa.state == FeatureState.active ? await api.receiveAddress(kind: ReceiveKind.pqSlh, fresh: false) : null;
-      pqSources = await api.pqSources();
     } catch (_) {
       receivePqFalcon = null;
       receivePqSlh = null;
+    }
+    // the send sources apart: a receive pair that fails must not hide coins already held
+    try {
+      pqSources = await api.pqSources();
+    } catch (_) {
       pqSources = const [];
     }
   }

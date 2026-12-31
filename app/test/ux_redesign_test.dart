@@ -186,7 +186,7 @@ void main() {
       expect(find.text('0.90000000 YEC private · 1.50000000 YEC public · 3.00000000 YEC Falcon · 9.00000000 YEC SLH-DSA'), findsOneWidget);
       await tester.tap(find.byKey(const Key('from')));
       await tester.pumpAndSettle();
-      expect(find.text('Automatic: private, then public, then Falcon'), findsWidgets);
+      expect(find.text('Automatic: private, public, then post-quantum'), findsWidgets);
       expect(find.textContaining('Private · 0.90000000 YEC (to a post-quantum address) · low fee'), findsOneWidget);
       expect(find.textContaining(RegExp(r'^Post-quantum FN-DSA-512 · .* · 3\.00000000 YEC · low fee$')), findsOneWidget);
       expect(find.textContaining(RegExp(r'^Post-quantum SLH-DSA-SHA2-128s · .* · 9\.00000000 YEC · highest fee, slower signing$')), findsOneWidget);
@@ -231,7 +231,7 @@ void main() {
       final items = tester.widgetList<DropdownMenuItem<String?>>(find.byType(DropdownMenuItem<String?>));
       expect(items.where((i) => i.value != null).every((i) => !i.enabled), isTrue);
       expect(items.firstWhere((i) => i.value == null).enabled, isTrue);
-      await tester.tap(find.text('Automatic: private, then public, then Falcon').last);
+      await tester.tap(find.text('Automatic: private, public, then post-quantum').last);
       await tester.pumpAndSettle();
       // enough private YEC: the private balance's path
       await tester.enterText(find.byKey(const Key('amount')), '0.3');
@@ -242,7 +242,7 @@ void main() {
       expect(h.api.calls.where((c) => c.startsWith('pqPreview')), isEmpty);
     });
 
-    testWidgets('D3: Automatic pays from the largest covering Falcon address when private and public fall short, never SLH-DSA', (tester) async {
+    testWidgets('D3a: Automatic pays from Falcon first, then SLH-DSA, when private and public fall short', (tester) async {
       final h = Harness(withWallet: true);
       h.api.networkFeaturesAnswer = regtestFeatures();
       h.api.balancesAnswer = balances(public: 1000, falcon: 300000000, slh: 900000000);
@@ -253,16 +253,118 @@ void main() {
       await tester.enterText(find.byKey(const Key('amount')), '2');
       await tester.tap(find.byKey(const Key('preview')));
       await tester.pumpAndSettle();
-      expect(h.api.calls, containsAllInOrder(['yecPreview $fakeS 200000000 false', 'pqPreview $fakePqFalcon $fakeS 200000000']));
+      expect(h.api.calls, containsAllInOrder(['yecPreview $fakeS 200000000 false', 'pqPreviewAuto $fakeS 200000000', 'pqPreview $fakePqFalcon $fakeS 200000000']));
       expect(find.byKey(const Key('pq-preview')), findsOneWidget);
-      // more than any Falcon address holds: the original refusal, no SLH-DSA fallback
+      // more than the Falcon address holds: the SLH-DSA address pays
       await tester.tap(find.byKey(const Key('cancel')));
       await tester.pumpAndSettle();
       await tester.enterText(find.byKey(const Key('amount')), '5');
       await tester.tap(find.byKey(const Key('preview')));
       await tester.pumpAndSettle();
-      expect(h.api.calls.where((c) => c.startsWith('pqPreview $fakePqSlh')), isEmpty);
-      expect(find.textContaining('insufficient-yec'), findsOneWidget);
+      expect(h.api.calls, contains('pqPreview $fakePqSlh $fakeS 500000000'));
+      expect(find.byKey(const Key('pq-preview')), findsOneWidget);
+    });
+
+    testWidgets('D3a: Falcon and Bonsai: Falcon is preferred; above the Falcon balance Bonsai pays', (tester) async {
+      final h = Harness(withWallet: true);
+      h.api.networkFeaturesAnswer = regtestFeatures();
+      h.api.balancesAnswer = balances(public: 0, falcon: 300000000, bonsai: 2000000000);
+      h.api.pqSourcesAnswer = const [PqSource(address: bonsaiAddr, scheme: 3, schemeName: 'Bonsai', balanceZat: 2000000000), falconSource];
+      h.api.yecPreviewError = const YewError(kind: ErrorKind.needYecForFees, message: 'insufficient-yec: need 100001000 zat, have 0 zat available');
+      await openSend(tester, h);
+      await tester.enterText(find.byKey(const Key('address')), fakeS);
+      await tester.enterText(find.byKey(const Key('amount')), '1');
+      await tester.tap(find.byKey(const Key('preview')));
+      await tester.pumpAndSettle();
+      expect(h.api.calls.where((c) => c.startsWith('pqPreview ')), ['pqPreview $fakePqFalcon $fakeS 100000000']);
+      await tester.tap(find.byKey(const Key('cancel')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('amount')), '5');
+      await tester.tap(find.byKey(const Key('preview')));
+      await tester.pumpAndSettle();
+      expect(h.api.calls.last, 'pqPreview $bonsaiAddr $fakeS 500000000');
+    });
+
+    testWidgets('D3a, the device case: YED not armed, 20 YEC on Bonsai only, 5 YEC to Falcon on Automatic: Bonsai pays at its own fee, no 1000 zat quote', (tester) async {
+      // the lead's iPhone: 402 x 874 points
+      tester.view.physicalSize = const Size(402 * 3, 874 * 3);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      final h = Harness(withWallet: true);
+      h.api.networkFeaturesAnswer = regtestFeatures();
+      h.api.balancesAnswer = balances(public: 0, bonsai: 2000000000);
+      h.api.pqSourcesAnswer = const [PqSource(address: bonsaiAddr, scheme: 3, schemeName: 'Bonsai', balanceZat: 2000000000)];
+      h.api.yecPreviewError = const YewError(kind: ErrorKind.needYecForFees, message: 'insufficient-yec: need 500001000 zat, have 0 zat available');
+      await openSend(tester, h);
+      // the From chooser is on screen, with the Bonsai row
+      expect(find.byKey(const Key('from')).hitTestable(), findsOneWidget);
+      await tester.tap(find.byKey(const Key('from')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Bonsai (test networks only) · rqbBon…v6yb · 20.00000000 YEC'), findsWidgets);
+      await tester.tap(find.text('Automatic: private, public, then post-quantum').last);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('address')), fakePqFalcon);
+      await tester.enterText(find.byKey(const Key('amount')), '5');
+      await tester.tap(find.byKey(const Key('preview')));
+      await tester.pumpAndSettle();
+      expect(h.api.calls, containsAllInOrder(['pqPreviewAuto $fakePqFalcon 500000000', 'pqPreview $bonsaiAddr $fakePqFalcon 500000000']));
+      expect(find.byKey(const Key('pq-preview')), findsOneWidget);
+      expect(find.text('0.00026500 YEC'), findsOneWidget);
+      expect(find.textContaining('5.00001000'), findsNothing);
+      expect(find.textContaining('Not enough YEC'), findsNothing);
+      // D2: no YED text while YED is not armed
+      expect(find.textContaining('YED'), findsNothing);
+      expect(find.textContaining('fee reserve'), findsNothing);
+      expect(find.byKey(const Key('show-receive')), findsNothing);
+    });
+
+    testWidgets('D3a: post-quantum YEC that no one address can pay: the shortfall in YEC, no public-path fee quoted', (tester) async {
+      final h = Harness(withWallet: true);
+      h.api.networkFeaturesAnswer = regtestFeatures();
+      h.api.balancesAnswer = balances(public: 0, bonsai: 2000000000);
+      h.api.pqSourcesAnswer = const [PqSource(address: bonsaiAddr, scheme: 3, schemeName: 'Bonsai', balanceZat: 2000000000)];
+      h.api.yecPreviewError = const YewError(kind: ErrorKind.needYecForFees, message: 'insufficient-yec: need 2500001000 zat, have 0 zat available');
+      await openSend(tester, h);
+      await tester.enterText(find.byKey(const Key('address')), fakePqFalcon);
+      await tester.enterText(find.byKey(const Key('amount')), '25');
+      await tester.tap(find.byKey(const Key('preview')));
+      await tester.pumpAndSettle();
+      expect(h.api.calls, contains('pqPreviewAuto $fakePqFalcon 2500000000'));
+      expect(
+        find.text('Not enough YEC: one send pays from one place, and none holds 25.00000000 YEC plus its fee. The most one place holds is 20.00000000 YEC.'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('25.00001000'), findsNothing);
+      expect(find.textContaining('zat'), findsNothing);
+    });
+
+    testWidgets('D3a: legacy only is unchanged: the public path, its shortfall with its fee, no post-quantum call', (tester) async {
+      final h = Harness(withWallet: true);
+      h.api.networkFeaturesAnswer = regtestFeatures();
+      h.api.balancesAnswer = balances(public: 100000000);
+      h.api.yecPreviewError = const YewError(kind: ErrorKind.needYecForFees, message: 'insufficient-yec: need 200001000 zat, have 100000000 zat available');
+      await openSend(tester, h);
+      await tester.enterText(find.byKey(const Key('address')), fakeS);
+      await tester.enterText(find.byKey(const Key('amount')), '2');
+      await tester.tap(find.byKey(const Key('preview')));
+      await tester.pumpAndSettle();
+      expect(find.text('Not enough YEC: this send needs 2.00001000 YEC with its fee, and 1.00000000 YEC is private and public.'), findsOneWidget);
+      // with enough public YEC the public path pays, nothing post-quantum is asked
+      h.api.yecPreviewError = null;
+      await tester.tap(find.byKey(const Key('preview')));
+      await tester.pumpAndSettle();
+      expect(h.api.calls.where((c) => c.startsWith('pqPreview')), isEmpty);
+      expect(h.api.calls.last, 'yecPreview $fakeS 200000000 false');
+    });
+
+    testWidgets('YED armed: the send-everything switch names the fee reserve', (tester) async {
+      final h = Harness(withWallet: true);
+      h.api.networkFeaturesAnswer = regtestFeatures(yedArmed: true);
+      await openSend(tester, h);
+      await tester.tap(find.text('YEC'));
+      await tester.pumpAndSettle();
+      expect(find.text('Send everything, including the fee reserve'), findsOneWidget);
+      expect(find.text('Leaves no YEC to send YED with'), findsOneWidget);
     });
 
     testWidgets('the 100 post-quantum input limit: the refusal says what to do in the app, nothing is previewed', (tester) async {

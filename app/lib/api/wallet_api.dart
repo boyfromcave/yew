@@ -138,13 +138,18 @@ abstract class WalletApi {
 
   Future<SendResult> moveConfirm({required String previewId});
 
-  /// The wallet's post-quantum addresses holding spendable YEC (beta2 D-8), largest first.
-  /// Empty on a server without Yellowback.
+  /// The wallet's post-quantum addresses holding spendable YEC (beta2 D-8), Bonsai included,
+  /// largest first. Empty on a server without Yellowback.
   Future<List<PqSource>> pqSources();
 
   /// A send from the own post-quantum address [from] to a public address (`s…`, `sqf…`, `sqs…`):
   /// planned and signed by the core (the planner yewd uses), nothing broadcast.
   Future<PqSendPreviewInfo> pqSendPreview({required String from, required String to, required int zat});
+
+  /// Automatic from post-quantum YEC (UX plan D3a), once private and public fall short: the core
+  /// picks the first own address, Falcon, then SLH-DSA, then Bonsai, that pays [zat] with its own
+  /// fee. Null when no address holds more than [zat]. Confirm with [pqSendConfirm].
+  Future<PqSendPreviewInfo?> pqSendPreviewAuto({required String to, required int zat});
 
   Future<SendResult> pqSendConfirm({required String previewId, String? acceptUnusualFee});
 

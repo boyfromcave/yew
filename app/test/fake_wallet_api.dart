@@ -673,6 +673,29 @@ class FakeWalletApi implements WalletApi {
   @override
   Future<List<PqSource>> pqSources() async => pqSourcesAnswer;
 
+  /// Sources whose build the fake refuses in [pqSendPreviewAuto] (as a fee above the margin does).
+  Set<String> pqAutoRefused = {};
+
+  /// The core's D3a order over [pqSourcesAnswer]: Falcon, SLH-DSA, Bonsai, largest first, each
+  /// holding more than [zat]; the first that builds is previewed ([pqSendPreview]).
+  @override
+  Future<PqSendPreviewInfo?> pqSendPreviewAuto({required String to, required int zat}) async {
+    calls.add('pqPreviewAuto $to $zat');
+    int rank(int scheme) => switch (scheme) { 2 => 0, 1 => 1, _ => 2 };
+    final candidates = pqSourcesAnswer.where((s) => s.balanceZat > zat).toList()
+      ..sort((a, b) => rank(a.scheme) != rank(b.scheme) ? rank(a.scheme).compareTo(rank(b.scheme)) : b.balanceZat.compareTo(a.balanceZat));
+    Object? first;
+    for (final c in candidates) {
+      if (pqAutoRefused.contains(c.address)) {
+        first ??= YewError(kind: ErrorKind.refused, message: 'Insufficient transparent funds, have ${c.balanceZat}, need more');
+        continue;
+      }
+      return pqSendPreview(from: c.address, to: to, zat: zat);
+    }
+    if (first != null) throw first;
+    return null;
+  }
+
   @override
   Future<PqSendPreviewInfo> pqSendPreview({required String from, required String to, required int zat}) async {
     calls.add('pqPreview $from $to $zat');
@@ -681,11 +704,11 @@ class FakeWalletApi implements WalletApi {
     return PqSendPreviewInfo(
       previewId: 'q1',
       from: from,
-      schemeName: slh ? 'SLH-DSA-SHA2-128s' : 'FN-DSA-512',
+      schemeName: slh ? 'SLH-DSA-SHA2-128s' : from.startsWith('rqb') ? 'Bonsai' : 'FN-DSA-512',
       to: to,
       amountZat: zat,
       amountBumped: false,
-      feeZat: slh ? 2000 : 1000,
+      feeZat: slh ? 2000 : from.startsWith('rqb') ? 26500 : 1000,
       changeZat: 50000,
       inputs: 1,
       sizeBytes: slh ? 8120 : 1800,
